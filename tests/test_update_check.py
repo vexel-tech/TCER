@@ -67,7 +67,7 @@ class _FakeResp:
 def test_latest_release_ok():
     payload = {
         "tag_name": "v1.2.3",
-        "html_url": "https://github.com/yqlizeao/TCER/releases/tag/v1.2.3",
+        "html_url": "https://github.com/vexel-tech/TCER/releases/tag/v1.2.3",
         "body": "修复若干问题",
         "assets": [
             {"name": "TCER-windows-x64.exe",

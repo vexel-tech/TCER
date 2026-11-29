@@ -1,4 +1,4 @@
-"""Tests for paths.py — hash encoding (CLAUDE.md spec)."""
+"""Tests for paths.py — hash encoding (AGENTS.md spec)."""
 from __future__ import annotations
 
 import json

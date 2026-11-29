@@ -7,7 +7,7 @@
   轮次默认折叠，展开时才对该轮重新渲染（删除本轮 tag 范围再插入）。
 - 首次渲染按字符预算分批（``after(1)`` 串联，不用 ``after_idle``），加载中可滚动。
 - 加载在 daemon worker 线程里做，结果经窗口自有的 ``queue.Queue`` + 60ms 主线程轮询回填
-  （禁止裸跨线程 ``after``，见 CLAUDE.md #38）；切换会话时先置位上一次的 ``cancel_event``。
+  （禁止裸跨线程 ``after``，见 AGENTS.md #38）；切换会话时先置位上一次的 ``cancel_event``。
 - 右侧「对话目录」用 Canvas 自绘（右对齐气泡 / 红点 / 当前轮 rail），条目多时分批构建。
 - 纯展示：所有数字来自 ``Transcript``，不进指标 / CSV。
 

@@ -152,7 +152,7 @@ python server/backend/manage.py listusers
 > **认证两种 Bearer**：`/api/upload` 等接口的 `Authorization: Bearer <token>` 既接受
 > `/api/login` 签发的短期登录 Token，也接受网页「Auth Token」页生成的长期 Token
 > （存 sha256 哈希，按所属用户归账）。**Token 管理接口只认登录 Token**——防止用
-> Auth Token 无限增发 Token。客户端上传优先走 Auth Token（见 `../CLAUDE.md` 客户端 env）。
+> Auth Token 无限增发 Token。客户端上传优先走 Auth Token（见 `../AGENTS.md` 客户端 env）。
 
 ### 上传结构（对齐客户端）
 

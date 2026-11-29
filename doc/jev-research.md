@@ -555,7 +555,7 @@ vs DS v4 flash 反而**准 3.4 分**且便宜 15×。193.6×/444.6× 头条的�
 TCER 的 `core/typesafe_client.py` + `llm_prompts`（两阶段级联 `evaluate_dynamics_cascade`）
 与本次调研结论逐条对上：
 
-| 调研结论（官方/社区） | TCER 实践（CLAUDE.md #38） |
+| 调研结论（官方/社区） | TCER 实践（AGENTS.md #38） |
 |---|---|
 | 英语为主要训练语言、CJK 准确率降低（models.md） | 题面英文、用户素材保原文；A/B 实测英文 confidence 更高且省 20–35% input token |
 | 扇出：一请求多问题并行，几乎不加延迟（fan-out） | 单请求扇出 choice/noul/score 多题型；实测 516 回合会话端到端 **1.87s**、16 里程碑 |
@@ -698,4 +698,4 @@ TCER 的 `core/typesafe_client.py` + `llm_prompts`（两阶段级联 `evaluate_d
 
 **TCER 内部对照**
 - `tcer/core/typesafe_client.py`（v1.9.2 实现）· `tcer/core/llm_prompts.py`（级联题面与
-  里程碑提取）· CLAUDE.md 注意事项 #38（双引擎设计决策全文）
+  里程碑提取）· AGENTS.md 注意事项 #38（双引擎设计决策全文）

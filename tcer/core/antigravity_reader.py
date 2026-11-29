@@ -232,7 +232,7 @@ def _canon_tool(tool_name: str, tool_args_json: str = "",
                 mcp_servers: frozenset[str] | set[str] | None = None) -> str:
     """Map an agy tool name to the canonical name.
 
-    MCP 工具统一成 ``mcp__<server>__<tool>``（与其余源一致，CLAUDE.md #28）：
+    MCP 工具统一成 ``mcp__<server>__<tool>``（与其余源一致，AGENTS.md #28）：
 
     - ``call_mcp_tool``（CLI 通用网关，参数 ``ServerName``/``ToolName``）；
     - App 2.32 起直接以 ``mcp_<server>_<tool>`` 调用（单下划线，server 内的 ``-``
@@ -1348,7 +1348,7 @@ def session_loc_full(
 ) -> tuple[loc.SessionLoc, bool]:
     """Replay file-modifying tools to compute git-free LOC and rework metrics.
 
-    LOC 按结果裁决（CLAUDE.md #32）：编辑类调用等到 step 132 结果且成功
+    LOC 按结果裁决（AGENTS.md #32）：编辑类调用等到 step 132 结果且成功
     （status 0/3/5）才回放；status 7 的失败编辑（实测 "Could not successfully
     apply"）不计。调用体优先取结果字段 5.4（裁剪后的 status 5 步骤只剩这份），
     缺失时按 step 15 调用的出现顺序配对（实测结果严格按调用顺序到达）。

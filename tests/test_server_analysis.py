@@ -6,7 +6,7 @@ that make the output trustworthy rather than just exercising the code paths:
 - a **planted** effect is recovered, and a **planted confounder** is removed;
 - small samples and zero-crossing intervals produce *no* claim;
 - ratio aggregation is a ratio of sums, not a mean of ratios;
-- CTEI never survives aggregation (``CLAUDE.md`` rule 9).
+- CTEI never survives aggregation (``AGENTS.md`` rule 9).
 """
 from __future__ import annotations
 

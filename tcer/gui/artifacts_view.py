@@ -5,7 +5,7 @@
 （父行图标 = 项目/源 logo/类型），右侧预览面板直接看文本产物前 300 行——
 翻找调研/plan 不用开外部编辑器。默认「文档类」筛选把高价值文档顶到前排。
 采集在 daemon worker 线程跑，结果经窗口自有 queue + 60ms 主线程轮询回填
-（禁止裸跨线程 after，见 CLAUDE.md #38）。纯展示，不进指标 / CSV。
+（禁止裸跨线程 after，见 AGENTS.md #38）。纯展示，不进指标 / CSV。
 """
 from __future__ import annotations
 

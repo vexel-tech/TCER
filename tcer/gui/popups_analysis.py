@@ -2062,7 +2062,7 @@ class WeeklyReportPopup:
                 return
 
         # 工作线程只往队列投递 UI 回调，由主线程轮询执行（跨线程直接 after 在
-        # Windows 会丢回调、无 mainloop 时抛 RuntimeError，见 CLAUDE.md #38）。
+        # Windows 会丢回调、无 mainloop 时抛 RuntimeError，见 AGENTS.md #38）。
         import queue as _queue
         import traceback as _tb
         ui_q: _queue.Queue = _queue.Queue()

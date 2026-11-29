@@ -5,7 +5,7 @@
 CI 从 git tag 注入（见 ``.github/workflows/build-release.yml``）。
 
 与 ``upload_client`` 同属「用户显式 opt-in 的联网行为」，未触发时零联网，
-符合项目纯离线定位（CLAUDE.md 规范 3）。
+符合项目纯离线定位（AGENTS.md 规范 3）。
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import urllib.request
 from tcer import __version__
 
 # 仓库标识 —— 检查更新请求的目标。仓库迁移时同步这里。
-GITHUB_REPO = "yqlizeao/TCER"
+GITHUB_REPO = "vexel-tech/TCER"
 _API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 _TIMEOUT = 8  # 秒：后台线程联网检查，不应长时间阻塞
 

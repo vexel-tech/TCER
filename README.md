@@ -18,7 +18,7 @@ Tkinter 桌面界面，纯离线运行。需要 Python ≥3.11 标准库，零�
 
 **方式一：下载预编译版**（无需安装 Python）
 
-从 [Releases](https://github.com/yqlizeao/TCER/releases) 下载对应平台文件，双击即可运行。
+从 [Releases](https://github.com/vexel-tech/TCER/releases) 下载对应平台文件，双击即可运行。
 
 - **Windows**：`TCER-windows-x64.exe`，双击运行。
 - **macOS（M 芯片）**：`TCER-macos-arm64`。因未做代码签名，首次打开会被 Gatekeeper 拦截，任选其一解除：
@@ -70,7 +70,7 @@ python -m tcer
 - [指标公式与计算步骤](doc/metrics.md)
 - [JSONL 数据格式](doc/data-format.md)
 - [架构与工程规范](doc/architecture.md)
-- [项目规格](CLAUDE.md)
+- [项目规格](AGENTS.md)
 
 > 团队术语库（SharedBrain）的设计依据与实施规格不在本仓库维护，归档于调研目录 `terminology-baseline/`。
 

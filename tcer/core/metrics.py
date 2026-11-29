@@ -1,6 +1,6 @@
 """TCER core metric formulas and pricing.
 
-Basic formulas follow CLAUDE.md. The 综合评分 group (G6) — TTAF / NTCER /
+Basic formulas follow AGENTS.md. The 综合评分 group (G6) — TTAF / NTCER /
 CAF / 综合效率分 v2 (three orthogonal axes) — follows the metric framework
 (§6.2–6.5) plus the v2 scoring model (see efficiency_score).
 
@@ -82,7 +82,7 @@ def resolve_baselines(project_uid: str | None = None,
     """解析某会话/项目实际生效的 TCER/CPE 基准：逐项目 > 逐数据源 > 全局。
 
     逐源基准用于跨源公平比较——不同 agent 的 token 口径/缓存结构天然不同
-    （CLAUDE.md #36 诊断：p̄ 0.37~1.14、工具/百行 16.9~46.5），锚在「该源自己
+    （AGENTS.md #36 诊断：p̄ 0.37~1.14、工具/百行 16.9~46.5），锚在「该源自己
     的中位水平」后，分数回到「相对该源人群的位置」。project_uid=None 或无该
     项目基准 → 看 source；都无 → 全局 baselines。供 GUI reanalyze 与 analyze
     回退路径共用同一条解析链。

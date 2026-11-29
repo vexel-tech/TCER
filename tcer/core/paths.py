@@ -1,7 +1,7 @@
 """Cross-platform location of the Claude Code config directory and project hashes.
 
 Ports cc-switch's `config::get_claude_config_dir()` plus the project-hash encoding
-rule documented in CLAUDE.md (replace ``\\``, ``/``, ``.``, ``:`` with ``-``).
+rule documented in AGENTS.md (replace ``\\``, ``/``, ``.``, ``:`` with ``-``).
 """
 from __future__ import annotations
 

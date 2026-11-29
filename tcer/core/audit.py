@@ -25,7 +25,7 @@ this audit catches orchestration drift (merge / fold / aggregate / pricing
 wiring) and value-range regressions — it can NOT catch a semantic bug inside a
 reader itself (both sides would agree on the same wrong number). Reader
 semantics need independent-source cross-checks (e.g. Codex ``total_token_usage``
-vs summed ``last``, raw chunk counts) — see tests and CLAUDE.md 注意事项.
+vs summed ``last``, raw chunk counts) — see tests and AGENTS.md 注意事项.
 Note ``--ci`` runs ``--top 1 --no-loc``: one session per project, LOC unchecked.
 """
 from __future__ import annotations

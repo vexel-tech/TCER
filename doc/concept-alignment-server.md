@@ -32,7 +32,7 @@
 | **人↔AI** | AI 按通用含义理解团队黑话，或自作主张换了术语 | 术语出现 → AI 行动 → 用户纠正；AI 回复里换了同义词 |
 | **AI↔AI** | 主代理派发给子代理的 prompt 里术语失真；项目上下文文件（CLAUDE.md/AGENTS.md）缺术语表 | `Task`/`Agent` 工具入参里的 prompt 文本，以及子代理的产出 |
 
-这和客户端术语库（CLAUDE.md #40）的初衷一致：客户端解决「一个人查词、测歧义、考古」，server 解决「团队层面谁跟谁不一致、代价多大、基线怎么治理」。
+这和客户端术语库（AGENTS.md #40）的初衷一致：客户端解决「一个人查词、测歧义、考古」，server 解决「团队层面谁跟谁不一致、代价多大、基线怎么治理」。
 
 ### 1.2 输入
 
@@ -613,7 +613,7 @@ tests/server/
 - Anthropic. [Clio](https://www.anthropic.com/research/clio)；[ZenML 对 Clio 管线的整理](https://www.zenml.io/llmops-database/privacy-preserving-llm-usage-analysis-system-for-production-ai-safety)
 - Dunning (1993). [Accurate Methods for the Statistics of Surprise and Coincidence](https://aclanthology.org/J93-1003/)
 - [SQLite FTS5 trigram 与 CJK 检索](https://zenn.dev/kanseilink/articles/kanseilink-fts5-trigram-cjk-20260507?locale=en)
-- TCER 内部：`doc/jev-research.md`（jev 语言、校准、逃生口）、CLAUDE.md #38/#40
+- TCER 内部：`doc/jev-research.md`（jev 语言、校准、逃生口）、AGENTS.md #38/#40
 
 
 ---
