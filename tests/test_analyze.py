@@ -115,6 +115,42 @@ def test_analyze_claude_folds_subagent_and_aggregate_score_valid(tmp_path, monke
     assert r.ntcer is not None
 
 
+def test_analyze_claude_exclude_keys_drops_hidden_sessions(tmp_path, monkeypatch):
+    """claude 独立路径的 exclude_keys 契约：隐藏会话整组剔除（主+子代理），
+    聚合只计可见会话。claude 当前恒走物理删除，此为契约完整性护栏。"""
+    proj, h = _seed_claude_project(tmp_path, monkeypatch)
+    for sid, inp in (("SID-KEEP", 100), ("SID-HIDE", 999)):
+        _write_jsonl(proj / f"{sid}.jsonl", [
+            {"type": "user", "message": {"role": "user",
+             "content": [{"type": "text", "text": "x"}]},
+             "sessionId": sid, "cwd": str(tmp_path / "code"),
+             "timestamp": "2026-03-06T10:00:00Z"},
+            _assistant(_usage(inp, 0, 0, 10), msg_id=f"m-{sid}", ts="2026-03-06T10:00:01Z"),
+        ])
+        # 每个会话再挂一个子代理——排除须整组剔除（子代理不得残留计入）。
+        _write_jsonl(proj / sid / "subagents" / "agent-1.jsonl", [
+            _assistant(_usage(inp, 0, 0, 10), msg_id=f"s-{sid}", ts="2026-03-06T10:00:02Z"),
+        ])
+
+    full = analyze.analyze_project(h, source="claude", no_loc=True)
+    assert full.n_sessions == 2
+    assert full.aggregate.usage.input_tokens == 2 * (100 + 999)
+
+    excl = analyze.analyze_project(h, source="claude", no_loc=True,
+                                   exclude_keys=frozenset({"SID-HIDE"}))
+    assert excl.n_sessions == 1
+    assert excl.reports[0].meta.session_id == "SID-KEEP"
+    # 子代理随主会话一并剔除：只剩 KEEP 主+子
+    assert excl.aggregate.usage.input_tokens == 200
+    assert excl.n_subagents == 1
+
+    # 全部排除：不报错，返回空聚合（GUI 空项目判断走 visible_session_count）。
+    empty = analyze.analyze_project(h, source="claude", no_loc=True,
+                                    exclude_keys=frozenset({"SID-KEEP", "SID-HIDE"}))
+    assert empty.n_sessions == 0
+    assert empty.aggregate.usage.input_tokens == 0
+
+
 def test_memory_files_on_every_report(tmp_path, monkeypatch):
     """项目级 memory/ 计数须挂到聚合与每个会话报告，两种视图一致——
     此前只挂聚合，会话视图显示「-」被折叠，但点击弹窗读聚合仍列文件（观感矛盾）。"""

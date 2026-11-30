@@ -19,7 +19,7 @@ from tkinter import filedialog, ttk
 
 from tcer import __version__
 from tcer.core import analyze, export as export_mod, metrics
-from tcer.core import ui_prefs, update_check, updater, upload_client, upload_prefs
+from tcer.core import hidden_store, ui_prefs, update_check, updater, upload_client, upload_prefs
 from tcer.core.paths import (
     list_project_refs, project_has_sessions, project_latest_activity_ms,
     ref_root, since_date_to_ms,
@@ -493,15 +493,41 @@ class TcerGui:
         """
         params = self.filter.get_params()
         since_ms = since_date_to_ms(params.get("since"))
-        if since_ms is None:
-            return set()
-        hidden = {
-            i for i in range(len(self._projects))
-            if (self._activity_cache.get(i) is None
-                or self._activity_cache[i] < since_ms)
-        }
-        hidden |= self._proven_empty.get(params.get("since") or "", set())
+        hidden: set[int] = set()
+        if since_ms is not None:
+            hidden = {
+                i for i in range(len(self._projects))
+                if (self._activity_cache.get(i) is None
+                    or self._activity_cache[i] < since_ms)
+            }
+            hidden |= self._proven_empty.get(params.get("since") or "", set())
+        hidden |= self._fully_hidden_projects()
         return hidden
+
+    def _fully_hidden_projects(self) -> set[int]:
+        """会话被全部隐藏（TCER 级）的项目 idx——卡片直接消失而非置灰。
+
+        只查 devin/t3（仅这两源走隐藏兜底），且仅当隐藏表里确有该项目条目时
+        才枚举会话计数——无隐藏记录时零开销。物理存在但全隐藏 = 用户眼中的
+        「已删除」，与物理删空的项目（虚拟分组源无会话即消失）观感一致。
+        """
+        from tcer.core import delete as core_delete
+        from tcer.core import hidden_store
+
+        entries = hidden_store.all_entries()
+        if not entries:
+            return set()
+        proj_keys = {str(e.get("project") or "") for e in entries}
+        out: set[int] = set()
+        for i, p in enumerate(self._projects):
+            if (p.source or "claude") not in ("devin", "t3"):
+                continue
+            # 快路径：隐藏表没有该项目条目（且无无归属条目）→ 不可能全隐藏。
+            if p.key not in proj_keys and "" not in proj_keys:
+                continue
+            if core_delete.visible_session_count(p) == 0:
+                out.add(i)
+        return out
 
     def _maybe_hide_proven_empty(self, n_sessions: int) -> bool:
         """时间筛选下分析出 0 会话时，隐藏该幽灵项目并推进到下一可见项目。
@@ -569,6 +595,9 @@ class TcerGui:
         params = self.filter.get_params()
         # 基准解析链与 analyze/audit 一致：逐项目 > 逐数据源 > 全局。
         pb = metrics.resolve_baselines(views.ref_uid(proj), source=proj.source)
+        # TCER 级隐藏会话（Devin 云端 / T3——物理删除不可能的兜底）从全部
+        # 视图与统计剔除；磁盘数据不动，可在「已隐藏会话管理」恢复。
+        excl = hidden_store.hidden_keys(proj.source or "claude")
         args = dict(
             project=proj.key,
             source=proj.source,
@@ -580,6 +609,7 @@ class TcerGui:
             until=params["until"],
             no_loc=False,
             cancel_event=cancel_event,
+            exclude_keys=excl or None,
         )
         threading.Thread(target=self._worker, args=(generation, args, cancel_event), daemon=True).start()
 
@@ -626,6 +656,9 @@ class TcerGui:
                     self.filter.set_status(
                         f"跨源对照完成 · {len(models)} 个模型{note}")
                     popups.CrossSourceModelsPopup(self.root, models)
+                elif kind == "project_delete":
+                    _, proj, results, errors = item
+                    self._on_project_delete_done(proj, results, errors)
                 elif kind == "realproj":
                     _, rows, errors = item
                     self._realproj_scanning = False
@@ -775,23 +808,26 @@ class TcerGui:
         self._save_marks()
 
     def delete_session(self, report) -> None:
-        """彻底删除一个会话（主文件 + subagent/tool-results 目录），随后刷新视图。
+        """删除或隐藏一个会话（按源裁决），随后刷新视图。
 
-        删除按磁盘路径定位，保证不残留 subagent 数据。删除后若项目仍有会话则
-        重算，否则刷新项目列表（该项目转为「无会话」）。
+        物理删除源（claude/codex/omp/pi/opencode/antigravity/devin 本地）彻底
+        清除磁盘数据（含子代理/快照/产物残留）；无法安全物理删除的（Devin 云端
+        / T3 事件溯源投影）走 TCER 级隐藏——数据不动，全部视图统计剔除。
+        删除后项目仍有可见会话则重算，否则刷新项目列表。
         """
-        from tcer.core import reader
+        from tcer.core import delete as core_delete
 
-        sid = report.meta.session_id or report.meta.path.stem
-        if (report.meta.source or "claude") != "claude":
-            from tcer.gui.metric_defs import SOURCE_LABELS
-            label = SOURCE_LABELS.get(report.meta.source, report.meta.source)
-            show_info(self.root, "删除会话", f"{label} 会话当前仅支持只读分析，暂不删除本地会话数据。")
-            return
+        meta = report.meta
+        sid = meta.session_id or (meta.path.stem if meta.path else "")
+        proj = self._selected_project()
+        ident = core_delete.identity_from_meta(meta, project=proj.key if proj else "")
         try:
-            removed = reader.delete_session(report.meta.path)
-        except OSError as e:
+            res = core_delete.delete_session_identity(ident)
+        except (OSError, FileNotFoundError) as e:
             show_error(self.root, "删除失败", f"无法删除会话 {sid[:16]}…\n{e}")
+            return
+        except Exception as e:  # noqa: BLE001 — sqlite 锁/损坏等底层错误同样呈现
+            show_error(self.root, "删除失败", f"无法删除会话 {sid[:16]}…\n{type(e).__name__}: {e}")
             return
         self._remove_session_marks(sid)
 
@@ -799,18 +835,117 @@ class TcerGui:
             self._selected_session_id = None
         self.session_col.clear_selection()
 
-        proj = self._selected_project()
-        _has = False
-        if proj is not None and proj.source == "claude":
-            _r = ref_root(proj)
-            _has = bool(discover_jsonl(proj.key, roots=[_r] if _r is not None else None))
-        if _has:
+        remaining = 0
+        if proj is not None:
+            remaining = core_delete.visible_session_count(proj)
+        if remaining > 0:
             self.reanalyze()
         else:
-            # 最后一个会话被删 — 项目变空，回到项目列表状态。
+            # 最后一个可见会话被删/隐藏 — 项目变空，回到项目列表状态。
             self._current = None
             self.refresh_projects()
-        self.filter.set_status(f"已删除会话 · 移除 {len(removed)} 项磁盘对象", transient=True)
+
+        if res.mode == "hidden":
+            msg = "已隐藏会话 · 数据保留在本地，可在「已隐藏会话管理」恢复"
+        else:
+            parts = []
+            if res.removed:
+                parts.append(f"移除 {len(res.removed)} 项磁盘对象")
+            if res.rows:
+                parts.append(f"删除 {res.rows} 行库记录")
+            if res.children:
+                parts.append(f"含 {res.children} 个子会话")
+            msg = "已删除会话 · " + ("，".join(parts) if parts else "无残留")
+        if res.warnings:
+            msg += f"（{len(res.warnings)} 项残留清理失败）"
+        self.filter.set_status(msg, transient=True)
+
+    def show_hidden_manager(self) -> None:
+        """打开「已隐藏会话管理」弹窗；恢复后刷新视图（隐藏排除即时失效）。"""
+        from . import popups
+
+        def _after_restore() -> None:
+            # 项目列表的「全隐藏过滤」与分析的排除参数都要重算——整表刷新最稳。
+            self.refresh_projects()
+
+        popups.HiddenSessionsPopup(self.root, on_restore=_after_restore)
+
+    # ------------------------------------------------------------ project deletion
+    def confirm_delete_project(self, idx: int) -> None:
+        """项目右键「删除项目全部会话」入口：枚举会话 → 二次确认 → 后台批量删除。
+
+        项目是按工作目录分组的虚拟概念——删除只清各数据源的会话记录，
+        工作目录的代码文件完全不动。物理删除与隐藏按源逐会话裁决（devin 项目
+        可能两者混合：本地会话物理删除、云端会话隐藏）。
+        """
+        from tcer.core import delete as core_delete
+        from . import popups
+
+        if idx is None or idx >= len(self._projects):
+            return
+        proj = self._projects[idx]
+        try:
+            idents = core_delete.session_identities(proj)
+        except Exception as e:  # noqa: BLE001
+            show_error(self.root, "删除失败", f"无法枚举项目会话：\n{type(e).__name__}: {e}")
+            return
+        if not idents:
+            show_info(self.root, "删除项目", "该项目当前没有可删除的会话数据。")
+            return
+
+        copy = views.project_delete_copy(proj, idents)
+        popups.ConfirmDeletePopup(
+            self.root,
+            title=views.project_label(proj), session_id="",
+            on_confirm=lambda: self._run_project_deletion(proj, idents),
+            **copy,
+        )
+
+    def _run_project_deletion(self, proj, idents) -> None:
+        """后台线程批量删除；结果经 ``_q`` 回主线程刷新。"""
+        from tcer.core import delete as core_delete
+        self.filter.set_status(f"正在删除项目会话… {views.project_label(proj)}")
+
+        def work() -> None:
+            results, errors = [], []
+            for ident in idents:
+                try:
+                    results.append(core_delete.delete_session_identity(ident))
+                except Exception as e:  # noqa: BLE001 — 单个失败不阻断其余删除
+                    errors.append((ident, e))
+            self._q.put(("project_delete", proj, results, errors))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_project_delete_done(self, proj, results, errors) -> None:
+        n_phys = sum(1 for r in results if r.mode == "physical")
+        n_hide = sum(1 for r in results if r.mode == "hidden")
+        n_files = sum(len(r.removed) for r in results)
+        n_rows = sum(r.rows for r in results)
+        parts = []
+        if n_phys:
+            parts.append(f"物理删除 {n_phys} 个")
+        if n_hide:
+            parts.append(f"隐藏 {n_hide} 个")
+        detail = "、".join(parts) or "0 个"
+        msg = f"项目会话清理完成 · {detail}会话"
+        if n_files or n_rows:
+            msg += f"（移除 {n_files} 项磁盘对象 / {n_rows} 行库记录）"
+        if errors:
+            msg += f" · {len(errors)} 个失败"
+        # 删除后项目可能整体消失（虚拟分组源无会话即无项目）——一律刷新列表。
+        self._current = None
+        self._selected_session_id = None
+        self.refresh_projects()
+        self.filter.set_status(msg)
+        if errors:
+            lines = [f"以下 {len(errors)} 个会话删除失败：", ""]
+            for ident, e in errors[:20]:
+                lines.append(f"· {ident.key[:24]}… — {type(e).__name__}: {e}")
+            if len(errors) > 20:
+                lines.append(f"… 其余 {len(errors) - 20} 个从略")
+            lines.append("\n应用运行中占用文件/数据库是常见原因——关闭对应应用后重试。")
+            message_dialog(self.root, "部分会话删除失败", "\n".join(lines), kind="error", scroll=True)
 
     def _set_session_view(self, sid: str | None) -> bool:
         """视角唯一写点：有选中会话 = 会话视角，否则项目视角。
@@ -1149,6 +1284,7 @@ class TcerGui:
                         p.key, source=getattr(p, "source", "claude"),
                         project_ref=p if hasattr(p, "session_paths") else None,
                         task_type=metrics.AUTO_TASK_TYPE,
+                        exclude_keys=hidden_store.hidden_keys(getattr(p, "source", "claude")) or None,
                         since=params["since"], until=params["until"],
                         no_loc=False,
                     )
@@ -1197,6 +1333,7 @@ class TcerGui:
                         a = analyze.analyze_project(
                             ref.key, source=ref.source, project_ref=ref,
                             task_type=metrics.AUTO_TASK_TYPE,
+                            exclude_keys=hidden_store.hidden_keys(ref.source) or None,
                             since=params["since"], until=params["until"],
                             no_loc=False,
                         )
@@ -1275,6 +1412,7 @@ class TcerGui:
                         p.key, source=getattr(p, "source", "claude"),
                         project_ref=p if hasattr(p, "session_paths") else None,
                         task_type=metrics.AUTO_TASK_TYPE,
+                        exclude_keys=hidden_store.hidden_keys(getattr(p, "source", "claude")) or None,
                         since=params["since"], until=params["until"],
                         no_loc=False,
                     )
@@ -2267,6 +2405,7 @@ class TcerGui:
             try:
                 a = analyze.analyze_project(
                     project=ref.key, source=ref.source, project_ref=ref,
+                    exclude_keys=hidden_store.hidden_keys(ref.source) or None,
                     **analysis_args,
                 )
                 if not a.reports and a.n_sessions == 0:
@@ -2424,6 +2563,7 @@ class TcerGui:
                 try:
                     a = analyze.analyze_project(
                         project=ref.key, source=ref.source, project_ref=ref,
+                        exclude_keys=hidden_store.hidden_keys(ref.source) or None,
                         **analysis_args,
                     )
                     if not a.reports:

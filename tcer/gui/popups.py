@@ -739,17 +739,27 @@ class MemoryFilesPopup:
 
 
 class ConfirmDeletePopup:
-    """二次确认删除会话的模态对话框（仿 ccswitch 删除确认）。
+    """二次确认删除/隐藏会话的模态对话框（仿 ccswitch 删除确认）。
 
-    强调「不可恢复」，默认聚焦在「取消」上以防误删；点「删除会话」才触发
+    强调「不可恢复」，默认聚焦在「取消」上以防误删；点确认按钮才触发
     ``on_confirm()``。删除真正的磁盘操作由调用方在回调里完成。
+
+    文案按删除模式/数据源定制（``headline``/``extra_lines``/``confirm_label``）：
+    SQLite 源带「建议先关闭应用」警示；隐藏模式（Devin 云端 / T3）说明数据不动、
+    可在隐藏管理中恢复。
     """
 
     _DANGER = theme.DANGER
     _DANGER_ACTIVE = theme.DANGER_ACTIVE
 
-    def __init__(self, parent, *, title: str, session_id: str, on_confirm) -> None:
-        win = _new_window(parent, "删除会话", "520x360")
+    def __init__(self, parent, *, title: str, session_id: str, on_confirm,
+                 window_title: str = "删除会话",
+                 headline: str | None = None,
+                 extra_lines: tuple[str, ...] | list[str] = (),
+                 confirm_label: str = "删除会话") -> None:
+        height = 360 + max(0, len(extra_lines) - 1) * 22
+        height = min(height, 520)
+        win = _new_window(parent, window_title, f"520x{height}")
         win.transient(parent)
         win.resizable(False, False)
 
@@ -759,23 +769,27 @@ class ConfirmDeletePopup:
         StatusBadge(head, text="高危操作", kind="error", dot=True, bg=theme.BG).pack(side="right")
         tk.Label(head, text="⚠", bg=theme.BG, fg=self._DANGER,
                  font=(theme.FONT_MONO_NAME, 18, "bold")).pack(side="left", padx=(0, 8))
-        tk.Label(head, text="删除会话", bg=theme.BG, fg=theme.FG_WHITE,
+        tk.Label(head, text=window_title, bg=theme.BG, fg=theme.FG_WHITE,
                  font=theme.FONT_TITLE).pack(side="left")
 
         card = SurfaceCard(win, bg=theme.SURFACE_CARD, parent_bg=theme.BG, pad_x=16, pad_y=14)
         card.pack(fill="both", expand=True, padx=20, pady=(0, 8))
         body = card.body
         disp_title = title if len(title) <= 36 else title[:36] + "…"
-        SelectableLabel(body, text=f"将永久删除本地会话“{disp_title}”",
+        line1 = headline or f"将永久删除本地会话“{disp_title}”"
+        SelectableLabel(body, text=line1.replace("{title}", disp_title),
                         bg=theme.SURFACE_CARD, fg=theme.FG, font=theme.FONT_UI,
-                        justify="left").pack(fill="x", pady=(2, 0))
-        SelectableLabel(body, text=f"Session ID: {session_id}",
-                        bg=theme.SURFACE_CARD, fg=theme.MUTED, font=theme.FONT_MONO,
-                        justify="left").pack(fill="x", pady=(4, 0))
+                        justify="left", wraplength=440).pack(fill="x", pady=(2, 0))
+        if session_id:
+            SelectableLabel(body, text=f"Session ID: {session_id}",
+                            bg=theme.SURFACE_CARD, fg=theme.MUTED, font=theme.FONT_MONO,
+                            justify="left").pack(fill="x", pady=(4, 0))
         card.add_divider(pady=8)
-        SelectableLabel(body, text="将一并删除其 subagent 与 tool-results 数据，此操作不可恢复。",
-                        bg=theme.SURFACE_CARD, fg=theme.MUTED, font=theme.FONT_UI,
-                        justify="left").pack(fill="x")
+        lines = list(extra_lines) or ["将一并删除其 subagent 与 tool-results 数据，此操作不可恢复。"]
+        for line in lines:
+            SelectableLabel(body, text=line,
+                            bg=theme.SURFACE_CARD, fg=theme.MUTED, font=theme.FONT_UI,
+                            justify="left", wraplength=440).pack(fill="x", pady=(0, 4))
 
         # 按钮行（右对齐）
         btn_bar = tk.Frame(win, bg=theme.BG)
@@ -785,7 +799,7 @@ class ConfirmDeletePopup:
             win.destroy()
             on_confirm()
 
-        del_btn = tk.Button(btn_bar, text="删除会话", command=_do_delete,  # style-exempt: style.md §3 豁免：删除确认红色警示
+        del_btn = tk.Button(btn_bar, text=confirm_label, command=_do_delete,  # style-exempt: style.md §3 豁免：删除确认红色警示
                             bg=self._DANGER, fg=theme.FG_WHITE, relief="flat",
                             activebackground=self._DANGER_ACTIVE, activeforeground=theme.FG_WHITE,
                             padx=16, pady=5, font=theme.FONT_UI_BOLD, cursor=CLICK_CURSOR)
@@ -2820,6 +2834,88 @@ class TermImportPopup:
                 self.on_imported()
             self._win.destroy()
 
+
+
+class HiddenSessionsPopup:
+    """已隐藏会话管理：列出全部 TCER 级隐藏会话，支持逐条恢复。
+
+    隐藏是「无法物理删除」的兜底（Devin 云端 / T3 事件溯源投影）——数据始终在
+    磁盘/云端原样保留，恢复后即回到全部视图与统计。恢复操作即时生效，
+    经 ``on_restore`` 回调让主界面刷新。
+    """
+
+    def __init__(self, parent, *, on_restore=None) -> None:
+        self._on_restore = on_restore
+        win = _new_window(parent, "已隐藏会话管理", "640x480")
+        self._win = win
+
+        hdr = tk.Frame(win, bg=theme.BG)
+        hdr.pack(fill="x", padx=16, pady=(14, 8))
+        tk.Label(hdr, text="已隐藏会话管理", bg=theme.BG, fg=theme.FG_WHITE,
+                 font=theme.FONT_TITLE, anchor="w").pack(side="left")
+        self._count = tk.Label(hdr, text="", bg=theme.BG, fg=theme.MUTED,
+                               font=theme.FONT_UI_SMALL, anchor="e")
+        self._count.pack(side="right")
+
+        SelectableLabel(
+            win, text="隐藏的会话数据仍原样保留在磁盘/云端，仅在 TCER 的视图与统计中剔除；恢复后立即重现。",
+            bg=theme.BG, fg=theme.MUTED, font=theme.FONT_UI_SMALL,
+            justify="left", wraplength=600).pack(fill="x", padx=16, pady=(0, 8))
+
+        self._list = ScrollFrame(win, bg=theme.BG)
+        self._list.canvas.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        self._render()
+
+    def _render(self) -> None:
+        from tcer.core import hidden_store
+        from tcer.core.format import fmt_dt
+        from .views import source_label
+
+        body = self._list.inner
+        for child in body.winfo_children():
+            child.destroy()
+
+        entries = hidden_store.all_entries()
+        self._count.configure(text=f"{len(entries)} 条" if entries else "")
+        if not entries:
+            tk.Label(body, text="当前没有隐藏的会话。",
+                     bg=theme.BG, fg=theme.MUTED, font=theme.FONT_UI).pack(pady=30)
+            return
+
+        for e in entries:
+            card = SurfaceCard(body, bg=theme.SURFACE_CARD, parent_bg=theme.BG,
+                               pad_x=12, pad_y=8)
+            card.pack(fill="x", pady=(0, 6))
+            row = tk.Frame(card.body, bg=theme.SURFACE_CARD)
+            row.pack(fill="x")
+            src = source_label(str(e.get("source") or ""))
+            title = str(e.get("title") or "") or "(无标题)"
+            if len(title) > 40:
+                title = title[:40] + "…"
+            tk.Label(row, text=f"[{src}] {title}", bg=theme.SURFACE_CARD, fg=theme.FG,
+                     font=theme.FONT_UI, anchor="w").pack(side="left", fill="x", expand=True)
+
+            key = str(e.get("key") or "")
+            source = str(e.get("source") or "")
+
+            def _restore(_s=source, _k=key):
+                hidden_store.unhide_session(_s, _k)
+                self._render()
+                if self._on_restore:
+                    self._on_restore()
+
+            btn = flat_button(row, text="恢复", command=_restore)
+            btn.pack(side="right", padx=(8, 0))
+
+            meta_line = f"{key[:36]}"
+            proj = str(e.get("project") or "")
+            if proj:
+                meta_line += f"  ·  项目 {proj[:30]}"
+            ts = e.get("hidden_at")
+            if ts:
+                meta_line += f"  ·  隐藏于 {fmt_dt(ts)}"
+            tk.Label(card.body, text=meta_line, bg=theme.SURFACE_CARD, fg=theme.MUTED,
+                     font=theme.FONT_UI_SMALL, anchor="w").pack(fill="x", pady=(2, 0))
 
 
 def _copy(win, text: str) -> None:

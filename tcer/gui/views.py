@@ -140,6 +140,104 @@ def project_source_label(project) -> str:
     return source_label(getattr(project, "source", "claude"))
 
 
+def project_delete_copy(proj, idents) -> dict:
+    """项目批量删除的确认弹窗文案。
+
+    明说：①删除的是会话记录不是代码；②物理/隐藏按源混合时的各自去向；
+    ③SQLite 源关闭应用的建议。
+    """
+    source = proj.source or "claude"
+    n = len(idents)
+    n_hidden = sum(1 for i in idents if i.source == "t3" or (i.source == "devin" and i.cloud))
+    n_phys = n - n_hidden
+    name = project_label(proj)
+
+    extra: list[str] = []
+    if n_phys and n_hidden:
+        extra.append(
+            f"其中 {n_phys} 个本地会话将被物理删除（不可恢复），"
+            f"{n_hidden} 个云端/投影会话无法物理删除、改为在 TCER 中隐藏（可恢复）。")
+    elif n_hidden:
+        extra.append(
+            "该项目会话无法安全物理删除（云端数据/事件溯源投影），"
+            "将改为在 TCER 中隐藏——数据不动，可随时在「已隐藏会话管理」恢复。")
+    else:
+        extra.append("全部会话数据（含子代理/快照/产物残留）将被物理删除，此操作不可恢复。")
+
+    if source in ("opencode", "antigravity", "devin") and n_phys:
+        appname = {"opencode": "OpenCode", "antigravity": "Antigravity", "devin": "Devin"}[source]
+        extra.append(f"建议先关闭 {appname}——应用运行中的写入可能与删除冲突。")
+    extra.append("删除的只是各数据源中的会话记录——工作目录的代码文件完全不受影响。")
+
+    return {
+        "window_title": "删除项目全部会话",
+        "headline": f"将删除项目「{name}」的全部 {n} 个会话",
+        "extra_lines": extra,
+        "confirm_label": "删除全部会话",
+    }
+
+
+def _delete_confirm_copy(meta) -> dict:
+    """删除确认弹窗文案（按数据源/删除模式定制）。
+
+    物理删除源强调不可恢复 + SQLite 源建议关闭应用；隐藏模式（Devin 云端 /
+    T3 事件溯源）明说数据不动、可恢复、彻底删除的途径。
+    返回 ``ConfirmDeletePopup`` 的关键字参数。
+    """
+    from tcer.core import delete as core_delete
+    ident = core_delete.identity_from_meta(meta)
+    mode = core_delete.deletion_mode(ident)
+    source = meta.source or "claude"
+
+    if mode == "hidden":
+        if source == "t3":
+            extra = [
+                "T3 的数据是事件溯源投影，本地直接删除会被事件流重建复活，无法安全物理删除。",
+                "隐藏后 TCER 的全部视图与统计都不再显示该会话，可随时在「已隐藏会话管理」中恢复。",
+                "如需彻底删除，请在 T3 应用内删除该线程（TCER 会同步不再显示）。",
+            ]
+        else:  # devin 云端
+            extra = [
+                "云端会话的数据保存在服务器上，本地无权删除（删本地缓存会重新同步复活）。",
+                "隐藏后 TCER 的全部视图与统计都不再显示该会话，可随时在「已隐藏会话管理」中恢复。",
+                "如需彻底删除，请在 Devin 云端会话本身操作。",
+            ]
+        return {
+            "window_title": "隐藏会话",
+            "headline": "无法物理删除该会话——改为在 TCER 中隐藏“{title}”",
+            "extra_lines": extra,
+            "confirm_label": "隐藏会话",
+        }
+
+    # 物理删除：按源定制残留范围与应用占用警示。
+    if source == "claude":
+        extra = ["将一并删除其子代理数据、文件变更历史与全部磁盘残留，此操作不可恢复。"]
+    elif source == "codex":
+        extra = ["将一并删除该线程的全部累积快照（resume 历史）与子代理线程，此操作不可恢复。"]
+    elif source in ("omp", "pi"):
+        extra = ["将一并删除其子代理目录与全部磁盘残留，此操作不可恢复。"]
+    elif source == "opencode":
+        extra = [
+            "会话数据（含后代子会话与事件记录）将从 OpenCode 数据库删除，此操作不可恢复。",
+            "建议先关闭 OpenCode——应用运行中的写入可能与删除冲突。",
+        ]
+    elif source == "antigravity":
+        extra = [
+            "会话数据（含子会话、产物目录与索引，跨 CLI/桌面/IDE 各根副本）将被删除，此操作不可恢复。",
+            "建议先关闭 Antigravity——Language Server 占用文件时删除会失败。",
+        ]
+    elif source == "devin":
+        extra = [
+            "会话数据将从 Devin 本地存储删除（含镜像转录与索引），此操作不可恢复。",
+            "建议先关闭 Devin 桌面端——应用运行中的写入可能与删除冲突。",
+        ]
+    else:
+        extra = ["此操作不可恢复。"]
+    return {"extra_lines": extra}
+
+
+
+
 _ASSETS_DIR = os.path.join(os.path.dirname(__file__), "assets")
 # PhotoImage 必须被 Python 引用持有，否则 GC 后卡片图标变空白——模块级缓存。
 _ICON_CACHE: dict[str, "tk.PhotoImage | None"] = {}
@@ -1274,6 +1372,8 @@ class FilterBar:
         menu.add_command(label="会话时间线", command=c.show_session_timeline)
         menu.add_command(label="会话对比", command=c.show_session_compare)
         menu.add_command(label="产物索引", command=c.show_artifact_browser)
+        menu.add_separator()
+        menu.add_command(label="已隐藏会话管理…", command=c.show_hidden_manager)
 
     def _build_export_menu(self, menu) -> None:
         menu.add_command(label="生成研发周报…", command=self.controller.show_weekly_report)
@@ -1611,6 +1711,14 @@ class ProjectColumn:
             command=lambda: self._copy_text(project_open_path(project_dir)),
             image=ui_icon(self.container, "copy"), compound="left",
         )
+
+        if not is_empty:
+            menu.add_separator()
+            menu.add_command(
+                label="删除项目全部会话…",
+                command=lambda: self.controller.confirm_delete_project(idx),
+                image=ui_icon(self.container, "trash"), compound="left",
+            )
 
         menu.tk_popup(event.x_root, event.y_root)
 
@@ -2151,27 +2259,29 @@ class SessionColumn:
         menu.add_separator()
 
         # Destructive action — last item, gated behind a二次确认对话框.
-        readonly = report.meta.source in ("codex", "opencode", "omp", "pi",
-                                          "antigravity", "devin", "t3")
-        delete_state = "disabled" if readonly else "normal"
-        delete_label = "删除会话…" if not readonly else f"删除会话（{project_source_label(report.meta)} 只读）"
+        # 物理删除优先；Devin 云端 / T3 无法安全物理删除 → 菜单直说「隐藏」。
+        from tcer.core import delete as core_delete
+        ident = core_delete.identity_from_meta(report.meta)
+        mode = core_delete.deletion_mode(ident)
+        delete_label = "删除会话…" if mode == "physical" else "隐藏会话…（本地无法删除）"
         menu.add_command(
             label=delete_label,
             command=lambda: self._confirm_delete(report, sid),
-            state=delete_state,
             image=ui_icon(self.container, "trash"), compound="left",
         )
 
         menu.tk_popup(event.x_root, event.y_root)
 
     def _confirm_delete(self, report, sid):
-        """弹出二次确认；确认后彻底删除该会话（含 subagent / tool-results）。"""
+        """弹出二次确认（文案按源/删除模式定制）；确认后删除或隐藏该会话。"""
         from . import popups
         title = report.meta.title or "(无标题)"
+        copy = _delete_confirm_copy(report.meta)
         popups.ConfirmDeletePopup(
             self.controller.root,
             title=title, session_id=sid,
             on_confirm=lambda: self.controller.delete_session(report),
+            **copy,
         )
 
     def _copy_text(self, text):

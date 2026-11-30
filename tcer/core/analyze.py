@@ -583,12 +583,16 @@ def analyze_project(
     since: str | None = None,
     until: str | None = None,
     cancel_event: threading.Event | None = None,
+    exclude_keys: frozenset[str] | None = None,
 ) -> ProjectAnalysis:
     """Analyze one project (optionally one session) and return per-session + aggregate.
 
     Subagent JSONL files are merged into their parent session: their tokens and LOC
     are counted (real cost), but they are not listed or counted as separate sessions.
     ``no_subagents=True`` excludes subagent data entirely.
+
+    ``exclude_keys``: session keys to drop before aggregation (TCER-level hidden
+    sessions — data untouched on disk, excluded from every number).
 
     Time filters ``since`` / ``until`` (YYYY-MM-DD strings) include sessions whose
     ``started_at`` falls within the range (inclusive). Sessions without timestamps
@@ -628,6 +632,7 @@ def analyze_project(
                 until=until,
                 cancel_check=cancel_check,
                 auto_infer=auto_infer,
+                exclude_keys=exclude_keys,
             )
 
     if project_ref is not None and project_ref.source == "claude":
@@ -647,6 +652,11 @@ def analyze_project(
         raise FileNotFoundError(f"no session files in {proj}")
     if no_subagents:
         files = [f for f in files if not reader.is_subagent(f)]
+    if exclude_keys:
+        # 与 adapter 路径同一契约：TCER 级隐藏会话整组剔除（主文件+子代理
+        # 同一 parent_session_id，一并过滤）。claude 当前恒走物理删除，此
+        # 分支为契约完整性兜底。
+        files = [f for f in files if reader.parent_session_id(f) not in exclude_keys]
 
     # Per-call memo (also backed by process-level mtime cache in scan_session).
     # User message bodies are omitted here — popup uses reader.read_user_messages.
@@ -839,6 +849,7 @@ def _analyze_source_project(
     until: str | None = None,
     cancel_check: Callable[[], None] | None = None,
     auto_infer: bool = False,
+    exclude_keys: frozenset[str] | None = None,
 ) -> ProjectAnalysis:
     """Shared per-session pipeline for every non-Claude source (Codex / OpenCode / omp / …)."""
     # Def-time defaults would freeze pre-save_baselines() values; resolve lazily
@@ -855,6 +866,10 @@ def _analyze_source_project(
     handles = adapter.sessions(ref)
     if not handles:
         raise FileNotFoundError(adapter.no_sessions.format(name=ref.display_name))
+    if exclude_keys:
+        # TCER 级隐藏会话：磁盘数据原样保留，聚合/列表全部剔除（删除功能的
+        # 「无法物理删除」兜底——Devin 云端 / T3 事件溯源投影）。
+        handles = [h for h in handles if adapter.session_key(ref, h) not in exclude_keys]
 
     usage_memo: dict = {}
 

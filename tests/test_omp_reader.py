@@ -607,6 +607,42 @@ def test_advisor_user_prompts_excluded_from_metrics(tmp_path):
     assert u.image_count == 0                     # advisor 注入的图片不算用户图片
 
 
+def test_analyze_project_exclude_keys_drops_hidden(tmp_path, monkeypatch):
+    """adapter 路径 exclude_keys：隐藏会话从聚合/列表剔除（TCER 级隐藏的
+    analyze 契约——隐藏后数据原样保留在磁盘，任何数字都不得再计它）。"""
+    from tcer.core import file_cache
+    file_cache.clear()
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))
+    proj = tmp_path / "agent" / "sessions" / "C--repo-app"
+    stem_keep = "2026-07-29T06-18-21.927Z_aaa-keep"
+    stem_hide = "2026-07-29T07-18-21.927Z_bbb-hide"
+    _write_omp(proj / f"{stem_keep}.jsonl",
+               [_session(sid="aaa-keep"), _user("k"),
+                _assistant([_text("r")], _usage(100, 10, cost=0.5))])
+    _write_omp(proj / f"{stem_hide}.jsonl",
+               [_session(sid="bbb-hide"), _user("h"),
+                _assistant([_text("r")], _usage(900, 90, cost=0.5))])
+    refs = omp_reader.list_project_refs()
+    full = analyze.analyze_project(refs[0].key, source="omp", project_ref=refs[0])
+    assert full.n_sessions == 2
+    assert full.aggregate.usage.input_tokens == 1000
+
+    # 键命名空间护栏：删除枚举（session_identities）与 analyze 过滤
+    # （adapter session_key）必须同口径——omp stem 是 `<ts>_<uuid>` 而
+    # 会话身份是内容 session_id（`<uuid>`），历史上两处各用各的会导致
+    # 隐藏键对不上、会话在统计中复活。
+    from tcer.core import delete as core_delete
+    idents = core_delete.session_identities(refs[0])
+    assert {i.key for i in idents} == {"aaa-keep", "bbb-hide"}
+
+    excl = analyze.analyze_project(refs[0].key, source="omp", project_ref=refs[0],
+                                   exclude_keys=frozenset({"bbb-hide"}))
+    assert excl.n_sessions == 1
+    assert excl.aggregate.usage.input_tokens == 100
+    assert excl.reports[0].meta.session_id == "aaa-keep"
+    file_cache.clear()
+
+
 def test_advisor_prompts_excluded_from_text_readers(tmp_path):
     """advisor 审查 prompt 不出现在用户消息弹窗,也不并入会话视图的 user 消息。"""
     p = _write_omp(tmp_path / "s.jsonl", [

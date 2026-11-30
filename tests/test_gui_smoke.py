@@ -2298,3 +2298,121 @@ def test_tooltip_only_one_visible_for_nested_widgets(root):
         for t in tips:
             t._hide()
         cell.destroy()
+
+
+def test_hidden_sessions_popup_render_and_restore(root, tmp_path, monkeypatch):
+    """已隐藏会话管理弹窗：渲染条目 + 恢复按钮链路（hidden_store 重定向隔离）。"""
+    from tcer.core import hidden_store
+    from tcer.gui.popups import HiddenSessionsPopup
+
+    store = tmp_path / "tcer_hidden.json"
+    monkeypatch.setattr(hidden_store, "_store_path", lambda: store)
+    hidden_store.hide_session("t3", "thread-1", project="t3::proj", title="隐藏会话甲")
+    hidden_store.hide_session("devin", "cloudhash", project="devin::cloud::r", title="云端乙")
+
+    restored = []
+    p = HiddenSessionsPopup(root, on_restore=lambda: restored.append(1))
+    root.update_idletasks()
+    p._render()
+    root.update_idletasks()
+
+    # 两条条目渲染后，模拟点第一个「恢复」——条目数应变少且回调触发。
+    import tkinter as tk
+    btns = []
+    def _collect(w):
+        for c in w.winfo_children():
+            if isinstance(c, tk.Button) and c.cget("text") == "恢复":
+                btns.append(c)
+            _collect(c)
+    _collect(p._win)
+    assert len(btns) == 2
+    btns[0].invoke()
+    root.update_idletasks()
+    assert len(restored) == 1
+    assert len(hidden_store.all_entries()) == 1
+    p._win.destroy()
+
+
+def test_confirm_delete_popup_session_and_project_forms(root):
+    """删除确认弹窗两种形态：会话形态（带 session id）与项目形态（无 session id、
+    定制文案）都能渲染且确认回调正确触发。"""
+    import tkinter as tk
+
+    from tcer.gui.popups import ConfirmDeletePopup
+
+    fired = []
+    ConfirmDeletePopup(root, title="会话甲", session_id="sid-1",
+                       on_confirm=lambda: fired.append(1),
+                       extra_lines=["此行不可恢复。"])
+    root.update_idletasks()
+    tops = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+    assert tops
+    tops[-1].destroy()
+    root.update_idletasks()
+
+    # 项目形态：session_id 为空 + 全定制文案（同 views.project_delete_copy 产出）。
+    from tcer.gui.views import project_delete_copy
+
+    class _Ref:
+        source = "devin"
+        key = "devin::cloud::repo"
+        display_name = "repo"
+    from tcer.core.delete import SessionIdentity
+    idents = [
+        SessionIdentity(source="devin", key="a", kind="db"),
+        SessionIdentity(source="devin", key="b", kind="acp", cloud=True),
+    ]
+    copy = project_delete_copy(_Ref(), idents)
+    assert "2 个" in copy["headline"]
+    assert any("物理删除" in x and "隐藏" in x for x in copy["extra_lines"])  # 混合文案
+    p2 = ConfirmDeletePopup(root, title="repo", session_id="",
+                            on_confirm=lambda: fired.append(2), **copy)
+    root.update_idletasks()
+    # 触发确认按钮——回调执行且窗口关闭。
+    def _find(w):
+        for c in w.winfo_children():
+            if isinstance(c, tk.Button) and c.cget("text") == copy["confirm_label"]:
+                return c
+            r = _find(c)
+            if r:
+                return r
+        return None
+    tops = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+    btn = _find(tops[-1])
+    assert btn is not None
+    btn.invoke()
+    root.update_idletasks()
+    assert fired == [2]
+
+
+def test_delete_confirm_copy_per_source(root):
+    """views._delete_confirm_copy：物理/隐藏按源分派，关键警示不缺失。"""
+    from types import SimpleNamespace
+    from tcer.gui.views import _delete_confirm_copy
+
+    def meta(source, path_name="x", kind_cloud=False):
+        m = SimpleNamespace(source=source, session_id="s", title="t",
+                            thread_source="cloud" if kind_cloud else None,
+                            entrypoint="devin-cloud" if kind_cloud else "x",
+                            path=SimpleNamespace(stem="s", name=path_name))
+        return m
+
+    # T3：隐藏模式，明说事件溯源 + 可恢复
+    c = _delete_confirm_copy(meta("t3"))
+    assert c["window_title"] == "隐藏会话"
+    assert any("事件溯源" in x for x in c["extra_lines"])
+    # devin 云端：隐藏；devin 本地 db：物理 + 关闭应用建议
+    c_cloud = _delete_confirm_copy(meta("devin", kind_cloud=True))
+    assert c_cloud["window_title"] == "隐藏会话"
+    c_db = _delete_confirm_copy(meta("devin", path_name="sessions.db"))
+    # 物理模式只定制 extra_lines，window_title/confirm_label 走弹窗默认「删除会话」。
+    assert "window_title" not in c_db
+    assert any("关闭 Devin" in x for x in c_db["extra_lines"])
+    # opencode / antigravity：物理 + 关闭应用建议
+    for src, hint in (("opencode", "OpenCode"), ("antigravity", "Antigravity")):
+        c = _delete_confirm_copy(meta(src))
+        assert "window_title" not in c
+        assert any(hint in x and "关闭" in x for x in c["extra_lines"]), src
+    # claude：物理，子代理提示
+    c = _delete_confirm_copy(meta("claude"))
+    assert any("子代理" in x for x in c["extra_lines"])

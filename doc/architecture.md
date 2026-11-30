@@ -22,6 +22,8 @@
 | `tcer/core/export.py` | JSON/CSV/Markdown 序列化 + 综合效率分排名数据 + 文本条形图（`_CSV_FIELDS`/`_CSV_EXCLUDED` 有漂移护栏测试） |
 | `tcer/core/audit.py` | 闭环审计：`analyze` 结果对照原始会话文件重算（`python -m tcer.audit`） |
 | `tcer/core/artifacts.py` | 全局产物索引：各源会话侧产物文件枚举（Antigravity `brain/<cid>`/`scratch/teamwork`、Claude `plans`/`file-history`），分类标注、子代理归根会话；纯展示不进指标 |
+| `tcer/core/delete.py` | 会话/项目删除统一入口：物理删除（文件族/SQLite 行族+级联+产物残留）与 TCER 级隐藏按源裁决，子会话递归、复活防护（详见「会话删除」节） |
+| `tcer/core/hidden_store.py` | TCER 级隐藏存储（prefs 目录落盘）：隐藏键集合/恢复/枚举，供 analyze 排除与全隐藏项目过滤 |
 | `tcer/core/upload_client.py` / `upload_prefs.py` | 显式 opt-in 的上传（纯离线原则的例外之一，另有负责人） |
 | `tcer/core/llm_client.py` / `llm_prefs.py` / `llm_prompts.py` | 显式 opt-in 的 LLM 语义解读（纯 urllib 调 OpenAI-compatible 端点；数据出境范围多选 metrics/dialog/tools；结果仅展示不参与指标计算；未配置零联网零入口） |
 | `tcer/gui/` | Tkinter 图形界面（MVC 架构） |
@@ -29,6 +31,22 @@
 ### 非 Claude 源的 SourceAdapter
 
 Codex / OpenCode / omp / Pi / Antigravity 共享 `analyze._analyze_source_project` 一条「逐会话 → 聚合」流水线；源差异收敛为 `_SourceAdapter` 的六个钩子：`resolve`（项目解析）、`sessions`（会话句柄枚举——Codex/omp/Pi 等为文件 Path，OpenCode 为 session id）、`read_meta`、`usage_of`、`loc_of`、`session_key`（可选 `subagents_of` 统计折叠子代理数，omp 用之）。file_cache 的失效 key 在钩子内构造（如 Codex / omp 必须并入子代理文件签名，否则子代理追写后折叠结果不失效）。**新增数据源 = 实现一个 adapter**。Claude 因子代理折叠与 cwd-keyed 扫描保持独立路径，但复用 `_mk_report` / `_MetricCtx` / LOC 聚合等共享件。
+
+### 会话删除与隐藏（`core/delete.py`，2026-11）
+
+**设计裁决：尽量物理删除；删了会复活或无权删的才走 TCER 级隐藏兜底。** 「项目」只是按工作目录分组的虚拟概念——删除项目 = 清空该项目全部会话记录，工作目录的代码文件绝不动。逐源语义：
+
+| 源 | 模式 | 删除范围要点 |
+|----|------|--------------|
+| claude / omp / pi | 物理 | 主 `<stem>.jsonl` + 同名 `<stem>/` 子代理目录（含 meta/快照杂件）；claude 另清 `file-history/<sid>/`；掏空的项目目录用 `os.rmdir` 收尾（非空即留，天然防误删） |
+| codex | 物理 | 按**线程 id** 删全部 rollout 文件（resume 累积快照同 id 多文件，含 `.jsonl.zst`）+ `_folded_children` 记录的子代理线程文件 |
+| opencode | 物理 | 单库行族：`session` 按 parent 链递归后代，`message`/`part`/`event`（`aggregate_id`）/`session_message`/`session_input`/`todo`/`session_share`/`session_context_epoch` 随 session_id 级联 |
+| antigravity | 物理 | 跨各根（cli/app/ide/cc-switch）的 `conversations/<cid>.db`（+-wal/-shm）+ summaries 库行族（summaries/parents/FTS）+ `brain/<cid>/` + `annotations/<cid>.pbtxt` + `implicit/<cid>.pb` + `presence/<cid>.lock`；子代理由 `_parent_index_full` 一并级联。**有意不清**：`history.jsonl`/`cache/*.json` 是应用级共享全局文件（运行中改写有损坏风险，且不影响 TCER 计数——发现只走 summaries+conversations），残留引用无害 |
+| devin 本地 | 物理 | `sessions.db` 行族（sessions/message_nodes/tool_call_state/subagent_heads/live_row_times 等）+ **镜像转录副本必须联动删除**（`User/acp-messages/<hash>.db` + state.vscdb 索引键）——否则转录层去重失效，会话复活成「转录」卡 |
+| devin 云端 | 隐藏 | 数据在服务器，本地只是缓存（删了重新同步复活） |
+| t3 | 隐藏 | 事件溯源投影，物理删除会被事件流重建复活；`import:*` 副本本就不枚举 |
+
+**复活防护是删除正确性的核心**：只删主存储而漏掉派生副本/事件表，会话会以另一形态重新出现。SQLite 删除统一走 `_connect_rw`（busy_timeout=10s 容忍应用占用）；应用占用导致的失败进 `warnings` 呈现而非静默。隐藏侧：`hidden_store` 落盘 prefs 目录，analyze 各路径经 `exclude_keys` 参数剔除隐藏会话（聚合/跨源对照/项目总览/上传全接线）；项目全部会话被隐藏时项目卡整卡隐藏（`_fully_hidden_projects`）；「已隐藏会话管理」弹窗可逐个恢复。枚举口径与读取侧一致（`session_identities` 复用各 reader 的 `sessions_for_project`/`discover_sessions`：子代理/快照不独立成条，随主会话级联）。
 
 
 ## omp 支持
