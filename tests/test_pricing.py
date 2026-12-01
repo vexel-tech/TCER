@@ -26,6 +26,40 @@ def test_doubao_seed_2_1():
     }
 
 
+def test_devin_swe_list_pricing():
+    """Devin SWE 主价按用户裁决录正式 list 价；免费/促销期与翻价日期入 _note。"""
+    swe2 = {"input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 0.0}
+    assert pricing.resolve("swe-2") == swe2
+    assert pricing.resolve("swe-2-medium") == swe2
+    assert pricing.resolve("swe-2-high") == swe2
+    assert pricing.resolve("swe-2-max") == swe2
+
+    swe21 = {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 0.0}
+    assert pricing.resolve("swe-2-1") == swe21
+    assert pricing.table_key("swe-2.1") == "swe-2-1"
+    assert pricing.resolve("swe-2.1") == swe21
+    for suffix in ("low", "medium", "high", "xhigh", "max"):
+        assert pricing.resolve(f"swe-2-1-{suffix}") == swe21
+    # 版本边界：swe-2-1-* 不得回退到 swe-2 的前缀匹配。
+    assert pricing.table_key("swe-2-1-max") == "swe-2-1"
+
+    ultra = {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 0.0}
+    for key in (
+        "swe-2-1-lightning",
+        "swe-2-1-low-lightning",
+        "swe-2-1-medium-lightning",
+        "swe-2-1-high-lightning",
+        "swe-2-1-xhigh-lightning",
+        "swe-2-1-max-lightning",
+    ):
+        assert pricing.table_key(key) == key
+        assert pricing.resolve(key) == ultra
+    assert pricing.label("swe-2-1-medium-lightning") == "SWE-2.1 Ultrafast Medium"
+
+    assert "2026-12-01 至 2026-12-31" in pricing.note_for("swe-2")
+    assert "2026-12-09 至 2027-01-30" in pricing.note_for("swe-2-1")
+    assert "不参加" in pricing.note_for("swe-2-1-medium-lightning")
+
 
 def test_suffix_prefix_resolve():
     # Claude Code appends a [1m] / dated suffix to the base id.

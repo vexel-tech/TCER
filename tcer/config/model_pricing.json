@@ -16,7 +16,7 @@
       "_note": "（可选）模型定位描述与计费特性注解，GUI 悬浮展示",
       "vendor": "模型所属厂商（如 Anthropic、OpenAI、Google、xAI、DeepSeek、Alibaba 等）"
     },
-    "model_count": 365,
+    "model_count": 376,
     "note": "可自由增删 models 条目；未匹配到的模型回退到 default（Anthropic 通用 list 价）。"
   },
   "default": {
@@ -2981,8 +2981,71 @@
       "input": 3.0,
       "output": 15.0,
       "cache_read": 0.3,
-      "cache_write": 3.0,
-      "_note": "官方 list 价（docs.devin.ai/desktop/models）：用于估算实际开销，自助促销期（2026-11-30 前免费）按正常价计；缓存写未公布单价，按 input 价计；swe-2-high/max 由前缀匹配",
+      "cache_write": 0.0,
+      "_note": "官方 list 价（docs.devin.ai/desktop/models）：用于估算实际开销，2027-01-01 起适用；自助优惠 2026-12-01 至 2026-12-31 为输入 $0.50、输出 $2.50、缓存读 $0.05，自助免费期至 2026-11-30，均不适用于 Devin cloud 会话；日期均为太平洋时间；缓存写 $0；swe-2-medium/high/max 由前缀匹配",
+      "vendor": "Cognition"
+    },
+    "swe-2-1": {
+      "display_name": "SWE-2.1",
+      "input": 2.0,
+      "output": 10.0,
+      "cache_read": 0.2,
+      "cache_write": 0.0,
+      "_note": "官方 list 价（docs.devin.ai/desktop/models）：用于估算实际开销，2027-01-31 起适用；自助免费期至 2026-12-08，2026-12-09 至 2027-01-30 为输入 $0.50、输出 $2.50、缓存读 $0.05，均不适用于 Devin cloud 会话；日期均为太平洋时间；缓存写 $0；swe-2-1-low/medium/high/xhigh/max 由前缀匹配；Ultrafast 不参加优惠",
+      "vendor": "Cognition"
+    },
+    "swe-2-1-lightning": {
+      "display_name": "SWE-2.1 Ultrafast",
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
+      "cache_write": 0.0,
+      "_note": "官方价（docs.devin.ai/desktop/models）：Ultrafast 高速档，不参加 SWE-2.1 免费/促销；缓存写 $0",
+      "vendor": "Cognition"
+    },
+    "swe-2-1-low-lightning": {
+      "display_name": "SWE-2.1 Ultrafast Low",
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
+      "cache_write": 0.0,
+      "_note": "别名跟随：SWE-2.1 Ultrafast 主条目，同价；不参加免费/促销；缓存写 $0",
+      "vendor": "Cognition"
+    },
+    "swe-2-1-medium-lightning": {
+      "display_name": "SWE-2.1 Ultrafast Medium",
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
+      "cache_write": 0.0,
+      "_note": "别名跟随：SWE-2.1 Ultrafast 主条目，同价；不参加免费/促销；缓存写 $0",
+      "vendor": "Cognition"
+    },
+    "swe-2-1-high-lightning": {
+      "display_name": "SWE-2.1 Ultrafast High",
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
+      "cache_write": 0.0,
+      "_note": "别名跟随：SWE-2.1 Ultrafast 主条目，同价；不参加免费/促销；缓存写 $0",
+      "vendor": "Cognition"
+    },
+    "swe-2-1-xhigh-lightning": {
+      "display_name": "SWE-2.1 Ultrafast XHigh",
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
+      "cache_write": 0.0,
+      "_note": "别名跟随：SWE-2.1 Ultrafast 主条目，同价；不参加免费/促销；缓存写 $0",
+      "vendor": "Cognition"
+    },
+    "swe-2-1-max-lightning": {
+      "display_name": "SWE-2.1 Ultrafast Max",
+      "input": 5.0,
+      "output": 25.0,
+      "cache_read": 0.5,
+      "cache_write": 0.0,
+      "_note": "别名跟随：SWE-2.1 Ultrafast 主条目，同价；不参加免费/促销；缓存写 $0",
       "vendor": "Cognition"
     },
     "swe-2-flash": {
