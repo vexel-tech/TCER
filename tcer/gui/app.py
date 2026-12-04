@@ -415,27 +415,47 @@ class TcerGui:
 
     # --------------------------------------------------------------- projects
     def refresh_projects(self) -> None:
+        """异步项目发现：窗口先渲染，重 IO（167 refs 跨 8 源枚举/活性判定）进后台。
+
+        同步实现曾把 11.4s 冻结放在 ``__init__`` 里、mainloop 启动之前——双击
+        图标后窗口根本不出现（2026-12-05 实测，reader 记忆化后仍 ~1.7s）。
+        generation 门保证慢的旧扫描结果被丢弃；扫描期间项目列表为空，用户
+        无可点目标，F5/切源重复触发也只是换代重扫。
+        """
         self._analysis_cancel.set()
         self._analysis_cancel = threading.Event()
         self._analysis_generation += 1
         source = self.filter.get_source()
         self._selected_project_idx = None
         self._clear_analysis_view()
-        self._projects = list_project_refs(source)
-        # 标记无会话项目（各数据源经 project_has_sessions 统一判定）
-        self._empty_projects = {
-            i for i, p in enumerate(self._projects)
-            if not project_has_sessions(p)
-        }
-        # 每个项目最近活动时间（切 source 时算一次；切时间筛选只比缓存，零 IO）。
-        self._activity_cache = {
-            i: project_latest_activity_ms(p) for i, p in enumerate(self._projects)
-        }
+        self._projects = []
+        self._empty_projects = set()
+        self._activity_cache = {}
         # 刷新即从磁盘重新推导：之前分析证实的空项目结论作废（期间可能有新活动）。
         self._proven_empty = {}
+        self.project_col.update([], set())
+        self.filter.set_status("正在扫描项目…")
         # 启动时恢复上次选中的项目（一次性；之后的刷新回到默认选首个）。
         preferred = self._restore_project_uid
         self._restore_project_uid = None
+        self._refresh_generation = getattr(self, "_refresh_generation", 0) + 1
+        generation = self._refresh_generation
+
+        def _work() -> None:
+            refs = list_project_refs(source)
+            empty = {i for i, p in enumerate(refs) if not project_has_sessions(p)}
+            # 每个项目最近活动时间（切 source 时算一次；切时间筛选只比缓存，零 IO）。
+            activity = {i: project_latest_activity_ms(p) for i, p in enumerate(refs)}
+            self._q.put(("projects", generation, refs, empty, activity, preferred))
+
+        self._spawn_bg(_work, "项目扫描")
+
+    def _on_projects_scanned(self, generation, refs, empty, activity, preferred) -> None:
+        if generation != self._refresh_generation:
+            return  # 已被更新的刷新/切源 supersede
+        self._projects = refs
+        self._empty_projects = empty
+        self._activity_cache = activity
         self.project_col.update(self._projects, self._empty_projects,
                                 preferred_uid=preferred,
                                 hidden_projects=self._compute_hidden())
@@ -635,7 +655,10 @@ class TcerGui:
             while True:
                 item = self._q.get_nowait()
                 kind = item[0]
-                if kind == "ok":
+                if kind == "projects":
+                    _, generation, refs, empty, activity, preferred = item
+                    self._on_projects_scanned(generation, refs, empty, activity, preferred)
+                elif kind == "ok":
                     _, generation, payload = item
                     if generation == self._analysis_generation:
                         self._on_analysis(payload)
