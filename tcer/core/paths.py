@@ -297,9 +297,14 @@ def antigravity_roots() -> list[Path]:
 
     cc-switch's "open terminal with this provider (isolated)" launches agy with a
     per-provider data dir ``~/.cc-switch/agy/<provider_id>/antigravity-cli`` whose
-    layout is identical to ``~/.gemini/antigravity-cli``. An explicit env override
-    pins a single root (no multi-surface or cc-switch scan). Not cached: a newly launched isolated
-    profile becomes visible on the next refresh.
+    layout is identical to ``~/.gemini/antigravity-cli``. T3 Code likewise keeps
+    per-account Antigravity ACP homes under
+    ``~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp``; those are the
+    authoritative native stores for sessions T3 drove through Antigravity, so they
+    must be visible both to normal discovery and to cross-source strong-ref
+    resolution. An explicit env override pins a single root (no multi-surface,
+    cc-switch, or T3 scan). Not cached: a newly launched isolated profile becomes
+    visible on the next refresh.
     """
     roots = [antigravity_dir()]
     if _antigravity_env_override():
@@ -318,6 +323,14 @@ def antigravity_roots() -> list[Path]:
         provider_dirs = []
     for p in provider_dirs:
         cand = p / "antigravity-cli"
+        if cand.is_dir() and cand not in roots:
+            roots.append(cand)
+    try:
+        t3_dirs = sorted(p for p in (home / ".t3" / "userdata" / "providers" / "antigravity").iterdir() if p.is_dir())
+    except OSError:
+        t3_dirs = []
+    for p in t3_dirs:
+        cand = p / "antigravity-acp"
         if cand.is_dir() and cand not in roots:
             roots.append(cand)
     return roots

@@ -531,7 +531,8 @@ def report_dict(rep: CoverageReport) -> dict:
 # =========================================================================== #
 # 普查已覆盖到的各端版本（language server 版本，取自 ``<root>/log/*.log``）。
 ANTIGRAVITY_CENSUS_VERSIONS: dict[str, str] = {
-    "antigravity-cli": "1.5.16",  # CLI（agy）
+    "antigravity-cli": "1.5.24",  # CLI（agy）/ T3 embedded ACP 同族语言服务器
+    "antigravity-acp": "1.5.24",  # T3 embedded ACP profile
     "antigravity": "2.32.0",      # 桌面 App 2.0
 }
 
@@ -572,6 +573,8 @@ ANTIGRAVITY_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
                   "reader 不按非 132 步骤状态取舍，不影响计数"),
         "6": (_I, "异步派发瞬态（2026-11-24 实测 step 15 载荷含子代理派发记录）；"
                   "reader 不按非 132 步骤状态取舍，不影响计数"),
+        "7": (_I, "生成/API 失败（2026-12 T3 ACP 实测 503 UNAVAILABLE，error_details 保留）；"
+                  "无成功调用/usage，reader 不按非 132 步骤状态取舍"),
     },
     "status.132": {
         "3": (_H, "完成（按退出码判错）"),
@@ -581,6 +584,7 @@ ANTIGRAVITY_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "6": (_H, "run_command 转后台任务（task-N）：仍在运行，不计工具错误、不回放 LOC"),
         "2": (_H, "常驻进程（IsDaemon）仍在运行：不计工具错误、不回放 LOC"),
         "1": (_H, "结果未决瞬态（2026-11-24 实测活跃会话先 1 后转 3）：不计工具错误、不回放 LOC"),
+        "9": (_H, "交互提问未决/随会话中断（2026-12 T3 ACP 实测末尾 ask_question）：不计工具错误、不回放 LOC"),
     },
     "gen.field": {
         "4": (_H, "usage 块"),
@@ -599,6 +603,7 @@ ANTIGRAVITY_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "6": (_I, "常量（实测恒为 24）"),
         "8": (_I, "会话 ID 结构"),
         "11": (_I, "trace id"),
+        "12": (_I, "响应 id 副本（2026-12 实测与 field 7/11 逐条一致，reader 用 field 7）"),
     },
 }
 

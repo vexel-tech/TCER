@@ -4,8 +4,9 @@ Antigravity stores sessions under ``~/.gemini/antigravity-cli`` (CLI, ``agy``),
 ``~/.gemini/antigravity`` (desktop App 2.0) and ``~/.gemini/antigravity-ide``
 (IDE) — the three surfaces share one on-disk layout — plus
 ``~/.config/antigravity`` (ccusage parity) and cc-switch isolated terminals
-(``~/.cc-switch/agy/<provider_id>/antigravity-cli``); all roots are merged by
-workspace, see :func:`tcer.core.paths.antigravity_roots`.
+(``~/.cc-switch/agy/<provider_id>/antigravity-cli``) plus T3 embedded ACP homes
+(``~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp``); all roots are
+merged by workspace, see :func:`tcer.core.paths.antigravity_roots`.
 ``~/.gemini/antigravity-backup`` is deliberately not scanned (copies of the
 same sessions). Remote Agents and the AI Studio web mode run in the cloud and
 leave no local files, so they are out of scope.
@@ -262,9 +263,13 @@ def _canon_tool(tool_name: str, tool_args_json: str = "",
     elif tool_name.startswith("mcp_") and not tool_name.startswith("mcp__"):
         rest = tool_name[4:]
         servers = _MCP_KNOWN_SERVERS | frozenset(mcp_servers or ())
-        for srv in sorted({s.replace("-", "_") for s in servers}, key=len, reverse=True):
-            if rest.startswith(srv + "_") and len(rest) > len(srv) + 1:
-                return f"mcp__{srv}__{rest[len(srv) + 1:]}"
+        for srv in sorted(servers, key=len, reverse=True):
+            # App 2.32 多数 server 把 ``-`` 写成 ``_``，但 T3 的 ACP 桥实测保留
+            # ``t3-code`` 原拼写；两种线格式都接受。canonical 保留实际线格式，
+            # 不把不可区分的 underscore 继续猜回 hyphen。
+            for wire in (srv, srv.replace("-", "_")):
+                if rest.startswith(wire + "_") and len(rest) > len(wire) + 1:
+                    return f"mcp__{wire}__{rest[len(wire) + 1:]}"
         return tool_name
     return _ANTIGRAVITY_TOOL_MAP.get(tool_name, tool_name)
 
@@ -272,7 +277,7 @@ def _canon_tool(tool_name: str, tool_args_json: str = "",
 # 已知 Antigravity MCP 服务器（server 名内 ``-`` 写作 ``_``）。实测 2026-11-15
 # App 2.32.0：官方 chrome-devtools 插件 → ``mcp_chrome_devtools_<tool>``，权限
 # 条目 ``mcp(chrome_devtools/evaluate_script)`` 证实边界。新增须有同类实证。
-_MCP_KNOWN_SERVERS = frozenset({"chrome_devtools"})
+_MCP_KNOWN_SERVERS = frozenset({"chrome_devtools", "t3-code"})
 # 权限条目 ``mcp(<server>/<tool>)``（gen_metadata 内的请求配置副本）。
 _MCP_PERM_RE = re.compile(rb"mcp\(([A-Za-z0-9_\-]+)/")
 
@@ -294,6 +299,14 @@ def _arg(args: dict, *keys: str) -> str:
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _is_machine_user_text(text: str) -> bool:
+    """T3/编排器注入到 native harness 的 user-role 机器消息（局部 import 防分发循环）。"""
+    if not text:
+        return False
+    from tcer.core.user_input import is_machine_orchestration_text
+    return is_machine_orchestration_text(text)
 
 
 def _extract_user_text(payload: bytes | None) -> str:
@@ -436,14 +449,16 @@ def _result_ok(status: int, exit_code: int) -> bool:
 # 命令未结束的结果状态（2026-11-15 实测 CLI）：6 = ``run_command`` 超过
 # ``WaitMsBeforeAsync`` 转后台任务（``<会话id>/task-N``，真正结果稍后经 step 101
 # 回传）、2 = 常驻进程（``IsDaemon``）仍在运行。1 = 结果未决瞬态（2026-11-24
-# 覆盖审计实测：活跃会话 132 先 1 后转 3）。不是失败，不计工具错误；也不是
-# 「已成功」，LOC 回放仍只认 0/3/5。
+# 覆盖审计实测：活跃会话 132 先 1 后转 3）。9 = 交互提问未决/随会话中断
+# （2026-12 T3 ACP 实测末尾 ask_question，无 error_details）。这些都不是工具失败，
+# 不计工具错误；也不是「已成功」，LOC 回放仍只认 0/3/5。
 _BACKGROUND_STATUS = frozenset({1, 2, 6})
+_INCONCLUSIVE_STATUS = frozenset({9})
 
 
 def _result_failed(status: int, exit_code: int) -> bool:
-    """Tool result counts as a tool error: not ok, and not a still-running background command."""
-    if exit_code == 0 and status in _BACKGROUND_STATUS:
+    """Tool result counts as a tool error: not ok, and not a still-running/inconclusive command."""
+    if exit_code == 0 and status in _BACKGROUND_STATUS | _INCONCLUSIVE_STATUS:
         return False
     return not _result_ok(status, exit_code)
 
@@ -968,7 +983,7 @@ def _root_entries(root: Path) -> list[tuple[str, list[str]]]:
 def _workspace_sessions() -> dict[str, list[Path]]:
     """Group session db files from every Antigravity root by normalized workspace.
 
-    Roots = CLI + desktop App + IDE + config surfaces plus cc-switch isolated
+    Roots = CLI + desktop App + IDE + config surfaces plus cc-switch/T3 isolated
     profiles (:func:`tcer.core.paths.antigravity_roots`). The same workspace across roots
     merges into one group. A conversation id present in several roots (copied
     profile) is counted once -- the most recently modified file wins.
@@ -1243,8 +1258,10 @@ def _aggregate_single(
                     # is_sub 守卫防上游日后写入派发 prompt 被当用户提问（原 #15）。
                     if is_sub:
                         continue
-                    u.user_msgs += 1
                     txt = _extract_user_text(payload)
+                    if _is_machine_user_text(txt):
+                        continue
+                    u.user_msgs += 1
                     if u.first_prompt_chars == 0 and txt:
                         u.first_prompt_chars = len(txt)
                     if _is_slash_command(txt):
@@ -1477,7 +1494,7 @@ def read_user_messages_timed(path: Path) -> list[tuple[str, int | None]]:
             cur.execute("SELECT metadata, step_payload FROM steps WHERE step_type = 14 ORDER BY idx ASC")
             for meta, payload in cur.fetchall():
                 txt = _extract_user_text(payload)
-                if txt:
+                if txt and not _is_machine_user_text(txt):
                     ts = _decode_timestamp(meta)
                     msgs.append((txt, int(ts * 1000) if ts is not None else None))
     except Exception:

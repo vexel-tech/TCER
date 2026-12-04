@@ -472,6 +472,47 @@ def test_ccswitch_isolated_roots_merge_by_workspace(tmp_path: Path, monkeypatch)
     assert pa.aggregate.usage.input_tokens == 3 * 250
 
 
+def test_t3_embedded_antigravity_root_merge_and_strong_ref(tmp_path: Path, monkeypatch):
+    for env in ("ANTIGRAVITY_DIR", "ANTIGRAVITY_CLI_DIR", "GEMINI_CLI_DIR"):
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    default, _iso = _setup_ccswitch_roots(tmp_path)
+    t3root = (tmp_path / ".t3" / "userdata" / "providers" / "antigravity"
+              / "abc123" / "antigravity-acp")
+    (t3root / "conversations").mkdir(parents=True)
+    _create_mock_session_db(t3root / "conversations" / "s-t3.db")
+    _write_summaries(t3root, [("s-t3", "file:///C:/repo/shared", 4)])
+
+    from tcer.core.paths import antigravity_roots
+    assert t3root in antigravity_roots()
+
+    refs = {r.key: r for r in antigravity_reader.list_project_refs()}
+    shared = antigravity_reader.discover_sessions(refs["shared"])
+    assert "s-t3" in sorted(p.stem for p in shared)
+
+    from tcer.core import cross_source
+    from tcer.core.models import NativeExecutionRef
+    cross_source.clear_cache()
+    link = cross_source.resolve_native_ref(NativeExecutionRef(
+        native_id="s-t3", driver="antigravity", strength="strong",
+        kind="thread", provider_instance_id="antigravity_jio_pro"))
+    assert link is not None and link.exists and link.path == t3root / "conversations" / "s-t3.db"
+    cross_source.clear_cache()
+
+
+def test_t3_scan_disabled_by_env_override(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    default = tmp_path / ".gemini" / "antigravity-cli"
+    (default / "conversations").mkdir(parents=True)
+    t3root = (tmp_path / ".t3" / "userdata" / "providers" / "antigravity"
+              / "abc123" / "antigravity-acp")
+    (t3root / "conversations").mkdir(parents=True)
+    monkeypatch.setenv("ANTIGRAVITY_DIR", str(default))
+
+    from tcer.core.paths import antigravity_roots
+    assert antigravity_roots() == [default]
+
+
 def test_ccswitch_scan_disabled_by_env_override(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     default, _iso = _setup_ccswitch_roots(tmp_path)
@@ -1109,12 +1150,27 @@ def test_user_text_never_returns_metadata_uuid():
     assert _extract_user_text(_make_proto_field(7, 2, _make_proto_field(1, 2, "旧格式提问"))) == "旧格式提问"
 
 
+def test_t3_machine_user_role_messages_are_not_user_prompts(tmp_path: Path):
+    conv = tmp_path / "conversations"
+    db = _build_db(conv / "m.db", [_gen_row("gemini-4-argon", 10, 5, 0, "r1")], [
+        (14, 3, _make_user_step_bytes("<t3_code_instructions>\nmachine instructions")),
+        (14, 3, _make_user_step_bytes("Delegated task node:delegated-task:abc (do work)")),
+        (14, 3, _make_user_step_bytes("真实用户提问")),
+    ])
+    u = antigravity_reader.aggregate_usage(db)
+    assert u.user_msgs == 1
+    assert u.first_prompt_chars == len("真实用户提问")
+    assert antigravity_reader.read_user_messages(db) == ["真实用户提问"]
+
+
 def test_mcp_single_underscore_names_and_swarm_dispatch():
     """App 2.32：mcp_<server>_<tool> 按已知 server 最长前缀拆；拆不开保持原名。
     swarm 只有 action=add 是子代理派发。"""
     canon = antigravity_reader._canon_tool
     assert canon("mcp_chrome_devtools_take_screenshot") == "mcp__chrome_devtools__take_screenshot"
     assert canon("mcp_chrome_devtools_click") == "mcp__chrome_devtools__click"
+    assert canon("mcp_t3-code_delegate_task") == "mcp__t3-code__delegate_task"
+    assert canon("mcp_t3_code_delegate_task") == "mcp__t3_code__delegate_task"
     # 未知 server：不猜边界
     assert canon("mcp_llm_wiki_search") == "mcp_llm_wiki_search"
     # 本会话权限条目证实的 server（含 '-' 写成 '_'）
@@ -1151,6 +1207,8 @@ def test_background_command_status_is_not_a_tool_error(tmp_path: Path):
     assert antigravity_reader._result_failed(6, 0) is False
     assert antigravity_reader._result_failed(2, 0) is False
     assert antigravity_reader._result_failed(1, 0) is False
+    assert antigravity_reader._result_failed(9, 0) is False  # 交互提问未决/会话中断
+    assert antigravity_reader._result_failed(9, 1) is True
     assert antigravity_reader._result_failed(6, 1) is True     # 有非零退出码仍算错
     assert antigravity_reader._result_failed(7, 0) is True
     assert antigravity_reader._result_failed(4, 0) is True

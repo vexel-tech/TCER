@@ -234,7 +234,7 @@ def test_antigravity_drift_is_named(tmp_path):
         (999, 3, b""),                                                    # 新 step 类型
         (15, 3, _multi_call_step([("c3", "teleport_file", {}),            # 新工具
                                   ("c4", "mcp_mystery_srv_go", {})])),    # MCP 边界未知
-        (132, 9, _result_step("c3", "teleport_file", {})),               # 新状态值
+        (132, 10, _result_step("c3", "teleport_file", {})),              # 新状态值
         (14, 3, _make_proto_field(7, 2, _make_proto_field(1, 2, uuid))),  # 兜底不应出 UUID
     ]
     gen = _gen_row("gemini-4-argon", 10, 5, 0, "r1")
@@ -250,7 +250,7 @@ def test_antigravity_drift_is_named(tmp_path):
     assert ("tool", "teleport_file", coverage.UNKNOWN) in keys
     assert ("tool", "mcp_mystery_srv_go", coverage.UNKNOWN) in keys
     assert ("tool", "mcp_chrome_devtools_click", coverage.HANDLED) in keys
-    assert ("status.132", "9", coverage.UNKNOWN) in keys
+    assert ("status.132", "10", coverage.UNKNOWN) in keys
     assert ("gen.usage", "42", coverage.UNKNOWN) in keys
     assert not _check(rep, "output_equals_thinking_plus_reply").ok
     assert _check(rep, "prompt_text_not_metadata").ok        # 第 1 项修复后不再出 UUID
