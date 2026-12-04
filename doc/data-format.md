@@ -493,4 +493,4 @@ T3 Code 是元编排器（驱动 `acpRegistry_devin`/`antigravity`/`claudeAgent`
 - **大小写/路径折叠**：Windows 盘符大小写会让同一项目出现两个目录，`project_hash_key` 在根内 casefold 折叠，跨根不合并。
 
 跨源身份：provider_threads 的 `payload_json.nativeThreadRef` 与 subagents 的 `nativeTaskRef` 记录 T3 驱动的原生执行体。`kind=thread` 且 `strength=strong` 的引用才可自动缝合；`nativeTaskRef` 是 harness 内部任务 id，不是独立计量会话。`core/cross_source.py` 只负责解析与验证本地是否命中（Devin sessions id、Claude JSONL stem、Antigravity conversation id），不改动用量归属——跨源成本去重必须有显式对账策略，不能静默丢弃任一侧。
-计量对账语义：T3 `inputTokens` 是 gross input，cache creation/read 是子集；部分 provider 投影会把 cache-read 并入 input 而不填 `cacheReadTokens`。因此若「净输入+缓存读」合计、缓存写与输出与原生源完全一致，应分类为 `native_detailed`（总量一致、原生源缓存/成本拆分更精确），不是 divergent。只有四项计费 Token 或上述守恒关系都失败时才标 `divergent` 并禁止自动扣减。
+计量对账语义：T3 `inputTokens` 是 gross input，cache creation/read 是子集；部分 provider 投影会把 cache-read 并入 input 而不填 `cachedInputTokens`。因此若「净输入+缓存读」合计、缓存写与输出与原生源完全一致，应分类为 `native_detailed`（总量一致、原生源缓存/成本拆分更精确），不是 divergent。只有四项计费 Token 或上述守恒关系都失败时才标 `divergent` 并禁止自动扣减。

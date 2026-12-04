@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tcer.core.models import NativeExecutionRef
-from tcer.core.t3_reader import provider_key
+from tcer.core.t3_reader import _turn_model, provider_key
 
 _CACHE_TTL_SEC = 5.0
 _INDEX_CACHE: dict[str, tuple[float, dict[str, Path]]] = {}
@@ -219,7 +219,8 @@ def _t3_segment_usage(db_path: Path, provider_thread_id: str):
         return u
     for (payload,) in rows:
         try:
-            tu = (json.loads(payload or "{}").get("turnTokenUsage") or {})
+            turn_payload = json.loads(payload or "{}")
+            tu = (turn_payload.get("turnTokenUsage") or {})
         except (TypeError, ValueError):
             continue
         status = str(tu.get("usageStatus") or "")
@@ -232,7 +233,7 @@ def _t3_segment_usage(db_path: Path, provider_thread_id: str):
             u.partial_usage_turns += 1
         gross = int(tu.get("inputTokens") or 0)
         cw = int(tu.get("cacheCreationTokens") or 0)
-        cr = int(tu.get("cacheReadTokens") or 0)
+        cr = int(tu.get("cachedInputTokens") or tu.get("cacheReadTokens") or 0)
         # T3 inputTokens is gross input; cache creation/read are subsets.
         u.input_tokens += max(gross - cw - cr, 0)
         u.cache_creation_input_tokens += cw
@@ -240,6 +241,11 @@ def _t3_segment_usage(db_path: Path, provider_thread_id: str):
         u.output_tokens += int(tu.get("outputTokens") or 0)
         u.reasoning_output_tokens += int(tu.get("reasoningTokens") or 0)
         u.assistant_msgs += 1
+        turn_model = _turn_model(tu, turn_payload, "")
+        if turn_model:
+            u.models.add(turn_model)
+        u.bucket(turn_model).add(max(gross - cw - cr, 0), cw, cr,
+                                 int(tu.get("outputTokens") or 0))
         other = tu.get("otherUsage") or {}
         u.unattributed_input_tokens += int(other.get("inputTokens") or 0)
         u.unattributed_output_tokens += int(other.get("outputTokens") or 0)
@@ -373,6 +379,10 @@ def reconcile_orchestration(db_path: Path, root_thread_id: str, info) -> list[Ex
             unattributed_input_tokens=unit.unattributed_input_tokens,
             unattributed_output_tokens=unit.unattributed_output_tokens,
         )
+        if unit.model:
+            t3u.models.add(unit.model)
+            t3u.bucket(unit.model).add(unit.input_tokens, unit.cache_creation_input_tokens,
+                                       unit.cache_read_input_tokens, unit.output_tokens)
         nu = load_native_usage(link) if link is not None else None
         out.append(reconcile_execution(f"unit:{unit.unit_id}", ref.native_id,
                                        source, t3u, nu))
@@ -403,4 +413,59 @@ def reconciliation_ledger(rows) -> dict[str, int]:
             out["t3_only"] += total(r.t3_usage)
         elif r.status == "divergent":
             out["conflict"] += total(r.t3_usage)
+    return out
+
+
+def dedupe_adjustments(rows, present_native: set[tuple[str, str]]) -> dict:
+    """Exact first-order token/cost adjustment for rows whose native side is present.
+
+    Only ``consistent`` and ``native_detailed`` rows may be adjusted: both prove
+    that the T3 portion and native portion are the same execution.  ``divergent``
+    rows are never touched; ``native_authoritative`` rows need no T3 subtraction
+    because the T3 side has no metered tokens.  LOC/user-message dedupe is a
+    separate accounting layer and is deliberately outside this first-order result.
+    """
+    import copy
+    from tcer.core import metrics
+    from tcer.core.models import TokenUsage
+
+    dup = TokenUsage()
+    cost = 0.0
+    keys: list[str] = []
+    skipped: list[str] = []
+    for r in rows:
+        if r.status not in ("consistent", "native_detailed"):
+            continue
+        if (r.source, r.native_id) not in present_native:
+            skipped.append(r.key)
+            continue
+        dup = dup.merge(r.t3_usage) if r.t3_usage is not None else dup
+        cost += metrics.cost_usd(r.t3_usage) if r.t3_usage is not None else 0.0
+        keys.append(r.key)
+    return {"usage": dup, "cost_usd": cost, "keys": keys,
+            "skipped_absent_native": skipped}
+
+
+def subtract_usage(base, sub):
+    """Return base - sub for token/cost billing fields, clamped at zero.
+
+    Used only after a same-execution proof; not a general arithmetic operation.
+    Per-model buckets are subtracted too so cost recomputation remains exact.
+    """
+    import copy
+    out = copy.deepcopy(base)
+    for key in ("input_tokens", "cache_creation_input_tokens",
+                "cache_read_input_tokens", "output_tokens",
+                "cache_write_1h_tokens", "assistant_msgs"):
+        setattr(out, key, max(0, int(getattr(out, key, 0) or 0)
+                              - int(getattr(sub, key, 0) or 0)))
+    for model, mu in getattr(sub, "per_model", {}).items():
+        if model not in out.per_model:
+            continue
+        bm = out.per_model[model]
+        for key in ("input_tokens", "cache_creation_input_tokens",
+                    "cache_read_input_tokens", "output_tokens",
+                    "cache_write_1h_tokens"):
+            setattr(bm, key, max(0, int(getattr(bm, key, 0) or 0)
+                                 - int(getattr(mu, key, 0) or 0)))
     return out

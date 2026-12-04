@@ -364,3 +364,36 @@ def test_cross_source_reconciliation_classification():
                         assistant_msgs=1)
     r = reconcile_execution("k", "nid", "claude", t3_bad, native)
     assert r.status == "divergent"
+
+
+def test_cross_source_dedupe_adjustment_and_subtract():
+    """只有 consistent/native_detailed 且原生会话实际参与同一汇总时，才生成首阶扣减。"""
+    from tcer.core.cross_source import (dedupe_adjustments, reconcile_execution,
+                                        subtract_usage)
+    from tcer.core.models import TokenUsage
+
+    native = TokenUsage(input_tokens=10, cache_creation_input_tokens=2,
+                        cache_read_input_tokens=20, output_tokens=5,
+                        assistant_msgs=1)
+    native.models.add("claude-fable-5-2")
+    native.bucket("claude-fable-5-2").add(10, 2, 20, 5)
+    t3u = TokenUsage(input_tokens=10, cache_creation_input_tokens=2,
+                     cache_read_input_tokens=20, output_tokens=5,
+                     assistant_msgs=1)
+    t3u.models.add("claude-fable-5-2")
+    t3u.bucket("claude-fable-5-2").add(10, 2, 20, 5)
+    row = reconcile_execution("unit:x", "nid", "claude", t3u, native)
+    assert row.status == "consistent"
+
+    absent = dedupe_adjustments([row], set())
+    assert absent["usage"].total == 0 and absent["keys"] == []
+    present = dedupe_adjustments([row], {("claude", "nid")})
+    assert present["usage"].total == 37
+    base = TokenUsage(input_tokens=20, cache_creation_input_tokens=4,
+                      cache_read_input_tokens=40, output_tokens=10,
+                      assistant_msgs=3)
+    base.bucket("claude-fable-5-2").add(20, 4, 40, 10)
+    out = subtract_usage(base, present["usage"])
+    assert (out.input_tokens, out.cache_creation_input_tokens,
+            out.cache_read_input_tokens, out.output_tokens) == (10, 2, 20, 5)
+    assert out.assistant_msgs == 2
