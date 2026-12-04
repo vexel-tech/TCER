@@ -1391,6 +1391,44 @@ def session_loc_full(
     return loc.merge_session_locs(slocs), any_signal
 
 
+def successful_write_events(path: Path) -> dict[str, tuple[str, int, int]]:
+    """Successful Write tool events as ``call_id -> (path, added, deleted)``.
+
+    Cross-source T3 stitching uses the strong tool-call id.  Only Write is exposed:
+    its full-content semantics can be compared exactly with T3 unified diffs for new
+    files.  Edit target/replacement snippets are not whole-file diffs, so they stay
+    out of partial overlap rather than guessing.
+    """
+    out: dict[str, tuple[str, int, int]] = {}
+    path = Path(path)
+    if not path.is_file():
+        return out
+    try:
+        with _connect_ro(path) as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT status, step_payload FROM steps WHERE step_type = 132 ORDER BY idx ASC")
+            for status, payload in cur.fetchall():
+                if status not in (0, 3, 5):
+                    continue
+                tool_name, tool_args_json, call_id = _extract_result_call(payload)
+                if not call_id or _ANTIGRAVITY_TOOL_MAP.get(tool_name, tool_name) != "Write":
+                    continue
+                try:
+                    args = json.loads(tool_args_json)
+                except Exception:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                target = _arg(args, "TargetFile", "target_file", "Path", "file_path")
+                if not target or not loc._is_code(target):
+                    continue
+                content = _arg(args, "CodeContent", "code_content", "Content", "content")
+                out.setdefault(call_id, (target, loc._nlines(content), 0))
+    except Exception:
+        pass
+    return out
+
+
 def _loc_single(
     path: Path,
     cancel_check: Callable[[], None] | None = None,

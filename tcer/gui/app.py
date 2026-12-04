@@ -1345,8 +1345,8 @@ class TcerGui:
 
                 # 跨源首阶去重：只有「同一 native session 在同一真实项目、同一时间
                 # 过滤范围内也参与汇总」时，才把已证明一致的 T3 token/cost 份额从
-                # T3 侧扣掉已证明重复；原生源保留为权威明细。token/cost、精确匹配 LOC、
-                # exact-text 用户消息回声分别按各自对账规则扣减，divergent 永不自动扣。
+                # T3 侧扣掉已证明重复；原生源保留为权威明细。token/cost、精确匹配 LOC（整行一致或 strong Write call 事件）、
+                # exact-text 用户消息回声分别按各自对账规则扣减，divergent token 永不自动扣。
                 from tcer.core import cross_source
                 present_native = {
                     (ref.source, rep.meta.session_id)

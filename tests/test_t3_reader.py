@@ -359,7 +359,14 @@ def test_cross_source_reconciliation_classification():
     r = reconcile_execution("k", "nid", "claude", t3_flat, native)
     assert r.status == "native_detailed"
 
-    t3_bad = TokenUsage(input_tokens=1, cache_creation_input_tokens=1,
+    # 原生会话在 T3 段之外继续消耗：逐字段覆盖时，T3 已计量部分仍是重复子集。
+    t3_subset = TokenUsage(input_tokens=200, cache_creation_input_tokens=500,
+                           cache_read_input_tokens=1000, output_tokens=50,
+                           assistant_msgs=2)
+    r = reconcile_execution("k", "nid", "antigravity", t3_subset, native)
+    assert r.status == "native_covering"
+
+    t3_bad = TokenUsage(input_tokens=1, cache_creation_input_tokens=5000,
                         cache_read_input_tokens=1, output_tokens=1,
                         assistant_msgs=1)
     r = reconcile_execution("k", "nid", "claude", t3_bad, native)
@@ -398,6 +405,20 @@ def test_cross_source_dedupe_adjustment_and_subtract():
             out.cache_read_input_tokens, out.output_tokens) == (10, 2, 20, 5)
     assert out.assistant_msgs == 2
 
+    # native_covering 与 consistent 一样扣 T3 已计量部分；ledger 同时保留原生额外部分。
+    covering_t3 = TokenUsage(input_tokens=5, cache_read_input_tokens=10,
+                             output_tokens=2, assistant_msgs=1)
+    covering_t3.bucket("claude-fable-5-2").add(5, 0, 10, 2)
+    covering_native = TokenUsage(input_tokens=10, cache_read_input_tokens=20,
+                                 output_tokens=5, assistant_msgs=4)
+    covering = reconcile_execution("unit:c", "nid2", "claude", covering_t3, covering_native)
+    assert covering.status == "native_covering"
+    adj = dedupe_adjustments([covering], {("claude", "nid2")})
+    assert adj["usage"].total == 17 and adj["keys"] == ["unit:c"]
+    from tcer.core.cross_source import reconciliation_ledger
+    led = reconciliation_ledger([covering])
+    assert led["duplicate_t3"] == 17 and led["native_only"] == 18
+
 
 def test_t3_segment_usage_cached_input_key(tmp_path):
     """跨源分段对账必须使用 cachedInputTokens（回归：误读 cacheReadTokens 会错判 native_detailed）。"""
@@ -419,6 +440,17 @@ def test_t3_segment_usage_cached_input_key(tmp_path):
             u.cache_creation_input_tokens, u.output_tokens) == (30, 60, 10, 5)
     mu = u.per_model["claude-fable-5-2"]
     assert (mu.input_tokens, mu.cache_read_input_tokens) == (30, 60)
+
+    # provider_turn 自身没有 model 时，线程默认模型必须兜底；否则 cross-source
+    # 扣减会把该段放进空模型桶并按 default 价高估成本。
+    usage_no_model = dict(usage)
+    usage_no_model.pop("models", None)
+    con = sqlite3.connect(db)
+    con.execute("insert into orchestration_v2_projection_provider_turns values(?,?)",
+                ("pt2", json.dumps({"turnTokenUsage": usage_no_model})))
+    con.commit(); con.close()
+    u2 = _t3_segment_usage(db, "pt2", "gemini-4-neon")
+    assert "gemini-4-neon" in u2.per_model and "" not in u2.per_model
 
 
 def test_cross_source_loc_exact_dedupe_independent_of_tokens():
@@ -531,3 +563,49 @@ def test_cross_source_task_execution_counts_semantics():
     assert task_execution_counts(2, visible, linked) == (4, 4)
     # 无 T3 时，直接原生会话既是任务也是执行体。
     assert task_execution_counts(0, visible, set()) == (3, 3)
+
+
+
+def test_cross_source_loc_partial_overlap_by_native_write_call_id():
+    """大文件 diffStr 缺失只造成 scalar divergence；已投影 diff 仍可按 strong call id 精确扣。"""
+    import json
+    from dataclasses import replace
+    from tcer.core.cross_source import (_t3_write_event_overlap, dedupe_adjustments,
+                                        reconcile_execution)
+    from tcer.core.loc import SessionLoc
+    from tcer.core.models import TokenUsage
+
+    diff3 = "@@ -0,0 +1,3 @@\n+a\n+b\n+c\n"
+    rows = [
+        ("completed", json.dumps({
+            "fileName": "/C:/repo/a.py", "diffStr": diff3,
+            "nativeItemRef": {"nativeId": "call-ok", "strength": "strong"},
+        })),
+        # T3 未投影 diff 的大写入不贡献 T3 LOC，也不应虚构扣减。
+        ("completed", json.dumps({
+            "fileName": "/C:/repo/big.py", "diffStr": "",
+            "nativeItemRef": {"nativeId": "call-big", "strength": "strong"},
+        })),
+        # 计数不一致不得匹配。
+        ("completed", json.dumps({
+            "fileName": "/C:/repo/b.py", "diffStr": diff3,
+            "nativeItemRef": {"nativeId": "call-mismatch", "strength": "strong"},
+        })),
+    ]
+    events = {
+        "call-ok": (r"C:\repo\a.py", 3, 0),
+        "call-big": (r"C:\repo\big.py", 500, 0),
+        "call-mismatch": (r"C:\repo\b.py", 4, 0),
+    }
+    assert _t3_write_event_overlap(rows, events) == (3, 0, 1)
+
+    t3u = TokenUsage(empty_usage_skipped=1)
+    native = TokenUsage(input_tokens=1, output_tokens=1, assistant_msgs=1)
+    row = reconcile_execution("unit:x", "nid", "antigravity", t3u, native,
+                              SessionLoc(added=3, deleted=0),
+                              SessionLoc(added=500, deleted=0))
+    assert row.loc_status == "divergent" and row.loc_overlap_added == 0
+    row = replace(row, loc_overlap_added=3, loc_overlap_deleted=0, loc_matched_events=1)
+    adj = dedupe_adjustments([row], {("antigravity", "nid")})
+    assert (adj["loc_added"], adj["loc_deleted"], adj["loc_net"]) == (3, 0, 3)
+    assert adj["loc_keys"] == ["unit:x"]

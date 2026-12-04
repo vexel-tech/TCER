@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from tcer.core.models import NativeExecutionRef
@@ -194,7 +194,7 @@ class ExecutionReconciliation:
     key: str
     native_id: str
     source: str
-    status: str                 # native_authoritative / consistent / divergent / native_missing / unavailable
+    status: str                 # native_authoritative / consistent / native_detailed / native_covering / divergent / native_missing / unavailable
     t3_usage: object | None = None
     native_usage: object | None = None
     note: str = ""
@@ -203,12 +203,15 @@ class ExecutionReconciliation:
     native_loc_added: int = 0
     native_loc_deleted: int = 0
     loc_status: str = "unknown"  # consistent / divergent / unknown
+    loc_overlap_added: int = 0
+    loc_overlap_deleted: int = 0
+    loc_matched_events: int = 0
     t3_user_msgs: int = 0
     native_user_msgs: int = 0
     user_msg_overlap: int = 0
 
 
-def _t3_segment_usage(db_path: Path, provider_thread_id: str):
+def _t3_segment_usage(db_path: Path, provider_thread_id: str, default_model: str = ""):
     """Aggregate one T3 provider-thread segment using turnTokenUsage billing semantics."""
     import json
     from tcer.core.models import TokenUsage
@@ -249,7 +252,7 @@ def _t3_segment_usage(db_path: Path, provider_thread_id: str):
         u.output_tokens += int(tu.get("outputTokens") or 0)
         u.reasoning_output_tokens += int(tu.get("reasoningTokens") or 0)
         u.assistant_msgs += 1
-        turn_model = _turn_model(tu, turn_payload, "")
+        turn_model = _turn_model(tu, turn_payload, default_model)
         if turn_model:
             u.models.add(turn_model)
         u.bucket(turn_model).add(max(gross - cw - cr, 0), cw, cr,
@@ -268,19 +271,36 @@ def _t3_segment_for_native(db_path: Path, root_thread_id: str, native_id: str) -
         con = sqlite3.connect(uri, uri=True, timeout=2.0)
         try:
             rows = con.execute(
-                "select provider_thread_id,payload_json from orchestration_v2_projection_provider_threads "
+                "select provider_thread_id,thread_id,payload_json from orchestration_v2_projection_provider_threads "
                 "where thread_id = ?", (root_thread_id,)).fetchall()
         finally:
             con.close()
     except (sqlite3.Error, OSError):
         return None, None
-    for ptid, payload in rows:
+    for ptid, thread_id, payload in rows:
         try:
             ref = ((json.loads(payload or "{}").get("nativeThreadRef") or {}))
         except (TypeError, ValueError):
             ref = {}
-        if str(ref.get("nativeId") or "") == native_id:
-            return ptid, _t3_segment_usage(db_path, ptid)
+        if str(ref.get("nativeId") or "") != native_id:
+            continue
+        default_model = ""
+        try:
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=2.0)
+            try:
+                trow = con.execute(
+                    "select payload_json from orchestration_v2_projection_threads where thread_id = ?",
+                    (thread_id,)).fetchone()
+            finally:
+                con.close()
+            if trow:
+                sel = json.loads(trow[0] or "{}").get("modelSelection") or {}
+                if isinstance(sel.get("model"), str):
+                    default_model = sel["model"]
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            default_model = ""
+        return ptid, _t3_segment_usage(db_path, ptid, default_model)
     return None, None
 
 
@@ -316,13 +336,13 @@ def _scan_t3_diff_rows(rows):
     return acc.finish()
 
 
-def _t3_segment_loc(db_path: Path, provider_thread_id: str):
-    """LOC for one provider-thread segment via turn_items.provider_turn_id attribution."""
+def _t3_segment_file_change_rows(db_path: Path, provider_thread_id: str):
+    """Raw ``(status, payload_json)`` file_change rows for one provider segment."""
     try:
         uri = db_path.resolve().as_uri() + "?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=2.0)
         try:
-            rows = con.execute(
+            return con.execute(
                 "select i.status,i.payload_json "
                 "from orchestration_v2_projection_turn_items i "
                 "join orchestration_v2_projection_provider_turns pt "
@@ -333,16 +353,15 @@ def _t3_segment_loc(db_path: Path, provider_thread_id: str):
             con.close()
     except (sqlite3.Error, OSError):
         return None
-    return _scan_t3_diff_rows(rows)
 
 
-def _t3_thread_direct_loc(db_path: Path, thread_id: str):
-    """Direct LOC for one T3 thread; descendants remain separate visible units."""
+def _t3_thread_file_change_rows(db_path: Path, thread_id: str):
+    """Raw ``(status, payload_json)`` direct file_change rows for one T3 thread."""
     try:
         uri = db_path.resolve().as_uri() + "?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=2.0)
         try:
-            rows = con.execute(
+            return con.execute(
                 "select status,payload_json from orchestration_v2_projection_turn_items "
                 "where thread_id = ? and type = 'file_change' order by ordinal",
                 (thread_id,)).fetchall()
@@ -350,7 +369,85 @@ def _t3_thread_direct_loc(db_path: Path, thread_id: str):
             con.close()
     except (sqlite3.Error, OSError):
         return None
-    return _scan_t3_diff_rows(rows)
+
+
+def _t3_segment_loc(db_path: Path, provider_thread_id: str):
+    """LOC for one provider-thread segment via turn_items.provider_turn_id attribution."""
+    rows = _t3_segment_file_change_rows(db_path, provider_thread_id)
+    return None if rows is None else _scan_t3_diff_rows(rows)
+
+
+def _t3_thread_direct_loc(db_path: Path, thread_id: str):
+    """Direct LOC for one T3 thread; descendants remain separate visible units."""
+    rows = _t3_thread_file_change_rows(db_path, thread_id)
+    return None if rows is None else _scan_t3_diff_rows(rows)
+
+
+def _norm_file_identity(path: str) -> str:
+    """Slash/case-insensitive path identity for T3/native file-change evidence."""
+    p = str(path or "").strip().replace("/", "\\")
+    if len(p) >= 4 and p[0] == "\\" and p[1].isalpha() and p[2] == ":":
+        p = p[1:]
+    return p.casefold().rstrip("\\")
+
+
+def _t3_write_event_overlap(rows, native_events) -> tuple[int, int, int]:
+    """LOC duplicated by T3 file_change rows with strong native Write call ids.
+
+    T3 sometimes projects a file_change row but leaves ``diffStr`` empty for a large
+    write.  Those rows contribute no T3 LOC and explain scalar divergence without
+    creating overlap.  Only non-empty T3 diffs whose path and added/deleted counts
+    exactly match the successful native Write event are deductible; anything else
+    remains double-counted rather than guessed.
+    """
+    import json
+    from tcer.core import t3_reader
+
+    used: set[str] = set()
+    added = deleted = matched = 0
+    for status, payload in rows or ():
+        if str(status or "").lower() != "completed":
+            continue
+        try:
+            o = json.loads(payload or "{}")
+        except (TypeError, ValueError):
+            continue
+        diff = o.get("diffStr")
+        fp = t3_reader._item_path(o)
+        if not isinstance(diff, str) or not diff.strip() or not fp:
+            continue
+        ta, td = t3_reader._unified_diff_counts(diff)
+        if not (ta or td):
+            continue
+        ref = o.get("nativeItemRef")
+        if not isinstance(ref, dict) or str(ref.get("strength") or "").lower() != "strong":
+            continue
+        cid = str(ref.get("nativeId") or "")
+        if not cid or cid in used or cid not in native_events:
+            continue
+        nfp, na, nd = native_events[cid]
+        if (ta, td) != (na, nd) or _norm_file_identity(fp) != _norm_file_identity(nfp):
+            continue
+        used.add(cid)
+        added += ta
+        deleted += td
+        matched += 1
+    return added, deleted, matched
+
+
+def _with_antigravity_loc_event_overlap(row: ExecutionReconciliation, link, rows):
+    """Attach exact per-write LOC overlap evidence to an Antigravity row."""
+    if row.source != "antigravity" or row.loc_status == "consistent":
+        return row
+    if link is None or not link.exists or link.path is None or rows is None:
+        return row
+    from tcer.core import antigravity_reader
+    events = antigravity_reader.successful_write_events(link.path)
+    added, deleted, matched = _t3_write_event_overlap(rows, events)
+    if not matched:
+        return row
+    return replace(row, loc_overlap_added=added,
+                   loc_overlap_deleted=deleted, loc_matched_events=matched)
 
 
 def _norm_user_msg(text: str) -> str:
@@ -451,6 +548,23 @@ def _same_metered_usage(a, b) -> bool:
     return all(int(getattr(a, k, 0) or 0) == int(getattr(b, k, 0) or 0) for k in keys)
 
 
+def _native_covers_t3(t3, native) -> bool:
+    """Native usage is a fieldwise strict superset of the T3 metered segment.
+
+    This occurs when a native conversation continued outside the T3-driven segment.
+    The strong nativeThreadRef proves the T3 segment belongs to that conversation;
+    fieldwise domination is therefore sufficient to treat the T3 metered portion as
+    duplicated while leaving the native-only remainder untouched.  If any billing
+    field decreases, the measurement surfaces conflict and we must not deduct.
+    """
+    if t3 is None or native is None:
+        return False
+    keys = ("input_tokens", "cache_creation_input_tokens",
+            "cache_read_input_tokens", "output_tokens")
+    vals = [(int(getattr(t3, k, 0) or 0), int(getattr(native, k, 0) or 0)) for k in keys]
+    return all(n >= t for t, n in vals) and any(n > t for t, n in vals)
+
+
 def reconcile_execution(key: str, native_id: str, source: str,
                         t3_usage, native_usage, t3_loc=None, native_loc=None,
                         t3_msgs=None, native_msgs=None) -> ExecutionReconciliation:
@@ -465,11 +579,14 @@ def reconcile_execution(key: str, native_id: str, source: str,
         loc_status = "divergent"
 
     def _row(status: str, note: str) -> ExecutionReconciliation:
+        exact_loc = loc_status == "consistent"
         return ExecutionReconciliation(
             key, native_id, source, status, t3_usage, native_usage, note,
             t3_loc_added=ta, t3_loc_deleted=td,
             native_loc_added=na, native_loc_deleted=nd,
             loc_status=loc_status,
+            loc_overlap_added=ta if exact_loc else 0,
+            loc_overlap_deleted=td if exact_loc else 0,
             t3_user_msgs=len(t3_msgs or ()), native_user_msgs=len(native_msgs or ()),
             user_msg_overlap=_user_msg_overlap(t3_msgs or (), native_msgs or ()))
 
@@ -492,6 +609,8 @@ def reconcile_execution(key: str, native_id: str, source: str,
             and int(getattr(t3_usage, "output_tokens", 0) or 0)
             == int(getattr(native_usage, "output_tokens", 0) or 0)):
         return _row("native_detailed", "总量一致但 T3 缺缓存读拆分；原生源成本/缓存结构更精确")
+    if _native_covers_t3(t3_usage, native_usage):
+        return _row("native_covering", "原生用量逐字段覆盖 T3；T3 已计量部分是原生总账子集，原生额外部分保留")
     return _row("divergent", "两侧均有计量但数值不一致；禁止自动扣减")
 
 
@@ -510,11 +629,13 @@ def reconcile_orchestration(db_path: Path, root_thread_id: str, info) -> list[Ex
         source = provider_key(ref.provider_instance_id or ref.driver)
         _ptid, t3u = _t3_segment_for_native(db_path, root_thread_id, ref.native_id)
         nu, nl = load_native_usage_and_loc(link) if link is not None else (None, None)
-        t3l = _t3_segment_loc(db_path, _ptid) if _ptid else None
+        fc_rows = _t3_segment_file_change_rows(db_path, _ptid) if _ptid else None
+        t3l = None if fc_rows is None else _scan_t3_diff_rows(fc_rows)
         tm = _t3_segment_user_msgs(db_path, _ptid) if _ptid else []
         nm = load_native_user_messages(link) if link is not None else []
-        out.append(reconcile_execution(f"root:{ref.native_id}", ref.native_id,
-                                       source, t3u, nu, t3l, nl, tm, nm))
+        row = reconcile_execution(f"root:{ref.native_id}", ref.native_id,
+                                  source, t3u, nu, t3l, nl, tm, nm)
+        out.append(_with_antigravity_loc_event_overlap(row, link, fc_rows))
 
     # Delegated child units already carry direct T3 usage counters.  Resolve their
     # strong thread refs too; native sources are authoritative whenever the T3
@@ -526,28 +647,38 @@ def reconcile_orchestration(db_path: Path, root_thread_id: str, info) -> list[Ex
             continue
         link = resolve_native_ref(ref)
         source = provider_key(ref.provider_instance_id or ref.driver)
-        t3u = TokenUsage(
-            input_tokens=unit.input_tokens,
-            cache_creation_input_tokens=unit.cache_creation_input_tokens,
-            cache_read_input_tokens=unit.cache_read_input_tokens,
-            output_tokens=unit.output_tokens,
-            assistant_msgs=unit.assistant_turns,
-            empty_usage_skipped=unit.empty_usage_skipped,
-            partial_usage_turns=unit.partial_usage_turns,
-            unattributed_input_tokens=unit.unattributed_input_tokens,
-            unattributed_output_tokens=unit.unattributed_output_tokens,
-        )
-        if unit.model:
-            t3u.models.add(unit.model)
-            t3u.bucket(unit.model).add(unit.input_tokens, unit.cache_creation_input_tokens,
-                                       unit.cache_read_input_tokens, unit.output_tokens)
-        nu, nl = load_native_usage_and_loc(link) if link is not None else (None, None)
-        t3l = _t3_thread_direct_loc(db_path, unit.unit_id)
+        # Cost deduction must use the same per-turn model attribution as the T3
+        # aggregate.  ``unit.model`` is only the thread/default model and can be
+        # wrong for mixed-model handoffs; rebuilding direct usage avoids silently
+        # pricing the whole child execution at one model.
         from tcer.core import t3_reader
+        try:
+            t3u = t3_reader._aggregate_single(db_path, unit.unit_id,
+                                              legacy_user_messages=False)
+        except Exception:
+            t3u = TokenUsage(
+                input_tokens=unit.input_tokens,
+                cache_creation_input_tokens=unit.cache_creation_input_tokens,
+                cache_read_input_tokens=unit.cache_read_input_tokens,
+                output_tokens=unit.output_tokens,
+                assistant_msgs=unit.assistant_turns,
+                empty_usage_skipped=unit.empty_usage_skipped,
+                partial_usage_turns=unit.partial_usage_turns,
+                unattributed_input_tokens=unit.unattributed_input_tokens,
+                unattributed_output_tokens=unit.unattributed_output_tokens,
+            )
+            if unit.model:
+                t3u.models.add(unit.model)
+                t3u.bucket(unit.model).add(unit.input_tokens, unit.cache_creation_input_tokens,
+                                           unit.cache_read_input_tokens, unit.output_tokens)
+        nu, nl = load_native_usage_and_loc(link) if link is not None else (None, None)
+        fc_rows = _t3_thread_file_change_rows(db_path, unit.unit_id)
+        t3l = None if fc_rows is None else _scan_t3_diff_rows(fc_rows)
         tm = t3_reader.read_user_messages_timed(db_path, unit.unit_id)
         nm = load_native_user_messages(link) if link is not None else []
-        out.append(reconcile_execution(f"unit:{unit.unit_id}", ref.native_id,
-                                       source, t3u, nu, t3l, nl, tm, nm))
+        row = reconcile_execution(f"unit:{unit.unit_id}", ref.native_id,
+                                  source, t3u, nu, t3l, nl, tm, nm)
+        out.append(_with_antigravity_loc_event_overlap(row, link, fc_rows))
     return out
 
 
@@ -569,6 +700,9 @@ def reconciliation_ledger(rows) -> dict[str, int]:
     for r in rows:
         if r.status in ("consistent", "native_detailed"):
             out["duplicate_t3"] += total(r.t3_usage)
+        elif r.status == "native_covering":
+            out["duplicate_t3"] += total(r.t3_usage)
+            out["native_only"] += max(0, total(r.native_usage) - total(r.t3_usage))
         elif r.status == "native_authoritative":
             out["native_only"] += total(r.native_usage)
         elif r.status == "native_missing":
@@ -581,7 +715,7 @@ def reconciliation_ledger(rows) -> dict[str, int]:
 def dedupe_adjustments(rows, present_native: set[tuple[str, str]]) -> dict:
     """Exact token/cost plus exact-matching LOC adjustment for present native rows.
 
-    Token/cost subtraction is limited to ``consistent``/``native_detailed`` rows.
+    Token/cost subtraction is limited to ``consistent``/``native_detailed``/``native_covering`` rows.
     LOC is independent: T3 often has file-change evidence even when token usage is
     unavailable, so any row whose T3/native added+deleted pairs match exactly may
     have its signed net LOC subtracted.  Divergent or unknown LOC is never touched.
@@ -600,20 +734,19 @@ def dedupe_adjustments(rows, present_native: set[tuple[str, str]]) -> dict:
     user_overlap = 0
     for r in rows:
         present = (r.source, r.native_id) in present_native
-        if r.status in ("consistent", "native_detailed"):
+        if r.status in ("consistent", "native_detailed", "native_covering"):
             if present:
                 dup = dup.merge(r.t3_usage) if r.t3_usage is not None else dup
                 cost += metrics.cost_usd(r.t3_usage) if r.t3_usage is not None else 0.0
                 keys.append(r.key)
             else:
                 skipped.append(r.key)
-        if r.loc_status == "consistent":
+        if r.loc_overlap_added or r.loc_overlap_deleted:
             if present:
-                loc_added += r.t3_loc_added
-                loc_deleted += r.t3_loc_deleted
-                if r.t3_loc_added or r.t3_loc_deleted:
-                    loc_keys.append(r.key)
-            elif r.t3_loc_added or r.t3_loc_deleted:
+                loc_added += r.loc_overlap_added
+                loc_deleted += r.loc_overlap_deleted
+                loc_keys.append(r.key)
+            else:
                 loc_skipped.append(r.key)
         if present:
             user_overlap += r.user_msg_overlap

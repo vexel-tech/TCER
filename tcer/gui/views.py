@@ -2254,10 +2254,12 @@ class SessionColumn:
                 from collections import Counter as _Counter
                 rc = _Counter(x.status for x in recon_rows)
                 loc_rc = _Counter(x.loc_status for x in recon_rows)
+                loc_partial = sum(1 for x in recon_rows
+                                  if x.loc_status == "divergent" and (x.loc_overlap_added or x.loc_overlap_deleted))
                 head_bits.append(
                     f"对账 原生{rc.get('native_authoritative', 0)}"
                     f"/一致{rc.get('consistent', 0) + rc.get('native_detailed', 0)}"
-                    f"/缺失{rc.get('native_missing', 0)}"
+                    f"/覆盖{rc.get('native_covering', 0)}/缺失{rc.get('native_missing', 0)}"
                     + (f"/冲突{rc.get('divergent', 0)}" if rc.get('divergent', 0) else ""))
             orch_head = tk.Label(orch_row, bg=card._bg, fg=theme.MUTED,
                                  font=theme.FONT_UI_SMALL, anchor="w")
@@ -2398,7 +2400,7 @@ class SessionColumn:
                    + (f"；另有 {n_internal} 个 harness 内部任务引用" if n_internal else "") + "\n"
                    if n_strong or n_internal else "")
                 + (f"计量对账：原生权威 {rc.get('native_authoritative', 0)} · 两侧一致 {rc.get('consistent', 0)} · "
-                   f"原生更精确 {rc.get('native_detailed', 0)} · 原生缺失 {rc.get('native_missing', 0)}"
+                   f"原生更精确 {rc.get('native_detailed', 0)} · 原生覆盖 {rc.get('native_covering', 0)} · 原生缺失 {rc.get('native_missing', 0)}"
                    + (f" · 冲突 {rc.get('divergent', 0)}" if rc.get('divergent', 0) else "") + "\n"
                    f"LOC 对账：一致 {loc_rc.get('consistent', 0)} · 冲突 {loc_rc.get('divergent', 0)} · "
                    f"未知 {loc_rc.get('unknown', 0)}（仅完全一致才在项目聚合扣减）\n"
@@ -3678,7 +3680,7 @@ class RealProjectsView:
                          if t.get("dedupe_user_msgs") else "")
             stat_tip += (f"\n跨源去重：已扣 T3 重复 {fmt.fmt_int(t.get('dedupe_tokens'))} Token / "
                          f"${t.get('dedupe_cost', 0.0):.4f}（{t.get('dedupe_linked', 0)} 个链接执行体{loc_part}；"
-                         "LOC 仅在两侧增删行完全一致时扣除；用户消息仅扣 exact-text+近时间戳回声）")
+                         "LOC 仅扣整行一致或 strong Write call 精确匹配部分；用户消息仅扣 exact-text+近时间戳回声）")
         Tooltip(stat, stat_tip)
 
         if expanded:

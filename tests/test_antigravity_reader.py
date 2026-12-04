@@ -118,6 +118,21 @@ def _make_tool_result_step_bytes(output_text: str) -> bytes:
     return bytes(root)
 
 
+def _make_tool_result_echo_step_bytes(call_id: str, tool_name: str, args_dict: dict) -> bytes:
+    # stype = 132: field 5 -> subfield 4 -> echoed call (1=id, 2=name, 3=args_json)
+    f4_sub = bytearray()
+    f4_sub.extend(_make_proto_field(1, 2, call_id.encode("utf-8")))
+    f4_sub.extend(_make_proto_field(2, 2, tool_name.encode("utf-8")))
+    f4_sub.extend(_make_proto_field(3, 2, json.dumps(args_dict).encode("utf-8")))
+
+    f5_sub = bytearray()
+    f5_sub.extend(_make_proto_field(4, 2, bytes(f4_sub)))
+
+    root = bytearray()
+    root.extend(_make_proto_field(5, 2, bytes(f5_sub)))
+    return bytes(root)
+
+
 def _make_timestamp_meta(seconds: int, nanos: int = 0) -> bytes:
     # field 1 -> subfield 1=seconds, subfield 2=nanos
     f1_sub = bytearray()
@@ -1404,3 +1419,22 @@ def test_drive_letter_case_merges_workspace(tmp_path: Path, monkeypatch):
     assert len(refs) == 1
     assert refs[0].cwd == r"C:\proj\Dual"
     assert sorted(p.stem for p in refs[0].session_paths) == ["s1", "s2"]
+
+
+
+def test_successful_write_events_use_result_call_ids(tmp_path: Path):
+    db = tmp_path / "conv.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB)")
+    args = {"TargetFile": r"C:\repo\a.py", "CodeContent": "one\ntwo\nthree\n"}
+    con.execute("INSERT INTO steps VALUES (0,132,0,NULL,?)",
+                (_make_tool_result_echo_step_bytes("call-ok", "write_to_file", args),))
+    con.execute("INSERT INTO steps VALUES (1,132,4,NULL,?)",
+                (_make_tool_result_echo_step_bytes("call-fail", "write_to_file", args),))
+    edit = {"TargetFile": r"C:\repo\a.py", "TargetContent": "one\n", "ReplacementContent": "x\n"}
+    con.execute("INSERT INTO steps VALUES (2,132,0,NULL,?)",
+                (_make_tool_result_echo_step_bytes("call-edit", "replace_file_content", edit),))
+    con.commit(); con.close()
+
+    events = antigravity_reader.successful_write_events(db)
+    assert events == {"call-ok": (r"C:\repo\a.py", 3, 0)}
