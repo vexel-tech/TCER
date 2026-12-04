@@ -631,3 +631,8 @@ def test_opencode_step_finish_token_drift_named(tmp_path: Path):
     assert ("tokens", "new_billed_tokens", coverage.UNKNOWN) in keys
     assert ("tokens.cache", "aged", coverage.UNKNOWN) in keys
     assert not rep.ok
+
+
+def test_t3_run_schedule_registered():
+    status, _note = coverage._t3_tool_status("Run schedule")
+    assert status == coverage._H

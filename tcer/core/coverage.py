@@ -2152,6 +2152,8 @@ def _t3_tool_status(name: str) -> tuple[str, str]:
         return _H, "工具发现/检索（非写文件类），原名计入工具画像"
     if lower in {"sendmessage", "taskstop", "t3_background_wait"}:
         return _H, "子代理/后台任务编排控制（非写文件类），原名计入工具画像"
+    if lower == "run schedule":
+        return _H, "定时唤醒/调度控制（非写文件类），原名计入工具画像"
     if lower == "run ask_question":
         return _H, "向用户提问（非写文件类），原名计入工具画像"
     if lower.startswith(("mcp__", "mcp_")):
