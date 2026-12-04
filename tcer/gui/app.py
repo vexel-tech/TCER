@@ -1357,26 +1357,32 @@ class TcerGui:
                     agg = a.aggregate
                     u = agg.usage
                     cost = agg.cost or 0.0
+                    net_loc = agg.net_loc or 0
                     dedupe_info = None
                     if ref.source == "t3":
                         recon_rows = [x for rep in a.reports for x in (rep.reconciliation or ())]
                         adj = cross_source.dedupe_adjustments(recon_rows, present_native)
-                        if adj["keys"]:
+                        if adj["keys"] or adj["loc_keys"]:
                             u = cross_source.subtract_usage(u, adj["usage"])
                             cost = max(0.0, cost - adj["cost_usd"])
+                            net_loc -= adj["loc_net"]
                             dedupe_info = {
-                                "scope": "token_cost",
+                                "scope": "token_cost_loc_exact",
                                 "tokens": adj["usage"].total,
                                 "cost": adj["cost_usd"],
                                 "linked": len(adj["keys"]),
+                                "loc_net": adj["loc_net"],
+                                "loc_linked": len(adj["loc_keys"]),
                             }
                             tot["dedupe_tokens"] = tot.get("dedupe_tokens", 0) + adj["usage"].total
                             tot["dedupe_cost"] = tot.get("dedupe_cost", 0.0) + adj["cost_usd"]
                             tot["dedupe_linked"] = tot.get("dedupe_linked", 0) + len(adj["keys"])
+                            tot["dedupe_loc"] = tot.get("dedupe_loc", 0) + adj["loc_net"]
+                            tot["dedupe_loc_linked"] = tot.get("dedupe_loc_linked", 0) + len(adj["loc_keys"])
                     tot["n"] += a.n_sessions
                     tot["tokens"] += u.total
                     tot["cost"] += cost
-                    tot["net"] += agg.net_loc or 0
+                    tot["net"] += net_loc
                     # 请求数口径同指标 SSOT（助手响应数）。
                     tot["requests"] += u.assistant_msgs
                     tot["user_msgs"] += u.user_msgs
@@ -1393,9 +1399,9 @@ class TcerGui:
                         "user_msgs": u.user_msgs,
                         "tokens": u.total,
                         "cost": cost,
-                        "net": agg.net_loc,
-                        "tcer": ((agg.net_loc or 0) / (u.total / 1e6)) if u.total else None,
-                        "cpe": (cost / agg.net_loc * 1000) if agg.net_loc and agg.net_loc > 0 else None,
+                        "net": net_loc,
+                        "tcer": (net_loc / (u.total / 1e6)) if u.total else None,
+                        "cpe": (cost / net_loc * 1000) if net_loc > 0 else None,
                         "chr": ((u.cache_read_input_tokens /
                                  (u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens))
                                 if (u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens) else None),

@@ -2249,9 +2249,11 @@ class SessionColumn:
                 head_bits.append(f"原生命中{n_found}/{n_strong}")
             recon_rows = list(getattr(r, "reconciliation", ()) or ())
             rc = {}
+            loc_rc = {}
             if recon_rows:
                 from collections import Counter as _Counter
                 rc = _Counter(x.status for x in recon_rows)
+                loc_rc = _Counter(x.loc_status for x in recon_rows)
                 head_bits.append(
                     f"对账 原生{rc.get('native_authoritative', 0)}"
                     f"/一致{rc.get('consistent', 0) + rc.get('native_detailed', 0)}"
@@ -2398,6 +2400,8 @@ class SessionColumn:
                 + (f"计量对账：原生权威 {rc.get('native_authoritative', 0)} · 两侧一致 {rc.get('consistent', 0)} · "
                    f"原生更精确 {rc.get('native_detailed', 0)} · 原生缺失 {rc.get('native_missing', 0)}"
                    + (f" · 冲突 {rc.get('divergent', 0)}" if rc.get('divergent', 0) else "") + "\n"
+                   f"LOC 对账：一致 {loc_rc.get('consistent', 0)} · 冲突 {loc_rc.get('divergent', 0)} · "
+                   f"未知 {loc_rc.get('unknown', 0)}（仅完全一致才在项目聚合扣减）\n"
                    if recon_rows else "")
                 + (f"计量完整性：{'；'.join(meter_bits)}" if meter_bits else "计量完整性：未发现 partial/unavailable/未归因记录")
             )
@@ -3659,10 +3663,12 @@ class RealProjectsView:
         card.bind_to(stat)
         stat_tip = ("会话数 / 请求数（向模型 API 的请求，按助手响应数计）"
                     "/ 用户消息数 / 消耗总 Token")
-        if t.get("dedupe_tokens"):
+        if t.get("dedupe_tokens") or t.get("dedupe_loc"):
+            loc_part = (f"；另扣精确匹配 LOC {fmt.fmt_int(t.get('dedupe_loc'))} 行"
+                        if t.get("dedupe_loc") else "")
             stat_tip += (f"\n跨源去重：已扣 T3 重复 {fmt.fmt_int(t.get('dedupe_tokens'))} Token / "
-                         f"${t.get('dedupe_cost', 0.0):.4f}（{t.get('dedupe_linked', 0)} 个链接执行体；"
-                         "当前仅覆盖 Token/成本，LOC 与用户消息仍按各源原样汇总）")
+                         f"${t.get('dedupe_cost', 0.0):.4f}（{t.get('dedupe_linked', 0)} 个链接执行体{loc_part}；"
+                         "LOC 仅在两侧增删行完全一致时扣除，用户消息仍按各源原样汇总）")
         Tooltip(stat, stat_tip)
 
         if expanded:

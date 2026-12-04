@@ -419,3 +419,84 @@ def test_t3_segment_usage_cached_input_key(tmp_path):
             u.cache_creation_input_tokens, u.output_tokens) == (30, 60, 10, 5)
     mu = u.per_model["claude-fable-5-2"]
     assert (mu.input_tokens, mu.cache_read_input_tokens) == (30, 60)
+
+
+def test_cross_source_loc_exact_dedupe_independent_of_tokens():
+    """LOC 独立于 token：T3 usage unavailable 但两侧增删行一致时，也可安全扣重复净增行。"""
+    from tcer.core.cross_source import dedupe_adjustments, reconcile_execution
+    from tcer.core.loc import SessionLoc
+    from tcer.core.models import TokenUsage
+
+    native = TokenUsage(input_tokens=10, output_tokens=2, assistant_msgs=1)
+    t3_empty = TokenUsage(empty_usage_skipped=1)
+    loc = SessionLoc(added=10, deleted=2)
+    row = reconcile_execution("unit:x", "nid", "devin", t3_empty, native, loc, loc)
+    assert row.status == "native_authoritative"
+    assert row.loc_status == "consistent"
+
+    adj = dedupe_adjustments([row], {("devin", "nid")})
+    assert adj["usage"].total == 0
+    assert (adj["loc_added"], adj["loc_deleted"], adj["loc_net"]) == (10, 2, 8)
+    assert adj["loc_keys"] == ["unit:x"]
+
+    mismatch = reconcile_execution("unit:y", "nid2", "devin", t3_empty, native,
+                                   SessionLoc(added=10, deleted=0),
+                                   SessionLoc(added=9, deleted=1))
+    adj2 = dedupe_adjustments([mismatch], {("devin", "nid2")})
+    assert mismatch.loc_status == "divergent"
+    assert adj2["loc_net"] == 0 and adj2["loc_keys"] == []
+
+
+def test_cross_source_t3_loc_attribution(tmp_path):
+    """file_change 可经 provider_turn_id 归因到 provider segment；失败/其他段不回放。"""
+    import json, sqlite3
+    from tcer.core.cross_source import _t3_segment_loc, _t3_thread_direct_loc
+
+    db = tmp_path / "statev2.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("create table orchestration_v2_projection_provider_turns "
+                "(provider_turn_id text, provider_thread_id text)")
+    con.execute("create table orchestration_v2_projection_turn_items "
+                "(thread_id text, provider_turn_id text, type text, status text, ordinal integer, payload_json text)")
+    diff3 = json.dumps({"fileName": "a.py", "diffStr": "@@ -0,0 +1,3 @@\n+x\n+y\n+z\n"})
+    diff_bad = json.dumps({"fileName": "bad.py", "diffStr": "@@ -0,0 +1,1 @@\n+bad\n"})
+    con.execute("insert into orchestration_v2_projection_provider_turns values ('pt1','native-A')")
+    con.execute("insert into orchestration_v2_projection_provider_turns values ('pt2','native-B')")
+    rows = [
+        ("root", "pt1", "file_change", "completed", 1, diff3),
+        ("root", "pt1", "file_change", "failed", 2, diff_bad),
+        ("root", "pt2", "file_change", "completed", 3, diff_bad),
+    ]
+    con.executemany("insert into orchestration_v2_projection_turn_items values (?,?,?,?,?,?)", rows)
+    con.commit(); con.close()
+
+    seg = _t3_segment_loc(db, "native-A")
+    assert (seg.added, seg.deleted) == (3, 0)
+    direct = _t3_thread_direct_loc(db, "root")
+    # direct thread 归因不按 provider segment 过滤，但同样遵循结果裁决。
+    assert (direct.added, direct.deleted) == (4, 0)
+
+
+
+def test_t3_unified_diff_counts_lines_starting_with_plus_minus():
+    """hunk 内的 ``--``/``++`` 是内容行，不是文件头，不能再误排除。"""
+    from tcer.core.t3_reader import _unified_diff_counts
+
+    diff = (
+        "--- a.md\n"
+        "+++ b.md\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-- 删除一个本身以减号开头的 bullet\n"
+        "++ 新增一个本身以加号开头的 bullet\n"
+    )
+    assert _unified_diff_counts(diff) == (1, 1)
+
+    multi = (
+        "@@ -1,1 +1,1 @@\n"
+        "-old\n"
+        "+new\n"
+        "@@ -5,0 +6,2 @@\n"
+        "+x\n"
+        "+y\n"
+    )
+    assert _unified_diff_counts(multi) == (3, 1)

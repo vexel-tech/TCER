@@ -837,8 +837,49 @@ def _aggregate_single(db_path: Path, thread_id: str, *,
 # LOC replay (file_change.diffStr, completed only)
 # --------------------------------------------------------------------------- #
 
-_DIFF_ADD = re.compile(r"^\+(?!\+\+)")
-_DIFF_DEL = re.compile(r"^-(?!--)")
+_HUNK_RE = re.compile(r"^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@")
+
+
+def _unified_diff_counts(diff: str) -> tuple[int, int]:
+    """Count added/deleted payload lines in a unified diff.
+
+    Hunk membership must be parsed explicitly: inside a hunk ``--foo`` is a
+    deleted source line whose content starts with ``-``, not a ``---`` file
+    header; likewise ``++foo`` is an added line.  The naive global prefix test
+    drops exactly those lines and systematically undercounts markdown bullets
+    and diff-like source content.  Hunk old/new counts are authoritative; a
+    truncated/malformed tail stops the hunk rather than inventing content.
+    """
+    lines = diff.splitlines()
+    adds = dels = 0
+    i = 0
+    while i < len(lines):
+        m = _HUNK_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        old_left = int(m.group(2) or "1")
+        new_left = int(m.group(4) or "1")
+        i += 1
+        while i < len(lines) and (old_left > 0 or new_left > 0):
+            line = lines[i]
+            if line.startswith("\\"):
+                i += 1
+                continue
+            prefix = line[:1]
+            if prefix == " ":
+                old_left -= 1
+                new_left -= 1
+            elif prefix == "-":
+                dels += 1
+                old_left -= 1
+            elif prefix == "+":
+                adds += 1
+                new_left -= 1
+            else:
+                break
+            i += 1
+    return adds, dels
 
 
 def _loc_scan(db_path: Path, thread_id: str, meta: SessionMeta):
@@ -891,12 +932,7 @@ def _loc_scan_single(db_path: Path, thread_id: str):
         fp = _item_path(o)
         if not isinstance(diff, str) or not diff.strip() or not fp:
             continue
-        adds = dels = 0
-        for line in diff.splitlines():
-            if _DIFF_ADD.match(line):
-                adds += 1
-            elif _DIFF_DEL.match(line):
-                dels += 1
+        adds, dels = _unified_diff_counts(diff)
         if not adds and not dels:
             continue
         saw = True

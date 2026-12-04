@@ -41,7 +41,7 @@
 ### 原 #35 GUI 新视图（v1.6.0）
 
 - 趋势页新「相关」pill = `CorrMatrixChart`（N×N Pearson r，正=ACCENT 深浅/负=WARNING 深浅，点格下钻散点图自动设轴）；仪表盘右键格子换指标（`ui_prefs['dashboard_metrics']` 持久化，重启恢复）；会话卡片摘要行（左主模型短名、右成本金额纯文本；无评级徽标）；SessionColumn 卡片只建一次、搜索/红旗过滤走 pack 复用（~600ms→~1ms），构建分批 after(1)（勿用 after_idle——update_idletasks 会把 idle 批全部同步跑完）。切项目走页签惰性渲染（`app._refresh_views/_render_tab`：只画当前页签，其余标脏、`<<NotebookTabChanged>>` 补渲染）。`SelectableLabel` 自适应高度合并结算（类级待测队列 + 单定时器；tkinter 的 after 回调注册在调度 widget 名下、widget 销毁则定时器失效——须锚定 toplevel 并自愈，见 widgets.py 注释）——逐实例 update_idletasks 曾让效率榜一次刷新卡 2s；时间线弹窗点击回合展开明细 + CHR 虚线/累计净增行/压缩竖线叠加，另含「收敛诊断」双视图（左轴累计净增 × 右轴累计成本剪刀差 + 重试循环横带/最贵回合▼/缓存失效×标记；数据由弹窗调 `metrics.turn_cost_analysis`/`retry_loop_metrics` 现算——两函数返回逐回合序列 `turn_costs`/`cache_invalidation_turns`/`spans`，`compute()` 挂载点与 `SessionReport` 不挂序列，避免 CSV/HTML 护栏连带；非 Claude 源无 `turn_net_locs` 时净增线降级不画）；会话对比顶部叠加雷达 + 逐回合曲线；项目总览气泡散点（X=成本 Y=TCER 气泡=Token，点击选表行）；HTML 项目报告选节导出（`render_project_html(sections=...)`，`HtmlSectionsPopup`）。
-- **T3 编排卡（2026-12）**：根任务卡默认只算一个「编排任务」，第 4 行显示 `编排N · 完成/失败/取消… · 计量完整性`，第 5 行显示跨 provider handoff 执行链（Devin→Claude→AGY 实例）；左侧箭头展开/折叠子执行单元。子行是归因视图（状态、原生子代理/跨端委派、provider instance、模型、直接 token/成本），不再单独计会话；直接成本未知显示「计量未知」，partial/unavailable/otherUsage 存在时根成本显示 `≥$x` 或「成本未知」。搜索子任务标题/模型/实例会命中根卡并自动展开；清空搜索恢复折叠，但用户手动展开状态优先。列表计数 tooltip 同时给根任务数与折叠执行单元数。子行右侧「记录」直接打开该 child thread 的会话阅读器；编排行与子行 tooltip 显示 strong nativeThreadRef 的本地命中情况（跨源链接事实，不代表已完成成本去重）。
+- **T3 编排卡（2026-12）**：根任务卡默认只算一个「编排任务」，第 4 行显示 `编排N · 完成/失败/取消… · 计量完整性`，第 5 行显示跨 provider handoff 执行链（Devin→Claude→AGY 实例）；左侧箭头展开/折叠子执行单元。子行是归因视图（状态、原生子代理/跨端委派、provider instance、模型、直接 token/成本），不再单独计会话；直接成本未知显示「计量未知」，partial/unavailable/otherUsage 存在时根成本显示 `≥$x` 或「成本未知」。搜索子任务标题/模型/实例会命中根卡并自动展开；清空搜索恢复折叠，但用户手动展开状态优先。列表计数 tooltip 同时给根任务数与折叠执行单元数。子行右侧「记录」直接打开该 child thread 的会话阅读器；编排行与子行 tooltip 显示 strong nativeThreadRef 的本地命中/对账状态；实际扣减只在「项目聚合」页签按显式规则落账，编排卡自身不隐藏任何原始计量。
 
 <a id="smart-view"></a>
 ### 智能项目/会话视角（选中驱动，无切换开关）
@@ -54,7 +54,7 @@
 - **指标看板小分类平铺**：`MetricPanel._build_group` 不再按 `group.subgroups` 渲染「· 基础/行为/质量」标题行，G4 整组一张网格（`group.metrics` 即 `_subgrouped` 保证的扁平序）。子类结构保留在 `metric_defs`（HTML 报告 `html_report.py` 仍按子类分节），勿在看板重新加回小分类行。
 
 <a id="real-projects"></a>
-- **项目聚合跨源去重（2026-12，首阶）**：同一真实项目内，T3 linked execution 只有同时满足「`consistent`/`native_detailed` 对账 + 原生 session 在当前过滤范围也参与汇总」才从 T3 侧扣 token/cost；原生侧保留为权威明细。T3 明细行标「（已去重）」，卡面摘要 tooltip 显示扣除 token/成本与范围说明。当前只覆盖 Token/成本/请求数：LOC 与用户消息需要事件级对齐，仍按各源原样汇总，禁止伪装完成。
+- **项目聚合跨源去重（2026-12，首阶）**：同一真实项目内，T3 linked execution 只有同时满足「`consistent`/`native_detailed` 对账 + 原生 session 在当前过滤范围也参与汇总」才从 T3 侧扣 token/cost；原生侧保留为权威明细。T3 明细行标「（已去重）」，卡面摘要 tooltip 显示扣除 token/成本与范围说明。当前覆盖 Token/成本/请求数，以及两侧 added/deleted 完全一致的 LOC；LOC 不一致时保留双份不猜，用户消息仍需事件级对齐，禁止伪装完成。
 ### 原 #37 真实项目聚合页签（v1.7.1，「项目聚合」）
 
 - 同一工作目录混用多个 agent 是真实形态（本机实测 42 卡 → 22 个真实项目，主力项目 4–5 卡：claude×2 配置根 + codex/omp 等）。

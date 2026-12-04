@@ -322,14 +322,14 @@ T3 Code 是元编排器（驱动 `acpRegistry_devin`/`antigravity`/`claudeAgent`
 - **Token「有则计、无则不适用」**：`provider_turns.payload_json.turnTokenUsage` 带显式 `usageStatus`——`complete` 正常累计；`partial` 的已含计数有效但完整回合未知，累计并记 `partial_usage_turns`（展示层必须暴露“不完整”）；`unavailable` 记 `empty_usage_skipped`，绝不编数。`inputTokens` **含** `cachedInputTokens`/`cacheCreationTokens` 子集 → 净输入=总量−两缓存；`reasoningTokens`→reasoning_output_tokens。
 - **逐回合模型归因**：`turnTokenUsage.models` 单元素是该回合真实模型；缺失才回退 provider_turn/线程模型，多元素无法精确分摊时记空模型桶。线程当前 `modelSelection` 不能代表 handoff 前的历史回合。
 - **`otherUsage`**：真实存在但缺缓存/模型拆分的 provider 进程额外用量（原生子代理/压缩等），计入 `unattributed_input_tokens/output_tokens` 单列；不并入 `per_model`、不编造精确成本。`tokenUsage` 是上下文窗口快照（used/max/TTL/compaction 阈值），**不是累计 usage，绝不求和**。
-- **`import:*` 线程跳过**：`import:claudeAgent:<uuid>` 等是外部会话导入副本，计入会双计原始源。T3 实时驱动的原生会话仍可能与 Devin/Claude/Antigravity 源重叠；T3 负责编排拓扑，跨源 stitching 只能使用 strong native ref，当前不做隐式去重。
+- **`import:*` 线程跳过**：`import:claudeAgent:<uuid>` 等是外部会话导入副本，计入会双计原始源。T3 实时驱动的原生会话仍可能与 Devin/Claude/Antigravity 源重叠；T3 负责编排拓扑，跨源 stitching 只能使用 strong native ref，禁止按标题/时间/cwd 隐式猜测。项目聚合只在显式对账证明同一执行体后做有界扣减。
 - **用户提问**：`user_message.createdBy=="user"` 才是真人提问；`agent`/`server` 是委派 prompt 或自动续接。旧格式无 `createdBy` 时仅根线程兼容计数，子线程不计（派发 prompt 不是用户提问）。
 - **工具/编排事件**：`dynamic_tool.toolName`/`command_execution`/`file_change`/`file_search`/`todo_list` → `_T3_TOOL_MAP` 规范名；`delegate_task`/`task_status`/`task_cancel`/`t3_thread_read`/`orchestrator_capabilities` 统一归 `Task` 编排维度；`Run manage_task`、`Read shell`、`Kill shell`、`ToolSearch`、`SendMessage`、`TaskStop` 等是非写文件控制面，登记后计入工具画像但不回放 LOC；`command_execution.exitCode≠0` 或 status failed/error → 工具错误。`subagent` 是子代理生命周期/交付事件，`handoff` 是 provider 交接事件，`error/run_interrupt_request/user_input_request` 是编排状态事件，均不按普通写文件工具处理；`checkpoint`/`notification` 非会话事件跳过。
 - **工作流表**：2026-11 新增 `workflow_runs/steps/signals/waits/hooks/mail/marks/store/triggers/run_references`、`agent_feedback`、`issue_tracker_accounts`、`task_folders` 等应用自动化/元数据表（本机实测为空）；provider token 仍在 `turnTokenUsage`、会话事件仍在 `turn_items`，这些表登记为忽略以避免双计。
-- **LOC**：`file_change.diffStr`（标准 unified diff，+/- 行计数→合成 Edit 净行差），`status=="completed"` 才回放。
+- **LOC**：`file_change.diffStr`（标准 unified diff），必须按 hunk 边界计数：hunk 内 `--x`/`++x` 是内容行，不是文件头；计数后合成 Edit 净行差，`status=="completed"` 才回放。无有效 hunk 的说明性文本不编数。
 - **时长**：provider_turn 的 completed−started 是整轮墙钟（含工具执行，同 Claude turn_duration）→ **不支持** latency/output_tps；est_output_tps 用回合内 assistant_message+reasoning 项自身 startedAt→completedAt 之和。
 - **排除**：`usage-scan-cache-v*.json`（本机已为 v18；T3 自扫 `~/.claude` 等的二手缓存，计入会双计）、`server-owner.sqlite`、`logs/`。
-- **跨源重叠**：T3 驱动的 Devin/Antigravity 会话在各自源卡片各计一份——按 (source, workspace) 分卡是架构允许的各自视角。
+- **跨源重叠**：T3 驱动的 Devin/Antigravity 会话在各源分卡仍保留各自视角；「项目聚合」页签则按 strong nativeThreadRef 做显式对账，token/cost 仅在 `consistent`/`native_detailed` 且原生侧实际参与同一汇总时扣 T3 重复部分，LOC 仅在两侧 added/deleted 完全一致时扣。`divergent` 永不自动扣。
 
 ## 实现不变量详述（自 CLAUDE.md 迁移）
 
@@ -466,7 +466,7 @@ T3 Code 是元编排器（驱动 `acpRegistry_devin`/`antigravity`/`claudeAgent`
       - 旧工具名 `view_file`/`replace_file_content`/`write_to_file`/`read_url_content` 新会话不再出现（`read_file`/`edit_file`/`write_file` 已支持）；新模型名 `gemini-3.8-flash-tiered` 四级匹配落 `gemini-3.8-flash`。
       - **未验证**：11-13 之后 CLI 根无新会话，1.5.8/1.5.9 的新格式只在 App 2.32.0 上实测；字段 6/8/11、step 90/17 语义按样本推断，无上游 schema。
     - **2026-11-24 复检（CLI 1.5.16 / App 2.32.0，413 库 / 9.8 万步）**：①`conversation_parents` 表与单库 `parent_references`（普查时为空）已有数据——父指针四通道：summaries `parent_conversation_id` ∪ `conversation_parents` ∪ blob 字段 5（直父）/字段 6（根会话）→ `parent_references` 字段 6；`research` 子代理 118/127 例 par 列与 depth 全空挂、blob 仅字段 6 指根，2 例 blob 字段 6 误写自身靠 `parent_references`/`conversation_parents` 兜底；索引对「summaries 有行但 par 空且带 worker 信号」的行也读 db 指针。②`status.132=1` 结果未决瞬态并入 `_BACKGROUND_STATUS`（原会误计工具错误）；step 15 `status=6` 异步派发瞬态登记。③新工具 `finish`/`update_focus`/`update_steps`/`run_workflow` 均非写文件类，透传。
-  - ⑥**T3 Code 0.1.14-nightly.20261204.5690**（2026-12-04 本机 377MB statev2 / 8,486 投影行覆盖审计 PASS）：子线程枚举、`partial`、`otherUsage`、逐回合 `models`、`handoff/subagent/error` 等编排项、provider instance 账号后缀均已按本节口径登记；`usage_conservation` 与 `tool_calls_conservation` 通过。未闭环：`otherUsage` 无缓存/模型拆分只能单列未归因 token；跨源 strong native ref  stitching 尚未实现。
+  - ⑥**T3 Code 0.1.14-nightly.20261204.5690**（2026-12-04 本机 377MB statev2 / 8,486 投影行覆盖审计 PASS）：子线程枚举、`partial`、`otherUsage`、逐回合 `models`、`handoff/subagent/error` 等编排项、provider instance 账号后缀均已按本节口径登记；`usage_conservation` 与 `tool_calls_conservation` 通过。未闭环：`otherUsage` 无缓存/模型拆分只能单列未归因 token；用户消息跨源去重、provider-native 子代理级 LOC 对齐仍需事件级对账。
 
 ## 补充：旧 AGENTS.md 独有的数据源条目
 
@@ -492,5 +492,6 @@ T3 Code 是元编排器（驱动 `acpRegistry_devin`/`antigravity`/`claudeAgent`
 - **格式漂移要有基线**：各源版本基线记在 `#version-baseline`，升级时先对照再改；无官方 schema 的源必须在文档里声明「字段假设未经上游核实」。
 - **大小写/路径折叠**：Windows 盘符大小写会让同一项目出现两个目录，`project_hash_key` 在根内 casefold 折叠，跨根不合并。
 
-跨源身份：provider_threads 的 `payload_json.nativeThreadRef` 与 subagents 的 `nativeTaskRef` 记录 T3 驱动的原生执行体。`kind=thread` 且 `strength=strong` 的引用才可自动缝合；`nativeTaskRef` 是 harness 内部任务 id，不是独立计量会话。`core/cross_source.py` 只负责解析与验证本地是否命中（Devin sessions id、Claude JSONL stem、Antigravity conversation id），不改动用量归属——跨源成本去重必须有显式对账策略，不能静默丢弃任一侧。
+跨源身份：provider_threads 的 `payload_json.nativeThreadRef` 与 subagents 的 `nativeTaskRef` 记录 T3 驱动的原生执行体。`kind=thread` 且 `strength=strong` 的引用才可自动缝合；`nativeTaskRef` 是 harness 内部任务 id，不是独立计量会话。`core/cross_source.py` 负责解析、验证本地命中（Devin sessions id、Claude JSONL stem、Antigravity conversation id）、逐执行体计量/LOC 对账，并向项目聚合提供显式扣减账本；它不隐藏或删除任一侧原始会话，绝不静默丢弃数据。
 计量对账语义：T3 `inputTokens` 是 gross input，cache creation/read 是子集；部分 provider 投影会把 cache-read 并入 input 而不填 `cachedInputTokens`。因此若「净输入+缓存读」合计、缓存写与输出与原生源完全一致，应分类为 `native_detailed`（总量一致、原生源缓存/成本拆分更精确），不是 divergent。只有四项计费 Token 或上述守恒关系都失败时才标 `divergent` 并禁止自动扣减。
+LOC 跨源对账：`turn_items.provider_turn_id` 可把 `file_change` 精确归因到 provider thread/nativeThreadRef；child thread 的 direct file_change 则归属该执行单元。T3 diffStr 与原生工具回放是同一执行体的两种投影，但行数可能因 diff 表示/截断/子代理折叠而不一致；已实测另一类本质差异是 Claude memory 写入：T3 diff 包含 harness 事后 stamping 的 metadata 行，原生 Write 输入不含这些行，且后续覆写会触发原生 F1 修正。因此跨源去重只在 added/deleted 完全一致时扣 T3 净增行；不一致时不扣、不按比例摊、不用时间或文件名猜测。
