@@ -1362,10 +1362,11 @@ class TcerGui:
                     if ref.source == "t3":
                         recon_rows = [x for rep in a.reports for x in (rep.reconciliation or ())]
                         adj = cross_source.dedupe_adjustments(recon_rows, present_native)
-                        if adj["keys"] or adj["loc_keys"]:
+                        if adj["keys"] or adj["loc_keys"] or adj.get("user_msg_overlap"):
                             u = cross_source.subtract_usage(u, adj["usage"])
                             cost = max(0.0, cost - adj["cost_usd"])
                             net_loc -= adj["loc_net"]
+                            u.user_msgs = max(0, u.user_msgs - adj.get("user_msg_overlap", 0))
                             dedupe_info = {
                                 "scope": "token_cost_loc_exact",
                                 "tokens": adj["usage"].total,
@@ -1373,12 +1374,14 @@ class TcerGui:
                                 "linked": len(adj["keys"]),
                                 "loc_net": adj["loc_net"],
                                 "loc_linked": len(adj["loc_keys"]),
+                                "user_msgs": adj.get("user_msg_overlap", 0),
                             }
                             tot["dedupe_tokens"] = tot.get("dedupe_tokens", 0) + adj["usage"].total
                             tot["dedupe_cost"] = tot.get("dedupe_cost", 0.0) + adj["cost_usd"]
                             tot["dedupe_linked"] = tot.get("dedupe_linked", 0) + len(adj["keys"])
                             tot["dedupe_loc"] = tot.get("dedupe_loc", 0) + adj["loc_net"]
                             tot["dedupe_loc_linked"] = tot.get("dedupe_loc_linked", 0) + len(adj["loc_keys"])
+                            tot["dedupe_user_msgs"] = tot.get("dedupe_user_msgs", 0) + adj.get("user_msg_overlap", 0)
                     tot["n"] += a.n_sessions
                     tot["tokens"] += u.total
                     tot["cost"] += cost

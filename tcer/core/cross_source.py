@@ -203,6 +203,9 @@ class ExecutionReconciliation:
     native_loc_added: int = 0
     native_loc_deleted: int = 0
     loc_status: str = "unknown"  # consistent / divergent / unknown
+    t3_user_msgs: int = 0
+    native_user_msgs: int = 0
+    user_msg_overlap: int = 0
 
 
 def _t3_segment_usage(db_path: Path, provider_thread_id: str):
@@ -350,6 +353,69 @@ def _t3_thread_direct_loc(db_path: Path, thread_id: str):
     return _scan_t3_diff_rows(rows)
 
 
+def _norm_user_msg(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def _user_msg_overlap(a, b) -> int:
+    """Greedy exact-text + close-timestamp overlap; repeated prompts stay distinct."""
+    remaining = [(_norm_user_msg(t), ts) for t, ts in b]
+    n = 0
+    for text, ts in sorted(((_norm_user_msg(t), ts) for t, ts in a), key=lambda x: x[1] or 0):
+        best = None
+        for i, (nt, nts) in enumerate(remaining):
+            if nt != text or not text:
+                continue
+            if ts is not None and nts is not None and abs(ts - nts) > 2000:
+                continue
+            if best is None or abs((nts or 0) - (ts or 0)) < abs((remaining[best][1] or 0) - (ts or 0)):
+                best = i
+        if best is not None:
+            remaining.pop(best)
+            n += 1
+    return n
+
+
+def _t3_segment_user_msgs(db_path: Path, provider_thread_id: str):
+    """Human user_message rows attributed to one provider-thread segment."""
+    import json
+    from tcer.core.reader import parse_timestamp_ms
+    try:
+        uri = db_path.resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            rows = con.execute(
+                "select payload_json from orchestration_v2_projection_turn_items "
+                "where thread_id in (select thread_id from orchestration_v2_projection_turn_items) "
+                "and type = 'user_message' order by ordinal").fetchall()
+        finally:
+            con.close()
+    except (sqlite3.Error, OSError):
+        return []
+    out = []
+    for (payload,) in rows:
+        try:
+            o = json.loads(payload or "{}")
+        except (TypeError, ValueError):
+            continue
+        if o.get("providerThreadId") != provider_thread_id or o.get("createdBy") != "user":
+            continue
+        text = o.get("text")
+        if isinstance(text, str) and text.strip():
+            out.append((text.strip(), parse_timestamp_ms(o.get("startedAt") or o.get("createdAt"))))
+    return out
+
+
+def load_native_user_messages(link: NativeLink):
+    if not link.exists or link.path is None:
+        return []
+    try:
+        from tcer.core import user_input
+        return user_input.read_user_messages_timed(link.source, link.path, link.ref.native_id)
+    except Exception:
+        return []
+
+
 def load_native_usage_and_loc(link: NativeLink):
     """Load native usage and LOC for a resolved link, when supported."""
     if not link.exists or link.path is None:
@@ -386,7 +452,8 @@ def _same_metered_usage(a, b) -> bool:
 
 
 def reconcile_execution(key: str, native_id: str, source: str,
-                        t3_usage, native_usage, t3_loc=None, native_loc=None) -> ExecutionReconciliation:
+                        t3_usage, native_usage, t3_loc=None, native_loc=None,
+                        t3_msgs=None, native_msgs=None) -> ExecutionReconciliation:
     """Classify token and LOC overlap without silently dropping either side."""
     ta, td = _loc_pair(t3_loc)
     na, nd = _loc_pair(native_loc)
@@ -402,7 +469,9 @@ def reconcile_execution(key: str, native_id: str, source: str,
             key, native_id, source, status, t3_usage, native_usage, note,
             t3_loc_added=ta, t3_loc_deleted=td,
             native_loc_added=na, native_loc_deleted=nd,
-            loc_status=loc_status)
+            loc_status=loc_status,
+            t3_user_msgs=len(t3_msgs or ()), native_user_msgs=len(native_msgs or ()),
+            user_msg_overlap=_user_msg_overlap(t3_msgs or (), native_msgs or ()))
 
     if native_usage is None:
         return _row("native_missing", "T3 有 strong 引用，但本地原生计量不可用")
@@ -442,8 +511,10 @@ def reconcile_orchestration(db_path: Path, root_thread_id: str, info) -> list[Ex
         _ptid, t3u = _t3_segment_for_native(db_path, root_thread_id, ref.native_id)
         nu, nl = load_native_usage_and_loc(link) if link is not None else (None, None)
         t3l = _t3_segment_loc(db_path, _ptid) if _ptid else None
+        tm = _t3_segment_user_msgs(db_path, _ptid) if _ptid else []
+        nm = load_native_user_messages(link) if link is not None else []
         out.append(reconcile_execution(f"root:{ref.native_id}", ref.native_id,
-                                       source, t3u, nu, t3l, nl))
+                                       source, t3u, nu, t3l, nl, tm, nm))
 
     # Delegated child units already carry direct T3 usage counters.  Resolve their
     # strong thread refs too; native sources are authoritative whenever the T3
@@ -472,8 +543,11 @@ def reconcile_orchestration(db_path: Path, root_thread_id: str, info) -> list[Ex
                                        unit.cache_read_input_tokens, unit.output_tokens)
         nu, nl = load_native_usage_and_loc(link) if link is not None else (None, None)
         t3l = _t3_thread_direct_loc(db_path, unit.unit_id)
+        from tcer.core import t3_reader
+        tm = t3_reader.read_user_messages_timed(db_path, unit.unit_id)
+        nm = load_native_user_messages(link) if link is not None else []
         out.append(reconcile_execution(f"unit:{unit.unit_id}", ref.native_id,
-                                       source, t3u, nu, t3l, nl))
+                                       source, t3u, nu, t3l, nl, tm, nm))
     return out
 
 
@@ -523,6 +597,7 @@ def dedupe_adjustments(rows, present_native: set[tuple[str, str]]) -> dict:
     loc_deleted = 0
     skipped: list[str] = []
     loc_skipped: list[str] = []
+    user_overlap = 0
     for r in rows:
         present = (r.source, r.native_id) in present_native
         if r.status in ("consistent", "native_detailed"):
@@ -540,9 +615,12 @@ def dedupe_adjustments(rows, present_native: set[tuple[str, str]]) -> dict:
                     loc_keys.append(r.key)
             elif r.t3_loc_added or r.t3_loc_deleted:
                 loc_skipped.append(r.key)
+        if present:
+            user_overlap += r.user_msg_overlap
     return {"usage": dup, "cost_usd": cost, "keys": keys,
             "loc_added": loc_added, "loc_deleted": loc_deleted,
             "loc_net": loc_added - loc_deleted, "loc_keys": loc_keys,
+            "user_msg_overlap": user_overlap,
             "skipped_absent_native": skipped,
             "loc_skipped_absent_native": loc_skipped}
 

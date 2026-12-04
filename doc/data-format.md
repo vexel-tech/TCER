@@ -466,7 +466,7 @@ T3 Code 是元编排器（驱动 `acpRegistry_devin`/`antigravity`/`claudeAgent`
       - 旧工具名 `view_file`/`replace_file_content`/`write_to_file`/`read_url_content` 新会话不再出现（`read_file`/`edit_file`/`write_file` 已支持）；新模型名 `gemini-3.8-flash-tiered` 四级匹配落 `gemini-3.8-flash`。
       - **未验证**：11-13 之后 CLI 根无新会话，1.5.8/1.5.9 的新格式只在 App 2.32.0 上实测；字段 6/8/11、step 90/17 语义按样本推断，无上游 schema。
     - **2026-11-24 复检（CLI 1.5.16 / App 2.32.0，413 库 / 9.8 万步）**：①`conversation_parents` 表与单库 `parent_references`（普查时为空）已有数据——父指针四通道：summaries `parent_conversation_id` ∪ `conversation_parents` ∪ blob 字段 5（直父）/字段 6（根会话）→ `parent_references` 字段 6；`research` 子代理 118/127 例 par 列与 depth 全空挂、blob 仅字段 6 指根，2 例 blob 字段 6 误写自身靠 `parent_references`/`conversation_parents` 兜底；索引对「summaries 有行但 par 空且带 worker 信号」的行也读 db 指针。②`status.132=1` 结果未决瞬态并入 `_BACKGROUND_STATUS`（原会误计工具错误）；step 15 `status=6` 异步派发瞬态登记。③新工具 `finish`/`update_focus`/`update_steps`/`run_workflow` 均非写文件类，透传。
-  - ⑥**T3 Code 0.1.14-nightly.20261204.5690**（2026-12-04 本机 377MB statev2 / 8,486 投影行覆盖审计 PASS）：子线程枚举、`partial`、`otherUsage`、逐回合 `models`、`handoff/subagent/error` 等编排项、provider instance 账号后缀均已按本节口径登记；`usage_conservation` 与 `tool_calls_conservation` 通过。未闭环：`otherUsage` 无缓存/模型拆分只能单列未归因 token；用户消息跨源去重、provider-native 子代理级 LOC 对齐仍需事件级对账。
+  - ⑥**T3 Code 0.1.14-nightly.20261204.5690**（2026-12-04 本机 377MB statev2 / 8,486 投影行覆盖审计 PASS）：子线程枚举、`partial`、`otherUsage`、逐回合 `models`、`handoff/subagent/error` 等编排项、provider instance 账号后缀均已按本节口径登记；`usage_conservation` 与 `tool_calls_conservation` 通过。未闭环：`otherUsage` 无缓存/模型拆分只能单列未归因 token；provider-native 子代理级 LOC 对齐与会话数语义（编排任务 vs 执行体）仍需独立对账。
 
 ## 补充：旧 AGENTS.md 独有的数据源条目
 
@@ -493,5 +493,6 @@ T3 Code 是元编排器（驱动 `acpRegistry_devin`/`antigravity`/`claudeAgent`
 - **大小写/路径折叠**：Windows 盘符大小写会让同一项目出现两个目录，`project_hash_key` 在根内 casefold 折叠，跨根不合并。
 
 跨源身份：provider_threads 的 `payload_json.nativeThreadRef` 与 subagents 的 `nativeTaskRef` 记录 T3 驱动的原生执行体。`kind=thread` 且 `strength=strong` 的引用才可自动缝合；`nativeTaskRef` 是 harness 内部任务 id，不是独立计量会话。`core/cross_source.py` 负责解析、验证本地命中（Devin sessions id、Claude JSONL stem、Antigravity conversation id）、逐执行体计量/LOC 对账，并向项目聚合提供显式扣减账本；它不隐藏或删除任一侧原始会话，绝不静默丢弃数据。
+T3 机器编排消息：`<t3_code_instructions>`、`Delegated task node:delegated-task:`、`Context handoff (full_thread_summary):`、`[T3 Code: the agent ... not the user]` 是编排器注入 native harness 的 machine/user-role 消息，不是真人提问，user_input SSOT 与各源 reader 必须排除。跨源用户消息去重只在 exact text 且时间差 ≤2s 的回声上扣减，重复文案按 multiset 逐条匹配。
 计量对账语义：T3 `inputTokens` 是 gross input，cache creation/read 是子集；部分 provider 投影会把 cache-read 并入 input 而不填 `cachedInputTokens`。因此若「净输入+缓存读」合计、缓存写与输出与原生源完全一致，应分类为 `native_detailed`（总量一致、原生源缓存/成本拆分更精确），不是 divergent。只有四项计费 Token 或上述守恒关系都失败时才标 `divergent` 并禁止自动扣减。
 LOC 跨源对账：`turn_items.provider_turn_id` 可把 `file_change` 精确归因到 provider thread/nativeThreadRef；child thread 的 direct file_change 则归属该执行单元。T3 diffStr 与原生工具回放是同一执行体的两种投影，但行数可能因 diff 表示/截断/子代理折叠而不一致；已实测另一类本质差异是 Claude memory 写入：T3 diff 包含 harness 事后 stamping 的 metadata 行，原生 Write 输入不含这些行，且后续覆写会触发原生 F1 修正。因此跨源去重只在 added/deleted 完全一致时扣 T3 净增行；不一致时不扣、不按比例摊、不用时间或文件名猜测。

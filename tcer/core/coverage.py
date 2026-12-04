@@ -1741,6 +1741,7 @@ DEVIN_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "message_search_docsize": (_I, "全文搜索索引"),
         "refinery_schema_history": (_I, "schema 迁移历史"),
         "rendered_commits": (_I, "渲染缓存"),
+        "session_window_tools": (_I, "UI 窗口/工具状态缓存"),
     },
     "msg.role": {
         "user": (_H, "提问（is_user_input+telemetry.source==user 口径）"),
@@ -1795,7 +1796,7 @@ def _devin_tool_status(name: str) -> tuple[str, str]:
     canon = {"read", "edit", "write", "grep", "glob", "bash", "task",
              "websearch", "webfetch", "todowrite", "skill", "askuserquestion",
              "notebookedit", "mcp", "computer_use", "image_generation",
-             "browser_preview", "close_browser_preview", "get_output",
+             "browser_preview", "close_browser_preview", "browser_tab", "get_output",
              "kill_shell", "write_to_process", "read_subagent",
              "request_scope", "code_search", "exec", "edit", "find", "ls"}
     if lower in canon:
@@ -1855,7 +1856,10 @@ def devin_coverage(db_paths: Iterable[Path] | None = None, *,
                         tele = md.get("telemetry") or {}
                         if md.get("is_user_input") is True and \
                                 tele.get("source") == "user":
-                            n_users += 1
+                            from tcer.core.user_input import is_machine_orchestration_text
+                            text = m.get("content")
+                            if not isinstance(text, str) or not is_machine_orchestration_text(text):
+                                n_users += 1
                         continue
                     if role != "assistant":
                         continue

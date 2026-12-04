@@ -66,6 +66,19 @@ _BASH_OUTPUT_PREFIXES = ("<bash-stdout>", "<bash-stderr>")
 # TCER 补充：无 isCompactSummary 标记的旧版本续接摘要。
 _COMPACT_PREFIX = "This session is being continued from a previous conversation"
 
+# T3/编排器注入到 native harness 的机器消息。它们不是真人提问；
+# 尤其 T3 明确写了 "sent this message, not the user"。
+_MACHINE_ORCHESTRATION_PREFIXES = (
+    "<t3_code_instructions>",
+    "Delegated task node:delegated-task:",
+    "Context handoff (full_thread_summary):",
+    "[T3 Code: the agent in T3 thread",
+)
+
+
+def is_machine_orchestration_text(text: str) -> bool:
+    return text.strip().startswith(_MACHINE_ORCHESTRATION_PREFIXES)
+
 
 def strip_injections(text: str) -> str:
     """剥除 ``<system-reminder>`` 与 IDE 上下文块，保留其余可见文字。"""
@@ -95,6 +108,8 @@ def classify_text_blocks(texts: list[str], *, images: int = 0,
             return UserInput(QUESTION, "[图片消息]", images, has_tool_result)
         return UserInput(TOOL_RESULT if has_tool_result else EMPTY,
                          has_tool_result=has_tool_result)
+    if is_machine_orchestration_text(first):
+        return UserInput(INJECTED, first, 0, has_tool_result)
     if first.startswith("[Request interrupted by user"):
         return UserInput(ABORTED, first, 0, has_tool_result)
     if first.startswith("<command-"):

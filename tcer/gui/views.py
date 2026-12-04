@@ -3663,12 +3663,14 @@ class RealProjectsView:
         card.bind_to(stat)
         stat_tip = ("会话数 / 请求数（向模型 API 的请求，按助手响应数计）"
                     "/ 用户消息数 / 消耗总 Token")
-        if t.get("dedupe_tokens") or t.get("dedupe_loc"):
+        if t.get("dedupe_tokens") or t.get("dedupe_loc") or t.get("dedupe_user_msgs"):
             loc_part = (f"；另扣精确匹配 LOC {fmt.fmt_int(t.get('dedupe_loc'))} 行"
                         if t.get("dedupe_loc") else "")
+            loc_part += (f"；另扣用户消息回声 {fmt.fmt_int(t.get('dedupe_user_msgs'))} 条"
+                         if t.get("dedupe_user_msgs") else "")
             stat_tip += (f"\n跨源去重：已扣 T3 重复 {fmt.fmt_int(t.get('dedupe_tokens'))} Token / "
                          f"${t.get('dedupe_cost', 0.0):.4f}（{t.get('dedupe_linked', 0)} 个链接执行体{loc_part}；"
-                         "LOC 仅在两侧增删行完全一致时扣除，用户消息仍按各源原样汇总）")
+                         "LOC 仅在两侧增删行完全一致时扣除；用户消息仅扣 exact-text+近时间戳回声）")
         Tooltip(stat, stat_tip)
 
         if expanded:

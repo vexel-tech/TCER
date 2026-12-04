@@ -500,3 +500,23 @@ def test_t3_unified_diff_counts_lines_starting_with_plus_minus():
         "+y\n"
     )
     assert _unified_diff_counts(multi) == (3, 1)
+
+
+def test_t3_machine_orchestration_messages_are_not_user_questions():
+    from tcer.core.user_input import INJECTED, classify_text_blocks
+
+    for text in (
+        "<t3_code_instructions>\nmode",
+        "Delegated task node:delegated-task:abc in child thread",
+        "Context handoff (full_thread_summary):\nsummary",
+        "[T3 Code: the agent in T3 thread \"x\" sent this message, not the user]",
+    ):
+        assert classify_text_blocks([text]).kind == INJECTED
+
+
+def test_cross_source_user_msg_overlap_exact_text_near_timestamp():
+    from tcer.core.cross_source import _user_msg_overlap
+    a = [("继续", 1000), ("继续", 5000), ("不同", 9000)]
+    b = [("继续", 1200), ("继续", 8000), ("不同", 30000)]
+    # 第一条按近时间戳匹配；第二条 3s 偏差不匹配；不同文本 21s 偏差也不匹配。
+    assert _user_msg_overlap(a, b) == 1

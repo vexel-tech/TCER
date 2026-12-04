@@ -43,6 +43,7 @@ from pathlib import Path
 from tcer.core import pricing
 from tcer.core.models import ProjectRef, SessionMeta, TokenUsage, ToolOp, TurnStat
 from tcer.core.parse_util import as_int as _as_int, first_str as _first_str
+from tcer.core.user_input import is_machine_orchestration_text
 from tcer.core.reader import parse_timestamp_ms, truncate_summary
 
 _MS_STORE_PREFIX = "windsurf.acp.messageStore.session.acp/"
@@ -753,6 +754,8 @@ def _aggregate_db(db_path: Path, session_id: str) -> TokenUsage:
             if md.get("is_user_input") is True and tele.get("source") == "user":
                 text = m.get("content")
                 text = text if isinstance(text, str) else ""
+                if is_machine_orchestration_text(text):
+                    continue
                 u.user_msgs += 1
                 if text.strip():
                     u.user_message_texts.append(truncate_summary(text.strip(), 500))
@@ -1137,6 +1140,8 @@ def read_user_messages_timed(db_path: Path, session_id: str) -> list[tuple[str, 
             continue
         text = m.get("content")
         if not isinstance(text, str) or not text.strip():
+            continue
+        if is_machine_orchestration_text(text):
             continue
         ts = parse_timestamp_ms(row["created_at"] * 1000
                                 if isinstance(row["created_at"], (int, float)) else None)
