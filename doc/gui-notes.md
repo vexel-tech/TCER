@@ -54,6 +54,7 @@
 - **指标看板小分类平铺**：`MetricPanel._build_group` 不再按 `group.subgroups` 渲染「· 基础/行为/质量」标题行，G4 整组一张网格（`group.metrics` 即 `_subgrouped` 保证的扁平序）。子类结构保留在 `metric_defs`（HTML 报告 `html_report.py` 仍按子类分节），勿在看板重新加回小分类行。
 
 <a id="real-projects"></a>
+- **项目聚合跨源去重（2026-12，首阶）**：同一真实项目内，T3 linked execution 只有同时满足「`consistent`/`native_detailed` 对账 + 原生 session 在当前过滤范围也参与汇总」才从 T3 侧扣 token/cost；原生侧保留为权威明细。T3 明细行标「（已去重）」，卡面摘要 tooltip 显示扣除 token/成本与范围说明。当前只覆盖 Token/成本/请求数：LOC 与用户消息需要事件级对齐，仍按各源原样汇总，禁止伪装完成。
 ### 原 #37 真实项目聚合页签（v1.7.1，「项目聚合」）
 
 - 同一工作目录混用多个 agent 是真实形态（本机实测 42 卡 → 22 个真实项目，主力项目 4–5 卡：claude×2 配置根 + codex/omp 等）。

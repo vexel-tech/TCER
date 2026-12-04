@@ -397,3 +397,25 @@ def test_cross_source_dedupe_adjustment_and_subtract():
     assert (out.input_tokens, out.cache_creation_input_tokens,
             out.cache_read_input_tokens, out.output_tokens) == (10, 2, 20, 5)
     assert out.assistant_msgs == 2
+
+
+def test_t3_segment_usage_cached_input_key(tmp_path):
+    """跨源分段对账必须使用 cachedInputTokens（回归：误读 cacheReadTokens 会错判 native_detailed）。"""
+    import json
+    from tcer.core.cross_source import _t3_segment_usage
+
+    db = tmp_path / "statev2.sqlite"
+    con = sqlite3.connect(db)
+    con.execute("create table orchestration_v2_projection_provider_turns("
+                "provider_thread_id text, payload_json text)")
+    usage = {"usageStatus": "complete", "inputTokens": 100,
+             "cachedInputTokens": 60, "cacheCreationTokens": 10,
+             "outputTokens": 5, "models": ["claude-fable-5-2"]}
+    con.execute("insert into orchestration_v2_projection_provider_turns values(?,?)",
+                ("pt", json.dumps({"turnTokenUsage": usage})))
+    con.commit(); con.close()
+    u = _t3_segment_usage(db, "pt")
+    assert (u.input_tokens, u.cache_read_input_tokens,
+            u.cache_creation_input_tokens, u.output_tokens) == (30, 60, 10, 5)
+    mu = u.per_model["claude-fable-5-2"]
+    assert (mu.input_tokens, mu.cache_read_input_tokens) == (30, 60)

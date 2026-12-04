@@ -1328,6 +1328,7 @@ class TcerGui:
                 tot = {"n": 0, "tokens": 0, "cost": 0.0, "net": 0,
                        "requests": 0, "user_msgs": 0}
                 sums = {"cr": 0, "inp": 0, "cw": 0}
+                ref_results = []
                 for ref in g.refs:
                     try:
                         a = analyze.analyze_project(
@@ -1340,11 +1341,41 @@ class TcerGui:
                     except Exception:  # noqa: BLE001 — 单卡失败不拦聚合
                         errors += 1
                         continue
+                    ref_results.append((ref, a))
+
+                # 跨源首阶去重：只有「同一 native session 在同一真实项目、同一时间
+                # 过滤范围内也参与汇总」时，才把已证明一致的 T3 token/cost 份额从
+                # T3 侧扣掉；原生源保留为权威明细。LOC/用户消息涉及事件级对齐，
+                # 本阶段刻意不扣，并在行元数据中标记 scope=token_cost。
+                from tcer.core import cross_source
+                present_native = {
+                    (ref.source, rep.meta.session_id)
+                    for ref, a in ref_results if ref.source != "t3"
+                    for rep in a.reports if rep.meta.session_id
+                }
+                for ref, a in ref_results:
                     agg = a.aggregate
                     u = agg.usage
+                    cost = agg.cost or 0.0
+                    dedupe_info = None
+                    if ref.source == "t3":
+                        recon_rows = [x for rep in a.reports for x in (rep.reconciliation or ())]
+                        adj = cross_source.dedupe_adjustments(recon_rows, present_native)
+                        if adj["keys"]:
+                            u = cross_source.subtract_usage(u, adj["usage"])
+                            cost = max(0.0, cost - adj["cost_usd"])
+                            dedupe_info = {
+                                "scope": "token_cost",
+                                "tokens": adj["usage"].total,
+                                "cost": adj["cost_usd"],
+                                "linked": len(adj["keys"]),
+                            }
+                            tot["dedupe_tokens"] = tot.get("dedupe_tokens", 0) + adj["usage"].total
+                            tot["dedupe_cost"] = tot.get("dedupe_cost", 0.0) + adj["cost_usd"]
+                            tot["dedupe_linked"] = tot.get("dedupe_linked", 0) + len(adj["keys"])
                     tot["n"] += a.n_sessions
                     tot["tokens"] += u.total
-                    tot["cost"] += agg.cost or 0.0
+                    tot["cost"] += cost
                     tot["net"] += agg.net_loc or 0
                     # 请求数口径同指标 SSOT（助手响应数）。
                     tot["requests"] += u.assistant_msgs
@@ -1352,7 +1383,7 @@ class TcerGui:
                     sums["cr"] += u.cache_read_input_tokens
                     sums["inp"] += u.input_tokens
                     sums["cw"] += u.cache_creation_input_tokens
-                    ref_rows.append({
+                    row = {
                         "source": ref.source,
                         "icon": views.project_icon_key(ref),
                         "sub": (ref.config_root.name if ref.source == "claude"
@@ -1361,12 +1392,17 @@ class TcerGui:
                         "requests": u.assistant_msgs,
                         "user_msgs": u.user_msgs,
                         "tokens": u.total,
-                        "cost": agg.cost,
+                        "cost": cost,
                         "net": agg.net_loc,
-                        "tcer": agg.tcer,
-                        "cpe": agg.cpe,
-                        "chr": agg.chr,
-                    })
+                        "tcer": ((agg.net_loc or 0) / (u.total / 1e6)) if u.total else None,
+                        "cpe": (cost / agg.net_loc * 1000) if agg.net_loc and agg.net_loc > 0 else None,
+                        "chr": ((u.cache_read_input_tokens /
+                                 (u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens))
+                                if (u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens) else None),
+                    }
+                    if dedupe_info:
+                        row["dedupe"] = dedupe_info
+                    ref_rows.append(row)
                 if not ref_rows:
                     continue
                 # 同组同源多卡（Claude 多配置根）在标签后标注所属根，便于区分。
@@ -1375,6 +1411,8 @@ class TcerGui:
                     label = views.source_label(r["source"])
                     if src_count[r["source"]] > 1:
                         label += f"（{r['sub']}）"
+                    if r.get("dedupe"):
+                        label += "（已去重）"
                     r["label"] = label
                 # 聚合口径：比率一律「分子和 ÷ 分母和」重算，不取各卡平均。
                 denom_in = sums["inp"] + sums["cw"] + sums["cr"]

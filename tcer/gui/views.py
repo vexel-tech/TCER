@@ -3657,8 +3657,13 @@ class RealProjectsView:
         stat.pack(fill="x", padx=theme.PAD_S,
                   pady=(2, theme.PAD_S if not expanded else 0))
         card.bind_to(stat)
-        Tooltip(stat, "会话数 / 请求数（向模型 API 的请求，按助手响应数计）"
-                      "/ 用户消息数 / 消耗总 Token")
+        stat_tip = ("会话数 / 请求数（向模型 API 的请求，按助手响应数计）"
+                    "/ 用户消息数 / 消耗总 Token")
+        if t.get("dedupe_tokens"):
+            stat_tip += (f"\n跨源去重：已扣 T3 重复 {fmt.fmt_int(t.get('dedupe_tokens'))} Token / "
+                         f"${t.get('dedupe_cost', 0.0):.4f}（{t.get('dedupe_linked', 0)} 个链接执行体；"
+                         "当前仅覆盖 Token/成本，LOC 与用户消息仍按各源原样汇总）")
+        Tooltip(stat, stat_tip)
 
         if expanded:
             # 各源明细 = 固定列网格（每指标一列 + 表头），跨行严格对齐——
