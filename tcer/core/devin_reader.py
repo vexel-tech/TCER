@@ -38,6 +38,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -236,6 +237,7 @@ def _message_store() -> dict[str, dict]:
                     (_MS_STORE_PREFIX + "%",),
                 ).fetchall()
         except sqlite3.Error:
+            _enum_dirty()
             continue
         for row in rows:
             key = str(row["key"])
@@ -266,12 +268,73 @@ def _acp_message_count(db_path: Path) -> int:
                 return _as_int(row["value"])
             return con.execute("select count(*) from messages").fetchone()[0]
     except sqlite3.Error:
+        _enum_dirty()
         return 0
 
 
 # --------------------------------------------------------------------------- #
 # Project / session enumeration
 # --------------------------------------------------------------------------- #
+
+# 启动发现期每个项目 ref 都要枚举一遍全库会话 + 逐转录库计数/投票（9 个 devin
+# ref × has/activity 多轮，实测单 ref ~110ms）。枚举结果是磁盘状态的纯函数，
+# 按「sessions.db(含wal) + acp 目录逐文件清单 + state.vscdb(含wal)」签名失效
+# ——与 file_cache 同一 mtime/size 标准。任一 helper 命中瞬时 sqlite 错误时
+# 置脏 _ENUM_CLEAN，本轮降级结果**不缓存**，下次重试（同 antigravity 口径）。
+_ENUM_STATE = threading.local()
+_SFP_CACHE: list = [None, {}]  # [sig, {cache_key: handles}]
+_ACT_CACHE: list = [None, {}]  # [sig, {cache_key: ms}]
+
+
+def _fsig(p: Path) -> tuple[int, int] | None:
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _dir_sig(d: Path) -> tuple:
+    try:
+        with os.scandir(d) as it:
+            items = []
+            for e in it:
+                if not e.name.endswith(".db"):
+                    continue
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                items.append((e.name, st.st_mtime_ns, st.st_size))
+        return tuple(sorted(items))
+    except OSError:
+        return ()
+
+
+def _db_file_sig(db: Path) -> tuple:
+    return (_fsig(db), _fsig(db.with_name(db.name + "-wal")))
+
+
+def _discovery_sig() -> tuple:
+    parts: list = []
+    for db in discover_databases():
+        parts.append(("sdb", os.path.normcase(str(db)), _db_file_sig(db)))
+    for d in _acp_dirs():
+        parts.append(("acp", os.path.normcase(str(d)), _dir_sig(d)))
+    for p in _global_state_dbs():
+        parts.append(("vscdb", os.path.normcase(str(p)), _db_file_sig(p)))
+    return tuple(parts)
+
+
+def _enum_dirty() -> None:
+    _ENUM_STATE.errors = getattr(_ENUM_STATE, "errors", 0) + 1
+
+
+def _enum_errors() -> int:
+    """线程内单调错误计数：扫描前后取差即「本轮是否干净」，嵌套扫描天然安全
+    （latest_activity 内嵌 sessions_for_project 的 reset 会吞掉外层脏态）。"""
+    return getattr(_ENUM_STATE, "errors", 0)
+
 
 def _db_sessions(con: sqlite3.Connection) -> list[sqlite3.Row]:
     if not _has_table(con, "sessions"):
@@ -300,6 +363,7 @@ def _iter_tool_calls(acp_db: Path):
                 o = _json_obj(payload)
                 yield o, _acp_call(o)
     except sqlite3.Error:
+        _enum_dirty()
         return
 
 
@@ -330,7 +394,7 @@ def _db_tool_call_ids(db: Path, session_ids: set[str]) -> set[str]:
                 if tid:
                     ids.add(str(tid))
     except sqlite3.Error:
-        pass
+        _enum_dirty()
     return ids
 
 
@@ -556,6 +620,27 @@ def resolve_project(project: str) -> ProjectRef | None:
 
 
 def sessions_for_project(project: str | ProjectRef) -> list[DevinSession]:
+    """签名记忆化包装：枚举是磁盘状态的纯函数，启动发现期多个 devin ref ×
+    多轮重复同一全库扫描；签名失效标准与 file_cache 一致，瞬时错误轮不缓存。"""
+    ref0 = project if isinstance(project, ProjectRef) else resolve_project(project)
+    if ref0 is None:
+        return []
+    sig = _discovery_sig()
+    ck = (ref0.key, _norm_cwd(ref0.cwd))
+    if _SFP_CACHE[0] == sig:
+        hit = _SFP_CACHE[1].get(ck)
+        if hit is not None:
+            return list(hit)
+    before = _enum_errors()
+    handles = _sessions_for_project_scan(project)
+    if _enum_errors() == before:
+        if _SFP_CACHE[0] != sig:
+            _SFP_CACHE[:] = [sig, {}]
+        _SFP_CACHE[1][ck] = list(handles)
+    return handles
+
+
+def _sessions_for_project_scan(project: str | ProjectRef) -> list[DevinSession]:
     ref = project if isinstance(project, ProjectRef) else resolve_project(project)
     if ref is None:
         return []
@@ -617,6 +702,23 @@ def sessions_for_project(project: str | ProjectRef) -> list[DevinSession]:
 
 
 def latest_activity_ms(project: str | ProjectRef) -> int | None:
+    ref0 = project if isinstance(project, ProjectRef) else resolve_project(project)
+    if ref0 is None:
+        return None
+    sig = _discovery_sig()
+    ck = (ref0.key, _norm_cwd(ref0.cwd))
+    if _ACT_CACHE[0] == sig and ck in _ACT_CACHE[1]:
+        return _ACT_CACHE[1][ck]
+    before = _enum_errors()
+    v = _latest_activity_scan(project)
+    if _enum_errors() == before:
+        if _ACT_CACHE[0] != sig:
+            _ACT_CACHE[:] = [sig, {}]
+        _ACT_CACHE[1][ck] = v
+    return v
+
+
+def _latest_activity_scan(project: str | ProjectRef) -> int | None:
     ref = project if isinstance(project, ProjectRef) else resolve_project(project)
     if ref is None:
         return None
@@ -629,6 +731,7 @@ def latest_activity_ms(project: str | ProjectRef) -> int | None:
                     "select working_directory, last_activity_at from sessions "
                     "where hidden = 0").fetchall()
         except sqlite3.Error:
+            _enum_dirty()
             continue
         for r in rows:
             if cwd and _norm_cwd(r["working_directory"]) != cwd:

@@ -587,6 +587,40 @@ def _db_sig(db: Path) -> tuple:
     return (_file_sig(db), _file_sig(db.with_name(db.name + "-wal")))
 
 
+# 全根工作区分组的进程级记忆化：startup 时 98 个项目 ref 逐个触发全根枚举
+# （summaries + 每个未入目录会话库的 blob 头），has_sessions/activity 两轮合计
+# 实测 ~9.7s 主线程冻结。枚举结果是磁盘状态的纯函数，按「summaries 库签名 +
+# conversations 目录逐文件 (mtime,size) 清单」失效——与 file_cache 同一套
+# mtime/size 标准；任一根的会话库新建/删除/改写都会翻转签名。瞬时读失败
+# （锁/文件消失）的降级结果**不缓存**，下次重试，避免把「读不到」固化。
+_WS_CACHE: list = [None, None]  # [key, groups]
+
+
+def _conv_listing_sig(root: Path) -> tuple:
+    """conversations 目录逐文件 (name, mtime_ns, size) 清单签名（os.scandir 一遍，实测全根 ~1.4ms）。"""
+    try:
+        with os.scandir(root / "conversations") as it:
+            items = []
+            for e in it:
+                if not e.name.endswith(".db"):
+                    continue
+                try:
+                    st = e.stat()
+                except OSError:
+                    continue
+                items.append((e.name, st.st_mtime_ns, st.st_size))
+        return tuple(sorted(items))
+    except OSError:
+        return ()
+
+
+def _ws_key() -> tuple:
+    return tuple(
+        (os.path.normcase(str(r)), _db_sig(r / "conversation_summaries.db"), _conv_listing_sig(r))
+        for r in antigravity_roots()
+    )
+
+
 def _summaries_info(root: Path) -> _SummariesInfo:
     """summaries 表的 (父指针, worker 名, killed 集, 标题) 一次读出，按库签名缓存。
 
@@ -837,11 +871,12 @@ def subagent_names(path: Path) -> tuple[str, ...]:
 
 
 def reset_summaries_cache() -> None:
-    """清空 summaries / blob 父指针缓存（测试用；生产按库签名自动失效）。"""
+    """清空 summaries / blob 父指针/工作区分组缓存（测试用；生产按库签名自动失效）。"""
     _SUMMARIES_INFO.clear()
     _BLOB_PARENT.clear()
     _PARENT_INDEX[:] = [None, {}, {}]
     _SUBTREE_MEMO.clear()
+    _WS_CACHE[:] = [None, None]
 
 
 reset_parent_map_cache = reset_summaries_cache  # 旧名兼容（原实现引用已删除的 _PARENT_MAPS）
@@ -914,7 +949,8 @@ def _is_subagent_path(path: Path) -> bool:
     return _is_subagent_cid(Path(path).stem)
 
 
-def _root_entries(root: Path) -> list[tuple[str, list[str]]]:
+def _root_entries(root: Path) -> tuple[list[tuple[str, list[str]]], bool]:
+    # clean=False 表示有瞬时读失败（锁/消失），结果降级、调用方不得缓存。
     """``(conversation_id, [normalized_workspace, ...])`` for one data root, newest first.
 
     Union of ``conversation_summaries.db`` and a direct glob of
@@ -929,6 +965,7 @@ def _root_entries(root: Path) -> list[tuple[str, list[str]]]:
     """
     entries: list[tuple[str, list[str]]] = []
     seen: set[str] = set()
+    clean = True
     summaries_db = root / "conversation_summaries.db"
     if summaries_db.is_file():
         try:
@@ -954,11 +991,11 @@ def _root_entries(root: Path) -> list[tuple[str, list[str]]]:
                         entries.append((cid, wss))
                         seen.add(cid)
         except Exception:
-            pass
+            clean = False  # summaries 瞬时读失败：目录库行缺失，结果不得缓存
 
     conv_dir = root / "conversations"
     if not conv_dir.is_dir():
-        return entries
+        return entries, clean
     for db_file in sorted(conv_dir.glob("*.db"), key=lambda f: f.stat().st_mtime, reverse=True):
         if db_file.stem in seen:
             continue
@@ -976,8 +1013,9 @@ def _root_entries(root: Path) -> list[tuple[str, list[str]]]:
                             entries.append((db_file.stem, [ws]))
                             seen.add(db_file.stem)
         except Exception:
+            clean = False  # 单个会话库瞬时不可读：跳过即降级，结果不得缓存
             continue
-    return entries
+    return entries, clean
 
 
 def _workspace_sessions() -> dict[str, list[Path]]:
@@ -992,12 +1030,19 @@ def _workspace_sessions() -> dict[str, list[Path]]:
     aggregate_usage/session_loc_full 折叠进父会话（原 #5），
     父 db 缺失的孤儿仍独立展示。
     """
+    key = _ws_key()
+    if _WS_CACHE[0] == key and _WS_CACHE[1] is not None:
+        # 浅拷贝防调用方意外改写缓存内的共享 list（98 组拷贝为微秒级）。
+        return {ws: list(ps) for ws, ps in _WS_CACHE[1].items()}
     entries: list[tuple[str, list[str]]] = []
     best: dict[str, tuple[int, Path]] = {}
+    clean = True
     index = _parent_index()
     for root in antigravity_roots():
         conv_dir = root / "conversations"
-        for cid, wss in _root_entries(root):
+        root_entries, root_clean = _root_entries(root)
+        clean = clean and root_clean
+        for cid, wss in root_entries:
             if _is_subagent_cid(cid, index):
                 continue  # 子会话（跨根判定，防副本一侧独立成卡双计）：折叠进父
             entries.append((cid, wss))
@@ -1005,6 +1050,9 @@ def _workspace_sessions() -> dict[str, list[Path]]:
             try:
                 mt = p.stat().st_mtime_ns
             except OSError:
+                # 目录库残留条目指向已删除的 db（本机实测 316/813）是**正常**状态，
+                # 不是瞬时故障——跳过即可，置脏会让缓存永久失效。中途删除由下一轮
+                # 签名翻转兜底（清单里少了该文件）。
                 continue
             if not p.is_file():
                 continue
@@ -1023,6 +1071,8 @@ def _workspace_sessions() -> dict[str, list[Path]]:
             lst = groups.setdefault(ws, [])
             if chosen is not None and chosen[1] not in lst:
                 lst.append(chosen[1])
+    if clean:
+        _WS_CACHE[:] = [key, {ws: list(ps) for ws, ps in groups.items()}]
     return groups
 
 
