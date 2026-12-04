@@ -212,6 +212,36 @@ def unit_cost_text(u) -> str:
     return f"≥${u.cost_usd:.2f}" if incomplete else f"${u.cost_usd:.2f}"
 
 
+_RECON_STATUS_LABEL={"native_authoritative":"原生权威","consistent":"两侧一致","native_detailed":"原生更精确","native_covering":"原生覆盖","native_missing":"原生缺失","divergent":"冲突","unavailable":"不可用"}
+
+def _usage_total(u):
+    return 0 if u is None else sum(int(getattr(u,k,0) or 0) for k in ("input_tokens","cache_creation_input_tokens","cache_read_input_tokens","output_tokens"))
+
+def _recon_brief(row):
+    label=_RECON_STATUS_LABEL.get(row.status,row.status or "未知");t=_usage_total(row.t3_usage);n=_usage_total(row.native_usage);bits=[label]
+    if t or n: bits.append(f"T3 {compact_token_count(t)}/原生 {compact_token_count(n)}")
+    if row.status=="native_covering" and n>=t: bits.append(f"原生额外 {compact_token_count(n-t)}")
+    loc=row.loc_overlap_added-row.loc_overlap_deleted
+    if loc: bits.append(f"LOC可扣{loc}"+(f"/{row.loc_matched_events}事件" if row.loc_matched_events else ""))
+    elif row.loc_status=="divergent": bits.append("LOC冲突未扣")
+    if row.user_msg_overlap: bits.append(f"消息回声{row.user_msg_overlap}")
+    return f"{row.source}:{row.native_id[:8]} "+"，".join(bits)
+
+def _recon_detail(row):
+    label=_RECON_STATUS_LABEL.get(row.status,row.status or "未知");t=_usage_total(row.t3_usage);n=_usage_total(row.native_usage)
+    lines=[f"跨源对账：{label}——{row.note or '无说明'}",f"对账 Token：T3 {t:,} / 原生 {n:,}"]
+    if row.status=="native_covering" and n>=t: lines.append(f"扣减语义：T3 {t:,} 是重复子集；原生额外 {n-t:,} 保留在原生侧")
+    elif row.status in ("consistent","native_detailed"): lines.append(f"扣减语义：T3 {t:,} 与原生执行体重复；原生侧保留为权威明细")
+    elif row.status=="divergent": lines.append("扣减语义：Token 冲突，永不自动扣减")
+    loc=row.loc_overlap_added-row.loc_overlap_deleted
+    if loc:
+        how=f"{row.loc_matched_events} 个 strong Write 事件精确匹配" if row.loc_matched_events else "整行 added/deleted 完全一致"
+        lines.append(f"LOC 扣减：{loc:,} 行（{how}；T3 {row.t3_loc_added}/{row.t3_loc_deleted}，原生 {row.native_loc_added}/{row.native_loc_deleted}）")
+    elif row.loc_status=="divergent": lines.append(f"LOC 对账：冲突未扣（T3 {row.t3_loc_added}/{row.t3_loc_deleted}，原生 {row.native_loc_added}/{row.native_loc_deleted}）")
+    if row.t3_user_msgs or row.native_user_msgs or row.user_msg_overlap: lines.append(f"用户消息：T3 {row.t3_user_msgs} / 原生 {row.native_user_msgs} / exact 回声 {row.user_msg_overlap}")
+    return "\n".join(lines)
+
+
 def compact_token_count(n: int) -> str:
     if n >= 100_000_000:
         return f"{n / 100_000_000:.1f}亿"
@@ -2288,6 +2318,7 @@ class SessionColumn:
             card._orch_expanded = False
             card._orch_user_expanded = False
 
+            recon_by_key = {x.key: x for x in recon_rows}
             for unit in units:
                 urow = tk.Frame(child_box, bg=card._bg)
                 urow.pack(fill="x", padx=(10 + 12 * max(0, unit.depth - 1), 2), pady=0)
@@ -2363,6 +2394,9 @@ class SessionColumn:
                            else (link.note if link is not None and link.note else "未解析"))
                     link_line = (f"\n原生引用：{ref.provider_instance_id or ref.driver}:"
                                  f"{ref.native_id}（{ref.strength or '未知强度'} · {hit}）")
+                u_recon = recon_by_key.get(f"unit:{unit.unit_id}")
+                if u_recon is not None:
+                    link_line += "\n" + _recon_detail(u_recon)
                 u_tip = (
                     f"{unit.title or '(未命名子任务)'}\n"
                     f"状态：{st_txt} · 类型：{'跨端委派' if unit.origin == 'app_owned' else '原生子代理' if unit.origin == 'provider_native' else unit.origin or '未知'}\n"
@@ -2402,8 +2436,10 @@ class SessionColumn:
                 + (f"计量对账：原生权威 {rc.get('native_authoritative', 0)} · 两侧一致 {rc.get('consistent', 0)} · "
                    f"原生更精确 {rc.get('native_detailed', 0)} · 原生覆盖 {rc.get('native_covering', 0)} · 原生缺失 {rc.get('native_missing', 0)}"
                    + (f" · 冲突 {rc.get('divergent', 0)}" if rc.get('divergent', 0) else "") + "\n"
-                   f"LOC 对账：一致 {loc_rc.get('consistent', 0)} · 冲突 {loc_rc.get('divergent', 0)} · "
-                   f"未知 {loc_rc.get('unknown', 0)}（仅完全一致才在项目聚合扣减）\n"
+                   f"LOC 对账：一致 {loc_rc.get('consistent', 0)} · 部分事件匹配 {loc_partial} · "
+                   f"冲突 {loc_rc.get('divergent', 0)} · 未知 {loc_rc.get('unknown', 0)}"
+                   "（整行一致或 strong Write call 精确匹配才扣）\n"
+                   + "跨源分段：\n" + "\n".join("· " + _recon_brief(x) for x in recon_rows if x.key.startswith("root:")) + "\n"
                    if recon_rows else "")
                 + (f"计量完整性：{'；'.join(meter_bits)}" if meter_bits else "计量完整性：未发现 partial/unavailable/未归因记录")
             )
