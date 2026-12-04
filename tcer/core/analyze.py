@@ -836,6 +836,8 @@ class _SourceAdapter:
     ) = None
     orchestration_of: Callable[[ProjectRef, object], object] | None = None  # T3 delegation tree
     reconciliation_of: Callable[[ProjectRef, object, object], object] | None = None  # cross-source metering comparison
+    # no_loc 模式的轻量 usage-only 快路径；缺省仍走 usage_of。
+    usage_no_loc_of: Callable[[ProjectRef, object], TokenUsage] | None = None
 
 
 def _analyze_source_project(
@@ -880,7 +882,10 @@ def _analyze_source_project(
         if u is None:
             if cancel_check:
                 cancel_check()
-            u = adapter.usage_of(ref, h)
+            usage_fn = (adapter.usage_no_loc_of
+                        if no_loc and adapter.usage_no_loc_of is not None
+                        else adapter.usage_of)
+            u = usage_fn(ref, h)
             usage_memo[h] = u
         return u
 
@@ -1163,7 +1168,7 @@ def _antigravity_subagent_key(f: Path) -> tuple:
     return tuple(parts)
 
 
-def _antigravity_usage_of(ref: ProjectRef, f: Path) -> TokenUsage:
+def _antigravity_usage_no_loc_of(ref: ProjectRef, f: Path) -> TokenUsage:
     from tcer.core import file_cache
     return file_cache.get_or_compute(
         f, ("antigravity_usage", _antigravity_subagent_key(f)),
@@ -1171,12 +1176,20 @@ def _antigravity_usage_of(ref: ProjectRef, f: Path) -> TokenUsage:
     )
 
 
-def _antigravity_loc_of(ref: ProjectRef, f: Path, meta: SessionMeta):
+def _antigravity_scan_of(f: Path):
     from tcer.core import file_cache
     return file_cache.get_or_compute(
-        f, ("antigravity_loc", _antigravity_subagent_key(f)),
-        lambda: antigravity_reader.session_loc_full(f),
+        f, ("antigravity_scan", _antigravity_subagent_key(f)),
+        lambda: antigravity_reader.scan_usage_loc(f),
     )
+
+
+def _antigravity_usage_of(ref: ProjectRef, f: Path) -> TokenUsage:
+    return _antigravity_scan_of(f)[0]
+
+
+def _antigravity_loc_of(ref: ProjectRef, f: Path, meta: SessionMeta):
+    return _antigravity_scan_of(f)[1]
 
 
 _ANTIGRAVITY = _SourceAdapter(
@@ -1186,6 +1199,7 @@ _ANTIGRAVITY = _SourceAdapter(
     sessions=antigravity_reader.discover_sessions,
     read_meta=lambda ref, f: antigravity_reader.read_session_meta(f),
     usage_of=_antigravity_usage_of,
+    usage_no_loc_of=_antigravity_usage_no_loc_of,
     loc_of=_antigravity_loc_of,
     session_key=lambda ref, f: (antigravity_reader.read_session_meta(f).session_id or f.stem),
     not_found="antigravity project '{project}' not found under ~/.gemini, ~/.cc-switch/agy, or T3 embedded ACP roots",
@@ -1230,7 +1244,31 @@ def analyze_antigravity_project(
 
 
 # ---- devin hooks ----------------------------------------------------------- #
+def _devin_usage_no_loc_of(ref: ProjectRef, h: devin_reader.DevinSession) -> TokenUsage:
+    from tcer.core import file_cache
+    if h.kind == "db":
+        return file_cache.get_or_compute(
+            h.db_path, ("devin_scan_usage_db", h.key,
+                        file_cache.sqlite_wal_signature(h.db_path)),
+            lambda: devin_reader.scan_db_usage(h.db_path, h.key))
+    return file_cache.get_or_compute(
+        h.db_path, ("devin_usage", h.kind, h.key,
+                    file_cache.sqlite_wal_signature(h.db_path)),
+        lambda: devin_reader.aggregate_usage(h))
+
+
+def _devin_scan_of(h: devin_reader.DevinSession):
+    """Shared metered-session scan: usage + LOC + user messages in one pass."""
+    from tcer.core import file_cache
+    return file_cache.get_or_compute(
+        h.db_path, ("devin_scan_db", h.key,
+                    file_cache.sqlite_wal_signature(h.db_path)),
+        lambda: devin_reader.scan_db_session(h.db_path, h.key))
+
+
 def _devin_usage_of(ref: ProjectRef, h: devin_reader.DevinSession) -> TokenUsage:
+    if h.kind == "db":
+        return _devin_scan_of(h)[0]
     from tcer.core import file_cache
     return file_cache.get_or_compute(
         h.db_path, ("devin_usage", h.kind, h.key,
@@ -1239,6 +1277,8 @@ def _devin_usage_of(ref: ProjectRef, h: devin_reader.DevinSession) -> TokenUsage
 
 
 def _devin_loc_of(ref: ProjectRef, h: devin_reader.DevinSession, meta: SessionMeta):
+    if h.kind == "db":
+        return _devin_scan_of(h)[1]
     from tcer.core import file_cache
     return file_cache.get_or_compute(
         h.db_path, ("devin_loc", h.kind, h.key,
@@ -1259,6 +1299,7 @@ _DEVIN = _SourceAdapter(
     sessions=devin_reader.sessions_for_project,
     read_meta=_devin_meta,
     usage_of=_devin_usage_of,
+    usage_no_loc_of=_devin_usage_no_loc_of,
     loc_of=_devin_loc_of,
     session_key=lambda ref, h: devin_reader.session_key_of(ref, h),
     not_found="devin project '{project}' not found under %APPDATA%\\devin or ~/.local/share/devin",

@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import sys
 from dataclasses import dataclass
@@ -159,6 +160,48 @@ def _json_obj(value):
         return json.loads(value)
     except json.JSONDecodeError:
         return {}
+
+
+_ROLE_AFTER_ID_RE = re.compile(r'^\{"message_id":"[^"]+","role":"([^"]+)"')
+_ROLE_FIRST_RE = re.compile(r'^\{"role":"([^"]+)"')
+
+
+def _json_role_fast(raw) -> str | None:
+    """Compact-serialization fast path for the top-level chat-message role.
+
+    Devin writes ``message_id`` first and ``role`` second.  Only that exact
+    prefix (or role-first) is trusted; any spacing/order drift returns ``None``
+    and the caller falls back to a full JSON parse.
+    """
+    if not isinstance(raw, str):
+        return None
+    m = _ROLE_AFTER_ID_RE.match(raw) or _ROLE_FIRST_RE.match(raw)
+    return m.group(1) if m else None
+
+
+_ROLE_UUID_GLOB = "????????-????-????-????-????????????"
+_ROLE_POSITIVE_GLOBS = tuple(
+    '{"message_id":"' + _ROLE_UUID_GLOB + '","role":"' + role + '"*'
+    for role in ("user", "assistant")
+) + ('{"role":"user"*', '{"role":"assistant"*')
+_ROLE_SKIP_GLOBS = tuple(
+    '{"message_id":"' + _ROLE_UUID_GLOB + '","role":"' + role + '"*'
+    for role in ("system", "tool")
+) + ('{"role":"system"*', '{"role":"tool"*')
+
+
+def _sql_glob_literal(pattern: str) -> str:
+    return "'" + pattern.replace("'", "''") + "'"
+
+
+# Positive fast-path rows, plus anything not positively known to be system/tool
+# as a conservative fallback (unknown spacing/key order still reaches Python).
+_ROLE_NODE_FILTER_SQL = (
+    "(" + " OR ".join("chat_message GLOB " + _sql_glob_literal(p)
+                    for p in _ROLE_POSITIVE_GLOBS) + ")"
+    + " OR NOT (" + " OR ".join("chat_message GLOB " + _sql_glob_literal(p)
+                              for p in _ROLE_SKIP_GLOBS) + ")"
+)
 
 
 def _norm_cwd(cwd: str | None) -> str:
@@ -701,7 +744,9 @@ def aggregate_usage(handle: DevinSession) -> TokenUsage:
     return _aggregate_db(handle.db_path, handle.key)
 
 
-def _aggregate_db(db_path: Path, session_id: str) -> TokenUsage:
+def _aggregate_db(db_path: Path, session_id: str, *, loc_acc=None,
+                  loc_state: dict | None = None, user_msgs_out=None,
+                  fast_roles: bool = False) -> TokenUsage:
     u = TokenUsage()
     with _connect(db_path) as con:
         srow = con.execute(
@@ -710,9 +755,17 @@ def _aggregate_db(db_path: Path, session_id: str) -> TokenUsage:
         ).fetchone()
         if srow is None:
             raise FileNotFoundError(f"Devin session '{session_id}' not found")
-        nodes = con.execute(
+        node_sql = (
             "select node_id, chat_message, created_at from message_nodes "
-            "where session_id = ? order by node_id", (session_id,),
+            "where session_id = ? order by node_id"
+        )
+        if fast_roles:
+            node_sql = (
+                "select node_id, chat_message, created_at from message_nodes "
+                "where session_id = ? and (" + _ROLE_NODE_FILTER_SQL + ") "
+                "order by node_id"
+            )
+        nodes = con.execute(node_sql, (session_id,),
         ).fetchall() if _has_table(con, "message_nodes") else []
         calls = con.execute(
             "select tool_call_id, tool_call_json, tool_call_update_json, "
@@ -740,7 +793,11 @@ def _aggregate_db(db_path: Path, session_id: str) -> TokenUsage:
     req_calls: dict[str, int] = {}
     turn = -1
     for row in nodes:
-        m = _json_obj(row["chat_message"])
+        raw_msg = row["chat_message"]
+        fast_role = _json_role_fast(raw_msg) if fast_roles else None
+        if fast_role is not None and fast_role not in ("user", "assistant"):
+            continue                      # tool/system payloads can be hundreds of MB
+        m = _json_obj(raw_msg)
         if not isinstance(m, dict):
             continue
         md = m.get("metadata") or {}
@@ -756,6 +813,8 @@ def _aggregate_db(db_path: Path, session_id: str) -> TokenUsage:
                 text = text if isinstance(text, str) else ""
                 if is_machine_orchestration_text(text):
                     continue
+                if user_msgs_out is not None and text.strip():
+                    user_msgs_out.append((truncate_summary(text.strip(), 500), ts_ms))
                 u.user_msgs += 1
                 if text.strip():
                     u.user_message_texts.append(truncate_summary(text.strip(), 500))
@@ -849,6 +908,10 @@ def _aggregate_db(db_path: Path, session_id: str) -> TokenUsage:
         t_turn = req_turn.get(node_req.get(_source_node(row), -1) or "", 0)
         u.tool_ops.append(ToolOp(t_turn, tool, path))
         status = str(upd.get("status") or "").lower()
+        if loc_acc is not None and status == "completed":
+            saw = _replay_diffs(loc_acc, upd.get("content") or upd)
+            if loc_state is not None:
+                loc_state["saw"] = bool(loc_state.get("saw")) or saw
         if status and status != "completed":
             u.tool_errors += 1
             u.tool_errors_by_tool[tool] = u.tool_errors_by_tool.get(tool, 0) + 1
@@ -995,6 +1058,28 @@ def _acp_last_ms(acp_db: Path) -> int | None:
         return int(st.st_mtime_ns // 1_000_000)
     except OSError:
         return None
+
+
+def scan_db_usage(db_path: Path, session_id: str) -> TokenUsage:
+    """Fast usage-only scan for ``no_loc`` analysis (independent of LOC replay)."""
+    return _aggregate_db(db_path, session_id, fast_roles=True)
+
+
+def scan_db_session(db_path: Path, session_id: str):
+    """Single-pass ``(usage, (SessionLoc, has_signal), user_messages)`` for a metered session.
+
+    The row order and parsing/replay decisions are exactly those of
+    ``_aggregate_db`` + ``_loc_scan`` + ``read_user_messages_timed``; sharing the
+    scan only avoids fetching and JSON-decoding the same SQLite payloads twice.
+    """
+    from tcer.core.loc import _LocAccumulator
+    acc = _LocAccumulator()
+    state: dict = {}
+    msgs: list[tuple[str, int | None]] = []
+    u = _aggregate_db(db_path, session_id, loc_acc=acc,
+                      loc_state=state, user_msgs_out=msgs,
+                      fast_roles=True)
+    return u, (acc.finish(), bool(state.get("saw"))), msgs
 
 
 # --------------------------------------------------------------------------- #

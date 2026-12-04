@@ -290,6 +290,11 @@ def test_aggregate_usage_and_loc(tmp_path: Path):
     assert sloc.added == 3
     assert sloc.deleted == 0
 
+    scan = antigravity_reader.scan_usage_loc(db_path)
+    assert scan[0] == usage
+    assert scan[1] == (sloc, has_sig)
+    assert scan[2] == antigravity_reader.read_user_messages_timed(db_path)
+
 
 def test_meta_and_user_messages(tmp_path: Path):
     db_path = _create_mock_session_db(tmp_path / "conversations" / "test-session.db")

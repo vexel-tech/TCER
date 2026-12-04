@@ -336,8 +336,20 @@ def _scan_t3_diff_rows(rows):
     return acc.finish()
 
 
+def _t3_db_cached(db_path: Path, key, factory):
+    from tcer.core import file_cache
+    return file_cache.get_or_compute(
+        db_path, (key, file_cache.sqlite_wal_signature(db_path)), factory)
+
+
 def _t3_segment_file_change_rows(db_path: Path, provider_thread_id: str):
     """Raw ``(status, payload_json)`` file_change rows for one provider segment."""
+    return _t3_db_cached(
+        db_path, ("t3_segment_file_rows", provider_thread_id),
+        lambda: _t3_segment_file_change_rows_uncached(db_path, provider_thread_id))
+
+
+def _t3_segment_file_change_rows_uncached(db_path: Path, provider_thread_id: str):
     try:
         uri = db_path.resolve().as_uri() + "?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=2.0)
@@ -357,6 +369,12 @@ def _t3_segment_file_change_rows(db_path: Path, provider_thread_id: str):
 
 def _t3_thread_file_change_rows(db_path: Path, thread_id: str):
     """Raw ``(status, payload_json)`` direct file_change rows for one T3 thread."""
+    return _t3_db_cached(
+        db_path, ("t3_thread_file_rows", thread_id),
+        lambda: _t3_thread_file_change_rows_uncached(db_path, thread_id))
+
+
+def _t3_thread_file_change_rows_uncached(db_path: Path, thread_id: str):
     try:
         uri = db_path.resolve().as_uri() + "?mode=ro"
         con = sqlite3.connect(uri, uri=True, timeout=2.0)
@@ -441,8 +459,11 @@ def _with_antigravity_loc_event_overlap(row: ExecutionReconciliation, link, rows
         return row
     if link is None or not link.exists or link.path is None or rows is None:
         return row
-    from tcer.core import antigravity_reader
-    events = antigravity_reader.successful_write_events(link.path)
+    from tcer.core import antigravity_reader, file_cache
+    events = file_cache.get_or_compute(
+        link.path,
+        ("antigravity_write_events", file_cache.sqlite_wal_signature(link.path)),
+        lambda: antigravity_reader.successful_write_events(link.path))
     added, deleted, matched = _t3_write_event_overlap(rows, events)
     if not matched:
         return row
@@ -475,6 +496,12 @@ def _user_msg_overlap(a, b) -> int:
 
 def _t3_segment_user_msgs(db_path: Path, provider_thread_id: str):
     """Human user_message rows attributed to one provider-thread segment."""
+    return _t3_db_cached(
+        db_path, ("t3_segment_user_msgs", provider_thread_id),
+        lambda: _t3_segment_user_msgs_uncached(db_path, provider_thread_id))
+
+
+def _t3_segment_user_msgs_uncached(db_path: Path, provider_thread_id: str):
     import json
     from tcer.core.reader import parse_timestamp_ms
     try:
@@ -507,21 +534,59 @@ def load_native_user_messages(link: NativeLink):
     if not link.exists or link.path is None:
         return []
     try:
-        from tcer.core import user_input
-        return user_input.read_user_messages_timed(link.source, link.path, link.ref.native_id)
+        from tcer.core import file_cache, user_input
+        if link.source == "devin":
+            from tcer.core import devin_reader
+            return file_cache.get_or_compute(
+                link.path,
+                ("devin_scan_db", link.ref.native_id,
+                 file_cache.sqlite_wal_signature(link.path)),
+                lambda: devin_reader.scan_db_session(link.path, link.ref.native_id),
+            )[2]
+        if link.source == "antigravity":
+            from tcer.core import antigravity_reader
+            parts = []
+            for sub in antigravity_reader.subagent_dbs(link.path):
+                try:
+                    st = sub.stat()
+                    parts.append((sub.name, int(st.st_mtime_ns), int(st.st_size)))
+                except OSError:
+                    parts.append((sub.name, 0, 0))
+            return file_cache.get_or_compute(
+                link.path, ("antigravity_scan", tuple(parts)),
+                lambda: antigravity_reader.scan_usage_loc(link.path),
+            )[2]
+        sig = file_cache.sqlite_wal_signature(link.path) if link.path.suffix == ".db" else None
+        return file_cache.get_or_compute(
+            link.path,
+            ("native_user_msgs", link.source, link.ref.native_id, sig),
+            lambda: user_input.read_user_messages_timed(
+                link.source, link.path, link.ref.native_id),
+        )
     except Exception:
         return []
 
 
 def load_native_usage_and_loc(link: NativeLink):
-    """Load native usage and LOC for a resolved link, when supported."""
+    """Load native usage and LOC for a resolved link, when supported.
+
+    These are the same immutable scans already used by per-source project analysis.
+    Reusing ``file_cache`` keys is essential: otherwise project aggregation scans
+    every linked Devin/Antigravity execution once for the native card and then
+    repeatedly scans it again for T3 reconciliation.
+    """
     if not link.exists or link.path is None:
         return None, None
     try:
+        from tcer.core import file_cache
         if link.source == "devin":
             from tcer.core import devin_reader
             h = devin_reader.DevinSession("db", link.path, link.ref.native_id)
-            return devin_reader.aggregate_usage(h), devin_reader.session_loc_full(h)
+            scan = file_cache.get_or_compute(
+                h.db_path, ("devin_scan_db", h.key,
+                            file_cache.sqlite_wal_signature(h.db_path)),
+                lambda: devin_reader.scan_db_session(h.db_path, h.key))
+            return scan[0], scan[1][0]
         if link.source == "claude":
             from tcer.core import reader
             u, sl = reader.scan_session(
@@ -529,7 +594,18 @@ def load_native_usage_and_loc(link: NativeLink):
             return u, sl
         if link.source == "antigravity":
             from tcer.core import antigravity_reader
-            return antigravity_reader.aggregate_usage(link.path), antigravity_reader.session_loc_full(link.path)[0]
+            parts = []
+            for sub in antigravity_reader.subagent_dbs(link.path):
+                try:
+                    st = sub.stat()
+                    parts.append((sub.name, int(st.st_mtime_ns), int(st.st_size)))
+                except OSError:
+                    parts.append((sub.name, 0, 0))
+            sub_sig = tuple(parts)
+            scan = file_cache.get_or_compute(
+                link.path, ("antigravity_scan", sub_sig),
+                lambda: antigravity_reader.scan_usage_loc(link.path))
+            return scan[0], scan[1][0]
     except Exception:
         return None, None
     return None, None
@@ -653,8 +729,13 @@ def reconcile_orchestration(db_path: Path, root_thread_id: str, info) -> list[Ex
         # pricing the whole child execution at one model.
         from tcer.core import t3_reader
         try:
-            t3u = t3_reader._aggregate_single(db_path, unit.unit_id,
-                                              legacy_user_messages=False)
+            from tcer.core import file_cache
+            t3u = file_cache.get_or_compute(
+                db_path,
+                ("t3_direct_usage", unit.unit_id, False,
+                 file_cache.sqlite_wal_signature(db_path)),
+                lambda: t3_reader._aggregate_single(
+                    db_path, unit.unit_id, legacy_user_messages=False))
         except Exception:
             t3u = TokenUsage(
                 input_tokens=unit.input_tokens,

@@ -1137,6 +1137,54 @@ def read_session_meta(path: Path) -> SessionMeta:
     )
 
 
+def _scan_single(
+    path: Path,
+    cancel_check: Callable[[], None] | None = None,
+    is_sub: bool = False,
+):
+    """One-pass usage + LOC + user-message scan for a single conversation db."""
+    acc = loc._LocAccumulator()
+    state: dict = {}
+    msgs: list[tuple[str, int | None]] = []
+    u = _aggregate_single(
+        path,
+        cancel_check,
+        is_sub=is_sub,
+        loc_acc=acc,
+        loc_state=state,
+        user_msgs_out=msgs,
+    )
+    return u, acc.finish(), bool(state.get("has_signal")), msgs
+
+
+def scan_usage_loc(
+    path: Path,
+    cancel_check: Callable[[], None] | None = None,
+):
+    """Single-pass ``(usage, (SessionLoc, has_signal), user_messages)``.
+
+    Subagent folding and merge order intentionally mirror ``aggregate_usage`` and
+    ``session_loc_full`` exactly.  Those public independent scans remain available
+    for audit cross-checks; this fast path only avoids decoding every protobuf step
+    once for metering and again for LOC.
+    """
+    u, sloc, has_signal, msgs = _scan_single(path, cancel_check)
+    subs = subagent_dbs(path)
+    if not subs:
+        return u, (sloc, has_signal), msgs
+    slocs = [sloc] if has_signal else []
+    any_signal = has_signal
+    for sub in subs:
+        su, sl, hs, _ = _scan_single(sub, cancel_check, is_sub=True)
+        u = u.merge(su)
+        if hs:
+            slocs.append(sl)
+            any_signal = True
+    if not slocs:
+        return u, (loc.SessionLoc(added=0, deleted=0), False), msgs
+    return u, (loc.merge_session_locs(slocs), any_signal), msgs
+
+
 def aggregate_usage(
     path: Path,
     cancel_check: Callable[[], None] | None = None,
@@ -1160,10 +1208,16 @@ def _aggregate_single(
     path: Path,
     cancel_check: Callable[[], None] | None = None,
     is_sub: bool = False,
+    loc_acc=None,
+    loc_state: dict | None = None,
+    user_msgs_out=None,
 ) -> TokenUsage:
     """Parse one conversation db (no subagent folding)."""
     path = Path(path)
     u = TokenUsage()
+    if loc_state is not None:
+        loc_state.setdefault("pending", [])
+        loc_state.setdefault("has_signal", False)
     if not path.is_file():
         return u
 
@@ -1261,6 +1315,8 @@ def _aggregate_single(
                     txt = _extract_user_text(payload)
                     if _is_machine_user_text(txt):
                         continue
+                    if user_msgs_out is not None and txt:
+                        user_msgs_out.append((txt, ts_ms))
                     u.user_msgs += 1
                     if u.first_prompt_chars == 0 and txt:
                         u.first_prompt_chars = len(txt)
@@ -1278,6 +1334,8 @@ def _aggregate_single(
                         if call_id:
                             seen_calls.add(call_id)
                         _record_call(tool_name, tool_args_json)
+                    if loc_acc is not None:
+                        loc_state["pending"].extend(calls)
 
                     # Add turn stat entry
                     u.turn_stats.append(
@@ -1303,6 +1361,46 @@ def _aggregate_single(
                         u.tool_errors += 1
                         if u.turn_stats:
                             u.turn_stats[-1].errors += 1
+                    if loc_acc is not None:
+                        tool_name, tool_args_json, call_id = r_name, r_args, r_cid
+                        pending = loc_state["pending"]
+                        if tool_name:
+                            pending[:] = [c for c in pending if not (call_id and c[2] == call_id)]
+                        elif pending:
+                            tool_name, tool_args_json, call_id = pending.pop(0)
+                        if tool_name and status in (0, 3, 5):
+                            canon_tool = _ANTIGRAVITY_TOOL_MAP.get(tool_name, tool_name)
+                            if canon_tool in ("Write", "Edit"):
+                                try:
+                                    args = json.loads(tool_args_json)
+                                except Exception:
+                                    args = {}
+                                if not isinstance(args, dict):
+                                    args = {}
+                                target = _arg(args, "TargetFile", "target_file", "Path", "file_path")
+                                if target:
+                                    loc_state["has_signal"] = True
+                                    if canon_tool == "Write":
+                                        content = _arg(args, "CodeContent", "code_content", "Content", "content")
+                                        loc_acc.on_tool_use(
+                                            "Write",
+                                            {"file_path": target, "content": content},
+                                            turn=current_turn,
+                                        )
+                                    else:
+                                        old_content = _arg(args, "TargetContent", "target_content", "Target")
+                                        new_content = _arg(
+                                            args, "ReplacementContent", "replacement_content", "Replacement"
+                                        )
+                                        loc_acc.on_tool_use(
+                                            "Edit",
+                                            {
+                                                "file_path": target,
+                                                "old_string": old_content,
+                                                "new_string": new_content,
+                                            },
+                                            turn=current_turn,
+                                        )
 
                 elif stype == 23:  # Context compaction (checkpoint summary)
                     u.compaction_count += 1

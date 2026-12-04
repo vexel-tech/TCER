@@ -167,6 +167,24 @@ def test_loc_replay_completed_diff_only(root):
     assert sloc.added - sloc.deleted == 2     # failed edit not replayed
 
 
+def test_scan_db_session_matches_independent_scans(root):
+    db = _sessions_db(root)
+    _session(db, "s1", "c:/repo/a")
+    _node(db, "s1", 1, _user("fix the bug"))
+    _node(db, "s1", 2, _assistant("r1"))
+    _node(db, "s1", 3, {"role": "system", "content": "large irrelevant payload"})
+    _node(db, "s1", 4, {"role": "tool", "content": "tool output"})
+    _tool(db, "s1", "t1", "edit", upd_extra={
+        "content": [{"type": "diff", "path": "a.py",
+                     "oldText": "x\n", "newText": "x\ny\n"}]})
+    h = dr.DevinSession("db", db, "s1")
+    scan = dr.scan_db_session(db, "s1")
+    assert scan[0] == dr.aggregate_usage(h)
+    assert dr.scan_db_usage(db, "s1") == dr.aggregate_usage(h)
+    assert scan[1] == dr._loc_scan(h, dr.read_session_meta(db, "s1"))
+    assert scan[2] == dr.read_user_messages_timed(db, "s1")
+
+
 def test_project_and_session_enumeration(root):
     db = _sessions_db(root)
     _session(db, "s1", "c:/repo/a")

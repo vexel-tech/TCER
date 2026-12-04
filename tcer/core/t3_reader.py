@@ -190,15 +190,33 @@ def _root_threads_where(con: sqlite3.Connection) -> str:
     return " and ".join(clauses)
 
 
+def _db_cached(db_path: Path, key, factory):
+    """Process cache for immutable T3 projection slices; invalidated by db/WAL stat."""
+    from tcer.core import file_cache
+    return file_cache.get_or_compute(
+        db_path, (key, file_cache.sqlite_wal_signature(db_path)), factory)
+
+
+def _has_table_cached(db_path: Path, con: sqlite3.Connection, name: str) -> bool:
+    """Schema probe cached at the same invalidation boundary as projection rows."""
+    return _db_cached(db_path, ("t3_has_table", name),
+                      lambda: _has_table(con, name))
+
+
 def thread_is_child(db_path: Path, thread_id: str) -> bool:
     """True when *thread_id* is a delegated child thread of another T3 thread."""
+    return _db_cached(db_path, ("t3_thread_is_child", thread_id),
+                      lambda: _thread_is_child_uncached(db_path, thread_id))
+
+
+def _thread_is_child_uncached(db_path: Path, thread_id: str) -> bool:
     try:
         with _connect(db_path) as con:
-            if _has_table(con, _T3_SUBAGENTS) and con.execute(
+            if _has_table_cached(db_path, con, _T3_SUBAGENTS) and con.execute(
                     f"select 1 from {_T3_SUBAGENTS} where child_thread_id = ? limit 1",
                     (thread_id,)).fetchone():
                 return True
-            if not _has_table(con, _T3_THREADS):
+            if not _has_table_cached(db_path, con, _T3_THREADS):
                 return False
             row = con.execute(
                 f"select payload_json from {_T3_THREADS} where thread_id = ?",
@@ -340,9 +358,14 @@ def _native_ref(obj, *, kind: str, provider_instance_id: str | None = None,
 
 def subagent_ids(db_path: Path, thread_id: str) -> list[str]:
     """``child_thread_id`` values recorded for this thread."""
+    return _db_cached(db_path, ("t3_subagent_ids", thread_id),
+                      lambda: _subagent_ids_uncached(db_path, thread_id))
+
+
+def _subagent_ids_uncached(db_path: Path, thread_id: str) -> list[str]:
     try:
         with _connect(db_path) as con:
-            if not _has_table(con, _T3_SUBAGENTS):
+            if not _has_table_cached(db_path, con, _T3_SUBAGENTS):
                 return []
             rows = con.execute(
                 f"select child_thread_id from {_T3_SUBAGENTS} "
@@ -380,7 +403,7 @@ def provider_chain(db_path: Path, thread_id: str) -> tuple[str, ...]:
     """Ordered providerInstanceId segments for a thread, including handoffs."""
     try:
         with _connect(db_path) as con:
-            if not _has_table(con, _T3_PTHREADS):
+            if not _has_table_cached(db_path, con, _T3_PTHREADS):
                 raise sqlite3.Error("provider_threads projection unavailable")
             rows = con.execute(
                 f"select provider_instance_id, provider, payload_json "
@@ -417,7 +440,7 @@ def provider_chain(db_path: Path, thread_id: str) -> tuple[str, ...]:
     return (str(inst),) if inst else ()
 
 
-def orchestration_info(db_path: Path, thread_id: str) -> OrchestrationInfo:
+def _orchestration_info_uncached(db_path: Path, thread_id: str) -> OrchestrationInfo:
     """Delegated execution tree + provider handoff chain for a root thread.
 
     The function intentionally uses direct per-thread usage for every child:
@@ -429,7 +452,7 @@ def orchestration_info(db_path: Path, thread_id: str) -> OrchestrationInfo:
 
     try:
         with _connect(db_path) as con:
-            if not _has_table(con, _T3_SUBAGENTS):
+            if not _has_table_cached(db_path, con, _T3_SUBAGENTS):
                 return OrchestrationInfo(provider_chain=provider_chain(db_path, thread_id))
             edge_rows = con.execute(
                 f"select subagent_id, thread_id, run_id, parent_node_id, provider, driver, "
@@ -439,11 +462,11 @@ def orchestration_info(db_path: Path, thread_id: str) -> OrchestrationInfo:
             ).fetchall()
             thread_rows = con.execute(
                 f"select thread_id, title, payload_json from {_T3_THREADS}"
-            ).fetchall() if _has_table(con, _T3_THREADS) else []
+            ).fetchall() if _has_table_cached(db_path, con, _T3_THREADS) else []
             provider_rows = con.execute(
                 f"select thread_id, provider_instance_id, first_run_ordinal, payload_json "
                 f"from {_T3_PTHREADS}"
-            ).fetchall() if _has_table(con, _T3_PTHREADS) else []
+            ).fetchall() if _has_table_cached(db_path, con, _T3_PTHREADS) else []
     except sqlite3.Error:
         return OrchestrationInfo(provider_chain=provider_chain(db_path, thread_id))
 
@@ -492,7 +515,13 @@ def orchestration_info(db_path: Path, thread_id: str) -> OrchestrationInfo:
             inst = _first_str(er["provider_instance_id"], ep.get("providerInstanceId"),
                               er["provider"], er["driver"])
             try:
-                u = _aggregate_single(db_path, child, legacy_user_messages=False)
+                from tcer.core import file_cache
+                u = file_cache.get_or_compute(
+                    db_path,
+                    ("t3_direct_usage", child, False,
+                     file_cache.sqlite_wal_signature(db_path)),
+                    lambda: _aggregate_single(
+                        db_path, child, legacy_user_messages=False))
             except FileNotFoundError:
                 u = TokenUsage()
             cost = metrics.cost_usd(u) if u.assistant_msgs else None
@@ -531,6 +560,12 @@ def orchestration_info(db_path: Path, thread_id: str) -> OrchestrationInfo:
         units=tuple(units),
         native_refs=root_native_refs,
     )
+
+
+def orchestration_info(db_path: Path, thread_id: str) -> OrchestrationInfo:
+    """Cached immutable orchestration projection for one root thread."""
+    return _db_cached(db_path, ("t3_orchestration_info", thread_id),
+                      lambda: _orchestration_info_uncached(db_path, thread_id))
 
 
 # --------------------------------------------------------------------------- #
@@ -653,8 +688,13 @@ def aggregate_usage(db_path: Path, thread_id: str) -> TokenUsage:
 
     def collect(tid: str, *, root: bool) -> None:
         try:
-            usages.append(_aggregate_single(
-                db_path, tid, legacy_user_messages=root))
+            from tcer.core import file_cache
+            usages.append(file_cache.get_or_compute(
+                db_path,
+                ("t3_direct_usage", tid, root,
+                 file_cache.sqlite_wal_signature(db_path)),
+                lambda: _aggregate_single(
+                    db_path, tid, legacy_user_messages=root)))
         except FileNotFoundError:
             return
         for child in subagent_ids(db_path, tid):
@@ -694,17 +734,17 @@ def _aggregate_single(db_path: Path, thread_id: str, *,
             f"completed_at, payload_json from {_T3_PTURNS} "
             "where thread_id = ? order by ordinal",
             (thread_id,),
-        ).fetchall() if _has_table(con, _T3_PTURNS) else []
+        ).fetchall() if _has_table_cached(db_path, con, _T3_PTURNS) else []
         items = con.execute(
             f"select type, status, provider_turn_id, payload_json "
             f"from {_T3_ITEMS} where thread_id = ? order by ordinal",
             (thread_id,),
-        ).fetchall() if _has_table(con, _T3_ITEMS) else []
+        ).fetchall() if _has_table_cached(db_path, con, _T3_ITEMS) else []
         srow = con.execute(
             f"select model, payload_json from {_T3_PSESSIONS} "
             "where thread_id = ? order by updated_at limit 1",
             (thread_id,),
-        ).fetchone() if _has_table(con, _T3_PSESSIONS) else None
+        ).fetchone() if _has_table_cached(db_path, con, _T3_PSESSIONS) else None
 
     payload = _json_obj(trow["payload_json"])
     sel = payload.get("modelSelection") if isinstance(payload.get("modelSelection"), dict) else {}
@@ -915,7 +955,7 @@ def _loc_scan_single(db_path: Path, thread_id: str):
     saw = False
     try:
         with _connect(db_path) as con:
-            if not _has_table(con, _T3_ITEMS):
+            if not _has_table_cached(db_path, con, _T3_ITEMS):
                 return acc.finish(), False
             rows = con.execute(
                 f"select status, payload_json from {_T3_ITEMS} "
@@ -961,10 +1001,15 @@ def read_user_messages(db_path: Path, thread_id: str) -> list[str]:
 
 
 def read_user_messages_timed(db_path: Path, thread_id: str) -> list[tuple[str, int | None]]:
+    return _db_cached(db_path, ("t3_user_msgs", thread_id),
+                      lambda: _read_user_messages_timed_uncached(db_path, thread_id))
+
+
+def _read_user_messages_timed_uncached(db_path: Path, thread_id: str) -> list[tuple[str, int | None]]:
     out: list[tuple[str, int | None]] = []
     legacy_allow = not thread_is_child(db_path, thread_id)
     with _connect(db_path) as con:
-        if not _has_table(con, _T3_ITEMS):
+        if not _has_table_cached(db_path, con, _T3_ITEMS):
             return []
         rows = con.execute(
             f"select payload_json from {_T3_ITEMS} where thread_id = ? "
@@ -989,7 +1034,7 @@ def read_conversation(db_path: Path, thread_id: str) -> list[dict]:
     """Ordered conversation: text / thinking / tool_use / tool_result."""
     convo: list[dict] = []
     with _connect(db_path) as con:
-        if not _has_table(con, _T3_ITEMS):
+        if not _has_table_cached(db_path, con, _T3_ITEMS):
             return []
         rows = con.execute(
             f"select type, status, payload_json from {_T3_ITEMS} "
