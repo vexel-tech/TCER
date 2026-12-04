@@ -54,7 +54,7 @@
 - **指标看板小分类平铺**：`MetricPanel._build_group` 不再按 `group.subgroups` 渲染「· 基础/行为/质量」标题行，G4 整组一张网格（`group.metrics` 即 `_subgrouped` 保证的扁平序）。子类结构保留在 `metric_defs`（HTML 报告 `html_report.py` 仍按子类分节），勿在看板重新加回小分类行。
 
 <a id="real-projects"></a>
-- **项目聚合跨源去重（2026-12，首阶）**：同一真实项目内，T3 linked execution 只有同时满足「`consistent`/`native_detailed` 对账 + 原生 session 在当前过滤范围也参与汇总」才从 T3 侧扣 token/cost；原生侧保留为权威明细。T3 明细行标「（已去重）」，卡面摘要 tooltip 显示扣除 token/成本与范围说明。当前覆盖 Token/成本/请求数，以及两侧 added/deleted 完全一致的 LOC；LOC 不一致时保留双份不猜，用户消息只扣 exact-text+近时间戳回声；会话数语义（编排任务 vs 执行体）仍单独定义，禁止伪装完成。
+- **项目聚合跨源去重（2026-12，首阶）**：同一真实项目内，T3 linked execution 只有同时满足「`consistent`/`native_detailed` 对账 + 原生 session 在当前过滤范围也参与汇总」才从 T3 侧扣 token/cost；原生侧保留为权威明细。T3 明细行标「（已去重）」，卡面摘要 tooltip 显示扣除 token/成本与范围说明。当前覆盖 Token/成本/请求数，以及两侧 added/deleted 完全一致的 LOC；LOC 不一致时保留双份不猜，用户消息只扣 exact-text+近时间戳回声；计数拆成「任务数」（T3 编排任务 + 未链接进 T3 的原生会话）与「执行体数」（可见原生会话 ∪ strong-linked 原生执行体），禁止把两个层级混为一谈。
 ### 原 #37 真实项目聚合页签（v1.7.1，「项目聚合」）
 
 - 同一工作目录混用多个 agent 是真实形态（本机实测 42 卡 → 22 个真实项目，主力项目 4–5 卡：claude×2 配置根 + codex/omp 等）。
@@ -62,9 +62,9 @@
   - ①库层 `analyze.RealProject` + `real_projects(refs)`：聚合键 = `normcase+normpath(cwd)`（盘符大小写/斜杠/尾斜杠折叠），**父子路径不合并**（`c:\playground` ≠ `c:\playground\langfuse`）；Claude ref 层无 cwd → `_claude_ref_cwd` 读首会话 meta（`read_session_meta` 走 file_cache；
   - **key 反解不可靠**——Claude 编码把 `.`/空格折叠成 `-` 有损）；读不到 cwd 的 ref 独立成组（`ref:<source>:<key>`），宁可不合并不错合并。
   - **不同盘符同名工程不做自动聚合**（basename 判据误伤率高、纯离线不能读 git remote 验证；将来可做手动别名）。
-  - ②GUI `views.RealProjectsView`（第 5 页签，**卡片式三行布局**）：第 1 行项目路径（`_display_cwd` 盘符统一大写——元数据常见小写 `c:\`）+ 右侧成本金额（**与会话卡片同款**：`$` 两位小数、方向着色 >0 红/$0 绿、`FONT_VALUE`；卡片不显示评级徽标，同会话卡约定）；第 2 行 agent 品牌图标条（`source_icon`，与项目卡同款图标库，Claude 自定义根自动用 ccswitch 图标——图标条本身区分两套部署；悬停见来源名，**图标优先于文字标注**）；第 3 行摘要「N 会话  N 请求  N 用户消息  X亿 Token」（空格分隔；请求数口径同 SSOT——按助手响应数，悬停有完整说明），净增/TCER/千行代码成本/缓存命中率放展开明细不在卡面堆砌，Token 大数用 `fmt_approx_cn` 中文量级「21.6亿」。点卡展开各源明细 = **固定列网格**（来源 + 按语义分组排列：总会话/总请求数/总用户消息 → 总 Token/总成本/平均千行代码成本 → 总净增行/平均TCER → 平均缓存命中率 → 项目综合效率分（聚合级，`f"项目{metric_name('score')}"`——与效率榜项目视角同名同派生）；
+  - ②GUI `views.RealProjectsView`（第 5 页签，**卡片式三行布局**）：第 1 行项目路径（`_display_cwd` 盘符统一大写——元数据常见小写 `c:\`）+ 右侧成本金额（**与会话卡片同款**：`$` 两位小数、方向着色 >0 红/$0 绿、`FONT_VALUE`；卡片不显示评级徽标，同会话卡约定）；第 2 行 agent 品牌图标条（`source_icon`，与项目卡同款图标库，Claude 自定义根自动用 ccswitch 图标——图标条本身区分两套部署；悬停见来源名，**图标优先于文字标注**）；第 3 行摘要「N 任务  N 执行体  N 请求  N 用户消息  X亿 Token」（空格分隔；请求数口径同 SSOT——按助手响应数，悬停说明任务/执行体拆分与原始源会话行合计），净增/TCER/千行代码成本/缓存命中率放展开明细不在卡面堆砌，Token 大数用 `fmt_approx_cn` 中文量级「21.6亿」。点卡展开各源明细 = **固定列网格**（来源 + 按语义分组排列：源会话/总请求数/总用户消息 → 总 Token/总成本/平均千行代码成本 → 总净增行/平均TCER → 平均缓存命中率 → 项目综合效率分（聚合级，`f"项目{metric_name('score')}"`——与效率榜项目视角同名同派生）；
   - **列名口径前缀（用户约定，优先于「SSOT 全名」守则）**：求和列冠「总」、比率列冠「平均」（实为按合计重算 ≠ 会话算术平均——Simpson 悖论；SSOT 全名与公式在表头悬浮）；表头 + 定宽列 grid 跨行严格对齐，来源列 weight=1 拉伸、数值列右对齐、**除 TCER 外不用缩写**）。
-  - **默认按会话数排序**，排序走工具栏 FlatMenu 下拉，同源多卡在标签标注所属根（如 `Claude（.zclaude）`）。
+  - **默认按任务数排序**（可选执行体数/源会话行数），排序走工具栏 FlatMenu 下拉，同源多卡在标签标注所属根（如 `Claude（.zclaude）`）。
   - ③app `real_projects_scan`：后台扫全部项目，**聚合口径比率一律「分子和÷分母和」重算**（TCER/CPE/CHR/返工/错误率按合计，不取各卡平均——Simpson 悖论），效率分从聚合轴输入重算（聚合 TCER 作产出轴代理、先读后写取中位数，同 server `_agg_metrics` 处理）。页签**不接入 `_refresh_views` 脏标记循环**（不依赖当前分析，首次切入自动扫、工具栏刷新强制重扫）；`_render_tab` 对 idx==4 特例先于 `_current` 检查（未选项目也能看）。
 
 <a id="transcript-reader"></a>

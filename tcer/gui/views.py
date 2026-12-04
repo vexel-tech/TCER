@@ -3435,8 +3435,9 @@ class RealProjectsView:
     """
 
     _SORTS = [
-        ("n", "总会话数"), ("cost", "总成本"), ("tokens", "总 Token"),
-        ("net", "总净增行"), ("display", "名称"),
+        ("tasks", "任务数"), ("executions", "执行体数"),
+        ("cost", "总成本"), ("tokens", "总 Token"),
+        ("net", "总净增行"), ("display", "名称"), ("n", "源会话行数"),
     ]
     _SORT_LABEL = dict(_SORTS)
     # 明细网格列头一律取指标 SSOT 名（中心指标守则，不自造相似名——
@@ -3461,7 +3462,7 @@ class RealProjectsView:
     def __init__(self, parent, controller=None) -> None:
         self.controller = controller
         self._rows: list[dict] = []
-        self._sort_col = "n"
+        self._sort_col = "tasks"
         self._expanded: set[str] = set()
         self._cards: list = []
         self._grid_cols = 1
@@ -3482,7 +3483,7 @@ class RealProjectsView:
                  text="同一工作目录的各 agent 项目卡自动合并（父子路径不合并）",
                  bg=theme.SURFACE_CARD, fg=theme.MUTED,
                  font=theme.FONT_UI_SMALL).pack(side="left", padx=theme.PAD_M)
-        self._sort_btn = flat_button(head_row, "排序：总会话数", self._pop_sort,
+        self._sort_btn = flat_button(head_row, "排序：任务数", self._pop_sort,
                                      image=ui_icon(head_row, "rank"),
                                      compound="left")
         self._sort_btn.pack(side="right")
@@ -3651,18 +3652,25 @@ class RealProjectsView:
             kpi_lbl.pack(side="right", padx=(4, 2))
             card.bind_to(kpi_lbl)
 
-        # 第 3 行：摘要（会话/请求/用户消息/Token，空格分隔；效率与成本细节在展开明细里）。
+        # 第 3 行：摘要（任务/执行体/请求/用户消息/Token；效率与成本细节在展开明细里）。
         stat = tk.Label(
             card.frame, bg=theme.PANEL_2, fg=theme.MUTED,
             font=theme.FONT_UI_SMALL, anchor="w",
-            text=(f"{t.get('n', 0)} 会话  {fmt.fmt_int(t.get('requests'))} 请求  "
+            text=(f"{fmt.fmt_int(t.get('tasks', t.get('n', 0)))} 任务  "
+                  f"{fmt.fmt_int(t.get('executions', t.get('n', 0)))} 执行体  "
+                  f"{fmt.fmt_int(t.get('requests'))} 请求  "
                   f"{fmt.fmt_int(t.get('user_msgs'))} 用户消息  "
                   f"{self._tok(t.get('tokens'))} Token"))
         stat.pack(fill="x", padx=theme.PAD_S,
                   pady=(2, theme.PAD_S if not expanded else 0))
         card.bind_to(stat)
-        stat_tip = ("会话数 / 请求数（向模型 API 的请求，按助手响应数计）"
-                    "/ 用户消息数 / 消耗总 Token")
+        stat_tip = ("任务数 / 执行体数 / 请求数（向模型 API 的请求，按助手响应数计）"
+                    "/ 用户消息数 / 消耗总 Token。任务 = T3 编排任务 + 未链接进 T3 的原生会话；"
+                    "执行体 = 原生执行会话 ∪ T3 strong ref 证明存在的原生执行体。"
+                    f"任务 {fmt.fmt_int(t.get('tasks', 0))} = T3 编排 {fmt.fmt_int(t.get('t3_tasks', 0))} + 独立原生 {fmt.fmt_int(t.get('native_tasks', 0))}；"
+                    f"执行体 {fmt.fmt_int(t.get('executions', 0))} = 可见原生 {fmt.fmt_int(t.get('visible_executions', 0))} + T3-only 链接 {fmt.fmt_int(t.get('t3_only_executions', 0))}"
+                    f"（链接命中原生 {fmt.fmt_int(t.get('linked_visible_executions', 0))} 个，只计一次）。"
+                    f"原始源会话行合计 {fmt.fmt_int(t.get('n', 0))}，不再把编排任务与执行体混为一谈。")
         if t.get("dedupe_tokens") or t.get("dedupe_loc") or t.get("dedupe_user_msgs"):
             loc_part = (f"；另扣精确匹配 LOC {fmt.fmt_int(t.get('dedupe_loc'))} 行"
                         if t.get("dedupe_loc") else "")
@@ -3684,7 +3692,7 @@ class RealProjectsView:
             # 列名口径前缀见类常量注释；SSOT 全名与公式在悬浮里。
             cols = [
                 ("来源", 130, "w", "src", "该工作目录下此 agent 的项目卡"),
-                ("总会话", 50, "e", "n", "跨会话求和"),
+                ("源会话", 50, "e", "n", "该源原始会话/根任务行数，未做跨源任务归并"),
                 (self._COL_TURNS, 62, "e", "turns",
                  "跨会话求和（按助手响应数）"),
                 (self._COL_MSGS, 76, "e", "msgs", "跨会话求和"),

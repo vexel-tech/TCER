@@ -520,3 +520,14 @@ def test_cross_source_user_msg_overlap_exact_text_near_timestamp():
     b = [("继续", 1200), ("继续", 8000), ("不同", 30000)]
     # 第一条按近时间戳匹配；第二条 3s 偏差不匹配；不同文本 21s 偏差也不匹配。
     assert _user_msg_overlap(a, b) == 1
+
+
+def test_cross_source_task_execution_counts_semantics():
+    from tcer.core.cross_source import task_execution_counts
+
+    visible = {("devin", "a"), ("devin", "b"), ("claude", "c")}
+    linked = {("devin", "a"), ("claude", "x")}
+    # devin:a 是 T3 执行体而不是独立任务；claude:x 本地缺失但 strong ref 证明存在。
+    assert task_execution_counts(2, visible, linked) == (4, 4)
+    # 无 T3 时，直接原生会话既是任务也是执行体。
+    assert task_execution_counts(0, visible, set()) == (3, 3)

@@ -625,6 +625,24 @@ def dedupe_adjustments(rows, present_native: set[tuple[str, str]]) -> dict:
             "loc_skipped_absent_native": loc_skipped}
 
 
+def task_execution_counts(t3_task_count: int, visible_native_keys,
+                          linked_native_keys) -> tuple[int, int]:
+    """Return ``(task_count, execution_count)`` for one real-project group.
+
+    A T3 root is an orchestration task.  A visible native session linked into T3
+    is an execution body of that task, not an independent user task.  Execution
+    count is the union of visible native sessions and strong-linked native
+    execution refs, so T3-only/missing native executions still count exactly once.
+    Keys must already be ``(source, native_id)`` tuples; never mix bare ids with
+    tuple keys (that type mismatch silently defeats the set subtraction).
+    """
+    visible = set(visible_native_keys)
+    linked = set(linked_native_keys)
+    tasks = int(t3_task_count) + len(visible - linked)
+    executions = len(visible | linked)
+    return tasks, executions
+
+
 def subtract_usage(base, sub):
     """Return base - sub for token/cost billing fields, clamped at zero.
 

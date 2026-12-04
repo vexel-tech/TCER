@@ -2149,7 +2149,8 @@ def test_real_projects_view(root):
     assert scanned == [False]
     rows = [{
         "key": r"c:\github\tcer", "display": "C:\\GitHub\\TCER",
-        "totals": {"n": 30, "tokens": 2_000_000_000, "cost": 12.5, "net": 4000,
+        "totals": {"n": 30, "tasks": 12, "executions": 34,
+                   "tokens": 2_000_000_000, "cost": 12.5, "net": 4000,
                    "tcer": 2.0, "cpe": 3.1, "chr": 0.9, "score": 55.0, "tier": "中等"},
         "refs": [
             {"label": "Claude（.claude）", "source": "claude", "icon": "claude",
@@ -2171,6 +2172,17 @@ def test_real_projects_view(root):
     root.update_idletasks()
     assert v._tok(1_500_000_000) == "15.00亿"   # 大数中文量级
     assert v._tok(999) == "999"                 # 不足万位回落千分位
+    texts = []
+    def _walk(w):
+        if hasattr(w, "cget"):
+            try:
+                texts.append(str(w.cget("text")))
+            except Exception:
+                pass
+        for ch in w.winfo_children():
+            _walk(ch)
+    _walk(root)
+    assert any("12 任务" in x and "34 执行体" in x for x in texts)
     v.set_rows([])                   # 空数据走占位分支
     root.update_idletasks()
 

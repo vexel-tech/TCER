@@ -1345,14 +1345,19 @@ class TcerGui:
 
                 # 跨源首阶去重：只有「同一 native session 在同一真实项目、同一时间
                 # 过滤范围内也参与汇总」时，才把已证明一致的 T3 token/cost 份额从
-                # T3 侧扣掉；原生源保留为权威明细。LOC/用户消息涉及事件级对齐，
-                # 本阶段刻意不扣，并在行元数据中标记 scope=token_cost。
+                # T3 侧扣掉已证明重复；原生源保留为权威明细。token/cost、精确匹配 LOC、
+                # exact-text 用户消息回声分别按各自对账规则扣减，divergent 永不自动扣。
                 from tcer.core import cross_source
                 present_native = {
                     (ref.source, rep.meta.session_id)
                     for ref, a in ref_results if ref.source != "t3"
                     for rep in a.reports if rep.meta.session_id
                 }
+                t3_recon_all = [x for ref, a in ref_results if ref.source == "t3"
+                                for rep in a.reports for x in (rep.reconciliation or ())]
+                linked_native_keys = {(r.source, r.native_id) for r in t3_recon_all}
+                t3_task_count = 0
+                visible_native_keys: set[tuple[str, str]] = set()
                 for ref, a in ref_results:
                     agg = a.aggregate
                     u = agg.usage
@@ -1382,6 +1387,11 @@ class TcerGui:
                             tot["dedupe_loc"] = tot.get("dedupe_loc", 0) + adj["loc_net"]
                             tot["dedupe_loc_linked"] = tot.get("dedupe_loc_linked", 0) + len(adj["loc_keys"])
                             tot["dedupe_user_msgs"] = tot.get("dedupe_user_msgs", 0) + adj.get("user_msg_overlap", 0)
+                    if ref.source == "t3":
+                        t3_task_count += a.n_sessions
+                    else:
+                        visible_native_keys.update((ref.source, rep.meta.session_id)
+                                                   for rep in a.reports if rep.meta.session_id)
                     tot["n"] += a.n_sessions
                     tot["tokens"] += u.total
                     tot["cost"] += cost
@@ -1423,6 +1433,15 @@ class TcerGui:
                     if r.get("dedupe"):
                         label += "（已去重）"
                     r["label"] = label
+                task_units, execution_units = cross_source.task_execution_counts(
+                    t3_task_count, visible_native_keys, linked_native_keys)
+                tot["tasks"] = task_units
+                tot["executions"] = execution_units
+                tot["t3_tasks"] = t3_task_count
+                tot["native_tasks"] = len(visible_native_keys - linked_native_keys)
+                tot["visible_executions"] = len(visible_native_keys)
+                tot["linked_visible_executions"] = len(visible_native_keys & linked_native_keys)
+                tot["t3_only_executions"] = len(linked_native_keys - visible_native_keys)
                 # 聚合口径：比率一律「分子和 ÷ 分母和」重算，不取各卡平均。
                 denom_in = sums["inp"] + sums["cw"] + sums["cr"]
                 tot["chr"] = (sums["cr"] / denom_in) if denom_in else None
