@@ -134,6 +134,15 @@ GROUPS: list[Group] = [
                "从缓存读取的 Token 数，单价远低于普通输入（Anthropic 回退价约 $0.30/百万，为输入的 1/10），命中越多越省。", "basic", additive=True),
         Metric("reasoning_tokens", "推理输出", "",
                "本地代理单独暴露的推理输出 Token；它已包含在「输出」中，这里只作为推理占比分析，不重复计费。", "basic", additive=True),
+        Metric("partial_usage_turns", "部分计量回合", "",
+               "usageStatus=partial 的 provider 回合数：已包含的 Token 计数有效并计入总量，"
+               "但完整回合总量未知，因此会话成本/Token 是下限而非完整精确值。", "basic", "down", additive=True),
+        Metric("unattributed_input", "未归因输入", "",
+               "T3 otherUsage 中真实存在但缺少缓存/模型拆分的输入 Token（原生子代理、压缩等）。"
+               "它们不并入逐模型精确计价，单列以防止静默漏计或编造成本。", "basic", "down", additive=True),
+        Metric("unattributed_output", "未归因输出", "",
+               "T3 otherUsage 中真实存在但缺少模型归因的输出 Token。单列暴露计量盲区，"
+               "不按默认价格伪造成本。", "basic", "down", additive=True),
         Metric("context_window", "上下文窗口", "",
                "本地代理上报的 model_context_window，表示当前模型上下文窗口大小。", "basic"),
         Metric("context_window_used", "窗口使用率", "",
@@ -436,6 +445,7 @@ _SESSION_FMT: dict[str, str] = {
     # G2
     "total_tokens": "int", "input": "int", "output": "int",
     "cache_write": "int", "cache_read": "int", "reasoning_tokens": "int",
+    "partial_usage_turns": "int", "unattributed_input": "int", "unattributed_output": "int",
     "context_window": "int", "context_window_used": "pct",
     "output_tps": "float:0.0", "est_output_tps": "float:0.0",
     # G3
@@ -498,6 +508,9 @@ _USAGE_ATTR = {
     "cache_write": "cache_creation_input_tokens", "cache_read": "cache_read_input_tokens",
     "user_msgs": "user_msgs", "thinking_count": "thinking_count",
     "reasoning_tokens": "reasoning_output_tokens",
+    "partial_usage_turns": "partial_usage_turns",
+    "unattributed_input": "unattributed_input_tokens",
+    "unattributed_output": "unattributed_output_tokens",
     "context_window": "model_context_window",
     "compactions": "compaction_count",
     "web_searches": "web_search_count",
@@ -841,6 +854,10 @@ _SOURCE_SUPPORT: dict[str, frozenset[str]] = {
                                    "antigravity", "t3"}),
     "reasoning_ratio": frozenset({"claude", "codex", "opencode", "omp", "pi",
                                   "antigravity", "t3"}),
+    # T3 编排计量完整性信号（otherUsage / usageStatus=partial）
+    "partial_usage_turns": frozenset({"t3"}),
+    "unattributed_input": frozenset({"t3"}),
+    "unattributed_output": frozenset({"t3"}),
     # Codex 运行时信号
     "context_window": frozenset({"codex"}),
     "context_window_used": frozenset({"codex"}),

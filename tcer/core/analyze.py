@@ -834,6 +834,8 @@ class _SourceAdapter:
     subagent_detail_of: (  # Antigravity: (killed workers, named workers) of the folded subtree
         Callable[[ProjectRef, object], tuple[int, tuple[str, ...]]] | None
     ) = None
+    orchestration_of: Callable[[ProjectRef, object], object] | None = None  # T3 delegation tree
+    reconciliation_of: Callable[[ProjectRef, object, object], object] | None = None  # cross-source metering comparison
 
 
 def _analyze_source_project(
@@ -913,21 +915,26 @@ def _analyze_source_project(
             adapter.subagent_detail_of(ref, h) if adapter.subagent_detail_of else (0, ())
         )
         if no_loc:
-            reports.append(_mk_report(meta, u, None, None, None, ctx=ctx, n_sub=n_sub_h,
-                                      n_killed=n_killed_h, names=names_h))
-            continue
-        # Single scan yields the LOC and whether any edit signal existed.
-        sloc, has_signal = adapter.loc_of(ref, h, meta)
-        if not has_signal:
-            # No parseable edit signal → known zero LOC (not unknown). Keeps
-            # project aggregate TCER valid when sibling sessions have signal.
-            sloc = loc.SessionLoc(added=0, deleted=0)
-        _accumulate_sloc_totals(sloc, totals)
-        reports.append(_mk_report(
-            meta, u, sloc.added - sloc.deleted, sloc.added, sloc.deleted,
-            ctx=ctx, sloc=sloc, unseen=sloc.unseen_writes, n_sub=n_sub_h,
-            n_killed=n_killed_h, names=names_h,
-        ))
+            rep = _mk_report(meta, u, None, None, None, ctx=ctx, n_sub=n_sub_h,
+                             n_killed=n_killed_h, names=names_h)
+        else:
+            # Single scan yields the LOC and whether any edit signal existed.
+            sloc, has_signal = adapter.loc_of(ref, h, meta)
+            if not has_signal:
+                # No parseable edit signal → known zero LOC (not unknown). Keeps
+                # project aggregate TCER valid when sibling sessions have signal.
+                sloc = loc.SessionLoc(added=0, deleted=0)
+            _accumulate_sloc_totals(sloc, totals)
+            rep = _mk_report(
+                meta, u, sloc.added - sloc.deleted, sloc.added, sloc.deleted,
+                ctx=ctx, sloc=sloc, unseen=sloc.unseen_writes, n_sub=n_sub_h,
+                n_killed=n_killed_h, names=names_h,
+            )
+        if adapter.orchestration_of:
+            rep.orchestration = adapter.orchestration_of(ref, h)
+            if adapter.reconciliation_of:
+                rep.reconciliation = tuple(adapter.reconciliation_of(ref, h, rep.orchestration) or ())
+        reports.append(rep)
 
     agg_u = TokenUsage.merge_many(usages)
     first = handles[0] if handles else None
@@ -1319,6 +1326,8 @@ _T3 = _SourceAdapter(
     no_match="no T3 thread matches '{session}'",
     requires_path=True,
     subagents_of=lambda ref, tid: t3_reader.subagents_of(ref.path, tid),
+    orchestration_of=lambda ref, tid: t3_reader.orchestration_info(ref.path, tid),
+    reconciliation_of=lambda ref, tid, orch: __import__("tcer.core.cross_source", fromlist=["reconcile_orchestration"]).reconcile_orchestration(ref.path, tid, orch),
 )
 
 

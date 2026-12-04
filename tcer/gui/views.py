@@ -140,6 +140,86 @@ def project_source_label(project) -> str:
     return source_label(getattr(project, "source", "claude"))
 
 
+def provider_instance_label(instance: str | None) -> str:
+    """T3 providerInstanceId → 卡片可用的短标签（保留账号/实例差异）。"""
+    s = str(instance or "")
+    low = s.lower()
+    if low == "acpregistry_devin" or low == "devin":
+        return "Devin"
+    if low == "claudeagent" or low == "claude":
+        return "Claude"
+    if low == "antigravity":
+        return "AGY"
+    if low.startswith("antigravity_"):
+        suffix = s[len("antigravity_"):]
+        return "AGY·" + suffix.replace("_", "-")
+    if low == "codex":
+        return "Codex"
+    return s or "未知"
+
+
+def provider_chain_text(chain) -> str:
+    return "→".join(provider_instance_label(x) for x in chain if x)
+
+
+_ORCH_STATUS_LABEL = {
+    "completed": "完成", "failed": "失败", "cancelled": "取消",
+    "running": "运行", "pending": "等待", "waiting": "等待",
+    "in_progress": "运行", "interrupted": "中断",
+}
+_ORCH_STATUS_COLOR = {
+    "completed": theme.SUCCESS, "failed": theme.ERROR, "cancelled": theme.WARNING,
+    "running": theme.CYAN, "pending": theme.MUTED, "waiting": theme.MUTED,
+    "in_progress": theme.CYAN, "interrupted": theme.WARNING,
+}
+
+
+def orchestration_status_counts(units) -> str:
+    counts = {}
+    for u in units:
+        counts[u.status or "unknown"] = counts.get(u.status or "unknown", 0) + 1
+    order = ("completed", "failed", "cancelled", "running", "in_progress",
+             "pending", "waiting", "interrupted")
+    parts = []
+    for st in order:
+        n = counts.pop(st, 0)
+        if n:
+            parts.append(f"{_ORCH_STATUS_LABEL[st]}{n}")
+    for st, n in sorted(counts.items()):
+        parts.append(f"{st}{n}")
+    return " · ".join(parts)
+
+
+def root_cost_text(r) -> str:
+    """卡片成本文本；T3 计量不完整时显式下限/未知，绝不伪装成精确 0。"""
+    if getattr(r.meta, "source", "") == "t3":
+        u = r.usage
+        incomplete = (u.partial_usage_turns > 0 or u.empty_usage_skipped > 0
+                      or u.unattributed_input_tokens > 0 or u.unattributed_output_tokens > 0)
+        if u.assistant_msgs == 0 and incomplete:
+            return "成本未知"
+        if incomplete:
+            return f"≥${r.cost:.2f}"
+    return f"${r.cost:.2f}"
+
+
+def unit_cost_text(u) -> str:
+    """执行单元成本；无直接 provider 计量时明确未知，不把 0 当成本。"""
+    incomplete = (u.partial_usage_turns > 0 or u.empty_usage_skipped > 0
+                  or u.unattributed_input_tokens > 0 or u.unattributed_output_tokens > 0)
+    if u.cost_usd is None:
+        return "计量未知"
+    return f"≥${u.cost_usd:.2f}" if incomplete else f"${u.cost_usd:.2f}"
+
+
+def compact_token_count(n: int) -> str:
+    if n >= 100_000_000:
+        return f"{n / 100_000_000:.1f}亿"
+    if n >= 10_000:
+        return f"{n / 10_000:.0f}万"
+    return str(n)
+
+
 def project_delete_copy(proj, idents) -> dict:
     """项目批量删除的确认弹窗文案。
 
@@ -1774,8 +1854,8 @@ class SessionColumn:
                                        bg=theme.SECTION_HEADER_BG)
         _search_box.pack(side="right", padx=(2, 4))
         self.search_entry = _search_box.entry  # Ctrl+F 全局聚焦入口
-        Tooltip(_search_box.entry, "按标题 / 会话 ID / 模型 过滤（实时）· Ctrl+F 聚焦")
-        Tooltip(_search_box, "按标题 / 会话 ID / 模型 过滤（实时）· Ctrl+F 聚焦")
+        Tooltip(_search_box.entry, "按标题 / 会话 ID / 模型 / T3 子任务 过滤（实时）· Ctrl+F 聚焦")
+        Tooltip(_search_box, "按标题 / 会话 ID / 模型 / T3 子任务 过滤（实时）· Ctrl+F 聚焦")
         self._flag_only = tk.BooleanVar(value=False)
         self._ff_img = {"off": ui_icon(header, "flag"), "on": ui_icon(header, "flag-on")}
         _ff0 = self._ff_img["off"]
@@ -1868,11 +1948,17 @@ class SessionColumn:
         if not needle:
             return False
         tokens = needle.split()
+        orch = getattr(r, "orchestration", None)
+        units = orch.units if orch else ()
         searchable_parts = [
             r.meta.title or "",
             r.meta.session_id or "",
             r.meta.path.stem or "",
             r.meta.git_branch or "",
+            *((orch.provider_chain if orch else ()) or ()),
+            *(u.title or "" for u in units),
+            *(u.provider_instance_id or "" for u in units),
+            *(u.model or "" for u in units),
             *(r.usage.models or ()),
             *(r.usage.per_model.keys() if hasattr(r.usage, "per_model") and r.usage.per_model else ()),
         ]
@@ -1932,6 +2018,23 @@ class SessionColumn:
                 card.frame.pack_forget()
                 continue
             card.frame.pack(fill="x", padx=1, pady=1)
+            # 搜索命中子执行单元时自动展开根任务；清空搜索后恢复默认折叠，
+            # 但用户手动展开的卡片保持展开。
+            if getattr(card, "_orch_child_box", None) is not None:
+                if getattr(card, "_orch_user_expanded", False):
+                    self._set_card_orch_expanded(card, True, update=False)
+                elif needle:
+                    orch = getattr(r, "orchestration", None)
+                    units = orch.units if orch else ()
+                    child_corpus = " ".join(
+                        part for u in units for part in (
+                            u.title or "", u.model or "", u.provider_instance_id or "",
+                            u.provider_key or "", u.status or "", u.origin or "")
+                    ).casefold()
+                    hit_child = any(tok in child_corpus for tok in needle.split())
+                    self._set_card_orch_expanded(card, hit_child, update=False)
+                else:
+                    self._set_card_orch_expanded(card, False, update=False)
             self._reports.append(r)
             self._cards.append(card)
         # 被过滤掉的卡片若处于选中态，视觉随隐藏消失；引用一并清掉。
@@ -1952,14 +2055,28 @@ class SessionColumn:
             self._empty_hint.place(relx=0.5, rely=0.5, anchor="center")
         n_all = len(self._all_reports)
         n_cur = len(self._reports)
+        has_orch = any(getattr(r, "orchestration", None) for r in self._all_reports)
+        noun = "编排任务" if has_orch else "会话"
+        self.title_label.config(text=noun)
+
+        def _unit_count(rows) -> int:
+            return sum(len(r.orchestration.units) for r in rows
+                       if getattr(r, "orchestration", None) is not None)
+
+        n_units_all = _unit_count(self._all_reports) if has_orch else 0
+        n_units_cur = _unit_count(self._reports) if has_orch else 0
         if needle or flag_only:
             self._count_badge.set_text(f"{n_cur}/{n_all}")
-            self.count_label.config(text=f"会话（{n_cur}/{n_all}）")
-            self._count_tip.text = f"过滤匹配 {n_cur} 项 / 共 {n_all} 个会话"
+            self.count_label.config(text=f"{noun}（{n_cur}/{n_all}）")
+            self._count_tip.text = (
+                f"过滤匹配 {n_cur} 项 / 共 {n_all} 个{noun}"
+                + (f"；可见执行单元 {n_units_cur} / 共 {n_units_all} 个" if has_orch else ""))
         else:
             self._count_badge.set_text(str(n_all))
-            self.count_label.config(text=f"会话（{n_all}）")
-            self._count_tip.text = f"共 {n_all} 个会话"
+            self.count_label.config(text=f"{noun}（{n_all}）")
+            self._count_tip.text = (
+                f"共 {n_all} 个{noun}"
+                + (f"，折叠包含 {n_units_all} 个执行单元" if has_orch else ""))
         self.scroll.update_scroll(reset=reset)
 
     def _make_card(self, r):
@@ -2058,7 +2175,7 @@ class SessionColumn:
 
         # 关键：先 pack 右侧金额（固定宽度优先保证），再 pack 左侧，绝不发生金额截断
         cost_fg = theme.WARNING  # 成本金额常驻警示橙，强化成本意识
-        cost_lbl = tk.Label(sum_row, text=f"${r.cost:.2f}", bg=card._bg, fg=cost_fg,
+        cost_lbl = tk.Label(sum_row, text=root_cost_text(r), bg=card._bg, fg=cost_fg,
                             font=theme.FONT_VALUE, anchor="e")
         cost_lbl.pack(side="right", padx=(4, 0))
 
@@ -2089,6 +2206,205 @@ class SessionColumn:
             card.bind_to(sum_lbl)
             d_lbl = None
             sum_widget_for_tip = sum_lbl
+
+        # Row 4: T3 编排摘要（默认折叠执行单元，点箭头展开）
+        orch = getattr(r, "orchestration", None)
+        units = list(orch.units) if orch and orch.units else []
+        chain_txt = provider_chain_text(orch.provider_chain) if orch else ""
+        if orch and (units or len(orch.provider_chain) > 1):
+            orch_row = tk.Frame(card.frame, bg=card._bg)
+            orch_row.pack(fill="x", padx=6, pady=(0, 2))
+            card.track_bg(orch_row)
+
+            arrow_lbl = tk.Label(
+                orch_row, text="▸", bg=card._bg, fg=theme.MUTED,
+                font=theme.FONT_UI_SMALL, cursor=CLICK_CURSOR, width=2, anchor="w")
+            if units:
+                arrow_lbl.pack(side="left")
+                card.track_bg(arrow_lbl)
+
+            meter_bits = []
+            if r.usage.partial_usage_turns:
+                meter_bits.append(f"部分计量{r.usage.partial_usage_turns}回合")
+            if r.usage.empty_usage_skipped:
+                meter_bits.append(f"未计量{r.usage.empty_usage_skipped}回合")
+            unattr_in = r.usage.unattributed_input_tokens
+            unattr_out = r.usage.unattributed_output_tokens
+            if unattr_in or unattr_out:
+                meter_bits.append(
+                    f"未归因{compact_token_count(unattr_in)}入/{compact_token_count(unattr_out)}出")
+
+            head_bits = []
+            if units:
+                stat_txt = orchestration_status_counts(units)
+                head_bits.append(f"编排{len(units)}" + (f" · {stat_txt}" if stat_txt else ""))
+            if meter_bits:
+                head_bits.append("计量不完整")
+            try:
+                from tcer.core.cross_source import orchestration_link_summary
+                n_strong, n_found, n_internal = orchestration_link_summary(orch)
+            except Exception:
+                n_strong = n_found = n_internal = 0
+            if n_strong:
+                head_bits.append(f"原生命中{n_found}/{n_strong}")
+            recon_rows = list(getattr(r, "reconciliation", ()) or ())
+            rc = {}
+            if recon_rows:
+                from collections import Counter as _Counter
+                rc = _Counter(x.status for x in recon_rows)
+                head_bits.append(
+                    f"对账 原生{rc.get('native_authoritative', 0)}"
+                    f"/一致{rc.get('consistent', 0) + rc.get('native_detailed', 0)}"
+                    f"/缺失{rc.get('native_missing', 0)}"
+                    + (f"/冲突{rc.get('divergent', 0)}" if rc.get('divergent', 0) else ""))
+            orch_head = tk.Label(orch_row, bg=card._bg, fg=theme.MUTED,
+                                 font=theme.FONT_UI_SMALL, anchor="w")
+            orch_head.pack(side="left", fill="x", expand=True)
+            fit_label(orch_head, " · ".join(head_bits))
+            card.track_bg(orch_head)
+            card.bind_to(orch_head)
+
+            chain_lbl = None
+            chain_row = None
+            if chain_txt:
+                chain_row = tk.Frame(card.frame, bg=card._bg)
+                chain_row.pack(fill="x", padx=6, pady=(0, 2))
+                card.track_bg(chain_row)
+                chain_lbl = tk.Label(chain_row, bg=card._bg, fg=theme.MUTED,
+                                     font=theme.FONT_UI_SMALL, anchor="w")
+                chain_lbl.pack(side="left", fill="x", expand=True, padx=(24, 0))
+                fit_label(chain_lbl, f"执行链 {chain_txt}")
+                card.track_bg(chain_lbl)
+                card.bind_to(chain_lbl)
+
+            child_box = tk.Frame(card.frame, bg=card._bg)
+            card.track_bg(child_box)
+            card._orch_child_box = child_box
+            card._orch_arrow = arrow_lbl
+            card._orch_expanded = False
+            card._orch_user_expanded = False
+
+            for unit in units:
+                urow = tk.Frame(child_box, bg=card._bg)
+                urow.pack(fill="x", padx=(10 + 12 * max(0, unit.depth - 1), 2), pady=0)
+                card.track_bg(urow)
+                card.bind_to(urow)
+                st_txt = _ORCH_STATUS_LABEL.get(unit.status, unit.status or "未知")
+                st_fg = _ORCH_STATUS_COLOR.get(unit.status, theme.MUTED)
+                st_lbl = tk.Label(urow, text=st_txt, bg=card._bg, fg=st_fg,
+                                  font=theme.FONT_UI_SMALL, width=3, anchor="w")
+                st_lbl.pack(side="left")
+                card.track_bg(st_lbl)
+                card.bind_to(st_lbl)
+
+                u_img = source_icon(card.frame, unit.provider_key)
+                if u_img is not None:
+                    ui_lbl = tk.Label(urow, image=u_img, bg=card._bg)
+                    ui_lbl.pack(side="left", padx=(2, 3))
+                    card.track_bg(ui_lbl)
+                    card.bind_to(ui_lbl)
+
+                uc_lbl = tk.Label(urow, text=unit_cost_text(unit), bg=card._bg,
+                                  fg=theme.WARNING if unit.cost_usd is not None else theme.MUTED,
+                                  font=theme.FONT_UI_SMALL, anchor="e")
+                uc_lbl.pack(side="right", padx=(4, 0))
+                card.track_bg(uc_lbl)
+                card.bind_to(uc_lbl)
+
+                open_lbl = tk.Label(urow, text="记录", bg=card._bg, fg=theme.ACCENT,
+                                    font=theme.FONT_UI_SMALL, cursor=CLICK_CURSOR)
+                open_lbl.pack(side="right", padx=(4, 0))
+                card.track_bg(open_lbl)
+
+                def _open_unit(_e, u=unit, root_report=r):
+                    """Open this delegated child thread directly in the transcript reader."""
+                    from types import SimpleNamespace
+                    from tcer.core.models import SessionMeta
+                    meta = SessionMeta(
+                        session_id=u.unit_id,
+                        cwd=root_report.meta.cwd,
+                        title=u.title or "(未命名子任务)",
+                        path=root_report.meta.path,
+                        is_subagent=True,
+                        entrypoint="t3",
+                        source="t3",
+                        model_provider=u.model or None,
+                        thread_source=u.provider_key or None,
+                    )
+                    child_report = SimpleNamespace(meta=meta)
+                    self.controller.show_transcript(child_report, [child_report])
+                    return "break"
+
+                open_lbl.bind("<Button-1>", _open_unit)
+                Tooltip(open_lbl, "打开该子任务的会话记录")
+
+                title_lbl = tk.Label(urow, bg=card._bg, fg=theme.FG,
+                                     font=theme.FONT_UI_SMALL, anchor="w")
+                title_lbl.pack(side="left", fill="x", expand=True)
+                fit_label(title_lbl, unit.title or "(未命名子任务)")
+                card.track_bg(title_lbl)
+                card.bind_to(title_lbl)
+
+                u_dur_ms = ((unit.completed_at - unit.started_at)
+                            if unit.started_at and unit.completed_at else 0)
+                link_line = ""
+                if unit.native_ref is not None:
+                    try:
+                        from tcer.core.cross_source import resolve_native_ref
+                        link = resolve_native_ref(unit.native_ref)
+                    except Exception:
+                        link = None
+                    ref = unit.native_ref
+                    hit = ("本地已命中" if link is not None and link.exists
+                           else (link.note if link is not None and link.note else "未解析"))
+                    link_line = (f"\n原生引用：{ref.provider_instance_id or ref.driver}:"
+                                 f"{ref.native_id}（{ref.strength or '未知强度'} · {hit}）")
+                u_tip = (
+                    f"{unit.title or '(未命名子任务)'}\n"
+                    f"状态：{st_txt} · 类型：{'跨端委派' if unit.origin == 'app_owned' else '原生子代理' if unit.origin == 'provider_native' else unit.origin or '未知'}\n"
+                    f"执行：{provider_instance_label(unit.provider_instance_id)}"
+                    f"（{unit.provider_instance_id or '未知实例'}）\n"
+                    f"模型：{unit.model or '未知'}\n"
+                    f"Token：净输入 {unit.input_tokens:,} / 输出 {unit.output_tokens:,} / "
+                    f"缓存读 {unit.cache_read_input_tokens:,} / 缓存写 {unit.cache_creation_input_tokens:,}\n"
+                    f"成本：{unit_cost_text(unit)}"
+                    + (f" · 时长 {fmt_duration_ms(u_dur_ms, short=True)}" if u_dur_ms else "")
+                    + link_line
+                    + (f"\n计量警告：部分 {unit.partial_usage_turns} 回合，"
+                       f"未计量 {unit.empty_usage_skipped} 回合，"
+                       f"未归因 {unit.unattributed_input_tokens:,} 入 / "
+                       f"{unit.unattributed_output_tokens:,} 出"
+                       if (unit.partial_usage_turns or unit.empty_usage_skipped
+                           or unit.unattributed_input_tokens or unit.unattributed_output_tokens)
+                       else "")
+                )
+                for w in (urow, st_lbl, title_lbl, uc_lbl):
+                    Tooltip(w, u_tip)
+
+            if units:
+                def _toggle_orch(_e, c=card):
+                    self._set_card_orch_expanded(c, not c._orch_expanded, user=True)
+                    return "break"
+                arrow_lbl.bind("<Button-1>", _toggle_orch)
+                Tooltip(arrow_lbl, "展开 / 折叠子执行单元")
+            else:
+                arrow_lbl.configure(text="")
+            orch_tip = (
+                "T3 编排任务：顶层卡片聚合全部执行单元；子行只作归因展示，不再单独计会话。\n"
+                + (f"执行链：{chain_txt}\n" if chain_txt else "")
+                + (f"跨源原生引用：{n_found}/{n_strong} 个 strong 引用在本地命中"
+                   + (f"；另有 {n_internal} 个 harness 内部任务引用" if n_internal else "") + "\n"
+                   if n_strong or n_internal else "")
+                + (f"计量对账：原生权威 {rc.get('native_authoritative', 0)} · 两侧一致 {rc.get('consistent', 0)} · "
+                   f"原生更精确 {rc.get('native_detailed', 0)} · 原生缺失 {rc.get('native_missing', 0)}"
+                   + (f" · 冲突 {rc.get('divergent', 0)}" if rc.get('divergent', 0) else "") + "\n"
+                   if recon_rows else "")
+                + (f"计量完整性：{'；'.join(meter_bits)}" if meter_bits else "计量完整性：未发现 partial/unavailable/未归因记录")
+            )
+            Tooltip(orch_row, orch_tip)
+            Tooltip(orch_head, orch_tip)
+            if chain_lbl is not None:
+                Tooltip(chain_lbl, orch_tip)
 
         # Tooltip：完整标题 + ID + 详细摘要（包含完整模型名称、时长、回合/LOC/返工）
         turns = r.usage.assistant_msgs
@@ -2128,6 +2444,25 @@ class SessionColumn:
         card.bind_to(cost_lbl)
 
         return card
+
+    def _set_card_orch_expanded(self, card, expanded: bool, *, user: bool = False,
+                                update: bool = True) -> None:
+        """Show/hide a T3 card's delegated execution units."""
+        box = getattr(card, "_orch_child_box", None)
+        arrow = getattr(card, "_orch_arrow", None)
+        if box is None:
+            return
+        if expanded:
+            box.pack(fill="x", padx=2, pady=(0, 3))
+        else:
+            box.pack_forget()
+        card._orch_expanded = bool(expanded)
+        if user:
+            card._orch_user_expanded = bool(expanded)
+        if arrow is not None:
+            arrow.configure(text="▾" if expanded else "▸")
+        if update:
+            self.scroll.update_scroll(reset=False)
 
     def _mark_icon(self, parent, card, sid, kind, *, is_on, tip):
         """卡片右上角可点击标记图标：左键 toggle（不选中卡片），右键复用卡片菜单。

@@ -115,6 +115,9 @@ class TokenUsage:
     per_model: dict[str, ModelUsage] = field(default_factory=dict)
     assistant_msgs: int = 0  # assistant turns with real token usage (zero-usage stubs excluded)
     empty_usage_skipped: int = 0  # assistant turns with all-zero usage
+    partial_usage_turns: int = 0  # turns whose included usage counts are valid but incomplete
+    unattributed_input_tokens: int = 0  # real input tokens without cache/model split (not priced)
+    unattributed_output_tokens: int = 0  # real output tokens without model attribution (not priced)
     started_at: int | None = None  # epoch ms of first counted assistant turn
     ended_at: int | None = None  # epoch ms of last counted assistant turn
     tool_calls: dict[str, int] = field(default_factory=dict)  # tool_name → call count
@@ -274,6 +277,9 @@ class TokenUsage:
             per_model=_merge_per_model(self.per_model, other.per_model),
             assistant_msgs=self.assistant_msgs + other.assistant_msgs,
             empty_usage_skipped=self.empty_usage_skipped + other.empty_usage_skipped,
+            partial_usage_turns=self.partial_usage_turns + other.partial_usage_turns,
+            unattributed_input_tokens=self.unattributed_input_tokens + other.unattributed_input_tokens,
+            unattributed_output_tokens=self.unattributed_output_tokens + other.unattributed_output_tokens,
             started_at=merged_start,
             ended_at=merged_end,
             tool_calls=merged_tools,
@@ -443,6 +449,65 @@ def _max_ms(a: int | None, b: int | None) -> int | None:
     return max(vals) if vals else None
 
 
+@dataclass(frozen=True)
+class NativeExecutionRef:
+    """Strong/weak upstream reference from a T3 execution unit to its native session.
+
+    ``kind`` is ``thread`` for a provider-native conversation/session and ``task``
+    for a harness-internal delegated task.  Only ``strength == 'strong'`` may be
+    used for automatic cross-source identity stitching.
+    """
+
+    native_id: str
+    driver: str = ""
+    strength: str = ""
+    kind: str = "thread"
+    provider_instance_id: str = ""
+
+
+@dataclass(frozen=True)
+class OrchestrationUnit:
+    """One delegated execution unit in an orchestration tree.
+
+    Token/cost fields describe this unit's own provider turns only; descendants
+    are separate units in the flattened tree, so summing visible units does not
+    double-count nested delegation.  ``cost_usd`` is the exact priced portion;
+    partial/unavailable/unattributed counters separately expose incompleteness.
+    """
+
+    unit_id: str
+    title: str | None
+    status: str
+    origin: str                      # app_owned / provider_native / …
+    provider_instance_id: str        # account/config instance, e.g. antigravity_3
+    provider_key: str                # harness key used for icons: devin/claude/…
+    driver: str = ""
+    model: str = ""
+    depth: int = 1
+    started_at: int | None = None
+    completed_at: int | None = None
+    cost_usd: float | None = None
+    input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
+    cache_read_input_tokens: int = 0
+    output_tokens: int = 0
+    assistant_turns: int = 0
+    partial_usage_turns: int = 0
+    empty_usage_skipped: int = 0
+    unattributed_input_tokens: int = 0
+    unattributed_output_tokens: int = 0
+    native_ref: NativeExecutionRef | None = None
+
+
+@dataclass(frozen=True)
+class OrchestrationInfo:
+    """Orchestration metadata attached to a root session report."""
+
+    provider_chain: tuple[str, ...] = ()   # ordered providerInstanceId segments
+    units: tuple[OrchestrationUnit, ...] = ()
+    native_refs: tuple[NativeExecutionRef, ...] = ()  # root handoff segments
+
+
 @dataclass
 class SessionMeta:
     """Lightweight metadata for a session file (for list views)."""
@@ -504,6 +569,8 @@ class SessionReport:
                                     # tokens are pure waste)
     subagent_names: tuple[str, ...] = ()  # folded named workers (summaries
                                           # agent_name; anonymous ones omitted)
+    orchestration: OrchestrationInfo | None = None  # T3 delegated execution tree
+    reconciliation: tuple = ()  # cross-source native/T3 metering comparison rows
     churn_ratio: float | None = None  # deleted / added (rework fraction)
     unseen_writes: int = 0  # Write calls whose target file hadn't been touched yet
                             # in this session (F1 exposure: prior size assumed 0)

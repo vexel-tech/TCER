@@ -122,6 +122,9 @@ def report_row_dict(r: SessionReport) -> dict:
         "cache_write_1h_tokens": u.cache_write_1h_tokens,
         "cache_read_tokens": u.cache_read_input_tokens,
         "output_tokens": u.output_tokens,
+        "partial_usage_turns": u.partial_usage_turns,
+        "unattributed_input_tokens": u.unattributed_input_tokens,
+        "unattributed_output_tokens": u.unattributed_output_tokens,
         "total_tokens": u.total,
         "chr": r.chr,
         "io_ratio": r.io_ratio,
@@ -264,6 +267,7 @@ def to_json(reports: list[SessionReport], agg: SessionReport, n_sessions: int) -
 _CSV_FIELDS = [
     "session_id", "source", "started_at", "ended_at", "is_subagent", "subagent_count", "killed_subagent_count", "assistant_turns", "input_tokens",
     "cache_write_tokens", "cache_read_tokens", "output_tokens",
+    "partial_usage_turns", "unattributed_input_tokens", "unattributed_output_tokens",
     "total_tokens", "chr", "io_ratio", "cost_usd", "cost_per_mt",
     "tcer", "cpe", "net_loc", "caf",
     "task_type", "ta_tcer",

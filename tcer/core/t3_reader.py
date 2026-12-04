@@ -36,7 +36,16 @@ import sqlite3
 from pathlib import Path
 
 from tcer.core import pricing
-from tcer.core.models import ProjectRef, SessionMeta, TokenUsage, ToolOp, TurnStat
+from tcer.core.models import (
+    NativeExecutionRef,
+    OrchestrationInfo,
+    OrchestrationUnit,
+    ProjectRef,
+    SessionMeta,
+    TokenUsage,
+    ToolOp,
+    TurnStat,
+)
 from tcer.core.parse_util import as_int as _as_int, first_str as _first_str
 from tcer.core.reader import parse_timestamp_ms, truncate_summary
 
@@ -44,6 +53,7 @@ _T3_THREADS = "orchestration_v2_projection_threads"
 _T3_PTURNS = "orchestration_v2_projection_provider_turns"
 _T3_ITEMS = "orchestration_v2_projection_turn_items"
 _T3_PSESSIONS = "orchestration_v2_projection_provider_sessions"
+_T3_PTHREADS = "orchestration_v2_projection_provider_threads"
 _T3_SUBAGENTS = "orchestration_v2_projection_subagents"
 _T3_PROJECTS = "projection_projects"
 
@@ -127,9 +137,10 @@ def list_project_refs() -> list[ProjectRef]:
             "where deleted_at is null and archived_at is null "
             "order by title, project_id").fetchall()
         for r in rows:
+            root_where = _root_threads_where(con)
             n = con.execute(
                 f"select count(*) from {_T3_THREADS} where project_id = ? "
-                "and deleted_at is null and thread_id not like 'import:%'",
+                f"and deleted_at is null and {root_where}",
                 (r["project_id"],),
             ).fetchone()[0]
             if n <= 0:
@@ -165,6 +176,54 @@ def _project_id(ref: ProjectRef) -> str:
     return ref.key[len("t3::"):] if ref.key.startswith("t3::") else ref.key
 
 
+def _root_threads_where(con: sqlite3.Connection) -> str:
+    """SQL predicate for top-level orchestration threads (not delegated children)."""
+    clauses = [
+        "thread_id not like 'import:%'",
+        "coalesce(json_extract(payload_json, '$.lineage.relationshipToParent'), '') <> 'subagent'",
+    ]
+    if _has_table(con, _T3_SUBAGENTS):
+        clauses.append(
+            f"thread_id not in (select child_thread_id from {_T3_SUBAGENTS} "
+            "where child_thread_id is not null)"
+        )
+    return " and ".join(clauses)
+
+
+def thread_is_child(db_path: Path, thread_id: str) -> bool:
+    """True when *thread_id* is a delegated child thread of another T3 thread."""
+    try:
+        with _connect(db_path) as con:
+            if _has_table(con, _T3_SUBAGENTS) and con.execute(
+                    f"select 1 from {_T3_SUBAGENTS} where child_thread_id = ? limit 1",
+                    (thread_id,)).fetchone():
+                return True
+            if not _has_table(con, _T3_THREADS):
+                return False
+            row = con.execute(
+                f"select payload_json from {_T3_THREADS} where thread_id = ?",
+                (thread_id,)).fetchone()
+    except sqlite3.Error:
+        return False
+    if row is None:
+        return False
+    lineage = _json_obj(row["payload_json"]).get("lineage")
+    return isinstance(lineage, dict) and lineage.get("relationshipToParent") == "subagent"
+
+
+def _is_real_user_message(payload: dict, *, legacy_allow: bool) -> bool:
+    """Whether a T3 user_message came from a real person.
+
+    Delegated children store dispatch prompts as user_message rows with
+    ``createdBy='agent'``; server continuations are not user input either.
+    Older rows without createdBy are accepted only for root threads.
+    """
+    created = payload.get("createdBy")
+    if created is not None:
+        return str(created).lower() == "user"
+    return legacy_allow
+
+
 def sessions_for_project(project: str | ProjectRef) -> list[str]:
     """Thread ids for the project (imported copies excluded)."""
     ref = project if isinstance(project, ProjectRef) else resolve_project(project)
@@ -175,9 +234,10 @@ def sessions_for_project(project: str | ProjectRef) -> list[str]:
     with _connect(db) as con:
         if not _has_table(con, _T3_THREADS):
             return []
+        root_where = _root_threads_where(con)
         rows = con.execute(
             f"select thread_id from {_T3_THREADS} where project_id = ? "
-            "and deleted_at is null and thread_id not like 'import:%' "
+            f"and deleted_at is null and {root_where} "
             "order by created_at, thread_id",
             (pid,),
         ).fetchall()
@@ -192,9 +252,10 @@ def latest_activity_ms(project: str | ProjectRef) -> int | None:
     with _connect(db) as con:
         if not _has_table(con, _T3_THREADS):
             return None
+        root_where = _root_threads_where(con)
         row = con.execute(
             f"select max(updated_at) as m from {_T3_THREADS} where project_id = ? "
-            "and deleted_at is null and thread_id not like 'import:%'",
+            f"and deleted_at is null and {root_where}",
             (_project_id(ref),),
         ).fetchone()
     return _ts(row["m"]) if row and row["m"] else None
@@ -244,12 +305,37 @@ _PROVIDER_ALIASES = {
 
 
 def provider_key(provider_instance_id: str | None) -> str:
-    """``acpRegistry_devin`` → ``devin``；未知原样小写返回（不编造）。"""
+    """Provider-instance → harness key；账号/配置后缀不冒充新 harness。"""
     s = str(provider_instance_id or "").strip()
     low = s.lower()
     if low.startswith("acpregistry_"):
         low = low[len("acpregistry_"):]
-    return _PROVIDER_ALIASES.get(low, low)
+    if low in _PROVIDER_ALIASES:
+        return _PROVIDER_ALIASES[low]
+    for base in ("antigravity", "claudeagent", "codex", "opencode", "omp", "pi", "devin"):
+        if low.startswith(base + "_"):
+            return _PROVIDER_ALIASES.get(base, base)
+    return low
+
+
+def _native_ref(obj, *, kind: str, provider_instance_id: str | None = None,
+                key: str = "nativeThreadRef") -> NativeExecutionRef | None:
+    """Normalize T3 nativeThreadRef/nativeTaskRef payloads."""
+    if not isinstance(obj, dict):
+        return None
+    ref = obj.get(key)
+    if not isinstance(ref, dict):
+        return None
+    native_id = str(ref.get("nativeId") or "").strip()
+    if not native_id:
+        return None
+    return NativeExecutionRef(
+        native_id=native_id,
+        driver=str(ref.get("driver") or obj.get("driver") or ""),
+        strength=str(ref.get("strength") or ""),
+        kind=kind,
+        provider_instance_id=str(provider_instance_id or obj.get("providerInstanceId") or ""),
+    )
 
 
 def subagent_ids(db_path: Path, thread_id: str) -> list[str]:
@@ -269,8 +355,182 @@ def subagent_ids(db_path: Path, thread_id: str) -> list[str]:
     return [str(r["child_thread_id"]) for r in rows]
 
 
+def descendant_subagent_ids(db_path: Path, thread_id: str) -> list[str]:
+    """All reachable delegated descendants, depth-first, each exactly once."""
+    out: list[str] = []
+    seen = {thread_id}
+
+    def walk(tid: str) -> None:
+        for child in subagent_ids(db_path, tid):
+            if child in seen:
+                continue
+            seen.add(child)
+            out.append(child)
+            walk(child)
+
+    walk(thread_id)
+    return out
+
+
 def subagents_of(db_path: Path, thread_id: str) -> int:
-    return len(subagent_ids(db_path, thread_id))
+    return len(descendant_subagent_ids(db_path, thread_id))
+
+
+def provider_chain(db_path: Path, thread_id: str) -> tuple[str, ...]:
+    """Ordered providerInstanceId segments for a thread, including handoffs."""
+    try:
+        with _connect(db_path) as con:
+            if not _has_table(con, _T3_PTHREADS):
+                raise sqlite3.Error("provider_threads projection unavailable")
+            rows = con.execute(
+                f"select provider_instance_id, provider, payload_json "
+                f"from {_T3_PTHREADS} where thread_id = ? and first_run_ordinal is not null "
+                "order by first_run_ordinal, provider_thread_id",
+                (thread_id,),
+            ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    chain: list[str] = []
+    for r in rows:
+        p = _json_obj(r["payload_json"])
+        inst = _first_str(r["provider_instance_id"], p.get("providerInstanceId"),
+                          r["provider"])
+        if inst and (not chain or chain[-1] != inst):
+            chain.append(str(inst))
+    if chain:
+        return tuple(chain)
+    try:
+        meta = read_session_meta(db_path, thread_id)
+    except FileNotFoundError:
+        return ()
+    # SessionMeta only carries the harness key; without provider_threads we can
+    # at least expose the current instance recorded on the thread row.
+    try:
+        with _connect(db_path) as con:
+            row = con.execute(
+                f"select provider_instance_id, default_provider from {_T3_THREADS} "
+                "where thread_id = ?", (thread_id,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    inst = _first_str(row["provider_instance_id"] if row else None,
+                      row["default_provider"] if row else None)
+    return (str(inst),) if inst else ()
+
+
+def orchestration_info(db_path: Path, thread_id: str) -> OrchestrationInfo:
+    """Delegated execution tree + provider handoff chain for a root thread.
+
+    The function intentionally uses direct per-thread usage for every child:
+    nested children appear as their own rows, so visible rows add up without
+    double-counting.  Costs are the exact priced portion only; unavailable and
+    unattributed portions stay visible as counters rather than fake dollars.
+    """
+    from tcer.core import metrics
+
+    try:
+        with _connect(db_path) as con:
+            if not _has_table(con, _T3_SUBAGENTS):
+                return OrchestrationInfo(provider_chain=provider_chain(db_path, thread_id))
+            edge_rows = con.execute(
+                f"select subagent_id, thread_id, run_id, parent_node_id, provider, driver, "
+                f"provider_instance_id, child_thread_id, origin, status, started_at, "
+                f"completed_at, payload_json from {_T3_SUBAGENTS} "
+                "where child_thread_id is not null"
+            ).fetchall()
+            thread_rows = con.execute(
+                f"select thread_id, title, payload_json from {_T3_THREADS}"
+            ).fetchall() if _has_table(con, _T3_THREADS) else []
+            provider_rows = con.execute(
+                f"select thread_id, provider_instance_id, first_run_ordinal, payload_json "
+                f"from {_T3_PTHREADS}"
+            ).fetchall() if _has_table(con, _T3_PTHREADS) else []
+    except sqlite3.Error:
+        return OrchestrationInfo(provider_chain=provider_chain(db_path, thread_id))
+
+    thread_meta: dict[str, tuple[str | None, dict]] = {}
+    for tr in thread_rows:
+        thread_meta[str(tr["thread_id"])] = (tr["title"], _json_obj(tr["payload_json"]))
+
+    provider_refs: dict[str, list[tuple[int, str, NativeExecutionRef]]] = {}
+    for pr in provider_rows:
+        pp = _json_obj(pr["payload_json"])
+        inst = _first_str(pr["provider_instance_id"], pp.get("providerInstanceId"))
+        ref = _native_ref(pp, kind="thread", provider_instance_id=inst)
+        if ref is not None:
+            provider_refs.setdefault(str(pr["thread_id"]), []).append(
+                (_as_int(pr["first_run_ordinal"]) or 0, str(inst or ""), ref))
+
+    root_native_refs = tuple(
+        ref for _ordinal, _inst, ref in sorted(provider_refs.get(thread_id, [])))
+
+    def _thread_native_ref(tid: str, inst: str | None) -> NativeExecutionRef | None:
+        rows = provider_refs.get(tid, [])
+        if inst:
+            rows = [row for row in rows if row[1] == inst] or rows
+        return rows[-1][2] if rows else None
+
+    children: dict[str, list[sqlite3.Row]] = {}
+    for er in edge_rows:
+        children.setdefault(str(er["thread_id"]), []).append(er)
+    for rows in children.values():
+        rows.sort(key=lambda r: (str(r["started_at"] or ""), str(r["subagent_id"] or "")))
+
+    units: list[OrchestrationUnit] = []
+    seen = {thread_id}
+
+    def walk(parent: str, depth: int) -> None:
+        for er in children.get(parent, []):
+            child = str(er["child_thread_id"] or "")
+            if not child or child in seen:
+                continue
+            seen.add(child)
+            ep = _json_obj(er["payload_json"])
+            child_title, child_tp = thread_meta.get(child, (None, {}))
+            csel = child_tp.get("modelSelection") if isinstance(child_tp.get("modelSelection"), dict) else {}
+            esel = ep.get("modelSelection") if isinstance(ep.get("modelSelection"), dict) else {}
+            raw_model = _first_str(ep.get("model"), esel.get("model"), csel.get("model"))
+            inst = _first_str(er["provider_instance_id"], ep.get("providerInstanceId"),
+                              er["provider"], er["driver"])
+            try:
+                u = _aggregate_single(db_path, child, legacy_user_messages=False)
+            except FileNotFoundError:
+                u = TokenUsage()
+            cost = metrics.cost_usd(u) if u.assistant_msgs else None
+            native_ref = (_native_ref(ep, kind="task", provider_instance_id=inst,
+                                      key="nativeTaskRef")
+                          or _thread_native_ref(child, str(inst or "")))
+            units.append(OrchestrationUnit(
+                unit_id=child,
+                title=_first_str(ep.get("title"), child_title),
+                status=str(er["status"] or ep.get("status") or "").lower(),
+                origin=str(er["origin"] or ep.get("origin") or ""),
+                provider_instance_id=str(inst or ""),
+                provider_key=provider_key(inst),
+                driver=str(er["driver"] or ep.get("driver") or ""),
+                model=pricing.normalize(raw_model) if raw_model else "",
+                depth=depth,
+                started_at=_ts(er["started_at"] or ep.get("startedAt")),
+                completed_at=_ts(er["completed_at"] or ep.get("completedAt")),
+                cost_usd=cost,
+                input_tokens=u.input_tokens,
+                cache_creation_input_tokens=u.cache_creation_input_tokens,
+                cache_read_input_tokens=u.cache_read_input_tokens,
+                output_tokens=u.output_tokens,
+                assistant_turns=u.assistant_msgs,
+                partial_usage_turns=u.partial_usage_turns,
+                empty_usage_skipped=u.empty_usage_skipped,
+                unattributed_input_tokens=u.unattributed_input_tokens,
+                unattributed_output_tokens=u.unattributed_output_tokens,
+                native_ref=native_ref,
+            ))
+            walk(child, depth + 1)
+
+    walk(thread_id, 1)
+    return OrchestrationInfo(
+        provider_chain=provider_chain(db_path, thread_id),
+        units=tuple(units),
+        native_refs=root_native_refs,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -317,6 +577,12 @@ _T3_TOOL_MAP = {
     "askuserquestion": "AskUserQuestion",
     "ask_user_question": "AskUserQuestion",
     "mcp_call_tool": "mcp",
+    # T3 编排控制面：不是文件编辑工具，统一归入 Task（子代理/委派维度）。
+    "delegate_task": "Task",
+    "task_status": "Task",
+    "task_cancel": "Task",
+    "t3_thread_read": "Task",
+    "orchestrator_capabilities": "Task",
 }
 
 _T3_ITEM_TOOL = {
@@ -339,6 +605,13 @@ def _canonical_tool(raw: str, item_type: str, payload: dict) -> str:
         if not name:
             return "Tool"
         lower = str(name).lower().strip()
+        m = re.fullmatch(r"called\s+(.+?)\s+from\s+t3-code", lower)
+        if m:
+            lower = m.group(1).replace("-", "_")
+        for prefix in ("mcp__t3-code__", "t3-code."):
+            if lower.startswith(prefix):
+                lower = lower[len(prefix):]
+        lower = lower.replace("-", "_")
         if lower in _T3_TOOL_MAP:
             return _T3_TOOL_MAP[lower]
         if lower.startswith("mcp__") or lower.startswith("mcp_"):
@@ -374,16 +647,40 @@ def _item_path(payload: dict) -> str:
 
 
 def aggregate_usage(db_path: Path, thread_id: str) -> TokenUsage:
-    u = _aggregate_single(db_path, thread_id)
-    for child in subagent_ids(db_path, thread_id):
+    """Usage of a root thread with every descendant folded exactly once."""
+    usages: list[TokenUsage] = []
+    seen = {thread_id}
+
+    def collect(tid: str, *, root: bool) -> None:
         try:
-            u = u.merge(_aggregate_single(db_path, child))
+            usages.append(_aggregate_single(
+                db_path, tid, legacy_user_messages=root))
         except FileNotFoundError:
-            continue
-    return u
+            return
+        for child in subagent_ids(db_path, tid):
+            if child in seen:
+                continue
+            seen.add(child)
+            collect(child, root=False)
+
+    collect(thread_id, root=True)
+    return TokenUsage.merge_many(usages)
 
 
-def _aggregate_single(db_path: Path, thread_id: str) -> TokenUsage:
+def _turn_model(usage: dict | None, turn_payload: dict, default: str) -> str:
+    """Best per-turn model id; empty when attribution would be fabricated."""
+    models = usage.get("models") if isinstance(usage, dict) else None
+    raw = None
+    if isinstance(models, list) and len(models) == 1:
+        raw = models[0]
+    elif not models:
+        raw = _first_str(turn_payload.get("model"), default)
+    # len(models) > 1 cannot be allocated exactly across models.
+    return pricing.normalize(raw) if raw else ""
+
+
+def _aggregate_single(db_path: Path, thread_id: str, *,
+                      legacy_user_messages: bool = True) -> TokenUsage:
     u = TokenUsage()
     with _connect(db_path) as con:
         trow = con.execute(
@@ -443,10 +740,23 @@ def _aggregate_single(db_path: Path, thread_id: str) -> TokenUsage:
         pid = str(r["provider_turn_id"])
         turn_no += 1
         turn_of[pid] = turn_no
-        if not usage or usage.get("usageStatus") != "complete":
+        turn_model = _turn_model(usage, p, model)
+        if turn_model:
+            u.models.add(turn_model)
+        if isinstance(usage, dict):
+            other = usage.get("otherUsage")
+            if isinstance(other, dict):
+                # 上游账本确认存在、但缺缓存/模型拆分的原生子代理或压缩用量；
+                # 单列保留真实性，绝不并入 per_model 精确定价。
+                u.unattributed_input_tokens += _as_int(other.get("inputTokens"))
+                u.unattributed_output_tokens += _as_int(other.get("outputTokens"))
+        ustatus = str(usage.get("usageStatus") or "") if isinstance(usage, dict) else ""
+        if ustatus not in ("complete", "partial"):
             # usageStatus unavailable → 真实成本存在但本地无计量（显示不适用）
             u.empty_usage_skipped += 1
             continue
+        if ustatus == "partial":
+            u.partial_usage_turns += 1
         i = _as_int(usage.get("inputTokens"))
         cr = _as_int(usage.get("cachedInputTokens"))
         cw = _as_int(usage.get("cacheCreationTokens"))
@@ -465,7 +775,7 @@ def _aggregate_single(db_path: Path, thread_id: str) -> TokenUsage:
         u.cache_creation_input_tokens += cw
         u.reasoning_output_tokens += rsn
         u.assistant_msgs += 1
-        u.bucket(model).add(net_i, cw, cr, o)
+        u.bucket(turn_model).add(net_i, cw, cr, o)
         ctx = i + cw  # inputTokens 可能已含 cache_write；峰值取大者
         u.peak_input_tokens = max(u.peak_input_tokens, ctx)
         start = _ts(r["started_at"])
@@ -475,7 +785,7 @@ def _aggregate_single(db_path: Path, thread_id: str) -> TokenUsage:
         u.turn_stats.append(TurnStat(
             turn=turn, ts=start, input_tokens=net_i, cache_write=cw,
             cache_read=cr, output_tokens=o, duration_ms=dur,
-            model=model,
+            model=turn_model,
         ))
 
     # ── turn items: prompts / tools / thinking / errors / timeline ──
@@ -489,7 +799,8 @@ def _aggregate_single(db_path: Path, thread_id: str) -> TokenUsage:
         turn = turn_of.get(pturn, 0)
         if itype == "user_message":
             text = o.get("text") if isinstance(o.get("text"), str) else ""
-            if text.strip():
+            if text.strip() and _is_real_user_message(
+                    o, legacy_allow=legacy_user_messages):
                 u.user_msgs += 1
                 u.user_message_texts.append(truncate_summary(text.strip(), 500))
                 if not u.first_prompt_chars:
@@ -531,20 +842,29 @@ _DIFF_DEL = re.compile(r"^-(?!--)")
 
 
 def _loc_scan(db_path: Path, thread_id: str, meta: SessionMeta):
-    """``(SessionLoc, has_signal)``: replay successful file_change diffs."""
+    """``(SessionLoc, has_signal)`` with descendants folded exactly once."""
     from tcer.core.loc import _LocAccumulator, merge_session_locs
-    acc, sig = _loc_scan_single(db_path, thread_id)
-    children = subagent_ids(db_path, thread_id)
-    if not children:
-        return acc, sig
-    slocs = [acc]
-    for child in children:
+    seen: set[str] = set()
+    slocs = []
+    sig = False
+
+    def fold(tid: str) -> None:
+        nonlocal sig
+        if tid in seen:
+            return
+        seen.add(tid)
         try:
-            sl, s = _loc_scan_single(db_path, child)
+            sl, saw = _loc_scan_single(db_path, tid)
         except FileNotFoundError:
-            continue
+            return
         slocs.append(sl)
-        sig = sig or s
+        sig = sig or saw
+        for child in subagent_ids(db_path, tid):
+            fold(child)
+
+    fold(thread_id)
+    if not slocs:
+        return _LocAccumulator().finish(), False
     return merge_session_locs(slocs), sig
 
 
@@ -606,6 +926,7 @@ def read_user_messages(db_path: Path, thread_id: str) -> list[str]:
 
 def read_user_messages_timed(db_path: Path, thread_id: str) -> list[tuple[str, int | None]]:
     out: list[tuple[str, int | None]] = []
+    legacy_allow = not thread_is_child(db_path, thread_id)
     with _connect(db_path) as con:
         if not _has_table(con, _T3_ITEMS):
             return []
@@ -617,7 +938,7 @@ def read_user_messages_timed(db_path: Path, thread_id: str) -> list[tuple[str, i
     for r in rows:
         o = _json_obj(r["payload_json"])
         text = o.get("text") if isinstance(o.get("text"), str) else ""
-        if not text.strip():
+        if not text.strip() or not _is_real_user_message(o, legacy_allow=legacy_allow):
             continue
         out.append((truncate_summary(text.strip(), 500),
                     _ts(o.get("startedAt"))))

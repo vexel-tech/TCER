@@ -12,7 +12,14 @@ from pathlib import Path
 import pytest
 
 from tcer.core import metrics
-from tcer.core.models import SessionMeta, TokenUsage, ToolOp, TurnStat
+from tcer.core.models import (
+    OrchestrationInfo,
+    OrchestrationUnit,
+    SessionMeta,
+    TokenUsage,
+    ToolOp,
+    TurnStat,
+)
 
 tk = pytest.importorskip("tkinter")
 
@@ -130,6 +137,49 @@ def test_metric_panel_renders(root, reports):
     panel.update(reports[0])
     root.update_idletasks()
     panel.clear()
+    frame.destroy()
+
+
+def test_session_column_t3_orchestration_card(root):
+    """T3 根任务卡：子执行单元可折叠，搜索子任务标题会命中根卡。"""
+    from types import SimpleNamespace
+    from tcer.gui.views import SessionColumn, root_cost_text
+
+    frame = tk.Frame(root)
+    frame.pack()
+    ctl = SimpleNamespace(
+        toggle_session_pin=lambda sid: None,
+        toggle_session_flag=lambda sid: None,
+        on_select_session=lambda sid: None,
+        show_transcript=lambda *a, **k: None,
+    )
+    col = SessionColumn(frame, ctl)
+    rep = _report("root-t3", 100)
+    rep.meta.source = "t3"
+    rep.meta.thread_source = "antigravity"
+    rep.usage.partial_usage_turns = 1
+    rep.orchestration = OrchestrationInfo(
+        provider_chain=("acpRegistry_devin", "claudeAgent", "antigravity_3"),
+        units=(OrchestrationUnit(
+            unit_id="child-1", title="并行审查批次A", status="failed",
+            origin="app_owned", provider_instance_id="antigravity_3",
+            provider_key="antigravity", model="gemini-4-carbon",
+            cost_usd=1.25, output_tokens=123,
+        ),),
+    )
+    col.update([rep])
+    root.update_idletasks()
+    assert len(col._all_cards) == 1
+    card = col._all_cards[0]
+    assert getattr(card, "_orch_child_box", None) is not None
+    assert not card._orch_child_box.winfo_manager()       # 默认折叠
+    assert root_cost_text(rep).startswith("≥$")          # partial 不伪装精确成本
+    col._set_card_orch_expanded(card, True, user=True)
+    root.update_idletasks()
+    assert card._orch_child_box.winfo_manager() == "pack"
+    col._filter_var.set("并行审查")
+    root.update_idletasks()
+    assert len(col._reports) == 1                         # 子标题命中根任务
     frame.destroy()
 
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2052,6 +2053,9 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "workflow_store": (_I, "工作流键值存储，非会话计量"),
         "workflow_triggers": (_I, "工作流触发器，非会话计量"),
         "workflow_waits": (_I, "工作流等待状态，非会话计量"),
+        "layout_command_approvals": (_I, "界面命令批准状态，非会话计量"),
+        "workflow_opened_run_receipts": (_I, "工作流已打开回执，非会话计量"),
+        "workflow_pool_places": (_I, "工作流池位置元数据，非会话计量"),
     },
     "item.type": {
         "user_message": (_H, "提问"),
@@ -2063,6 +2067,11 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "file_search": (_H, "文件搜索"),
         "todo_list": (_H, "TodoWrite"),
         "plan": (_H, "计划项"),
+        "subagent": (_H, "子代理生命周期/交付事件；计量走子线程与 provider 用量"),
+        "handoff": (_H, "provider 上下文交接事件；编排时间线，非工具调用"),
+        "error": (_H, "provider/编排错误事件；不计工具调用"),
+        "run_interrupt_request": (_H, "运行中断请求；非工具调用"),
+        "user_input_request": (_H, "向用户请求输入；非提问本身"),
         "checkpoint": (_I, "检查点，非会话事件"),
         "notification": (_I, "通知，非会话事件"),
     },
@@ -2072,10 +2081,14 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "error": (_H, "工具错误"),
         "pending": (_H, "进行中"),
         "in_progress": (_H, "进行中"),
+        "running": (_H, "运行中"),
+        "waiting": (_H, "等待外部输入/事件"),
+        "interrupted": (_H, "被用户/编排器中断"),
         "cancelled": (_H, "取消"),
     },
     "usage.status": {
         "complete": (_H, "真实数值（有则计）"),
+        "partial": (_H, "已含计数有效但回合不完整；计入并标 partial_usage_turns"),
         "unavailable": (_H, "provider 不报 → 不适用，绝不编数"),
     },
     "thread.provider": {
@@ -2090,9 +2103,30 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
 _T3_CENSUS_VERSION = ""  # statev2 无版本列（desktop-last-started-version 是应用版本）
 
 
+def _t3_provider_status(value: str) -> tuple[str, str]:
+    """T3 providerInstanceId may carry account/config suffixes (antigravity_3)."""
+    if value in T3_REGISTRY["thread.provider"]:
+        return T3_REGISTRY["thread.provider"][value]
+    low = value.lower()
+    for base, label in (("antigravity", "Antigravity 账号/配置实例"),
+                        ("acpregistry_devin", "Devin 账号/配置实例"),
+                        ("claudeagent", "Claude Agent 账号/配置实例"),
+                        ("codex", "Codex 账号/配置实例")):
+        if low == base or low.startswith(base + "_"):
+            return _H, label
+    return UNKNOWN, "未登记 provider 实例：需判断是否为新 harness/账号形态"
+
+
 def _t3_tool_status(name: str) -> tuple[str, str]:
     from tcer.core import t3_reader as t3r
     lower = name.lower().strip()
+    m = re.fullmatch(r"called\s+(.+?)\s+from\s+t3-code", lower)
+    if m:
+        lower = m.group(1).replace("-", "_")
+    for prefix in ("mcp__t3-code__", "t3-code."):
+        if lower.startswith(prefix):
+            lower = lower[len(prefix):]
+    lower = lower.replace("-", "_")
     if lower in t3r._T3_TOOL_MAP:
         return _H, f"映射为 {t3r._T3_TOOL_MAP[lower]}"
     canon = {"read", "edit", "write", "grep", "glob", "bash", "task",
@@ -2102,6 +2136,15 @@ def _t3_tool_status(name: str) -> tuple[str, str]:
         return _H, "原名即规范名"
     if lower in {"manage_task", "run manage_task"}:
         return _H, "后台任务管理（非写文件类），原名计入工具画像"
+    if lower in {"read shell", "kill shell"}:
+        return _H, "终端后台任务查看/终止（非写文件类），原名计入工具画像"
+    if lower in {"toolsearch", "run mcp_t3_code_tool_search",
+                 "listed mcp tools for t3_code"}:
+        return _H, "工具发现/检索（非写文件类），原名计入工具画像"
+    if lower in {"sendmessage", "taskstop", "t3_background_wait"}:
+        return _H, "子代理/后台任务编排控制（非写文件类），原名计入工具画像"
+    if lower == "run ask_question":
+        return _H, "向用户提问（非写文件类），原名计入工具画像"
     if lower.startswith(("mcp__", "mcp_")):
         return _I, "MCP 原名计入工具画像"
     return UNKNOWN, "未登记工具：若是写文件类会漏计 LOC，需判断"
@@ -2171,7 +2214,7 @@ def t3_coverage(db_paths: Iterable[Path] | None = None, *,
                     st = str(usage.get("usageStatus") or "")
                     if st:
                         tally.add("usage.status", st, "", f"{db}:{tid}")
-                    if st != "complete":
+                    if st not in ("complete", "partial"):
                         continue
                     i = t3r._as_int(usage.get("inputTokens"))
                     cr = t3r._as_int(usage.get("cachedInputTokens"))
@@ -2205,7 +2248,9 @@ def t3_coverage(db_paths: Iterable[Path] | None = None, *,
                 if not cross_check_reader:
                     continue
                 try:
-                    u = t3r.aggregate_usage(db, tid)
+                    # 这里是逐线程「自身」守恒；子树折叠由 reader 单测和 audit 聚合层守护，
+                    # 不能把父线程递归折叠后的数值拿来和本线程直读值比较。
+                    u = t3r._aggregate_single(db, tid)
                 except Exception:  # noqa: BLE001
                     continue
                 got = (u.input_tokens, u.output_tokens,
@@ -2228,6 +2273,8 @@ def t3_coverage(db_paths: Iterable[Path] | None = None, *,
     for (dim, value), cnt in sorted(tally.counts.items(), key=lambda kv: (kv[0][0], -kv[1])):
         if dim == "tool":
             status, note = _t3_tool_status(value)
+        elif dim == "thread.provider":
+            status, note = _t3_provider_status(value)
         else:
             status, note = T3_REGISTRY.get(dim, {}).get(
                 value, (UNKNOWN, "未登记：reader 未处理，需判断是否影响指标"))

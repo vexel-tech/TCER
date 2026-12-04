@@ -39,8 +39,16 @@ def db(tmp_path, monkeypatch):
                          status text, payload_json text);
         create table {S}(provider_session_id text, thread_id text,
                          model text, updated_at text, payload_json text);
-        create table {A}(thread_id text, child_thread_id text,
-                         started_at text);
+        create table {A}(subagent_id text, thread_id text, run_id text,
+                         parent_node_id text, provider text, provider_thread_id text,
+                         child_thread_id text, origin text, status text,
+                         started_at text, completed_at text, updated_at text,
+                         payload_json text, driver text, provider_instance_id text,
+                         completion_delivery_state text);
+        create table orchestration_v2_projection_provider_threads(
+            provider_thread_id text, thread_id text, provider text,
+            provider_instance_id text, first_run_ordinal integer,
+            last_run_ordinal integer, payload_json text);
     """)
     con.close()
     monkeypatch.setattr(t3r, "t3_state_db", lambda: p)
@@ -91,6 +99,38 @@ def _item(db: Path, iid: str, tid: str, itype: str, payload: dict,
     con.execute(
         f"insert into {I} values(?,?,?,?,?,?,?)",
         (iid, tid, pid, ordinal, itype, status, _j(payload)))
+    con.commit(); con.close()
+
+
+def _edge(db: Path, parent: str, child: str, *, title: str = "子任务",
+          status: str = "completed", provider: str = "acpRegistry_devin",
+          model: str = "swe-2-1-medium", origin: str = "app_owned") -> None:
+    payload = {"title": title, "origin": origin, "providerInstanceId": provider,
+               "model": model, "modelSelection": {"instanceId": provider, "model": model}}
+    con = sqlite3.connect(db)
+    con.execute(
+        f"insert into {A}(subagent_id, thread_id, parent_node_id, provider, "
+        f"child_thread_id, origin, status, started_at, completed_at, updated_at, "
+        f"payload_json, driver, provider_instance_id) "
+        "values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (f"node:{child}", parent, "node:parent", provider, child, origin, status,
+         "2026-01-01T10:00:00Z", "2026-01-01T10:30:00Z",
+         "2026-01-01T10:30:00Z", _j(payload), provider, provider))
+    con.commit(); con.close()
+
+
+def _provider_thread(db: Path, tid: str, instance: str, ordinal: int,
+                     native_id: str | None = None) -> None:
+    payload = {"providerInstanceId": instance}
+    if native_id:
+        payload["driver"] = instance.split("_", 1)[0]
+        payload["nativeThreadRef"] = {
+            "driver": payload["driver"], "nativeId": native_id, "strength": "strong"}
+    con = sqlite3.connect(db)
+    con.execute(
+        "insert into orchestration_v2_projection_provider_threads values(?,?,?,?,?,?,?)",
+        (f"pt:{tid}:{ordinal}", tid, instance, instance, ordinal, ordinal,
+         _j(payload)))
     con.commit(); con.close()
 
 
@@ -181,15 +221,79 @@ def test_user_messages_and_subagent_fold(db):
     _thread(db, "sub1")
     _item(db, "s1", "sub1", "user_message", {"text": "child"})
     _pturn(db, "psub", "sub1", 0, _complete(o=10))
-    con = sqlite3.connect(db)
-    con.execute(
-        f"insert into {A} values('t1','sub1','2026-01-01T10:00:00Z')")
-    con.commit(); con.close()
+    _edge(db, "t1", "sub1")
     u = t3r.aggregate_usage(db, "t1")
-    assert u.user_msgs == 3                     # 父 2 + 折叠子 1
+    # 子线程的派发 prompt 不是用户提问；fixture 未标 createdBy 时仅根线程按旧格式兼容计数。
+    assert u.user_msgs == 2
     assert u.slash_command_count == 1
     assert u.output_tokens == 10 and u.input_tokens == 400   # 子代理用量并入父
     assert t3r.subagents_of(db, "t1") == 1
+
+
+def test_child_threads_excluded_and_nested_fold_once(db):
+    _project(db, "p1", "c:/repo/a")
+    _thread(db, "root")
+    _thread(db, "child")
+    _thread(db, "grandchild")
+    _pturn(db, "pr", "root", 0, _complete(o=1))
+    _pturn(db, "pc", "child", 0, _complete(o=2))
+    _pturn(db, "pg", "grandchild", 0, _complete(o=3))
+    _edge(db, "root", "child")
+    _edge(db, "child", "grandchild")
+    ref = t3r.list_project_refs()[0]
+    assert t3r.sessions_for_project(ref) == ["root"]
+    u = t3r.aggregate_usage(db, "root")
+    assert u.output_tokens == 6  # 嵌套后代递归折叠；每层只计一次
+    assert t3r.subagents_of(db, "root") == 2  # 计数包含全部后代执行单元
+
+
+def test_turn_models_partial_and_other_usage(db):
+    _thread(db, "t1", model="gemini-4-carbon")
+    u1 = _complete(o=10)
+    u1["models"] = ["claude-fable-5-2"]
+    u1["otherUsage"] = {"inputTokens": 100, "outputTokens": 7}
+    u2 = _complete(i=500, o=20, cr=0, cw=0, rsn=0)
+    u2["usageStatus"] = "partial"
+    u2["models"] = ["gemini-4-carbon-high"]
+    _pturn(db, "p1", "t1", 0, u1)
+    _pturn(db, "p2", "t1", 1, u2)
+    u = t3r.aggregate_usage(db, "t1")
+    assert u.assistant_msgs == 2
+    assert u.partial_usage_turns == 1
+    assert u.unattributed_input_tokens == 100
+    assert u.unattributed_output_tokens == 7
+    assert u.per_model["claude-fable-5-2"].output_tokens == 10
+    assert u.per_model["gemini-4-carbon"].output_tokens == 20  # high 归一到同族价键
+    assert u.turn_stats[0].model == "claude-fable-5-2"
+
+
+def test_orchestration_info_units_and_provider_chain(db):
+    _thread(db, "root")
+    _thread(db, "child")
+    _pturn(db, "pc", "child", 0, _complete(o=12))
+    _edge(db, "root", "child", title="并行审查", provider="antigravity_3",
+          model="gemini-4-carbon", status="failed")
+    _provider_thread(db, "root", "acpRegistry_devin", 1, native_id="native-devin")
+    _provider_thread(db, "root", "claudeAgent", 2, native_id="native-claude")
+    _provider_thread(db, "root", "antigravity_3", 3, native_id="native-agy")
+    _provider_thread(db, "child", "antigravity_3", 1, native_id="native-child")
+    info = t3r.orchestration_info(db, "root")
+    assert info.provider_chain == ("acpRegistry_devin", "claudeAgent", "antigravity_3")
+    assert [r.native_id for r in info.native_refs] == [
+        "native-devin", "native-claude", "native-agy"]
+    assert all(r.strength == "strong" and r.kind == "thread" for r in info.native_refs)
+    assert len(info.units) == 1
+    unit = info.units[0]
+    assert unit.title == "并行审查"
+    assert unit.status == "failed"
+    assert unit.provider_key == "antigravity"      # 账号实例后缀不冒充新 harness
+    assert unit.provider_instance_id == "antigravity_3"
+    assert unit.model == "gemini-4-carbon"
+    assert unit.output_tokens == 12
+    assert unit.cost_usd is not None
+    assert unit.native_ref is not None
+    assert unit.native_ref.native_id == "native-child"
+    assert unit.native_ref.kind == "thread"
 
 
 def test_project_grouping(db):
@@ -201,3 +305,62 @@ def test_project_grouping(db):
     assert len(refs) == 2
     got = {t for r in refs for t in t3r.sessions_for_project(r)}
     assert got == {"t1", "t2"}
+
+
+def test_cross_source_native_ref_resolution(db, tmp_path, monkeypatch):
+    """strong nativeThreadRef 可解析到本地 Devin sessions.db；task/weak 不自动缝合。"""
+    from tcer.core import cross_source, devin_reader
+    from tcer.core.models import NativeExecutionRef
+
+    devin_db = tmp_path / "sessions.db"
+    con = sqlite3.connect(devin_db)
+    con.execute("create table sessions(id text)")
+    con.execute("insert into sessions values('granite-tilapia')")
+    con.commit(); con.close()
+    monkeypatch.setattr(devin_reader, "discover_databases", lambda: [devin_db])
+    cross_source.clear_cache()
+
+    ref = NativeExecutionRef("granite-tilapia", driver="acpRegistry",
+                             strength="strong", kind="thread",
+                             provider_instance_id="acpRegistry_devin")
+    link = cross_source.resolve_native_ref(ref)
+    assert link is not None and link.exists and link.source == "devin"
+    assert link.path == devin_db
+
+    task = NativeExecutionRef("abc", driver="claudeAgent", strength="strong",
+                              kind="task", provider_instance_id="claudeAgent")
+    task_link = cross_source.resolve_native_ref(task)
+    assert task_link is not None and not task_link.exists
+    assert "内部任务" in task_link.note
+
+    weak = NativeExecutionRef("missing", driver="acpRegistry", strength="weak",
+                              kind="thread", provider_instance_id="acpRegistry_devin")
+    weak_link = cross_source.resolve_native_ref(weak)
+    assert weak_link is not None and not weak_link.exists
+    assert "弱引用" in weak_link.note
+
+
+def test_cross_source_reconciliation_classification():
+    """对账分类：T3 未计量→原生权威；缓存读拆分缺失但总量一致→原生更精确；不一致→冲突。"""
+    from tcer.core.cross_source import reconcile_execution
+    from tcer.core.models import TokenUsage
+
+    native = TokenUsage(input_tokens=258, cache_creation_input_tokens=1000,
+                        cache_read_input_tokens=9000, output_tokens=100,
+                        assistant_msgs=10)
+    t3_empty = TokenUsage(empty_usage_skipped=4)
+    r = reconcile_execution("k", "nid", "devin", t3_empty, native)
+    assert r.status == "native_authoritative"
+
+    # T3 把 cache-read 并入净输入（cacheReadTokens=0），总量仍守恒但成本拆分较差。
+    t3_flat = TokenUsage(input_tokens=9258, cache_creation_input_tokens=1000,
+                         cache_read_input_tokens=0, output_tokens=100,
+                         assistant_msgs=2)
+    r = reconcile_execution("k", "nid", "claude", t3_flat, native)
+    assert r.status == "native_detailed"
+
+    t3_bad = TokenUsage(input_tokens=1, cache_creation_input_tokens=1,
+                        cache_read_input_tokens=1, output_tokens=1,
+                        assistant_msgs=1)
+    r = reconcile_execution("k", "nid", "claude", t3_bad, native)
+    assert r.status == "divergent"
