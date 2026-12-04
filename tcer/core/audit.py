@@ -1149,9 +1149,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # Fresh process-level scan cache so re-audits after code changes re-read files.
+    # 审计是验证工具：必须旁路磁盘缓存层（否则缓存键控本身的 bug 会被缓存
+    # 命中掩盖）；旁路不删除用户的缓存文件。
     try:
         from tcer.core import file_cache
         file_cache.clear()
+        file_cache.set_disk_enabled(False)
     except Exception:  # noqa: BLE001
         pass
 

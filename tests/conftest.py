@@ -18,6 +18,13 @@ from pathlib import Path
 
 import pytest
 
+# 磁盘扫描缓存层默认在测试中关闭：缓存行为测试依赖 clear() 后必定重算，
+# 且测试夹具不应污染用户真实缓存目录。磁盘层自身的测试在模块内用
+# TCER_CACHE_DIR 指向临时目录并显式重新启用。
+from tcer.core import file_cache as _file_cache
+
+_file_cache.set_disk_enabled(False)
+
 
 def _usage(i=0, cw=0, cr=0, o=0) -> dict:
     """Create a token usage dict for testing.
