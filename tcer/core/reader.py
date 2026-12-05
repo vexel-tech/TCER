@@ -7,6 +7,8 @@ conversations and never reads ``message.usage``).
 from __future__ import annotations
 
 import json
+
+from tcer.core import json_fast
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -179,15 +181,20 @@ def iter_messages(path: Path, *, keep_meta: bool = False):
     only ``scan_session`` uses it, to keep the parentUuid chain intact for
     request-start resolution.
     """
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
+    with path.open("rb") as fh:
         for line in fh:
-            # 不 strip：json.loads 本就容忍首尾空白，strip 是整行复制（冷态
-            # 每行一次分配）；空行/纯空白行会走 JSONDecodeError 分支跳过，
+            # fast path：bytes 直解（msgspec C 实现或 stdlib bytes 严格 UTF-8）。
+            # 失败才回退 legacy 路径（errors="replace" 文本解码 + json.loads），
+            # 与改造前逐字节语义一致——非法 UTF-8 行替换字符后照常解析。
+            # 不 strip：json 解析本就容忍首尾空白；空行/纯空白行走失败分支跳过，
             # 与旧行为逐行一致。
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+                obj = json_fast.loads_bytes(line)
+            except Exception:
+                try:
+                    obj = json.loads(line.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
             if not isinstance(obj, dict):
                 continue
             if obj.get("isMeta") is True and not keep_meta:
