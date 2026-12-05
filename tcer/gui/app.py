@@ -169,7 +169,15 @@ class TcerGui:
         silent=True(启动自动检查):仅当有新版才弹,失败/最新不打扰。
         silent=False(用户点按钮):总是弹窗(含「已是最新 / 检查失败」)。
         联网在 daemon 线程进行,绝不阻塞 Tk 主循环。
+
+        源码运行（非 frozen）下静默检查整体跳过：仓库内 ``__version__`` 是
+        发版时写入的静态串，不反映 checkout 的真实新旧——开发者本地代码
+        往往领先最新 Release，版本比较必然误报；且源码用户的更新路径是
+        git pull，「前往下载」按钮对他们本就是错误动作。手动点击（silent=False）
+        不受此限。
         """
+        if silent and not getattr(sys, "frozen", False):
+            return
         def _work():
             release = update_check.latest_release()
             try:

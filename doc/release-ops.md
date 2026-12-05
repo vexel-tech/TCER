@@ -1,6 +1,7 @@
 # 发版与运维（release-ops）
 
 > 发版必须同步手写仓库根 `RELEASE_NOTES.md` 与 `doc/RELEASE_NOTES.md` 详细中文说明，不能只丢提交记录。
+> **发版必须先把 `tcer/__init__.py` 的 `__version__` bump 到与 tag 一致再打 tag**（v2.2.0 漏了这步，导致源码运行自称 v2.1.9 并对领先于 Release 的开发者误报「有新版」）。CI 打包时的 stamp 是同一值的冗余保险。
 > **硬规则：每次发版 `RELEASE_NOTES.md` 与 `doc/RELEASE_NOTES.md` 仅保留当前本版本内容，严禁附带或累加历史版本说明**（CI `.github/workflows/build-release.yml` 直接以 `doc/RELEASE_NOTES.md` 全文作为 GitHub Release 正文）。
 
 > 本节自 CLAUDE.md 迁移而来（2026-10 瘦身）：CLAUDE.md 只保留一行硬规则，完整细节、实测数据与历史缘由在此。条目前缀「原 #N」= 瘦身前 CLAUDE.md 的「关键注意事项」编号，可据此追溯。
