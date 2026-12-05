@@ -29,6 +29,8 @@ without touching omp's SQLite state (``agent.db`` etc.). Read-only.
 from __future__ import annotations
 
 import json
+
+from tcer.core import json_fast
 import re
 from pathlib import Path
 
@@ -92,15 +94,19 @@ def _is_agent_attributed(mm: dict) -> bool:
 
 def iter_events(path: Path):
     """Yield parsed omp session JSONL objects, skipping malformed lines."""
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
+    with path.open("rb") as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+                obj = json_fast.loads_bytes(line)
+            except Exception:
+                # 非法 UTF-8 行回退 errors=replace legacy 路径（与改造前逐字节一致）
+                try:
+                    obj = json.loads(line.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
             if not isinstance(obj, dict):
                 continue
             yield obj

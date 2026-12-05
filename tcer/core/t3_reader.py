@@ -30,6 +30,8 @@ secondhand cache of other providers' files).
 from __future__ import annotations
 
 import json
+
+from tcer.core import json_fast
 import os
 import re
 import sqlite3
@@ -98,6 +100,13 @@ def _has_table(con: sqlite3.Connection, name: str) -> bool:
 def _json_obj(value):
     if isinstance(value, (dict, list)):
         return value
+    if isinstance(value, bytes):
+        if not value:
+            return {}
+        try:
+            return json_fast.loads_bytes(value)
+        except Exception:
+            return {}
     if not isinstance(value, str) or not value:
         return {}
     try:
@@ -736,7 +745,7 @@ def _aggregate_single(db_path: Path, thread_id: str, *,
             (thread_id,),
         ).fetchall() if _has_table_cached(db_path, con, _T3_PTURNS) else []
         items = con.execute(
-            f"select type, status, provider_turn_id, payload_json "
+            f"select type, status, provider_turn_id, cast(payload_json as blob) as payload_json "
             f"from {_T3_ITEMS} where thread_id = ? order by ordinal",
             (thread_id,),
         ).fetchall() if _has_table_cached(db_path, con, _T3_ITEMS) else []
@@ -958,7 +967,7 @@ def _loc_scan_single(db_path: Path, thread_id: str):
             if not _has_table_cached(db_path, con, _T3_ITEMS):
                 return acc.finish(), False
             rows = con.execute(
-                f"select status, payload_json from {_T3_ITEMS} "
+                f"select status, cast(payload_json as blob) as payload_json from {_T3_ITEMS} "
                 "where thread_id = ? and type = 'file_change' order by ordinal",
                 (thread_id,),
             ).fetchall()
@@ -1012,7 +1021,7 @@ def _read_user_messages_timed_uncached(db_path: Path, thread_id: str) -> list[tu
         if not _has_table_cached(db_path, con, _T3_ITEMS):
             return []
         rows = con.execute(
-            f"select payload_json from {_T3_ITEMS} where thread_id = ? "
+            f"select cast(payload_json as blob) as payload_json from {_T3_ITEMS} where thread_id = ? "
             "and type = 'user_message' order by ordinal",
             (thread_id,),
         ).fetchall()
