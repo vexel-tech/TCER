@@ -183,7 +183,12 @@ def _json_role_fast(raw) -> str | None:
     """
     if isinstance(raw, bytes):
         m = _ROLE_AFTER_ID_RE_B.match(raw) or _ROLE_FIRST_RE_B.match(raw)
-        return m.group(1).decode("ascii") if m else None
+        if not m:
+            return None
+        try:
+            return m.group(1).decode("ascii")
+        except UnicodeDecodeError:
+            return None  # 非 ASCII role 不可信——回退全量解析而非误跳过
     if not isinstance(raw, str):
         return None
     m = _ROLE_AFTER_ID_RE.match(raw) or _ROLE_FIRST_RE.match(raw)
