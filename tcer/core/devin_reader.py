@@ -42,7 +42,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
-from tcer.core import pricing
+from tcer.core import json_fast, pricing
 from tcer.core.models import ProjectRef, SessionMeta, TokenUsage, ToolOp, TurnStat
 from tcer.core.parse_util import as_int as _as_int, first_str as _first_str
 from tcer.core.user_input import is_machine_orchestration_text
@@ -155,6 +155,13 @@ def _has_table(con: sqlite3.Connection, name: str) -> bool:
 def _json_obj(value):
     if isinstance(value, (dict, list)):
         return value
+    if isinstance(value, bytes):
+        if not value:
+            return {}
+        try:
+            return json_fast.loads_bytes(value)
+        except Exception:
+            return {}
     if not isinstance(value, str) or not value:
         return {}
     try:
@@ -174,10 +181,17 @@ def _json_role_fast(raw) -> str | None:
     prefix (or role-first) is trusted; any spacing/order drift returns ``None``
     and the caller falls back to a full JSON parse.
     """
+    if isinstance(raw, bytes):
+        m = _ROLE_AFTER_ID_RE_B.match(raw) or _ROLE_FIRST_RE_B.match(raw)
+        return m.group(1).decode("ascii") if m else None
     if not isinstance(raw, str):
         return None
     m = _ROLE_AFTER_ID_RE.match(raw) or _ROLE_FIRST_RE.match(raw)
     return m.group(1) if m else None
+
+
+_ROLE_AFTER_ID_RE_B = re.compile(rb'^\{"message_id":"[^"]+","role":"([^"]+)"')
+_ROLE_FIRST_RE_B = re.compile(rb'^\{"role":"([^"]+)"')
 
 
 _ROLE_UUID_GLOB = "????????-????-????-????-????????????"
@@ -859,19 +873,22 @@ def _aggregate_db(db_path: Path, session_id: str, *, loc_acc=None,
         if srow is None:
             raise FileNotFoundError(f"Devin session '{session_id}' not found")
         node_sql = (
-            "select node_id, chat_message, created_at from message_nodes "
+            "select node_id, cast(chat_message as blob) as chat_message, "
+            "created_at from message_nodes "
             "where session_id = ? order by node_id"
         )
         if fast_roles:
             node_sql = (
-                "select node_id, chat_message, created_at from message_nodes "
+                "select node_id, cast(chat_message as blob) as chat_message, "
+                "created_at from message_nodes "
                 "where session_id = ? and (" + _ROLE_NODE_FILTER_SQL + ") "
                 "order by node_id"
             )
         nodes = con.execute(node_sql, (session_id,),
         ).fetchall() if _has_table(con, "message_nodes") else []
         calls = con.execute(
-            "select tool_call_id, tool_call_json, tool_call_update_json, "
+            "select tool_call_id, cast(tool_call_json as blob) as tool_call_json, "
+            "cast(tool_call_update_json as blob) as tool_call_update_json, "
             "source_node_ids from tool_call_state where session_id = ?",
             (session_id,),
         ).fetchall() if _has_table(con, "tool_call_state") else []
@@ -1198,8 +1215,9 @@ def _loc_scan(handle: DevinSession, meta: SessionMeta):
         try:
             with _connect(handle.db_path) as con:
                 rows = con.execute(
-                    "select tool_call_json, tool_call_update_json from "
-                    "tool_call_state where session_id = ?",
+                    "select cast(tool_call_json as blob) as tool_call_json, "
+                    "cast(tool_call_update_json as blob) as tool_call_update_json "
+                    "from tool_call_state where session_id = ?",
                     (handle.key,),
                 ).fetchall()
         except sqlite3.Error:

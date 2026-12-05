@@ -1,5 +1,9 @@
 # 架构与工程规范
 
+## 可选加速依赖（msgspec）
+
+`tcer/core/json_fast.py` 是唯一集成点：bytes 输入走 msgspec C 解码（免 str 物化），str 走 stdlib；msgspec 未安装或解码失败均回退 stdlib json，**正确性语义不变**。devin 读取路径用 `cast(x as blob)` 直接从 SQLite 取 bytes（省 40% fetch 物化），88MB 真实会话扫描 0.34s → 0.22s（1.5×）。`_json_obj`/`_json_role_fast` 均 bytes/str 双模。CI 打包经 requirements.txt pin 版本带入；源码运行可选 `pip install -r requirements.txt` 提速。
+
 ## 源码模块
 
 | 模块 | 职责 |

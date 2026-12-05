@@ -78,7 +78,7 @@ jobs:
           PY
 
       - name: Install PyInstaller
-        run: pip install pyinstaller
+        run: pip install pyinstaller -r requirements.txt
 
       - name: Generate .icns (macOS only)
         if: runner.os == 'macOS'

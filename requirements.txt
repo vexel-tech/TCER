@@ -1,0 +1,3 @@
+# 可选加速依赖 — 冻结构建（CI PyInstaller）打进包里；源码运行缺失时自动回退 stdlib，
+# 不影响正确性，只影响速度。见 tcer/core/json_fast.py 与 doc/architecture.md。
+msgspec==0.23.0
