@@ -13,27 +13,33 @@ from tcer.gui.views import LlmReportsView
 
 
 def test_resolve_week_range():
-    # 2026-09-28 is a Monday
+    # 2026-09-28 is a Monday；迭代周按周六至周五划分。
     monday = datetime(2026, 9, 28, 14, 0, 0)
     s, u, title = weekly.resolve_week_range("this_week", today=monday)
-    assert s == "2026-09-28"
-    assert u == "2026-10-04"
+    assert s == "2026-09-26"
+    assert u == "2026-10-02"
     assert "本周" in title
 
     s_last, u_last, title_last = weekly.resolve_week_range("last_week", today=monday)
-    assert s_last == "2026-09-21"
-    assert u_last == "2026-09-27"
+    assert s_last == "2026-09-19"
+    assert u_last == "2026-09-25"
     assert "上周" in title_last
     s_work, u_work, title_work = weekly.resolve_week_range("last_week", today=monday, workday_only=True)
     assert s_work == "2026-09-21"
     assert u_work == "2026-09-25"
     assert "工作日" in title_work
 
+    # 周五写周报时覆盖刚过去的上周末；周六/周日/周一仍属同一个迭代周。
+    friday = datetime(2026, 12, 4, 10, 0, 0)
+    assert weekly.resolve_week_range("this_week", today=friday)[:2] == ("2026-11-28", "2026-12-04")
+    for day in (datetime(2026, 12, 5), datetime(2026, 12, 6), datetime(2026, 12, 7)):
+        assert weekly.resolve_week_range("this_week", today=day)[:2] == ("2026-12-05", "2026-12-11")
+
     s_30, u_30, title_30 = weekly.resolve_week_range("last_30_days", today=monday)
     assert u_30 == "2026-09-28"
     assert "近30天" in title_30
 
-    assert weekly.format_date_span("2026-09-21", "2026-09-27") == "周一至周日 · 7天"
+    assert weekly.format_date_span("2026-09-26", "2026-10-02") == "周六至周五 · 7天"
     assert weekly.format_date_span("2026-09-21", "2026-09-25") == "周一至周五 · 5天"
 
 

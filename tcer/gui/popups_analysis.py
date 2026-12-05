@@ -1725,9 +1725,9 @@ class WeeklyReportPopup:
                                        w_only == False)
             btn.pack(side="left", padx=(0, 6))
             if w_only:
-                Tooltip(btn, "截止对齐至周五，不计入周六周日加班会话")
+                Tooltip(btn, "只取迭代周内的周一至周五，不计入周六周日加班会话")
             else:
-                Tooltip(btn, "包含自然周全部 7 天（周一至周日）完整数据")
+                Tooltip(btn, "按研发迭代周统计完整 7 天（周六至周五），周五写周报可覆盖上周末")
             self._weekend_btns[w_only] = btn
         # 联动起止日期输入槽
         date_box = tk.Frame(row_time, bg=theme.PANEL)
@@ -1749,7 +1749,7 @@ class WeeklyReportPopup:
                                     font=theme.FONT_MONO, highlightthickness=0)
         self.until_entry.pack(side="left", padx=(0, 6), ipady=2)
 
-        # 动态显示星期范围与天数（明确周一至周日 vs 周一至周五）
+        # 动态显示星期范围与天数（明确周六至周五 vs 周一至周五）
         self.span_lbl = tk.Label(row_time, text="", bg=theme.PANEL,
                                  fg=theme.FG_WHITE, font=theme.FONT_UI_SMALL_BOLD)
         self.span_lbl.pack(side="left", padx=(10, 0))

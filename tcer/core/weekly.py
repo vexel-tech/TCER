@@ -37,31 +37,39 @@ def resolve_week_range(preset: str = "this_week",
                        workday_only: bool = False) -> tuple[str, str, str]:
     """Resolve start date, end date (YYYY-MM-DD), and human-friendly title.
 
+    研发周报的迭代周按周六至周五划分：周五写周报时，刚过去的上周末
+    与本周工作日落在同一份报告里。``workday_only`` 仍只取该迭代周内
+    的周一至周五。
+
     Args:
         preset: "this_week", "last_week", "last_30_days", etc.
         today: reference datetime (defaults to now)
-        workday_only: if True, end date aligns to Friday (Mon-Fri) instead of Sunday (Mon-Sun).
+        workday_only: if True, use the Monday-Friday part of the Saturday-Friday iteration week.
 
     Returns:
         (since, until, title_label)
     """
     now = today or datetime.now()
-    this_monday = now - timedelta(days=now.weekday())
-    offset_days = 4 if workday_only else 6
+    # Python weekday: Mon=0 ... Sat=5, Sun=6。周六是迭代周第 1 天。
+    this_saturday = now - timedelta(days=(now.weekday() - 5) % 7)
+
+    def _fmt_range(start, days: int) -> tuple[str, str]:
+        return (start.strftime("%Y-%m-%d"),
+                (start + timedelta(days=days - 1)).strftime("%Y-%m-%d"))
 
     if preset == "this_week":
-        s = this_monday.strftime("%Y-%m-%d")
-        u = (this_monday + timedelta(days=offset_days)).strftime("%Y-%m-%d")
+        start = this_saturday + timedelta(days=2) if workday_only else this_saturday
+        s, u = _fmt_range(start, 5 if workday_only else 7)
         label = "本周工作日" if workday_only else "本周"
         return s, u, f"{label} ({s} ~ {u})"
     elif preset == "last_week":
-        last_monday = this_monday - timedelta(days=7)
-        s = last_monday.strftime("%Y-%m-%d")
-        u = (last_monday + timedelta(days=offset_days)).strftime("%Y-%m-%d")
+        last_saturday = this_saturday - timedelta(days=7)
+        start = last_saturday + timedelta(days=2) if workday_only else last_saturday
+        s, u = _fmt_range(start, 5 if workday_only else 7)
         label = "上周工作日" if workday_only else "上周"
         return s, u, f"{label} ({s} ~ {u})"
     elif preset == "workdays":
-        last_monday = this_monday - timedelta(days=7)
+        last_monday = this_saturday - timedelta(days=5)
         s = last_monday.strftime("%Y-%m-%d")
         u = (last_monday + timedelta(days=4)).strftime("%Y-%m-%d")
         return s, u, f"工作日 ({s} ~ {u})"
@@ -70,8 +78,8 @@ def resolve_week_range(preset: str = "this_week",
         u = now.strftime("%Y-%m-%d")
         return s, u, f"近30天 ({s} ~ {u})"
     else:
-        s = this_monday.strftime("%Y-%m-%d")
-        u = (this_monday + timedelta(days=offset_days)).strftime("%Y-%m-%d")
+        start = this_saturday + timedelta(days=2) if workday_only else this_saturday
+        s, u = _fmt_range(start, 5 if workday_only else 7)
         return s, u, f"周期 ({s} ~ {u})"
 
 
@@ -82,7 +90,7 @@ def format_date_span(since_str: str, until_str: str) -> str:
     """Format since and until dates into explicit weekday range and day count.
 
     Examples:
-        "2026-09-21" ~ "2026-09-27" -> "周一至周日 · 7天"
+        "2026-09-26" ~ "2026-10-02" -> "周六至周五 · 7天"
         "2026-09-21" ~ "2026-09-25" -> "周一至周五 · 5天"
     """
     try:
