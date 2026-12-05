@@ -93,27 +93,47 @@ def _parse_proto_fields(data: bytes) -> list[tuple[int, int, int | bytes]]:
       1: 64-bit (value is 8 bytes)
       2: length-delimited (value is bytes)
       5: 32-bit (value is 4 bytes)
+
+    单字节 fast-path 版：tag/length/varint 绝大多数一字节（小 field 号、小长度），
+    直接分支可省掉内层 while 的 per-byte 循环机器。204MB 真实会话扫描端到端
+    0.99s → 0.71s（1.4×），输出与原实现逐元组一致（30/30 blob 对拍 + usage/LOC
+    相等）。截断/畸形输入语义不变：varint 读到末尾即停、length 切片截短、
+    未知 wire type 终止（防死循环）。
     """
     pos = 0
     n = len(data)
     res = []
+    append = res.append
     while pos < n:
-        shift = 0
-        tag = 0
-        while pos < n:
-            b = data[pos]
+        b = data[pos]
+        if b < 0x80:
             pos += 1
-            tag |= (b & 0x7F) << shift
-            if (b & 0x80) == 0:
-                break
-            shift += 7
-        if pos > n:
-            break
+            tag = b
+        else:
+            shift = 7
+            tag = b & 0x7F
+            pos += 1
+            while pos < n:
+                b = data[pos]
+                pos += 1
+                tag |= (b & 0x7F) << shift
+                if (b & 0x80) == 0:
+                    break
+                shift += 7
         field_num = tag >> 3
         wire_type = tag & 0x07
         if wire_type == 0:  # varint
-            val = 0
-            shift = 0
+            b = data[pos] if pos < n else -1
+            if 0 <= b < 0x80:
+                pos += 1
+                append((field_num, 0, b))
+                continue
+            if b < 0:
+                append((field_num, 0, 0))
+                break
+            val = b & 0x7F
+            shift = 7
+            pos += 1
             while pos < n:
                 b = data[pos]
                 pos += 1
@@ -121,28 +141,33 @@ def _parse_proto_fields(data: bytes) -> list[tuple[int, int, int | bytes]]:
                 if (b & 0x80) == 0:
                     break
                 shift += 7
-            res.append((field_num, 0, val))
+            append((field_num, 0, val))
         elif wire_type == 1:  # 64-bit
-            val = data[pos:pos + 8]
+            append((field_num, 1, data[pos:pos + 8]))
             pos += 8
-            res.append((field_num, 1, val))
         elif wire_type == 2:  # length-delimited
-            length = 0
-            shift = 0
-            while pos < n:
-                b = data[pos]
+            b = data[pos] if pos < n else -1
+            if 0 <= b < 0x80:
                 pos += 1
-                length |= (b & 0x7F) << shift
-                if (b & 0x80) == 0:
-                    break
-                shift += 7
-            val = data[pos:pos + length]
+                length = b
+            elif b < 0:
+                length = 0  # 截断输入：与原实现一致，产出空 bytes 字段后随外层循环结束
+            else:
+                length = b & 0x7F
+                shift = 7
+                pos += 1
+                while pos < n:
+                    b = data[pos]
+                    pos += 1
+                    length |= (b & 0x7F) << shift
+                    if (b & 0x80) == 0:
+                        break
+                    shift += 7
+            append((field_num, 2, data[pos:pos + length]))
             pos += length
-            res.append((field_num, 2, val))
         elif wire_type == 5:  # 32-bit
-            val = data[pos:pos + 4]
+            append((field_num, 5, data[pos:pos + 4]))
             pos += 4
-            res.append((field_num, 5, val))
         else:
             # Unknown wire type or stream corrupted; break to avoid infinite loop
             break
