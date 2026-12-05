@@ -10,6 +10,8 @@ classes without writing to the database.
 from __future__ import annotations
 
 import json
+
+from tcer.core import json_fast
 import os
 import re
 import sqlite3
@@ -1213,6 +1215,13 @@ def _add_tool_error(u: TokenUsage, tool: str) -> None:
 def _json_obj(value):
     if isinstance(value, (dict, list)):
         return value
+    if isinstance(value, bytes):
+        if not value:
+            return {}
+        try:
+            return json_fast.loads_bytes(value)
+        except Exception:
+            return {}
     if not isinstance(value, str) or not value:
         return {}
     try:

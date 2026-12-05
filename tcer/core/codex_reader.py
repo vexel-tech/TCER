@@ -7,6 +7,8 @@ This module maps that event stream into TCER's existing ``TokenUsage`` /
 from __future__ import annotations
 
 import json
+
+from tcer.core import json_fast
 import re
 from pathlib import Path
 
@@ -50,17 +52,29 @@ def _open_text(path: Path):
     return path.open("r", encoding="utf-8", errors="replace")
 
 
+def _open_binary(path: Path):
+    """Binary counterpart of ``_open_text`` for the msgspec fast path."""
+    if path.name.endswith(".zst"):
+        from compression import zstd
+        return zstd.open(path, "rb")
+    return path.open("rb")
+
+
 def iter_events(path: Path):
     """Yield parsed Codex JSONL objects, skipping malformed lines."""
-    with _open_text(path) as fh:
+    with _open_binary(path) as fh:
         for line in fh:
             line = line.strip()
             if not line:
                 continue
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+                obj = json_fast.loads_bytes(line)
+            except Exception:
+                # 非法 UTF-8 行回退 errors=replace legacy 路径（与改造前逐字节一致）
+                try:
+                    obj = json.loads(line.decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
             if not isinstance(obj, dict):
                 continue
             yield obj
