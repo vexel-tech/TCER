@@ -122,14 +122,29 @@ CREATE TABLE IF NOT EXISTS misread_event (
     correction_utt_id INTEGER NOT NULL,
     user_turns_between INTEGER NOT NULL,
     ai_blocks_between INTEGER NOT NULL,
-    cost_usd_est      REAL,                     -- 估算代价（会话成本按 AI 块占比分摊）
+    cost_usd_est      REAL,                     -- 误解区间成本（精确回合求和或按块分摊）
     tokens_est        INTEGER,
+    cost_precision    TEXT NOT NULL DEFAULT 'block_share_est', -- exact_turn | exact_ts | block_share_est | unavailable
     evidence          TEXT NOT NULL,            -- rementioned | edited
     confirmed_by      TEXT NOT NULL DEFAULT 'regex',
     confirm_prob      REAL
 );
 CREATE INDEX IF NOT EXISTS idx_me_slug ON misread_event(term_slug);
 CREATE INDEX IF NOT EXISTS idx_me_origin ON misread_event(origin_ref);
+
+CREATE TABLE IF NOT EXISTS session_context_obs (  -- 会话级上下文文件覆盖观测（派生表）
+    origin_ref    TEXT NOT NULL,
+    session_key   TEXT NOT NULL,
+    project       TEXT,
+    ts            INTEGER,
+    channel       TEXT NOT NULL,                  -- read_tool | edit_tool | injected_header
+    file_hint     TEXT NOT NULL,
+    complete_body INTEGER NOT NULL DEFAULT 1,
+    slugs_json    TEXT NOT NULL,
+    PRIMARY KEY (origin_ref, channel, file_hint)
+);
+CREATE INDEX IF NOT EXISTS idx_sco_origin  ON session_context_obs(origin_ref);
+CREATE INDEX IF NOT EXISTS idx_sco_project ON session_context_obs(project, ts);
 
 CREATE TABLE IF NOT EXISTS substitution_event (   -- AI 换词：用户说 X，AI 改用 Y
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -198,6 +213,19 @@ CREATE TABLE IF NOT EXISTS source_document (      -- web 预留入口：Wiki / �
     uploaded_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS context_intervention ( -- 项目上下文术语段合入登记（前后对照锚点）
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    project      TEXT NOT NULL,
+    mode         TEXT NOT NULL DEFAULT 'compact', -- compact | full
+    slugs_json   TEXT NOT NULL,
+    effective_ts INTEGER NOT NULL,
+    source       TEXT NOT NULL DEFAULT 'manual',  -- manual | auto_observed
+    actor        TEXT NOT NULL,
+    note         TEXT,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ci_project ON context_intervention(project, effective_ts);
+
 -- ============ 新词挖掘停用词（web 端可配置）============
 CREATE TABLE IF NOT EXISTS lexicon_stopword (
     word     TEXT PRIMARY KEY,                  -- 小写
@@ -242,6 +270,12 @@ UPLOAD_COLUMNS = {
 
 
 def init(conn: sqlite3.Connection) -> None:
+    me_cols = {r[1] for r in conn.execute("PRAGMA table_info(misread_event)")}
+    if me_cols and "cost_precision" not in me_cols:
+        conn.execute(
+            "ALTER TABLE misread_event ADD COLUMN cost_precision TEXT NOT NULL DEFAULT 'block_share_est'"
+        )
+
     conn.executescript(SCHEMA)
     existing = {r[1] for r in conn.execute("PRAGMA table_info(uploads)")}
     for name, decl in UPLOAD_COLUMNS.items():
@@ -258,6 +292,9 @@ def init(conn: sqlite3.Connection) -> None:
     if conn.execute("SELECT COUNT(*) FROM user_role").fetchone()[0] == 0:
         if conn.execute("SELECT 1 FROM users WHERE username='admin'").fetchone():
             conn.execute("INSERT OR IGNORE INTO user_role(username, role) VALUES('admin','admin')")
+    if get_meta(conn, "p15_schema_v", "") != "1":
+        set_meta(conn, "p15_schema_v", "1")
+        bump_lexicon_version(conn)
 
 
 def get_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:

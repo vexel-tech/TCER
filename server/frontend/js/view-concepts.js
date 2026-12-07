@@ -4,6 +4,13 @@
 
 const CX = { who: null };
 const CX_STATUS = { active: "已批准", draft: "草稿", reviewing: "评审中", deprecated: "已废弃" };
+const CX_CTX_ST = { covered: "已覆盖", uncovered: "实证缺失", unknown: "未观测" };
+const CX_VERDICT = {
+  improved: ["显著下降", "tier-good"],
+  regressed: ["反而上升·需复审定义", "tier-bad"],
+  inconclusive: ["未见可测差异", "tier-mid"],
+  insufficient: ["样本积累中", "tier-mid"],
+};
 const CX_SRC = { imported: "管理员导入", self: "本人填写", feishu: "飞书同步", inferred: "系统推断" };
 
 async function cxWho() {
@@ -194,16 +201,35 @@ async function renderConceptsMe() {
     const slugs = mis.filter((m) => m.in_termbase).map((m) => m.slug);
     const out = $("cx-ctx-out");
     if (!slugs.length) { out.innerHTML = `<div class="hi hi-warn cx-note">这些词还没有已批准的团队定义，先在「团队概念」里起草入库。</div>`; return; }
-    const r = await api("/api/concepts/context?slugs=" + encodeURIComponent(slugs.join(",")));
-    cxShowMarkdown(out, r.markdown, "粘贴到项目的 CLAUDE.md / AGENTS.md，让 AI 按团队含义理解这些词");
+    const r = await api("/api/concepts/context?mode=compact&slugs=" + encodeURIComponent(slugs.join(",")));
+    cxShowMarkdown(out, r.markdown, "精简版 · 粘贴到项目的 CLAUDE.md / AGENTS.md", { slugs: r.included_slugs || slugs, mode: r.mode || "compact" });
   });
 }
 
-function cxShowMarkdown(el, md, hint) {
+function cxShowMarkdown(el, md, hint, interveneMeta) {
+  const recUI = interveneMeta ? `
+    <span class="cx-right" style="display:inline-flex;gap:6px;align-items:center;margin-left:8px">
+      <input class="filter cx-iv-proj" type="text" placeholder="目标项目名（登记生效用）" value="${escapeHTML(interveneMeta.project || "")}" style="width:170px">
+      <button class="btn-ghost cx-iv-btn" type="button">登记已合入项目上下文</button>
+      <span class="cx-iv-msg"></span>
+    </span>` : "";
   el.innerHTML = `<div class="tk-reveal"><div class="tk-reveal-hd">${escapeHTML(hint)}</div>
-    <pre class="cx-pre">${escapeHTML(md)}</pre><button class="btn-ghost cx-copy">复制</button></div>`;
+    <pre class="cx-pre">${escapeHTML(md)}</pre>
+    <div class="tk-gen"><button class="btn-ghost cx-copy" type="button">复制</button>${recUI}</div></div>`;
   el.querySelector(".cx-copy").addEventListener("click", (e) =>
     copyText(md).then((ok) => { e.target.textContent = ok ? "已复制" : "复制失败"; }));
+  const ivBtn = el.querySelector(".cx-iv-btn");
+  if (ivBtn) {
+    ivBtn.addEventListener("click", async () => {
+      const p = el.querySelector(".cx-iv-proj").value.trim();
+      const msgEl = el.querySelector(".cx-iv-msg");
+      if (!p) { cxFlash(msgEl, "请先填写项目名", true); return; }
+      try {
+        await cxPost("context/intervene", { project: p, slugs: interveneMeta.slugs || [], mode: interveneMeta.mode || "compact" });
+        cxFlash(msgEl, "已登记生效锚点，后续会话将自动对比前后误解率");
+      } catch (err) { cxFlash(msgEl, err.message, true); }
+    });
+  }
 }
 
 // =============================== 团队概念（组织全貌） =============================== //
@@ -227,8 +253,10 @@ async function renderConceptsOrg() {
     <div class="grid c3">
       <div class="panel">
         <div class="panel-head"><span class="panel-title">基线定义库</span>
-          <div class="tk-gen"><input id="cx-q" class="filter" type="text" placeholder="搜索概念 / 别名" value="${escapeHTML(S.cxQuery || "")}">
+          <div class="tk-gen" style="flex-wrap:wrap"><input id="cx-q" class="filter" type="text" placeholder="搜索概念 / 别名" value="${escapeHTML(S.cxQuery || "")}">
           <button class="btn-primary" id="cx-new">起草新概念</button>
+          <select id="cx-ctx-proj" class="filter" title="按项目裁剪上下文"><option value="">全部项目</option>${(d.projects || []).map((p) => `<option value="${escapeHTML(p)}">${escapeHTML(p)}</option>`).join("")}</select>
+          <select id="cx-ctx-mode" class="filter"><option value="compact">精简版</option><option value="full">完整版</option></select>
           <button class="btn-ghost" id="cx-ctx-all">导出上下文术语段</button></div></div>
         <div id="cx-org-ctx"></div>
         <table class="tbl"><thead><tr><th>概念</th><th class="tx">状态</th><th class="tx">定义</th><th>用法</th><th>人数</th><th>文档提及</th><th>AI 误解率</th></tr></thead>
@@ -264,8 +292,13 @@ async function renderConceptsOrg() {
   $("cx-q").addEventListener("change", (e) => { S.cxQuery = e.target.value; renderConceptsOrg(); });
   $("cx-new").addEventListener("click", () => cxEditor($("cx-detail"), null));
   $("cx-ctx-all").addEventListener("click", async () => {
-    const r = await api("/api/concepts/context");
-    cxShowMarkdown($("cx-org-ctx"), r.markdown, "全部已批准概念 · 粘贴到项目的 CLAUDE.md / AGENTS.md");
+    const proj = $("cx-ctx-proj").value;
+    const mode = $("cx-ctx-mode").value || "compact";
+    const qs = "?mode=" + encodeURIComponent(mode) + (proj ? "&project=" + encodeURIComponent(proj) : "");
+    const r = await api("/api/concepts/context" + qs);
+    cxShowMarkdown($("cx-org-ctx"), r.markdown,
+      `${mode === "compact" ? "精简版" : "完整版"} · ${proj || "全部已批准概念"}`,
+      { project: proj, slugs: r.included_slugs || [], mode });
   });
   cxBind(content, ".cx-row", "click", (el) => cxConceptDetail(el.dataset.slug));
   cxBind(content, ".cx-draft", "click", (el) => cxEditor($("cx-detail"), null, { pref_label: el.dataset.s }));
@@ -403,6 +436,7 @@ function cxEditor(el, concept, seed) {
   $("f-add-misc").addEventListener("click", () => { $("f-miscs").insertAdjacentHTML("beforeend", miscRow({})); wireDel(); });
   wireDel();
   $("f-cancel").addEventListener("click", () => { el.innerHTML = ""; });
+  const splitList = (s) => (s || "").split(/[、,，;；]/).map((x) => x.trim()).filter(Boolean);
   const collect = () => {
     const rend = {};
     el.querySelectorAll(".cx-rend").forEach((r) => {
@@ -417,7 +451,7 @@ function cxEditor(el, concept, seed) {
     return Object.assign({}, concept ? concept.entry : {}, {
       slug: $("f-slug").value.trim(), pref_label: $("f-label").value.trim(), term_en: $("f-en").value.trim(),
       owner: $("f-owner").value.trim(), definition: $("f-def").value.trim(),
-      alt_labels: $("f-alt").value.split(/[、,，]/).map((s) => s.trim()).filter(Boolean),
+      alt_labels: splitList($("f-alt").value),
       renderings: rend, misconceptions: miscs, status: "active",
     });
   };
@@ -446,7 +480,8 @@ async function renderConceptsDiag() {
   const covPanel = `<div class="panel"><div class="panel-head"><span class="panel-title">数据覆盖</span></div>
     <div class="cx-kv">
       <div><span>上传会话</span><b>${cov.sessions}</b></div><div><span>含对话文本</span><b>${cov.with_text}</b></div>
-      <div><span>已授权分析</span><b>${cov.consented}</b></div><div><span>授权成员</span><b>${cov.consenting_uploaders} / ${cov.uploaders}</b></div>
+      <div><span>已授权分析</span><b>${cov.consented}</b></div><div><span>精确回合计价</span><b>${cov.with_turn_stats || 0}</b></div>
+      <div><span>授权成员</span><b>${cov.consenting_uploaders} / ${cov.uploaders}</b></div>
     </div>
     <table class="tbl" style="margin-top:8px"><thead><tr><th>职能</th><th>分析覆盖人数</th><th></th></tr></thead><tbody>${cov.functions.map((f) =>
       `<tr><td>${escapeHTML(f.label)}</td><td class="num">${f.n_persons}</td><td>${f.enough ? "" : '<span class="tag-agg">不足 5 人，职能级数据不出数</span>'}</td></tr>`).join("")}</tbody></table></div>`;
@@ -454,7 +489,7 @@ async function renderConceptsDiag() {
   const healthPanel = `<div class="panel"><div class="panel-head"><span class="panel-title">基线治理健康度</span></div>
     <div class="cx-kv">
       <div><span>待评审提案</span><b>${h.open_proposals}</b></div><div><span>待处理质疑</span><b>${h.open_disputes}</b></div>
-      <div><span>最久未处理</span><b>${h.oldest_dispute_days != null ? h.oldest_dispute_days + " 天" : "—"}</b></div>
+      <div><span>最久未回复</span><b>${h.oldest_dispute_days != null ? h.oldest_dispute_days + " 天" : "—"}</b></div>
       <div><span>无负责人概念</span><b>${(h.no_owner || []).length}</b></div><div><span>缺定义概念</span><b>${(h.no_definition || []).length}</b></div>
     </div>
     ${(h.hot_disputes || []).length ? `<div class="hi hi-warn cx-note">被多次质疑、需要复审：${h.hot_disputes.map(escapeHTML).join("、")}</div>` : ""}</div>`;
@@ -464,11 +499,21 @@ async function renderConceptsDiag() {
       <div class="grid c2">${covPanel}${healthPanel}</div>${cxSemanticNote(d.semantic)}${cxRulesFoot(d.rules)}`;
     return;
   }
-  const sup = (r) => r.suppressed ? `<td colspan="9" class="panel-note">${escapeHTML(r.reason)}</td>` : null;
+  const sup = (r) => r.suppressed ? `<td colspan="10" class="panel-note">${escapeHTML(r.reason)}</td>` : null;
   const misRows = (d.misread_concepts || []).map((r) => `<tr><td>${escapeHTML(r.label)}${r.in_termbase === false ? ' <span class="tag-agg">未入库</span>' : ""}</td>${sup(r) ||
-    `<td class="num">${r.events}</td><td class="num">${cxPct(r.rate)}</td><td class="num">${cxPct(r.strong_ratio)}</td><td class="num">${r.median_turns}</td><td class="num">${fmt.money(r.cost_usd_est)}</td><td class="num">${fmt.tokens(r.tokens_est)}</td><td class="num">${r.n_persons}</td>`}</tr>`).join("");
+    `<td class="num">${r.events}</td><td class="num">${cxPct(r.rate)}</td><td class="num">${cxPct(r.strong_ratio)}</td><td class="num">${cxPct(r.exact_ratio)}</td><td class="tx">${CX_CTX_ST[r.context_status] || "—"}</td><td class="num">${r.median_turns}</td><td class="num">${r.cost_usd_est == null ? "—" : fmt.money(r.cost_usd_est)}</td><td class="num">${r.tokens_est == null ? "—" : fmt.tokens(r.tokens_est)}</td><td class="num">${r.n_persons}</td>`}</tr>`).join("");
   const projRows = (d.misread_projects || []).map((r) => `<tr><td>${escapeHTML(r.label)}</td>${sup(r) ||
-    `<td class="num">${r.events}</td><td class="num">${fmt.money(r.cost_usd_est)}</td><td class="tx">${(r.top_concepts || []).map(escapeHTML).join("、")}</td>`}</tr>`).join("");
+    `<td class="num">${r.events}</td><td class="num">${r.cost_usd_est == null ? "—" : fmt.money(r.cost_usd_est)}</td><td class="tx">${(r.top_concepts || []).map(escapeHTML).join("、")}</td>`}</tr>`).join("");
+  const effRows = (d.context_effects || []).map((r) => {
+    if (r.suppressed) return `<tr><td>${escapeHTML(r.label)}</td>${sup(r)}</tr>`;
+    const [vtxt, vcls] = CX_VERDICT[r.verdict] || [r.verdict || "—", "tier-mid"];
+    const ciTxt = r.ci_low != null ? `[${(r.ci_low * 100).toFixed(1)}%, ${(r.ci_high * 100).toFixed(1)}%]` : "—";
+    return `<tr><td>${escapeHTML(r.label)}</td><td class="num">${fmt.date(r.effective_ts)}</td>
+      <td class="num">${cxPct(r.pre_rate)} (${r.pre_misreads}/${r.pre_uses})</td>
+      <td class="num">${cxPct(r.post_rate)} (${r.post_misreads}/${r.post_uses})</td>
+      <td class="num">${r.delta != null ? (r.delta > 0 ? "+" : "") + (r.delta * 100).toFixed(1) + "% " + ciTxt : "—"}</td>
+      <td class="tx"><span class="tier ${vcls}">${vtxt}</span></td></tr>`;
+  }).join("");
   const subRows = (d.substitutions || []).map((r) => `<tr><td>${escapeHTML(r.label)}</td>${sup(r) || `<td class="num">${r.events}</td><td class="num">${r.n_persons}</td>`}</tr>`).join("");
   const fidRows = (d.fidelity || []).map((r) => `<tr><td>${escapeHTML(r.label)}</td>${sup(r) || `<td class="num">${r.dispatches}</td><td class="num">${cxPct(r.ratio)}</td>`}</tr>`).join("");
   const crossRows = (d.cross_function || []).map((r) => `<tr><td>${escapeHTML(r.label)}</td>${sup(r) ||
@@ -478,13 +523,19 @@ async function renderConceptsDiag() {
     <div class="grid c2">${covPanel}${healthPanel}</div>
     <div class="panel" style="margin-bottom:var(--gap)">
       <div class="panel-head"><span class="panel-title">人 ↔ AI：AI 误解团队术语的代价</span>
-        <span class="panel-note">术语出现后 1–3 轮内被纠正；代价为按会话成本分摊的估算</span></div>
-      ${misRows ? `<table class="tbl"><thead><tr><th>概念</th><th>事件</th><th>误解率</th><th>强证据占比</th><th>纠正间隔(轮)</th><th>估算浪费</th><th>估算 Token</th><th>涉及人数</th></tr></thead><tbody>${misRows}</tbody></table>` : cxEmpty("暂无")}
-      <div class="f-action" style="margin-top:10px">建议：把误解率高的概念写进项目上下文（<b>「团队概念 → 导出上下文术语段」</b>），之后对比同一项目的误解率变化。</div>
+        <span class="panel-note">优先按逐回合 turn_stats 精算并与会话总成本守恒对齐；历史无明细记录回退按块估算</span></div>
+      ${misRows ? `<table class="tbl"><thead><tr><th>概念</th><th>事件</th><th>误解率</th><th>强证据</th><th>精确计价</th><th class="tx">上下文</th><th>间隔(轮)</th><th>浪费成本</th><th>浪费 Token</th><th>涉及人数</th></tr></thead><tbody>${misRows}</tbody></table>` : cxEmpty("暂无")}
+      <div class="f-action" style="margin-top:10px">建议：在「团队概念」按项目导出精简版术语段写入 <b>AGENTS.md / CLAUDE.md</b> 并点击登记生效，下方将自动跟踪干预前后的误解率变化。</div>
+    </div>
+    <div class="panel" style="margin-bottom:var(--gap)">
+      <div class="panel-head"><span class="panel-title">上下文治理前后误解率对照</span>
+        <span class="panel-note">按会话聚类做 1000 次 Bootstrap 重采样；前后用法均 ≥8 且涉及 ≥5 人才给结论</span></div>
+      ${effRows ? `<table class="tbl"><thead><tr><th>概念（项目）</th><th>生效日期</th><th>干预前误解率</th><th>干预后误解率</th><th>变化与 95% 区间</th><th class="tx">验证结论</th></tr></thead><tbody>${effRows}</tbody></table>`
+        : cxEmpty("暂无已登记或自动观测到的上下文干预记录")}
     </div>
     <div class="grid c2">
       <div class="panel"><div class="panel-head"><span class="panel-title">误解代价最高的项目</span></div>
-        ${projRows ? `<table class="tbl"><thead><tr><th>项目</th><th>事件</th><th>估算浪费</th><th class="tx">主要概念</th></tr></thead><tbody>${projRows}</tbody></table>` : cxEmpty("暂无")}</div>
+        ${projRows ? `<table class="tbl"><thead><tr><th>项目</th><th>事件</th><th>浪费成本</th><th class="tx">主要概念</th></tr></thead><tbody>${projRows}</tbody></table>` : cxEmpty("暂无")}</div>
       <div class="panel"><div class="panel-head"><span class="panel-title">同项目跨职能共用</span>
         <span class="panel-note">近 30 天同一项目内 ≥2 个职能都在用的概念</span></div>
         ${crossRows ? `<table class="tbl"><thead><tr><th>概念</th><th class="tx">项目</th><th class="tx">职能</th><th>AI 误解率</th></tr></thead><tbody>${crossRows}</tbody></table>` : cxEmpty("暂无（需要成员设置职能）")}</div>
@@ -530,7 +581,8 @@ async function renderConceptsAdmin() {
   const dspHTML = (disputes.disputes || []).map((x) => `<div class="cx-item">
       <div class="cx-item-h"><b>${escapeHTML(labelOf[x.slug] || x.slug)}</b><span class="cx-right">${escapeHTML(x.raised_by)} · ${fmt.datetime(x.created_at)}</span></div>
       <div class="cx-ev">${escapeHTML(x.body)}</div>
-      <div class="tk-gen" style="margin-top:6px"><input class="filter cx-grow cx-reply" type="text" placeholder="回复（必填）">
+      <div class="tk-gen" style="margin-top:6px;flex-wrap:wrap"><input class="filter cx-grow cx-reply" type="text" placeholder="回复与真实边界（必填）">
+        <input class="filter cx-grow cx-misc-w" type="text" placeholder="可选：将该误解沉淀为词条反例（填误以为的说法）">
         <button class="btn-ghost cx-acc" data-id="${x.id}">采纳</button><button class="btn-ghost cx-dny" data-id="${x.id}">驳回</button></div></div>`).join("");
   const kinds = docs.kinds || {};
   const st = status.last_stats || {};
@@ -576,7 +628,10 @@ async function renderConceptsAdmin() {
   });
   const resolve = (accept) => async (el) => {
     const reply = el.parentElement.querySelector(".cx-reply").value.trim();
-    try { await cxPost("dispute/resolve", { id: +el.dataset.id, accept, reply }); route(); } catch (e) { alert(e.message); }
+    const mw = (el.parentElement.querySelector(".cx-misc-w") || {}).value || "";
+    const payload = { id: +el.dataset.id, accept, reply };
+    if (mw.trim()) payload.append_misconception = { role: "", wrong: mw.trim(), actual: reply };
+    try { await cxPost("dispute/resolve", payload); route(); } catch (e) { alert(e.message); }
   };
   cxBind(content, ".cx-acc", "click", resolve(true));
   cxBind(content, ".cx-dny", "click", resolve(false));
@@ -635,7 +690,10 @@ function cxFmtVal(v) {
   if (v == null || v === "") return "（空）";
   if (typeof v === "string" && CX_STATUS[v]) return CX_STATUS[v];
   if (Array.isArray(v)) return v.map((x) => typeof x === "object" ? `${x.wrong || ""}${x.actual ? "→" + x.actual : ""}` : x).join("、") || "（空）";
-  if (typeof v === "object") return Object.entries(v).map(([k, x]) => `${(CX.who.functions || {})[k] || k}：${x}`).join("；") || "（空）";
+  if (typeof v === "object") {
+    const fns = (CX.who && CX.who.functions) || {};
+    return Object.entries(v).map(([k, x]) => `${fns[k] || k}：${x}`).join("；") || "（空）";
+  }
   return String(v);
 }
 

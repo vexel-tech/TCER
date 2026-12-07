@@ -19,7 +19,12 @@ import time
 import db
 from concepts import governance, ingest, lexicon, schema, signals
 
-_DERIVED_BY_ORIGIN = ("misread_event", "substitution_event", "fidelity_event")
+_DERIVED_BY_ORIGIN = (
+    "misread_event",
+    "substitution_event",
+    "fidelity_event",
+    "session_context_obs",
+)
 
 _lock = threading.Lock()
 _pending = threading.Event()
@@ -59,11 +64,25 @@ def process_upload(conn: sqlite3.Connection, row: sqlite3.Row | dict, tb,
     owner = row["uploaded_by"]
     public = 1 if (row["visibility"] or "private") == "public" else 0
 
+    # 抽取本会话内上下文文件观测（CLAUDE.md / AGENTS.md 等）。
+    for obs in ingest.extract_context_observations(blocks, fallback_ts=row["ts"]):
+        obs_slugs = sorted({
+            h.term.slug for h in lexicon.find_hits(obs["text"], tb)
+            if h.term.status == "active"
+        })
+        conn.execute(
+            "INSERT OR REPLACE INTO session_context_obs(origin_ref, session_key, project, ts, "
+            "channel, file_hint, complete_body, slugs_json) VALUES(?,?,?,?,?,?,?,?)",
+            (ref, session_key, project, obs["ts"] or row["ts"], obs["channel"],
+             obs["file_hint"], int(obs["complete_body"]),
+             json.dumps(obs_slugs, ensure_ascii=False)),
+        )
+
     idx_to_uid: dict[int, int] = {}
     hits: dict[int, set[str]] = {}
     n_usage = 0
     for i, it in enumerate(items):
-        if it.kind == "edit":
+        if it.kind in ("read", "edit"):
             continue
         cur = conn.execute(
             "INSERT INTO utterance(origin, origin_ref, block_idx, session_key, owner, person, "
@@ -72,6 +91,7 @@ def process_upload(conn: sqlite3.Connection, row: sqlite3.Row | dict, tb,
              it.user_turn, it.ts or row["ts"], public, it.text))
         uid = int(cur.lastrowid)
         idx_to_uid[i] = uid
+
         found = lexicon.find_hits(it.text, tb)
         if found:
             hits[i] = {h.term.slug for h in found}
@@ -83,19 +103,24 @@ def process_upload(conn: sqlite3.Connection, row: sqlite3.Row | dict, tb,
                 n_usage += 1
 
     base = (ref, session_key, owner, person, project)
-    cost = data.get("cost_usd")
-    tokens = data.get("total_tokens")
-    mis = signals.misread_events(items, hits,
-                                 session_cost=float(cost) if cost else None,
-                                 session_tokens=int(tokens) if tokens else None)
+    cost_raw = data.get("cost_usd")
+    tokens_raw = data.get("total_tokens")
+    sess_cost = float(cost_raw) if cost_raw is not None else None
+    sess_tok = int(tokens_raw) if tokens_raw is not None else None
+    mis = signals.misread_events(
+        items, hits,
+        session_cost=sess_cost,
+        session_tokens=sess_tok,
+        turn_stats=data.get("turn_stats"),
+    )
     for e in mis:
         conn.execute(
             "INSERT INTO misread_event(origin_ref, session_key, owner, person, project, term_slug, "
             "usage_utt_id, correction_utt_id, user_turns_between, ai_blocks_between, cost_usd_est, "
-            "tokens_est, evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "tokens_est, cost_precision, evidence) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (*base, e["slug"], idx_to_uid[e["usage_idx"]], idx_to_uid[e["correction_idx"]],
              e["user_turns_between"], e["ai_blocks_between"], e["cost_usd_est"], e["tokens_est"],
-             e["evidence"]))
+             e["cost_precision"], e["evidence"]))
     for e in signals.substitution_events(items, hits):
         conn.execute(
             "INSERT INTO substitution_event(origin_ref, owner, person, project, from_slug, to_slug, "

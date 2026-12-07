@@ -20,7 +20,9 @@
   - ④**个人视图按登录身份**，不接受 person 参数，admin 也不能越权（`rbac.can_view_personal` 是唯一判定点）；
   - ⑤**红线 R1**：概念模块不读效率指标列（测试钉住）；
   - ⑥新词挖掘必须保留**邻接字多样性过滤**（否则 CJK n-gram 产出大量跨词碎片），句首/句尾每次算一种邻接但至少一侧要有真实邻接字；
-  - ⑦时间窗以数据最新时间为锚。改动后跑 `tests/test_server_concepts.py`，并可用 `seed_concepts.py` 造数走查。
+  - ⑦时间窗以数据最新时间为锚；
+  - ⑧**子代理转录硬隔离**——显式 `subagent=True` 或命中已派发 `subagent_prompt` 指纹的尾部拼接子代理转录块，严禁计入 `speaker='user'` 或移动 `user_turn`；
+  - ⑨**精确误解代价与前后对照**——有 `turn_stats` 时按逐回合计价并乘会话总成本守恒因子校准，无计量源置 `unavailable` 严禁填 0；上下文治理前后对照以 `session_key` 为聚类单元做固定种子 Bootstrap。改动后跑 `tests/test_server_concepts.py`，并可用 `seed_concepts.py` 造数走查。
 
 ## 补充（旧 AGENTS #29）
 

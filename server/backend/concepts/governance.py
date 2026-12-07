@@ -50,8 +50,8 @@ def init(conn: sqlite3.Connection) -> None:
 
 # ------------------------------ 读 ------------------------------ #
 def _row_to_concept(r) -> dict:
-    entry = json.loads(r["entry_json"])
-    return {"slug": r["slug"], "entry": entry, "status": r["status"], "version": r["version"],
+    return {"slug": r["slug"], "entry": json.loads(r["entry_json"]),
+            "status": r["status"], "version": r["version"],
             "owner": r["owner"], "approved_by": r["approved_by"],
             "approved_at": r["approved_at"], "updated_at": r["updated_at"]}
 
@@ -225,10 +225,11 @@ def _apply(conn: sqlite3.Connection, entry: dict, *, changed_by: str, approved_b
 
 
 def import_termbase(user: str, data: dict | list, *, apply: bool = False,
-                    reason: str = "导入术语库") -> dict:
+                    dry_run: bool = False, reason: str = "导入术语库") -> dict:
     """导入客户端 termbase.json（``{"version":1,"terms":[…]}`` 或裸列表）。
 
-    默认按 slug 生成提案进评审；``apply=True`` 仅管理员可用（冷启动批量入库）。
+    默认按 slug 生成提案进评审；``apply=True`` 仅管理员可用（冷启动批量入库）；
+    ``dry_run=True`` 仅校验并返回差异明细而不写库。
     与现有条目完全相同的跳过。
     """
     terms = data.get("terms") if isinstance(data, dict) else data
@@ -236,7 +237,7 @@ def import_termbase(user: str, data: dict | list, *, apply: bool = False,
         raise GovernanceError("缺少 terms 列表")
     if apply and not rbac.has_role(user, "admin"):
         raise PermissionError("直接入库需要管理员权限")
-    stats = {"proposed": 0, "applied": 0, "unchanged": 0, "errors": []}
+    stats: dict = {"proposed": 0, "applied": 0, "unchanged": 0, "diffs": [], "errors": []}
     for i, raw in enumerate(terms, 1):
         try:
             entry = _validate(raw, creating=True)
@@ -246,6 +247,22 @@ def import_termbase(user: str, data: dict | list, *, apply: bool = False,
         cur = get_concept(entry["slug"])
         if cur and cur["entry"] == entry:
             stats["unchanged"] += 1
+            continue
+        action = "create" if cur is None else "update"
+        changed_fields = (sorted(k for k in (set(entry) | set(cur["entry"]))
+                                 if entry.get(k) != cur["entry"].get(k))
+                          if cur else sorted(entry.keys()))
+        stats["diffs"].append({
+            "slug": entry["slug"],
+            "label": entry.get("pref_label") or entry["slug"],
+            "action": action,
+            "changed_fields": changed_fields,
+        })
+        if dry_run:
+            if apply:
+                stats["applied"] += 1
+            else:
+                stats["proposed"] += 1
             continue
         if apply:
             conn = db.connect()
@@ -257,21 +274,41 @@ def import_termbase(user: str, data: dict | list, *, apply: bool = False,
                 conn.close()
             stats["applied"] += 1
         else:
-            propose(user, entry, reason=reason)
-            stats["proposed"] += 1
+            try:
+                propose(user, entry, reason=reason)
+                stats["proposed"] += 1
+            except GovernanceError as e:
+                # 若已有完全一致的 open 提案，归入 unchanged / 提示而不阻断整批导入。
+                if "已有内容相同的提案" in str(e):
+                    stats["unchanged"] += 1
+                else:
+                    stats["errors"].append(f"#{i} {entry['slug']}：{e}")
     return stats
 
 
 def export_termbase(*, include_draft: bool = False) -> dict:
-    """导出为客户端 termbase.json 同构结构（客户端「从团队同步」直接可读）。"""
+    """导出为客户端 termbase.json 同构结构。"""
+    conn = db.connect()
+    try:
+        lex_v = schema.lexicon_version(conn)
+    finally:
+        conn.close()
     terms = []
+    versions: dict[str, int] = {}
     for c in list_concepts(include_deprecated=True):
         if c["status"] == "draft" and not include_draft:
             continue
         e = dict(c["entry"])
         e["status"] = c["status"] if c["status"] in tb_mod.STATUS_SET else "draft"
         terms.append(e)
-    return {"version": 1, "terms": terms}
+        versions[c["slug"]] = c["version"]
+    return {
+        "version": 1,
+        "lexicon_version": lex_v,
+        "exported_at": int(time.time()),
+        "concept_versions": versions,
+        "terms": terms,
+    }
 
 
 # ------------------------------ 质疑 ------------------------------ #
@@ -304,7 +341,16 @@ def list_disputes(slug: str | None = None, status: str | None = None,
         conn.close()
 
 
-def resolve_dispute(user: str, dispute_id: int, accept: bool, reply: str) -> None:
+def resolve_dispute(
+    user: str,
+    dispute_id: int,
+    accept: bool,
+    reply: str,
+    *,
+    append_misconception: dict | None = None,
+) -> int | None:
+    """处理质疑工单；可选将澄清的误解边界生成修改提案追加至词条 ``misconceptions``。"""
+    slug = ""
     conn = db.connect()
     try:
         r = conn.execute("SELECT * FROM concept_dispute WHERE id=?", (dispute_id,)).fetchone()
@@ -312,7 +358,8 @@ def resolve_dispute(user: str, dispute_id: int, accept: bool, reply: str) -> Non
             raise GovernanceError("质疑不存在")
         if r["status"] != "open":
             raise GovernanceError("质疑已处理")
-        concept = conn.execute("SELECT owner FROM concept WHERE slug=?", (r["slug"],)).fetchone()
+        slug = r["slug"]
+        concept = conn.execute("SELECT owner FROM concept WHERE slug=?", (slug,)).fetchone()
         roles = rbac.roles_of(user)
         is_owner = concept is not None and concept["owner"] == user
         if not (is_owner or "reviewer" in roles or "concept_owner" in roles):
@@ -326,10 +373,27 @@ def resolve_dispute(user: str, dispute_id: int, accept: bool, reply: str) -> Non
     finally:
         conn.close()
 
+    prop_id: int | None = None
+    cur = get_concept(slug)
+    has_misc = isinstance(append_misconception, dict) and str(append_misconception.get("wrong", "")).strip()
+    if cur and has_misc:
+        new_entry = json.loads(json.dumps(cur["entry"]))
+        miscs = list(new_entry.get("misconceptions") or [])
+        miscs.append({
+            "role": str(append_misconception.get("role") or ""),
+            "wrong": str(append_misconception.get("wrong") or "").strip(),
+            "actual": str(append_misconception.get("actual") or reply).strip(),
+        })
+        new_entry["misconceptions"] = miscs
+        try:
+            prop_id = propose(user, new_entry, reason=f"补充质疑 #{dispute_id} 澄清边界")
+        except GovernanceError:
+            prop_id = None
+    return prop_id
+
 
 # ------------------------------ 健康度 ------------------------------ #
 def health() -> dict:
-    now = int(time.time())
     concepts = list_concepts()
     open_props = list_proposals("open")
     disputes = list_disputes(status="open")
@@ -348,26 +412,57 @@ def health() -> dict:
                                 if c["status"] != "deprecated" and not c["entry"].get("definition")),
         "open_proposals": len(open_props),
         "open_disputes": len(disputes),
-        "oldest_dispute_days": round((now - oldest) / 86400, 1) if oldest else None,
+        "oldest_dispute_days": round((time.time() - oldest) / 86400, 1) if oldest else None,
         "hot_disputes": sorted([s for s, n in by_slug.items() if n >= DISPUTE_ALERT]),
     }
 
 
-# ------------------------------ 上下文术语段 ------------------------------ #
-def context_markdown(slugs: list[str] | None = None, *, title: str = "团队术语") -> str:
-    """生成可直接粘进 CLAUDE.md / AGENTS.md 的术语段（文档 §6.4）。
+# ------------------------------ 上下文术语段与干预登记 ------------------------------ #
+def _project_relevant_slugs(project: str) -> set[str]:
+    conn = db.connect()
+    try:
+        used = {r[0] for r in conn.execute(
+            "SELECT DISTINCT tu.term_slug FROM term_usage tu "
+            "JOIN utterance uu ON uu.id=tu.utterance_id WHERE uu.project=?", (project,))}
+        mis = {r[0] for r in conn.execute(
+            "SELECT DISTINCT term_slug FROM misread_event WHERE project=?", (project,))}
+    finally:
+        conn.close()
+    return used | mis
 
-    给 AI 读的，所以写成指令式：含义、别名、常见误解、禁止替换。
-    """
-    concepts = [c for c in list_concepts(include_deprecated=False) if c["status"] == "active"]
+
+def _norm_ctx_mode(mode: str | None) -> str:
+    return "full" if str(mode or "").lower() == "full" else "compact"
+
+
+def context_pack(
+    slugs: list[str] | None = None,
+    *,
+    project: str | None = None,
+    mode: str = "compact",
+    title: str = "团队术语",
+) -> dict:
+    """构建按项目裁剪的精简版（``compact``）/ 完整版（``full``）上下文术语段（文档 §6.4）。"""
+    mode = _norm_ctx_mode(mode)
+    active_all = [c for c in list_concepts(include_deprecated=False) if c["status"] == "active"]
     if slugs:
         want = list(dict.fromkeys(slugs))
-        index = {c["slug"]: c for c in concepts}
-        concepts = [index[s] for s in want if s in index]
-    lines = [f"## {title}", "",
-             "以下术语在本团队有特定含义。遇到时按这里的定义理解；沿用用户原话，"
-             "不要改用其他叫法；拿不准时先问，不要按通用含义猜。", ""]
-    for c in concepts:
+        idx = {c["slug"]: c for c in active_all}
+        included = [idx[s] for s in want if s in idx]
+    elif project:
+        canon_proj = db.canonical_project(project, db.get_aliases("project"))
+        rel = _project_relevant_slugs(canon_proj)
+        included = [c for c in active_all if c["slug"] in rel] if rel else active_all
+    else:
+        included = active_all
+
+    hdr = f"## {title}" + (f"（{project}）" if project else "")
+    lines = [
+        hdr, "",
+        "以下术语在本团队有特定含义。请统一使用加粗的标准名，避免同义词混用；"
+        "遇到边界情况按这里的反例理解，拿不准时先确认，不要按通用含义猜。", "",
+    ]
+    for c in included:
         e = c["entry"]
         head = f"- **{e['pref_label']}**"
         if e.get("term_en"):
@@ -376,13 +471,85 @@ def context_markdown(slugs: list[str] | None = None, *, title: str = "团队术�
             head += f"：{e['definition']}"
         lines.append(head)
         if e.get("alt_labels"):
-            lines.append(f"  - 同义叫法：{'、'.join(e['alt_labels'])}")
-        for role, text in sorted((e.get("renderings") or {}).items()):
-            lines.append(f"  - {tb_mod.ROLE_LABELS.get(role, role)}口中：{text}")
+            lines.append(f"  - 同义叫法（统一用「{e['pref_label']}」）：{'、'.join(e['alt_labels'])}")
+        if mode == "full":
+            for role, text in sorted((e.get("renderings") or {}).items()):
+                lines.append(f"  - {tb_mod.ROLE_LABELS.get(role, role)}口中：{text}")
         for m in e.get("misconceptions") or []:
             wrong = m.get("wrong", "")
             actual = m.get("actual", "")
             lines.append(f"  - 不是：{wrong}" + (f"（实际是：{actual}）" if actual else ""))
-    if not concepts:
-        lines.append("（暂无已批准的术语）")
-    return "\n".join(lines).rstrip() + "\n"
+    if not included:
+        lines.append("（暂无符合条件的已批准术语）")
+    return {
+        "markdown": "\n".join(lines).rstrip() + "\n",
+        "included_slugs": [c["slug"] for c in included],
+        "mode": mode,
+    }
+
+
+def context_markdown(
+    slugs: list[str] | None = None,
+    *,
+    title: str = "团队术语",
+    project: str | None = None,
+    mode: str = "full",
+) -> str:
+    """生成可直接粘进 CLAUDE.md / AGENTS.md 的术语段（兼容既有单测直调签名）。"""
+    return context_pack(slugs, project=project, mode=mode, title=title)["markdown"]
+
+
+def record_intervention(
+    user: str,
+    project: str,
+    slugs: list[str],
+    *,
+    mode: str = "compact",
+    effective_ts: int | None = None,
+    note: str = "",
+) -> int:
+    """登记项目已将指定术语段写入上下文文件（作为前后误解率对照锚点 T0）。"""
+    proj = db.canonical_project((project or "").strip(), db.get_aliases("project"))
+    if not proj:
+        raise GovernanceError("请指定目标项目名称")
+    clean_slugs = [str(s).strip() for s in (slugs or []) if str(s).strip()]
+    if not clean_slugs:
+        raise GovernanceError("至少包含一个已批准概念")
+    now = int(time.time())
+    eff = int(effective_ts) if effective_ts else now
+    m = _norm_ctx_mode(mode)
+    conn = db.connect()
+    try:
+        c = conn.execute(
+            "INSERT INTO context_intervention(project, mode, slugs_json, effective_ts, source, "
+            "actor, note, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (proj, m, json.dumps(list(dict.fromkeys(clean_slugs)), ensure_ascii=False),
+             eff, "manual", user, (note or "").strip(), now),
+        )
+        conn.commit()
+        return int(c.lastrowid)
+    finally:
+        conn.close()
+
+
+def list_interventions(project: str | None = None) -> list[dict]:
+    amap = db.get_aliases("project") if project else {}
+    conn = db.connect()
+    try:
+        if project:
+            p = db.canonical_project(project, amap)
+            rows = conn.execute(
+                "SELECT * FROM context_intervention WHERE project=? ORDER BY effective_ts DESC", (p,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM context_intervention ORDER BY effective_ts DESC LIMIT 100"
+            ).fetchall()
+    finally:
+        conn.close()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["slugs"] = json.loads(d.pop("slugs_json") or "[]")
+        out.append(d)
+    return out

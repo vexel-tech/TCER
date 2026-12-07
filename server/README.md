@@ -73,14 +73,16 @@ server/
 | GET | `/api/concepts/org` · `/concept?slug=` | 团队全貌 / 概念详情 |
 | GET | `/api/concepts/diagnosis` | 管理诊断（manager） |
 | GET | `/api/concepts/proposals` · `/disputes` · `/documents` · `/status` | 治理与任务状态 |
-| GET | `/api/concepts/termbase/export` · `/context?slugs=` | 导出术语库（客户端同构 JSON）/ 上下文术语段 |
-| GET | `/api/concepts/profiles` · `/roles` | 成员职能（admin）/ 角色（admin） |
-| POST | `/api/concepts/propose` · `/decide` · `/dispute` · `/dispute/resolve` | 提案与评审、质疑 |
-| POST | `/api/concepts/termbase/import` · `/candidate` · `/documents` · `/documents/delete` | 数据入口 |
+| GET | `/api/concepts/termbase/export` · `/context?project=&mode=compact\|full` | 导出术语库（客户端同构 JSON）/ 按项目裁剪精简版·完整版上下文术语段 |
+| GET | `/api/concepts/context/interventions` | 项目上下文合入台账与干预前后误解率对照 |
+| GET | `/api/concepts/profiles` · `/roles` · `/members` · `/stopwords` | 成员职能 / 角色 / 停用词（admin） |
+| POST | `/api/concepts/propose` · `/decide` · `/dispute` · `/dispute/resolve` | 提案评审、质疑处理（支持同步提交误解反例提案） |
+| POST | `/api/concepts/context/intervene` | 登记项目上下文术语段合入生效时间锚点 |
+| POST | `/api/concepts/termbase/import` · `/candidate` · `/documents` · `/documents/delete` | 数据入口（`import` 支持 `dry_run` 差异预检） |
 | POST | `/api/concepts/consent` · `/my-profile` · `/grant` | 本人授权 / 职能 / 授权他人查看 |
-| POST | `/api/concepts/profiles/import` · `/profiles/set` · `/roles` · `/rebuild` | 管理操作 |
+| POST | `/api/concepts/profiles/import` · `/profiles/set` · `/roles` · `/stopwords` · `/rebuild` | 管理操作 |
 
-上传信封新增可选字段 `"semantic_consent": true`（仅 `detail=true` 且非匿名时生效）。
+上传信封新增可选字段 `"semantic_consent": true`（仅 `detail=true` 且非匿名时生效）；会话行亦可选附带紧凑 `turn_stats` 以启用误解事件逐回合精确计价与守恒校准（未附带时自动回退按块分摊）。
 
 ## 启动
 

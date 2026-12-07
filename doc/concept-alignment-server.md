@@ -1,8 +1,8 @@
 # TCER Server · 团队概念对齐（Concept Alignment）落地方案
 
-> **版本** v0.2（P0 + P1 已落地）｜**日期** 2026-09-28
+> **版本** v0.3（P0 + P1 + P1.5 零模型闭环加固已落地）｜**日期** 2026-12-07
 > **前身**：CBAS v1.0《组织概念基线与沟通偏差纠正系统》（下称「原方案」）
-> **一句话**：用团队成员上传的 AI 会话作为主要证据，在 tcer-server 上维护一份**可审计的团队概念基线**，测量「人↔人、人↔AI、AI↔AI」三条沟通通道上的概念损耗，并按个人 / 团队 / 管理三种视角输出。
+> **一句话**：用团队成员上传的 AI 会话作为主要证据，在 tcer-server 上维护一份**可审计的团队概念基线**，测量「人↔人、人↔AI、AI↔AI」三条沟通通道上的概念损耗，验证上下文治理前后的实际降损效果，并按个人 / 团队 / 管理三种视角输出。
 
 ---
 
@@ -16,7 +16,8 @@
 | D4 | **NNO 换成「义项分布差异」**：每条用法做义项判定（候选义项直接来自术语库的 `definition`/`renderings`/`misconceptions`），再比较各职能的义项分布 | 小语料下训练词向量算近邻不稳定（见 §2.2） |
 | D5 | **新增人↔AI 通道**：术语出现之后紧跟用户纠正，就是 AI 误解团队黑话的行为证据，成本几乎为零，还能直接换算成 Token/$ 损耗 | 原方案没有覆盖这条通道 |
 | D6 | **CCT 和 Pathfinder 在 server 上用纯 Python 实现**（经典 CCT 特征值法 + bootstrap 区间，PFNET 用 minimax Floyd），问卷通过 web 下发 | 原方案依赖 R 的 CCTpack 做 MCMC |
-| D7 | 概念模块的数据**永不与效率指标（TCER/CTEI/评分）关联**，也不进入现有「诊断」页里的人员排名 | 把原方案的伦理红线 R1 落到工程约束上 |
+| D7 | 概念模块的数据**永不与效率指标（TCER/CPE/评分/返工率等）关联**，也不进入现有「诊断」页里的人员排名 | 把原方案的伦理红线 R1 落到工程约束上 |
+| D8 | **零模型治理闭环实证**：四级精度误解成本核算与会话总成本守恒校准、上下文文件三态覆盖探测，以及按会话聚类的 Bootstrap 前后误解率对照 | 在不引入外部模型前即可实证检验「导出术语段入上下文 → 误解率下降」 |
 
 ---
 
@@ -38,12 +39,12 @@
 
 | 优先级 | 来源 | 获取方式 | 现状 |
 |---|---|---|---|
-| **主** | 成员上传的 AI 会话（七源 `conversation` 块） | 现有 `/api/upload`，`detail=true` 时带 | ✅ 已有，需新增语义分析授权（§8.2） |
-| 主 | 客户端本地术语库 `termbase.json` | 新增 `/api/concepts/termbase/import`（客户端 opt-in 推送，或在 web 上传） | 🆕 |
-| 预留 | 人员 → 职能 / 小组映射 | web 端 CSV 导入 + 成员自报 + 飞书通讯录（opt-in） | 🆕 |
-| 预留 | 权威文档（Wiki / 术语表 / 策划案 / PRD / onboarding） | web 端上传 Markdown / TXT / CSV | 🆕 |
-| 预留 | 协作 IM 记录（飞书群导出） | web 端上传导出文件；以后可做飞书开放平台同步 | 🆕 这是唯一真正「人↔人」的原始语料 |
-| 预留 | 概念问卷作答 | web 端问卷页 | 🆕 |
+| **主** | 成员上传的 AI 会话（多源 `conversation` 块 + 可选 `turn_stats`） | 现有 `/api/upload`，`detail=true` 且勾选 `semantic_consent` 时带 | ✅ 已落地（服务端单边兼容历史块与子代理隔离） |
+| 主 | 客户端术语库 `termbase.json` | `/api/concepts/termbase/import`（含 `dry_run` 预检）与 `/export` | ✅ Web 已落地 |
+| 主 | 人员 → 职能 / 小组映射 | Web 端 CSV 导入 + 成员自报 + 管理员统一设置页 | ✅ 已落地 |
+| 预留 | 权威文档（Wiki / 术语表 / 策划案 / PRD / onboarding） | Web 端上传 Markdown / TXT / CSV（`source_document`） | ✅ 基础入库已落地 |
+| 预留 | 协作 IM 记录（飞书群导出） | Web 端上传导出文件；P4 解析发言人映射职能 | ⏳ 预留（当前按文档段落入库，尚未拆发言人） |
+| 预留 | 概念问卷作答 | Web 端问卷页 | ⏳ P2 |
 
 ### 1.3 输出（三种视角）
 
@@ -142,27 +143,27 @@ Y 轴 = 对标度 Accuracy：成员用法与「已批准基线」（术语库中
 ## 3. 总体架构
 
 ```
-┌────────────────────────── TCER 客户端（零依赖，不改铁律）──────────────────────────┐
-│ 七源 reader → read_conversation（统一 block 形状）                                 │
-│ 术语库 termbase.json（F2/F3/F4 本地功能不变）                                       │
-│ 上传：现有 /api/upload + 新增 semantic_consent 标记；可选推送/拉取术语库              │
+┌────────────────────────── TCER 客户端（零依赖，零改动）────────────────────────────┐
+│ 多源 reader → read_conversation（原始对话块）                                      │
+│ 术语库 termbase.json（F1–F4 本地功能不变，可导入导出与服务端同构的 JSON）          │
+│ 上传：/api/upload + semantic_consent（可选携带紧凑 turn_stats 供精确算账）         │
 └──────────────────────────────────────┬─────────────────────────────────────────┘
                                        │ HTTPS（opt-in）
 ┌──────────────────────────── tcer-server（纯标准库 + SQLite）───────────────────────┐
 │                                                                                   │
-│  [S0] 入口层   uploads（现有） · 文档/IM/问卷/职能映射（web 预留入口）                 │
+│  [S0] 入口层   uploads（现有） · 术语库导入导出 · 文档/IM/问卷/职能/停用词管理        │
 │        ↓                                                                          │
-│  [S1] 语料层   utterance：按说话方分层（user / assistant / subagent_prompt / doc / im）│
-│               剥离注入块 · PII 脱敏 · 代码块只保留标识符 · 幂等（上传 id + block 序号） │
+│  [S1] 语料层   utterance：按说话方分层（user / assistant / subagent_prompt / doc） │
+│               多源工具归一 · 子代理隔离 · 剥离注入块 · PII 脱敏 · 上下文读取探测     │
 │        ↓                                                                          │
 │  [S2] 词汇层   已知术语匹配（复用 tcer.core.termbase.find_terms_in_text）              │
-│               新词挖掘：CJK 字 n-gram + 拉丁 token，G² 显著性，对照背景语料             │
-│               → term_usage（每次出现一行） · term_candidate                          │
+│               G² 对数似然比 + 邻接字多样性 + 可配停用词新词挖掘                     │
+│               → term_usage · term_candidate                                       │
 │        ↓                                                                          │
 │  [S3] 信号层（零模型，立即可用）                                                     │
-│               人↔AI：术语出现后 1–3 轮内被纠正（复用 is_correction）→ 误解事件 + 代价   │
-│               AI 换词：user 用 A，assistant 随后改用术语库中 A 的同义词 B              │
-│               同项目跨职能共用度 · 术语趋势 · 私有黑话                                 │
+│               人↔AI：术语出现后 1–3 轮内被纠正 → 误解事件 + 逐回合精确/回退代价      │
+│               AI 换词 · 子代理术语保真 · 上下文覆盖三态探测 · 治理前后误解率对照     │
+│               同项目跨职能共用度 · 术语趋势 · 私有黑话                               │
 │        ↓                                                                          │
 │  [S4] 语义层（可插拔 Classifier：jev / LLM / none）                                  │
 │               义项判定（Choice，候选来自术语库） → sense 分布 → JSD + bootstrap         │
@@ -171,11 +172,12 @@ Y 轴 = 对标度 Accuracy：成员用法与「已批准基线」（术语库中
 │  [S5] 测评层   问卷（题目由 misconceptions 生成边界题）→ 经典 CCT + bootstrap          │
 │               配对相似度 → Pathfinder → 节点级偏差                                   │
 │        ↓                                                                          │
-│  [S6] 治理层   团队术语库（版本化）· 评审 · 质疑工单 · 导出 CLAUDE.md/AGENTS.md 术语段 │
+│  [S6] 治理层   团队术语库（版本化，与客户端 TermEntry 同构）                         │
+│               提案评审 · 质疑澄清反哺 · 精简/完整上下文导出与生效登记               │
 │        ↓                                                                          │
 │  [S7] 披露层   disclosure.py：唯一出口，按视角与门槛过滤 · 访问审计                     │
 │        ↓                                                                          │
-│  web：个人 / 团队全貌 / 管理诊断                                                     │
+│  web：个人 / 团队全貌 / 管理诊断 / 概念治理 / 成员与权限                             │
 └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -183,37 +185,44 @@ Y 轴 = 对标度 Accuracy：成员用法与「已批准基线」（术语库中
 
 ---
 
-## 4. 数据模型（SQLite，追加到 `db.py` 的 `_SCHEMA`）
+## 4. 数据模型（SQLite，由 `concepts/schema.py` 挂入 `db.init_db`）
 
-### 4.1 身份与权限
+### 4.1 身份与权限（已落地）
 
 ```sql
 CREATE TABLE IF NOT EXISTS person_profile (
-  person        TEXT PRIMARY KEY,          -- 与 uploads.person 同一命名空间（经 person_aliases 归一）
-  username      TEXT,                      -- 绑定的登录账号（本人视图鉴权用）
-  function      TEXT,                      -- 职能 key，复用 termbase.ROLE_LABELS（art/designer/ux/eng/audio/qa）
-  team          TEXT,
-  function_source TEXT NOT NULL,           -- imported | self | feishu | inferred
-  semantic_consent INTEGER NOT NULL DEFAULT 0,  -- 是否授权语义分析（见 §8.2）
+  person          TEXT PRIMARY KEY,          -- 归一后的 canonical_person
+  username        TEXT,                      -- 绑定的登录账号（本人视图鉴权用）
+  function        TEXT,                      -- 职能 key（termbase.ROLE_LABELS：art/designer/ux/eng/audio/qa）
+  team            TEXT,
+  function_source TEXT NOT NULL DEFAULT 'self', -- imported | self | feishu | inferred
   personal_opt_out INTEGER NOT NULL DEFAULT 0,  -- 退出个人统计（公共聚合仍计入）
-  updated_at    INTEGER NOT NULL
+  updated_at      INTEGER NOT NULL
+);
+-- 注：逐行语义分析授权位 semantic_consent 直接记在 uploads 表列上（§8.2），撤回时按 uploaded_by 置 0 并清派生表。
+
+CREATE TABLE IF NOT EXISTS user_role (        -- 最小 RBAC（steward 已于 2026-10 合并入 admin）
+  username TEXT NOT NULL,
+  role     TEXT NOT NULL,                     -- member(默认不入表) | concept_owner | reviewer | manager | admin
+  PRIMARY KEY (username, role)
 );
 
-CREATE TABLE IF NOT EXISTS user_role (      -- 最小 RBAC
-  username TEXT NOT NULL,
-  role     TEXT NOT NULL,                   -- member | concept_owner | reviewer | manager | steward | admin
-  PRIMARY KEY (username, role)
+CREATE TABLE IF NOT EXISTS person_grant (     -- 本人主动授权他人查看个人视图
+  owner      TEXT NOT NULL,
+  grantee    TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (owner, grantee)
 );
 
 CREATE TABLE IF NOT EXISTS view_access_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  viewer TEXT NOT NULL, subject_person TEXT, view TEXT NOT NULL, at INTEGER NOT NULL
+  viewer TEXT NOT NULL, subject TEXT, view TEXT NOT NULL, at INTEGER NOT NULL
 );
 ```
 
 `function_source=inferred` 的职能**不得**用于个人视图中的结论性表述，只能参与聚合层的探索性统计（沿用原方案 R5）。
 
-### 4.2 语料与用法
+### 4.2 语料与用法（已落地 + P1.5 扩展）
 
 ```sql
 CREATE TABLE IF NOT EXISTS utterance (
@@ -222,80 +231,100 @@ CREATE TABLE IF NOT EXISTS utterance (
   origin_ref   TEXT NOT NULL,     -- uploads.id / source_document.id
   block_idx    INTEGER NOT NULL,  -- 在 conversation 中的序号，与 origin_ref 组成幂等键
   session_key  TEXT,              -- source:session_id
-  person       TEXT,
-  project      TEXT,
+  owner        TEXT,              -- uploads.uploaded_by（登录名，个人视图鉴权唯一依据）
+  person       TEXT,              -- canonical_person
+  project      TEXT,              -- canonical_project
   speaker      TEXT NOT NULL,     -- user | assistant | subagent_prompt | doc | im
-  turn         INTEGER,
-  ts           INTEGER,
-  lang         TEXT,              -- zh | en | mixed
+  user_turn    INTEGER,           -- 所属主会话用户轮次（0-based）
+  ts           INTEGER,           -- epoch 秒
+  public       INTEGER NOT NULL DEFAULT 0, -- 源会话 visibility=public
   text         TEXT NOT NULL,     -- 已剥离注入块 + 已脱敏
   UNIQUE (origin, origin_ref, block_idx)
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS utterance_fts USING fts5(text, content='utterance', content_rowid='id', tokenize='trigram');
 
 CREATE TABLE IF NOT EXISTS term_usage (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   utterance_id INTEGER NOT NULL,
-  term_slug    TEXT,              -- 已知术语；新词候选为 NULL
+  term_slug    TEXT NOT NULL,
   surface      TEXT NOT NULL,     -- 原文命中形式（pref_label / alt_label / term_en）
-  char_start   INTEGER, char_end INTEGER,
-  sense        TEXT,              -- 义项判定结果：baseline | misc:<i> | other | NULL(未判)
+  char_start   INTEGER NOT NULL,
+  char_end     INTEGER NOT NULL,
+  sense        TEXT,              -- P3 语义层填充：baseline | misc:<i> | other | NULL(未判)
   sense_prob   REAL,
   sense_by     TEXT,              -- jev | llm | human
-  UNIQUE (utterance_id, char_start)
+  UNIQUE (utterance_id, term_slug, char_start)
 );
 
 CREATE TABLE IF NOT EXISTS session_facet (   -- 修正原方案主键问题：标量 facet
-  session_key TEXT NOT NULL, name TEXT NOT NULL, value TEXT, extractor TEXT,
+  session_key TEXT NOT NULL, origin_ref TEXT NOT NULL, name TEXT NOT NULL, value TEXT,
   PRIMARY KEY (session_key, name)
 );
 
 CREATE TABLE IF NOT EXISTS term_candidate (
-  surface TEXT PRIMARY KEY, g2 REAL, freq INTEGER, n_persons INTEGER, n_projects INTEGER,
-  is_term_prob REAL,                 -- jev Noul「是否团队术语」
+  surface TEXT PRIMARY KEY, g2 REAL, freq INTEGER NOT NULL,
+  n_persons INTEGER NOT NULL, n_projects INTEGER NOT NULL,
+  persons_json TEXT NOT NULL,        -- 仅供披露层判断与本人私有黑话视图
   nearest_slug TEXT,                 -- 疑似已有术语的别名
-  status TEXT NOT NULL DEFAULT 'new' -- new | nominated | merged | rejected
+  is_term_prob REAL,                 -- P3 可选：jev Noul「是否团队术语」
+  status TEXT NOT NULL DEFAULT 'new',-- new | nominated | rejected
+  updated_at INTEGER NOT NULL
 );
+-- 另有 candidate_decision（保留人工提名/驳回决策）、candidate_ignore（本人忽略私有词）、lexicon_stopword（Web 可配停用词）。
 ```
 
-FTS5 的 `trigram` 分词器从 SQLite 3.34 起内置，能对中文做子串检索，不需要分词库。两个字的中文词无法走 trigram 索引，需要回退到 `LIKE`（[SQLite FTS5 CJK 实践](https://zenn.dev/kanseilink/articles/kanseilink-fts5-trigram-cjk-20260507?locale=en)）。它只服务于「证据检索」，术语命中本身走 `find_terms_in_text`。
+> 说明：证据检索在规模 <10 万条时直接关联 `term_usage → utterance` 精确区间切片即可，暂不建冗余 `utterance_fts` 虚拟表；若后续接入百万行级 IM 语料需自由全文检索，再按需挂载 SQLite FTS5 `trigram`（双字中文词回退 `LIKE`）。
 
-### 4.3 信号与测评
+### 4.3 信号与测评（已落地 + P1.5 扩展）
 
 ```sql
 CREATE TABLE IF NOT EXISTS misread_event (    -- 人↔AI 误解事件
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  term_usage_id INTEGER NOT NULL,             -- 触发的术语用法（user 侧）
-  correction_utterance_id INTEGER NOT NULL,   -- 随后的纠正消息
-  turns_between INTEGER, tokens_between INTEGER, cost_usd_between REAL,
-  confirmed_by TEXT,                          -- regex | jev | human
-  confirm_prob REAL
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  origin_ref         TEXT NOT NULL,
+  session_key        TEXT,
+  owner              TEXT, person TEXT, project TEXT,
+  term_slug          TEXT NOT NULL,
+  usage_utt_id       INTEGER NOT NULL,        -- 触发的 user 侧用法所在 utterance
+  correction_utt_id  INTEGER NOT NULL,        -- 随后的纠正消息
+  user_turns_between INTEGER NOT NULL,
+  ai_blocks_between  INTEGER NOT NULL,
+  cost_usd_est       REAL,                    -- 误解区间成本（精确回合求和或按块回退）
+  tokens_est         INTEGER,                 -- 误解区间总 Token
+  cost_precision     TEXT NOT NULL DEFAULT 'block_share_est', -- P1.5 新增：exact_turn | exact_ts | block_share_est | unavailable
+  evidence           TEXT NOT NULL,           -- rementioned（强）| edited（弱）
+  confirmed_by       TEXT NOT NULL DEFAULT 'regex', -- regex | jev | human
+  confirm_prob       REAL
 );
+-- 另有 substitution_event（AI 换词）、fidelity_event（子代理派发术语保真）。
 
-CREATE TABLE IF NOT EXISTS assessment (...);        -- 结构沿用原方案 §12，模型类型固定为 classic_cct
-CREATE TABLE IF NOT EXISTS assessment_item (...);   -- 题目：concept_slug, kind(boundary|definition|likert), 来源 misconception 索引
+CREATE TABLE IF NOT EXISTS assessment (...);        -- P2：结构沿用原方案 §12，模型类型固定为 classic_cct
+CREATE TABLE IF NOT EXISTS assessment_item (...);   -- P2：concept_slug, kind(boundary|definition|likert), 来源 misconception 索引
 CREATE TABLE IF NOT EXISTS assessment_response (...);
-CREATE TABLE IF NOT EXISTS cct_result (...);        -- 共识答案 / 能力值 D_i 及 bootstrap 区间 / λ1/λ2
+CREATE TABLE IF NOT EXISTS cct_result (...);        -- P2：共识答案 / 能力值 D_i 及 bootstrap 区间 / λ1/λ2
 ```
 
-### 4.4 治理与审计
+### 4.4 治理与审计（已落地）
 
 ```sql
 CREATE TABLE IF NOT EXISTS concept (            -- 团队术语库（server 为权威源）
   slug TEXT PRIMARY KEY,
   entry_json TEXT NOT NULL,                     -- 与客户端 TermEntry.to_dict() 完全同构
-  status TEXT NOT NULL,                         -- draft | reviewing | active | deprecated
+  status TEXT NOT NULL,                         -- draft | active | deprecated（评审走 concept_proposal）
   version INTEGER NOT NULL,
-  owner TEXT, approved_by TEXT, approved_at INTEGER
+  owner TEXT, created_by TEXT, approved_by TEXT, approved_at INTEGER, updated_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS concept_history (slug TEXT, version INTEGER, entry_json TEXT, changed_by TEXT, changed_at INTEGER, reason TEXT,
-  PRIMARY KEY (slug, version));
-CREATE TABLE IF NOT EXISTS concept_dispute (    -- 「我认为基线有问题」
+CREATE TABLE IF NOT EXISTS concept_proposal (   -- 新建 / 修改 / 废弃提案（不能自批）
+  id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, action TEXT NOT NULL,
+  entry_json TEXT NOT NULL, base_version INTEGER, proposed_by TEXT NOT NULL, reason TEXT,
+  status TEXT NOT NULL DEFAULT 'open',          -- open | approved | rejected | superseded
+  decided_by TEXT, decision_note TEXT, created_at INTEGER NOT NULL, decided_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS concept_history (slug TEXT, version INTEGER, entry_json TEXT, status TEXT,
+  changed_by TEXT, changed_at INTEGER, reason TEXT, PRIMARY KEY (slug, version));
+CREATE TABLE IF NOT EXISTS concept_dispute (    -- 「我认为基线有问题」（驳回必填理由）
   id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT, raised_by TEXT, body TEXT,
-  status TEXT,                                  -- open | accepted | rejected
-  created_at INTEGER, resolved_at INTEGER
+  status TEXT DEFAULT 'open', reply TEXT, resolved_by TEXT, created_at INTEGER, resolved_at INTEGER
 );
-CREATE TABLE IF NOT EXISTS source_document (    -- web 预留入口：Wiki / 术语表 / PRD / IM 导出
+CREATE TABLE IF NOT EXISTS source_document (    -- Wiki / 术语表 / PRD / IM 导出
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, title TEXT, uploaded_by TEXT,
   visibility TEXT, text TEXT, uploaded_at INTEGER
 );
@@ -306,7 +335,41 @@ CREATE TABLE IF NOT EXISTS model_call_log (     -- 铁律 7：全链路可审计
 );
 ```
 
-**术语库的 SSOT**：server 的 `concept.entry_json` 与客户端 `TermEntry` 字段完全一致（slug / pref_label / alt_labels / renderings / misconceptions …），导入导出无损。server 端直接 `from tcer.core import termbase` 做校验和匹配，现有 server 已经这样复用 `tcer.core.pricing`/`metrics`，这里遵循同一做法，两端的匹配规则就不会漂移。
+### 4.5 P1.5 增量表与词条扩展字段契约（v0.3 新增）
+
+```sql
+-- ① 会话级上下文文件观测记录（派生表，随 origin_ref 幂等重建/撤回清除）
+CREATE TABLE IF NOT EXISTS session_context_obs (
+  origin_ref    TEXT NOT NULL,                -- uploads.id
+  session_key   TEXT NOT NULL,
+  project       TEXT,
+  ts            INTEGER,                      -- 会话观测时间（epoch 秒）
+  channel       TEXT NOT NULL,                -- read_tool | edit_tool | injected_header
+  file_hint     TEXT NOT NULL,                -- 如 AGENTS.md / CLAUDE.md / .claude/rules/xxx.md
+  complete_body INTEGER NOT NULL DEFAULT 1,   -- 1=拿到全文未截断（可证伪未覆盖），0=仅片段/路径命中
+  slugs_json    TEXT NOT NULL,                -- 文件正文中实际匹配到的 active 术语 slug 列表
+  PRIMARY KEY (origin_ref, channel, file_hint)
+);
+CREATE INDEX IF NOT EXISTS idx_sco_project ON session_context_obs(project, ts);
+
+-- ② 项目上下文干预台账（非派生表，重建时保留；记录术语段导出与确认合入时间锚点）
+CREATE TABLE IF NOT EXISTS context_intervention (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  project      TEXT NOT NULL,                 -- canonical_project
+  mode         TEXT NOT NULL DEFAULT 'compact', -- compact（精简版）| full（完整版）
+  slugs_json   TEXT NOT NULL,                 -- 本次写入项目上下文的概念 slug 列表
+  effective_ts INTEGER NOT NULL,              -- 生效时间锚点（epoch 秒，默认当前时间，支持补填提交时间）
+  source       TEXT NOT NULL DEFAULT 'manual',-- manual（人工登记已合入）| auto_observed（首次会话实测命中）
+  actor        TEXT NOT NULL,                 -- 操作人登录名或 'system'
+  note         TEXT,
+  created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ci_project ON context_intervention(project, effective_ts);
+```
+
+**迁移幂等性**：`schema.init` 通过 `PRAGMA table_info` 检查 `misread_event.cost_precision`，缺失时 `ALTER TABLE ... ADD COLUMN` 自动补齐，并递增 `lexicon_version` 触发一次增量重算，对既有库零手工迁移负担。
+
+**术语库 SSOT**：server 的 `concept.entry_json` 与客户端 `tcer.core.termbase.TermEntry.to_dict()` 完全同构，校验与匹配直接复用 `tcer.core.termbase`，两端规则一致无漂移。
 
 ---
 
@@ -414,7 +477,87 @@ class Classifier(Protocol):
 ```
 
 - 质疑工单（`concept_dispute`）必须有回复才能关闭；「驳回」必须附理由。
-- 术语库双向同步：web 端可以导入客户端 `termbase.json`（按 slug 合并，冲突进评审）；server 导出与客户端同构的 JSON，客户端可在「上传设置」中 opt-in 拉取（§8.3）。
+- 术语库同构导入导出：Web 端可直接导入客户端 `termbase.json`（支持 `dry_run` 差异预检，按 slug 合并，冲突进评审）；Server 导出与客户端同构的 JSON（§5.7.4）。
+
+### 5.7 P1.5 零模型闭环加固详细设计（v0.3 定稿 · 纯服务端内聚）
+
+在**客户端零改动（`tcer/` 代码一行不动）**的硬边界下，对照真实上传载荷与 `server/backend/concepts/` 源码核查后，本节全部在服务端侧完成归一化兼容、精确/回退分级计价、上下文三态观测与治理反哺。
+
+#### 5.7.1 服务端八源对话归一化、子代理硬隔离与工具全集同步
+
+**未改动客户端上传载荷在服务端的真实形态与应对**：
+1. **旧版/非标准 Antigravity 块结构**：客户端 `antigravity_reader.read_conversation` 返回键名为 `{role, content, tool_call, tool_args, timestamp}` 而非 `{role, type, text/name/input, ts}`。若不在服务端转译，`ingest.split_conversation` 过滤 `typ == "text"` 时会全部丢空。
+2. **Claude 子代理转录拼接污染主会话人类发言（违背 E2 与 #15）**：未改动客户端在上传 Claude 会话时将 `subagents/*.jsonl` 拼接在 `conversation` 末尾；子代理首句 `role="user"` 实为父代理派发的 `Task` prompt，若不隔离会被误判为人类发言并打乱 1–3 轮纠正窗口。
+3. **T3 编排器注入机器指令**：`<t3_code_instructions>` 等机器编排提示需在服务端与 `tcer.core.user_input.is_machine_orchestration_text` 同步剥离。
+
+**纯服务端归一化与隔离契约**：
+
+1. **服务端块结构转译垫片（`ingest.normalize_block`）**：
+   - 入库切分前，若检测到 Antigravity 非标准块（无 `"type"` 但含 `"content"` 或 `"tool_call"`），在内存中无损映射为标准 `text / tool_use / tool_result` 块并解析 ISO `timestamp` 为毫秒/秒级 `ts`——无需改动客户端即可兼容新旧全部上传会话。
+2. **双路径子代理硬隔离（`ingest.split_conversation`）**：
+   - **显式标记隔离**：凡 `b.get("subagent") is True` 的块直接跳过。
+   - **未打标尾部拼接指纹隔离**：主会话扫描遇到子代理派发工具调用时记录其清洗后 prompt 指纹（前 200 字符，长度 ≥12）；后续遇到无 `subagent` 标记的 `role="user"` 文本若精确命中已派发指纹，判定进入客户端尾部拼接的 `subagents/*.jsonl` 轮次并整轮跳过，不进入 `speaker='user'`、不递增 `user_turn`、不制造伪误解或伪换词事件。
+3. **八源工具分类与入参提取 SSOT（`ingest.py`）**：
+
+| 类别 | 匹配规则（工具名转小写；去 `mcp__<srv>__` 或 `mcp_<srv>_` 前缀后再比对） | 关键入参提取优先级 |
+|---|---|---|
+| **子代理派发 `SUBAGENT_TOOLS`** | `task`, `agent`, `spawn_agent`, `subagent`, `run_subagent`, `sidekick`, `invoke_subagent`, `delegate_task`；以及 `swarm` **仅当 `input.action == "add"`**（`status/kill/title` 属管理动作不计；`t3_thread_launch`/`create_threads` 属顶层新线程不计） | 派发文本：`prompt` → `Prompt`（Antigravity）→ `brief`（`swarm`）→ `task`（T3 `delegate_task`）→ `message` → `description` |
+| **文件修改 `EDIT_TOOLS`** | `edit`, `write`, `multiedit`, `notebookedit`, `notebook_edit`, `apply_patch`, `patch`, `ast_edit`, `create`, `create_file`, `edit_file`, `write_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `search_replace`, `str_replace_editor`, `file_change` | 目标路径：`file_path` → `filePath` → `path` → `Path` → `TargetFile` → `notebook_path` → 从 `apply_patch` 补丁头 `*** Update/Add File:` 提取 |
+| **文件读取 `READ_TOOLS`** | `read`, `view`, `read_file`, `view_file`（排除 `read_terminal`；仅生成内存位置标记 `Item.kind="read"` 供上下文覆盖探测，不写 `utterance` 表） | 目标路径提取同上；携带 `call_id` 以关联紧随其后的 `tool_result` |
+
+#### 5.7.2 逐回合精确误解代价与守恒校准
+
+**目标**：消除长会话前后期上下文体积悬殊（如开局 5k vs 后期 180k cache_read）下「按 AI 块数均摊成本」的失真，同时对历史无 `turn_stats` 数据与无计量源诚实分级。
+
+1. **可选输入契约（向后兼容未改动客户端）**：
+   - 客户端保持零改动时，上传行不含 `turn_stats`，服务端诚实标注为 `block_share_est`（有计量）或 `unavailable`（无计量）；若未来上传信封或批量导入脚本在 session 行提供可选紧凑列表 `turn_stats`（`[{"t": 0, "ts": 1760000010000, "ut": 1, "m": "claude-sonnet-4-6", "in": 1200, "cw": 15000, "cr": 0, "out": 480}]`），服务端立即自动切换至逐回合精确计价。
+2. **服务端单回合计价与会话总成本守恒校准（`signals.py`）**：
+   - 复用 `tcer.core.pricing.resolve(m)` 计算第 $k$ 回合的基础成本 $c_k = (in \cdot p_{in} + cw \cdot p_{cw} + cr \cdot p_{cr} + out \cdot p_{out}) / 10^6$ 与总 Token $tok_k = in + cw + cr + out$。
+   - **守恒校准**：因 `TurnStat` 不单列 1h 缓存写溢价子集（`cache_write_1h_tokens`），当会话级精确成本 `session_cost` 已知且 $\sum_k c_k > 0$ 时，令校准系数 $\alpha = \text{session\_cost} / \sum_k c_k$，以 $c'_k = \alpha \cdot c_k$ 作为该回合最终成本——既严格保留各回合因上下文膨胀和模型切换产生的真实权重比，又保证全会话回合成本之和与 `session_cost` 精确守恒。
+3. **误解区间 `(usage_utt u → correction_utt v)` 的四级精度裁决（写入 `misread_event.cost_precision`）**：
+
+| 精度等级 `cost_precision` | 触发条件 | 计算规则 |
+|---|---|---|
+| `exact_turn` | `turn_stats` 存在且含非空 `user_turn`（1-based） | 求和满足 `u.user_turn + 1 <= stat.ut <= v.user_turn` 的全部回合 $c'_k$ 与 $tok_k$（注：`Item.user_turn` 为 0-based，`TurnStat.user_turn` 为 1-based，须严格做 `+1` 对齐） |
+| `exact_ts` | `turn_stats` 存在但无 `user_turn`（如 Claude），且 `u.ts`、`v.ts` 均有效 | 求和满足 `u.ts_ms <= stat.ts <= v.ts_ms` 的全部回合 $c'_k$ 与 $tok_k$ |
+| `block_share_est` | 历史上传无 `turn_stats`（或时间戳缺失），但 `session_cost` / `session_tokens` 非空 | 回退按区间内 AI 块占比 `ai_blocks_between / ai_total` 分摊 |
+| `unavailable` | 无计量会话（如 Devin 云端 `acp-messages`、T3 `usageStatus != complete`），`session_cost` 为 `None` | `cost_usd_est = NULL, tokens_est = NULL`，**严禁填 0** |
+
+视图汇总某概念或项目的浪费金额时，同时返回 `exact_ratio`（`exact_turn` + `exact_ts` 事件占比），前端在表头或数值旁明确区分「精确核算」与「含历史估算」。
+
+#### 5.7.3 上下文覆盖三态探测与治理前后 `misread_rate` 对照
+
+**痛点**：部分客户端（如 Claude Code）在会话启动时将根 `CLAUDE.md` 注入系统提示词，剥离注入块后的 JSONL 中未必出现显式的 `Read("CLAUDE.md")` 工具调用。若把「未见 `Read` 调用」直接判为「上下文未覆盖」，会产生系统性假阴性。
+
+**诚实三态覆盖模型**：
+
+1. **会话内实证采集（写入 `session_context_obs`）**：
+   - 在 `ingest` 扫描原始 `conversation` 时（剥离注入块之前），拦截以下三类上下文载体（匹配忽略大小写的文件名集合 `CONTEXT_FILES = {"claude.md", "agents.md", "gemini.md", ".cursorrules", ".clinerules", ".windsurfrules", "copilot-instructions.md"}` 或路径含 `/.claude/rules/`、`/.agent/rules/`、`/.cursor/rules/`）：
+     - `read_tool`：`READ_TOOLS` 命中上述路径，且紧随其后的非报错 `tool_result.text` 非空 → 对该 `tool_result.text` 单独执行 `lexicon.find_hits`（`tool_result` 本身仍不进 `utterance` 表）；若未出现截断标记则 `complete_body = 1`。
+     - `edit_tool`：`EDIT_TOOLS` 修改或新建上述文件 → 对新写入内容执行 `lexicon.find_hits`。
+     - `injected_header`：剥离前命中 `# AGENTS.md instructions` 或携带上下文正文的注入块 → 对该块单独执行 `lexicon.find_hits`，`complete_body = 0`（注入块可能为裁剪片段）。
+2. **项目×概念覆盖三态判定（`covered | uncovered | unknown`）**：
+   - **`covered`（已覆盖）**：该项目最近一次 `session_context_obs` 实测命中该 `slug`，或存在生效时间早于最新会话的人工干预登记 `context_intervention`（且之后未被 `complete_body=1` 的新读取证伪）。
+   - **`uncovered`（实证缺失）**：该项目存在近期 `complete_body=1` 的主上下文文件读取记录（确认拿到了当时的 `AGENTS.md`/`CLAUDE.md` 全文），但其中未命中该 `slug`。
+   - **`unknown`（未观测到上下文快照）**：既无会话内上下文全文读取记录，也无该项目的人工干预登记。前端标为「未观测到上下文记录（建议核查并导出）」，不武断报「缺失」。
+3. **治理前后 `misread_rate` 对照检验（对齐 `analysis.py` 决策实验室统计纪律）**：
+   - **干预时间锚点 $T_0$**：优先取 `context_intervention` 中该项目包含 `slug` 的最早 `effective_ts`；若无人工登记，但先有 `uncovered` 会话、后在某次会话首次观测到 `covered`，则以首次 `covered` 的会话时间作为 `auto_observed` 锚点 $T_0$。
+   - **前后队列切分**：在同一 `project` 内，比较 `u.ts < T_0`（干预前：$M_{\text{pre}} / N_{\text{pre}}$）与 `u.ts >= T_0`（干预后：$M_{\text{post}} / N_{\text{post}}$）的 user 侧用法误解率。
+   - **样本门槛与聚类 Bootstrap**：
+     - 门槛：$N_{\text{pre}} \ge 8$ 且 $N_{\text{post}} \ge 8$，且管理视图下该项目前后合计涉及成员数 $\ge 5$（`disclosure.MIN_AGGREGATE_PERSONS`）。不达标返回 `verdict = "insufficient"`，仅展示原始计数，不下结论。
+     - 置信区间：以**会话 `session_key` 为聚类重采样单元**（防止单次长会话内反复提及同一词虚增独立样本量），使用固定种子 `BOOTSTRAP_SEED = 20260729` 做 1000 次重采样，求 $\Delta R = R_{\text{post}} - R_{\text{pre}}$ 的 95% 区间 $[L, U]$：
+       - $U < 0$：`verdict = "improved"`（显著改善，附每百次用法节省的 Token/$）；
+       - $L > 0$：`verdict = "regressed"`（误解率反而上升——提示定义措辞可能产生新歧义，自动提示复审词条定义）；
+       - $0 \in [L, U]$：`verdict = "inconclusive"`（区间跨 0，标注「暂未观测到可测差异」）。
+
+#### 5.7.4 服务端术语库差异预检导入与同构导出
+
+1. **导出接口（`GET /api/concepts/termbase/export`）**：
+   - 返回与客户端同构的结构 `{"version": 1, "lexicon_version": <int>, "exported_at": <int>, "concept_versions": {<slug>: <ver>}, "terms": [...]}`。
+2. **导入接口（`POST /api/concepts/termbase/import`）**：
+   - 支持可选参数 `"dry_run": true`——仅校验并返回 `{"proposed": N, "applied": M, "unchanged": K, "diffs": [...], "errors": [...]}` 差异明细而不写库，供导入前预览精确变更单。
+3. **质疑澄清沉淀（`POST /api/concepts/dispute/resolve`）**：
+   - 评审员或负责人在回复处理 `concept_dispute` 时，可选附带 `append_misconception`，自动预生成修改提案将澄清的误解边界补充进词条 `misconceptions`。
 
 ---
 
@@ -450,16 +593,22 @@ class Classifier(Protocol):
 |---|---|---|
 | 2×2 象限 | §2.1 的定义；点 = 概念，大小 = 使用量 | 🔴 右下：组织拉齐会 + 修订基线；🟡 左上：推广基线；⚪：指派负责人起草 |
 | 跨职能同词异义 | `sense_jsd` 高 × 同项目共用度高的术语，附两侧的代表性表述 | 进入评审队列 |
-| 人↔AI 误解代价 | 按术语、按项目汇总 misread 事件的 Token/$，以及纠正循环的轮数中位数 | 导出上下文术语段；对比写入前后的误解率（前后对照，按「决策实验室」的证据分级展示） |
-| AI↔AI 保真度 | 子代理 prompt 中术语丢失率排名前列的项目 | 在项目上下文中要求派发时保留术语 |
-| 治理健康度 | 草稿积压、质疑未回复时长、无负责人概念数、基线覆盖率（高频候选中已入库的比例） | —— |
-| 数据覆盖 | 有文本的会话占比、授权人数、各职能人数（<5 人的职能标灰） | 覆盖不足时整页显示「数据不足」，不出结论 |
+| 人↔AI 误解代价 | 按术语、按项目汇总 misread 事件的 Token/$（标注精确回合核算占比）、纠正间隔中位数、当前上下文覆盖状态（`covered / uncovered / unknown`）及干预前后误解率对照（`improved / regressed / inconclusive / insufficient` + 95% 区间） | 一键导出该项目精简版术语段并登记合入；对 `regressed` 词条发起定义复审 |
+| AI↔AI 保真度 | 子代理 prompt 中术语丢失率排名前列的项目（覆盖多源子代理派发工具） | 在项目上下文中要求派发时保留标准名 `pref_label` |
+| 治理健康度 | 草稿积压、质疑未回复时长、无负责人概念数、缺定义概念数 | 指派负责人并催办 |
+| 数据覆盖 | 有文本的会话占比、授权人数、各职能人数（<5 人的职能标灰）、携带 `turn_stats` 的精确计价会话占比 | 覆盖不足时整页显示「数据不足」，不出结论 |
 
 **硬约束**：管理视图的任何 API 都不接受 `person` 参数；按职能或项目聚合时，若人数 <5 则整行不出数。
 
-### 6.4 「降损耗」的直接出口：上下文术语段导出
+### 6.4 「降损耗」的直接出口：按项目裁剪的精简版 / 完整版上下文导出与生效登记
 
-在基线定义库和管理诊断中都提供导出：选定项目 → 生成可直接粘贴进 `CLAUDE.md`/`AGENTS.md` 的术语段，包括术语、团队含义、常见误解、禁用的替代说法。这是把「对齐基线」直接交给 AI 的最短路径，也是验证本系统价值最直接的实验：导出前后对比同一项目的 `misread_rate`。
+对 `AGENTS.md` / `CLAUDE.md` 上下文文件的实证研究（Gloaguen et al., 2026）表明：往根级上下文堆砌冗长说明不仅推高推理开销，还可能稀释注意力；真正有效的是**无法直接从代码推导的业务专有边界与常见误解反例**。据此，`GET /api/concepts/context` 提供项目感知的两档导出：
+
+1. **项目自动裁剪（`?project=<name>`）**：默认筛出该项目历史会话中实际使用过或产生过误解的概念，过滤无关项目的词条。
+2. **两档信息密度（`?mode=compact|full`，默认 `compact`）**：
+   - **`compact` 精简版（推荐放入仓库根 `AGENTS.md` / `CLAUDE.md`）**：仅输出标准名、一句话定义、同义叫法统一提示与常见误解反例（`不是：wrong；实际是：actual`）。
+   - **`full` 完整版（适合团队协作文档或详细速查）**：额外展开各职能 `renderings` 表述。
+3. **干预登记闭环（`POST /api/concepts/context/intervene`）**：用户在 Web 端复制某项目的术语段后，可点击「登记已写入该项目上下文」（支持填写合入时间），写入 `context_intervention` 表作为 §5.7.3 前后误解率对照的时间锚点 $T_0$。
 
 ---
 
@@ -467,7 +616,9 @@ class Classifier(Protocol):
 
 | 检验 | 方法 | 门槛 | 不达标时 |
 |---|---|---|---|
-| 合成数据重建 | 仿照现有 `seed_mock.py` 的「植入已知效应」：造一批会话，植入「职能 A 把 X 用作义项 2」「术语 Y 触发纠正」等效应 | 植入效应全部被检出，且无植入的术语不误报 | 修管线；作为 CI 用例 |
+| 合成数据重建 | 仿照现有 `seed_mock.py` 的「植入已知效应」：造一批会话，植入「职能 A 把 X 用作义项 2」「术语 Y 触发纠正」「子代理派发丢词」「干预后误解率下降」等效应 | 植入效应全部被检出，且无植入的术语与子代理内部 `role=user` 块零误报 | 修管线；作为 CI 用例 |
+| 多源归一化与回合成本守恒 | 构造多源（含 Devin、T3、Antigravity 新旧格式及子代理块）夹具 + `turn_stats` 计价测试 | 多源对话与工具命中一致；逐回合成本与 `session_cost` 守恒误差 $<10^{-6}$；无计量源输出 `unavailable` | 阻断合入 |
+| 前后对照统计守恒 | 构造已知 $R_{\text{pre}}=0.40 \to R_{\text{post}}=0.05$（样本达标）与小样本（$<8$）两组合成项目 | 达标组判 `improved` 且区间全负；小样本组判 `insufficient`；单会话重复提及 20 次不虚增独立样本量 | 阻断合入 |
 | 义项判定 POC | §5.3 | 与人工一致率 ≥ 人-人一致率 × 0.85（按语言分层） | 回退到 LLM 或人工 |
 | 自动 vs 问卷 | 已测评概念上，`sense_jsd` 与 CCT 分歧度（1 − λ1/λ2 归一化，或亚共识数）做 Spearman 相关 | ρ ≥ 0.5 | `sense_jsd` 在管理视图中降级为「探索性」标签 |
 | 误解信号 | 随机抽 100 个 misread_event 人工复核 | 精确率 ≥ 0.7 | 收紧匹配窗口 / 要求模型复核 |
@@ -479,18 +630,17 @@ class Classifier(Protocol):
 
 ## 8. 隐私、授权与权限
 
-### 8.1 RBAC（前置条件）
+### 8.1 RBAC（已落地，五角色模型）
 
 | 角色 | 权限 |
 |---|---|
-| member | 个人视图（仅本人）、团队全貌、提名候选、质疑基线、作答问卷 |
-| concept_owner | 编辑所负责概念的草稿、回复质疑 |
-| reviewer | 批准 / 驳回概念变更、确认翻译边 |
-| manager | 管理诊断（仅聚合） |
-| steward | 隐私审计、访问日志、披露门槛配置、模型端点配置 |
-| admin | 账号与角色管理 |
+| member | 个人视图（仅本人）、团队全貌、提名候选、质疑基线、登记上下文干预、作答问卷 |
+| concept_owner | 编辑所负责概念的草稿、回复所负责概念的质疑 |
+| reviewer | 批准 / 驳回概念变更（**禁止自批**）、处理任意概念质疑、驳回公共候选词 |
+| manager | 管理诊断（仅 ≥5 人聚合） |
+| admin | 站点管理：成员职能与角色分配、停用词配置、冷启动批量直导、手工触发重建、模型端点配置（原设计中的 `steward` 已于 `schema.init` 自动归并入 `admin`） |
 
-manager **没有**查看他人个人视图的权限。本人可以主动授权给指定账号（如导师），授权可撤销，并写入 `view_access_log`；本人可以查看谁访问过自己的数据。
+`admin` 与 `manager` **均没有**查看他人个人视图的权限（`rbac.can_view_personal` 硬拦截）。本人可以主动授权给指定账号（如导师），授权可随时撤销，每次受托查看均写入 `view_access_log` 并对本人可见。
 
 ### 8.2 授权分层
 
@@ -503,31 +653,25 @@ manager **没有**查看他人个人视图的权限。本人可以主动授权�
 
 `semantic_consent` 与现有 `detail` 分开设置：同意把对话传到 server 供自己回看，不等于同意纳入团队分析。撤回授权后，删除该人的所有 utterance / term_usage / misread_event，聚合结果在下次重建时刷新。
 
-### 8.3 五条红线（沿用原方案并落到工程约束）
-
-| # | 红线 | 工程实现 |
-|---|---|---|
-| R1 | 不用于绩效评估 | 概念模块的表与 `uploads` 的效率列不做 join；现有「诊断」页的人员维度不读取概念模块数据；代码评审清单中写入此条；有测试钉住 |
-| R2 | 个人视图仅本人或受托人可见 | API 层以登录身份决定 `person`，不接受该参数 |
+| R1 | 不用于绩效评估 | ①概念模块**绝不读取**任何效率/质量比率与评分列（`tcer` / `ntcer` / `ta_tcer` / `cpe` / `score` / `tier` / `net_loc` / `churn_ratio` / `tool_error_rate` 等），仅允许读取会话级/回合级 `cost_usd`、`total_tokens` 与 `turn_stats` 来核算**术语误解事件对项目造成的客观 Token/$ 损耗**（归因于词条与项目上下文，绝不横向排列人员）；②效率侧的「人员聚合 / 诊断 / 决策实验室」反向零读取 `concepts` 任何表；单测静态扫描钉死 |
+| R2 | 个人视图仅本人或受托人可见 | API 层以登录身份决定数据主体（`u.owner == username`），不接受 `person` 参数；受托查看走 `?as=` 且须查验 `person_grant` |
 | R3 | 聚合 ≥5 人 | `disclosure.py` 唯一出口 |
-| R4 | 访问审计 | `view_access_log` |
+| R4 | 访问审计 | `view_access_log`（受托查看个人视图及管理员查看诊断均留痕） |
 | R5 | 推断职能不下个人结论 | `function_source=inferred` 在个人视图中不参与职能对比 |
 
 ### 8.4 联网姿态
 
-现有 server 的承诺是「运行时零联网」。语义层调用 jev/LLM 是新的外联行为，处理方式与客户端 #3/#38 保持一致：**未配置端点 = 零外联**（S0–S3 和 S5 全部可用）；配置由 steward 在 web 上完成，页面上明确列出会发送的数据范围（术语用法所在的句子窗口，≤400 字符，已脱敏）。推荐使用私有部署的 OpenAI 兼容端点；若使用 jev 等外部服务，需要在授权说明中写明。
+现有 server 的承诺是「运行时零联网」。语义层调用 jev/LLM 是新的外联行为，处理方式与客户端 #3/#38 保持一致：**未配置端点 = 零外联**（S0–S3、P1.5 全部闭环信号以及 S5 问卷测评全部纯本地可用）；配置由 `admin` 在 web 上完成，页面上明确列出会发送的数据范围（术语用法所在的句子窗口，≤400 字符，已脱敏）。推荐使用私有部署的 OpenAI 兼容端点；若使用 jev 等外部服务，需要在授权说明中写明。
 
 ---
 
-## 9. 客户端配套改动（最小化，保持零依赖）
+## 9. 客户端零改动边界（100% 服务端自包含）
 
-| 改动 | 位置 | 说明 |
-|---|---|---|
-| 上传信封增加 `semantic_consent` | `upload_client.build_payload` + 上传对话框复选框 | 默认不勾选；只有 `detail=true` 时可勾 |
-| 推送本地术语库 | 术语库页签工具栏「推送到团队」 | 走现有上传鉴权；server 作为提案合并，进入评审 |
-| 拉取团队术语库 | 同上「从团队同步」 | 覆盖前显示差异；仍然是 opt-in 联网 |
-| 可选：上传逐回合 `turn_stats` | `build_payload` 在 `detail=true` 时附带 | 让误解代价从估算变成精确值；字段已存在于 `TokenUsage`，不涉及 reader 改动 |
-| 无 | reader / 指标 / audit | **不改**；`conversation` 块已经包含 subagent 的 `tool_use.input` |
+| 范围 | 位置 | 状态 | 说明 |
+|---|---|---|---|
+| 上传信封 `semantic_consent` | `upload_config` + `upload_client.build_payload` | ✅ 既有已落地 | 默认不勾选；仅 `detail=true` 且实名时生效 |
+| **P1.5 全部演进能力** | `server/backend/concepts/` + `server/frontend/js/view-concepts.js` | ✅ 纯服务端内聚 | 子代理拼接隔离、历史块转译、四级精度计价与前后对照全部在服务端内聚完成 |
+| **客户端代码零改动禁区** | `tcer/core/*` · `tcer/gui/*` | 🔒 硬约束 | **一行不改**，严格保持客户端代码与指标计算 100% 原样不变 |
 
 ---
 
@@ -535,43 +679,55 @@ manager **没有**查看他人个人视图的权限。本人可以主动授权�
 
 | 阶段 | 周期 | 交付 | 门禁 |
 |---|---|---|---|
-| **P0 地基** | 1–2 周 | RBAC、person_profile 与职能导入页、semantic_consent、concept 表与术语库导入导出、disclosure.py、访问日志 | 红线测试全部通过；职能覆盖 ≥80% 授权成员 |
-| **P1 零模型价值** | 2–3 周 | S1 语料层、S2 已知术语命中与新词挖掘、S3 人↔AI 误解与换词信号、上下文术语段导出；个人视图的「AI 误解我的词」「只有我在用的词」；团队全貌的基线库与候选队列 | 合成重建用例通过；misread 抽检精确率 ≥0.7 |
-| **P2 问卷测评** | 2–4 周（与 P1 并行） | 题目生成与审核、问卷页、经典 CCT + bootstrap、Pathfinder、节点级热力图、多套理解页 | λ 检验逻辑有单测；第一轮作答 ≥10 人 |
+| **P0 地基**（✅ 已完成） | 1–2 周 | RBAC、person_profile 与职能导入页、semantic_consent、concept 表与术语库导入导出、disclosure.py、访问日志 | 红线测试全部通过 |
+| **P1 零模型价值**（✅ 已完成） | 2–3 周 | S1 语料层、S2 已知术语命中与新词挖掘（含邻接字多样性与 Web 停用词管理）、S3 误解/换词/保真信号、基础上下文导出、Web 四页 + 成员与权限页 | 34 项单测与合成重建全绿 |
+| **P1.5 零模型闭环加固**（✅ 已完成） | 1–2 周 | ①多源工具全集 + 服务端双路径子代理隔离 + 历史块转译；②四级精度误解代价与守恒校准；③上下文覆盖三态探测 + 干预台账 + 会话聚类 Bootstrap 前后误解率对照；④按项目裁剪的精简版/完整版上下文导出与质疑结论反哺 | 多源夹具、回合成本守恒与前后对照单测全绿；`tcer/` 零改动 |
+| **P2 问卷测评** | 2–3 周 | 题目生成与审核、问卷页、经典 CCT + bootstrap、Pathfinder、节点级热力图、多套理解页 | λ 检验逻辑有单测；第一轮作答 ≥10 人 |
 | **P3 语义层** | 3–4 周 | Classifier 抽象、jev/LLM 适配、义项判定与 JSD、POC 报告、2×2 象限、跨职能同词异义卡、model_call_log | POC 门禁；ρ ≥ 0.5 才进入管理视图 |
-| **P4 深化** | 持续 | IM/文档入口的真正人↔人分析、可选 embedding 召回的翻译网络、上下文导出前后的效果对照、契合度时间序列 | 按需评估 |
+| **P4 深化** | 持续 | IM 聊天导出发言人解析与真「人↔人」跨职能协商分析、可选 embedding 召回的翻译网络、契合度时间序列 | 按需评估 |
 
-与原方案「先做通道 B」的差异：TCER 的数据里已经有**行为级的 ground truth**（纠正事件），P1 不需要问卷就能产出可执行结论，所以 P1 和 P2 并行，不让问卷阻塞整体进度。
+演进逻辑：在进入需要题库组织（P2）或外部模型门禁（P3）的阶段前，先把**零模型链路的多源完整性、精确计价与治理前后效果实证闭环（P1.5）**打穿，让团队仅靠日常上传与术语治理就能跑通「发现高损术语 → 导出精简术语段入 `AGENTS.md` → 实证误解率下降」的闭环。
 
 ---
 
-## 11. 模块与代码索引
+## 11. 模块与接口契约索引
+
+### 11.1 代码结构（对齐真实仓库）
 
 ```
 server/backend/concepts/
 ├── __init__.py
-├── schema.py        建表与迁移（挂到 db.init）
-├── ingest.py        S1：conversation → utterance（分层、剥离、脱敏、幂等）
-├── lexicon.py       S2：已知术语命中（复用 tcer.core.termbase）+ n-gram/G² 新词挖掘
-├── signals.py       S3：misread_event、AI 换词、AI↔AI 保真度、同项目共用度
-├── classify.py      S4：Classifier 协议 + jev/llm/none 实现 + 缓存与记账
-├── sense.py         S4：义项判定调度、分布、JSD、bootstrap
-├── assess.py        S5：题目生成、问卷作答
-├── cct.py           S5：经典 CCT（一致率矩阵、MINRES、幂迭代、bootstrap）
-├── pathfinder.py    S5：PFNET(r=∞,q=n-1) + 节点级 Jaccard
-├── governance.py    S6：版本、评审、质疑、导入导出、上下文术语段
-├── disclosure.py    S7：唯一出口 + 门槛 + 访问日志
-└── api.py           路由注册（由 server.py 分发）
+├── schema.py        建表与幂等列迁移（含 session_context_obs / context_intervention）
+├── rbac.py          五角色 RBAC + person_grant 受托查看判定
+├── profile.py       成员档案与授权开关
+├── ingest.py        S1：多源工具全集、双路径子代理隔离、历史块转译、剥离/脱敏、上下文读取探测
+├── lexicon.py       S2：已知术语匹配 + 邻接多样性/停用词/G² 新词挖掘
+├── signals.py       S3：四级精度误解代价、AI 换词、AI↔AI 保真、干预前后聚类 Bootstrap 对照
+├── governance.py    S6：提案评审、质疑澄清沉淀、精简/完整上下文导出、同构导入导出
+├── disclosure.py    S7：唯一出口 + 门槛过滤 + 访问日志
+├── pipeline.py      增量哈希重建调度、上下文观测落库、撤回授权级联清除
+├── views.py         个人 / 团队全貌 / 管理诊断载荷组装
+├── api.py           /api/concepts/* 路由分发
+├── classify.py      [P3] Classifier 协议 + jev/llm/none 实现 + 缓存与记账
+├── sense.py         [P3] 义项判定调度、分布、JSD、bootstrap
+├── assess.py        [P2] 题目生成、问卷作答
+├── cct.py           [P2] 经典 CCT（一致率矩阵、MINRES、幂迭代、bootstrap）
+└── pathfinder.py    [P2] PFNET(r=∞,q=n-1) + 节点级 Jaccard
 server/frontend/js/
-├── view-concepts-me.js
-├── view-concepts-org.js
-└── view-concepts-diag.js
-tests/server/
-├── test_concepts_disclosure.py   红线与门槛
-├── test_concepts_synthetic.py    植入效应重建
-├── test_cct.py / test_pathfinder.py
-└── test_concepts_signals.py
+└── view-concepts.js SPA 五视图：我的概念 / 团队概念 / 概念诊断 / 概念治理 / 成员与权限
+tests/
+└── test_server_concepts.py  合成效应重建、多源归一、红线隔离、治理流、前后对照与守恒单测
 ```
+
+### 11.2 P1.5 新增与升级的 HTTP 接口契约
+
+| 方法 | 路径 | 权限 | 请求 / 参数 | 响应契约 |
+|---|---|---|---|---|
+| GET | `/api/concepts/context` | member | `?project=<p>&slugs=a,b&mode=compact\|full` | `{"markdown": str, "included_slugs": [...], "mode": "compact"\|"full"}` |
+| POST | `/api/concepts/context/intervene` | member | `{"project": str, "slugs": [...], "mode": "compact"\|"full", "effective_ts"?: int, "note"?: str}` | `{"ok": true, "id": int}` |
+| GET | `/api/concepts/context/interventions` | member | `?project=<p>` | `{"interventions": [...], "effects": [...]}`（管理聚合字段同样经 `disclosure` 门控） |
+| GET | `/api/concepts/termbase/export` | member | `?draft=0\|1` | `{"version": 1, "lexicon_version": int, "exported_at": int, "concept_versions": {slug: int}, "terms": [...]}` |
+| POST | `/api/concepts/termbase/import` | member（`apply=true` 需 admin） | `{"termbase": {...}, "apply"?: bool, "dry_run"?: bool, "reason"?: str}` | `{"proposed": int, "applied": int, "unchanged": int, "diffs": [...], "errors": [...]}` |
 
 ---
 
@@ -612,27 +768,32 @@ tests/server/
 - [Large Language Models on Lexical Semantic Change Detection: An Evaluation](https://arxiv.org/html/2312.06002)
 - Anthropic. [Clio](https://www.anthropic.com/research/clio)；[ZenML 对 Clio 管线的整理](https://www.zenml.io/llmops-database/privacy-preserving-llm-usage-analysis-system-for-production-ai-safety)
 - Dunning (1993). [Accurate Methods for the Statistics of Surprise and Coincidence](https://aclanthology.org/J93-1003/)
+- Gloaguen et al., ETH Zurich (2026). *Evaluating AGENTS.md: Repository-Level Context Files on SWE-bench Lite & AGENTbench*
 - [SQLite FTS5 trigram 与 CJK 检索](https://zenn.dev/kanseilink/articles/kanseilink-fts5-trigram-cjk-20260507?locale=en)
-- TCER 内部：`doc/jev-research.md`（jev 语言、校准、逃生口）、AGENTS.md #38/#40
+- 内部参照：`doc/jev-research.md`（jev 语言、校准、逃生口）、AGENTS.md #38/#40/#41
 
 
 ---
 
-## 附录 C · 实施状态（2026-09-28）
+## 附录 C · 实施状态与演进记录（更新至 2026-12-07）
 
 | 阶段 | 状态 | 落点 |
 |---|---|---|
-| P0 地基 | ✅ | `concepts/schema.py`（表）· `rbac.py`（角色 + 本人授权，admin 也看不了他人个人视图）· `profile.py`（职能 CSV 导入 / 本人填写 / 授权开关）· `disclosure.py`（唯一出口）· `governance.py`（提案 → 评审 → 版本；质疑必须回复；与客户端 `termbase.json` 同构导入导出）|
-| P1 零模型信号 | ✅ | `ingest.py`（说话方分层 / 注入块剥离 / 脱敏 / 代码只留标识符）· `lexicon.py`（复用客户端术语匹配；CJK n-gram + 邻接字多样性 + G² 新词挖掘）· `signals.py`（误解 / 换词 / 子代理保真）· `pipeline.py`（授权门 + 内容哈希增量 + 撤回即清除）· `views.py` · 前端四页 |
-| 客户端 | ✅ | `upload_config.semantic_consent`（默认关）· 上传对话框复选框 · payload 仅「带明细 + 实名」时置位 |
-| P2 问卷测评 | ⏳ | CCT / Pathfinder 未开始 |
-| P3 语义层 | ⏳ | 视图已留 `semantic: {enabled:false}` 占位，不输出假数字 |
+| P0 地基 | ✅ 已上线 | `concepts/schema.py` · `rbac.py`（五角色，`steward` 已合并入 `admin`；admin 也看不了他人个人视图）· `profile.py` · `disclosure.py`（唯一出口）· `governance.py`（提案 → 评审 → 版本；质疑必须回复；同构导入导出）|
+| P1 零模型信号 | ✅ 已上线 | `ingest.py` · `lexicon.py`（含邻接字多样性 + `lexicon_stopword` 停用词管理）· `signals.py` · `pipeline.py` · `views.py` · 前端 `view-concepts.js`（我的概念 / 团队概念 / 概念诊断 / 概念治理 / 成员与权限）· 客户端 `semantic_consent` |
+| P1.5 零模型闭环加固 | ✅ 已上线 | `schema.py` · `ingest.py` · `signals.py` · `governance.py` · `pipeline.py` · `views.py` · `api.py` · 前端 `view-concepts.js` |
+| P2 问卷测评 | ⏳ 待启动 | CCT / Pathfinder 未开始 |
+| P3 语义层 | ⏳ 待启动 | 视图已留 `semantic: {enabled:false}` 占位，不输出假数字 |
 
-**实现中对设计的修正**：
+**P0+P1 实现中对初版设计的修正（2026-09 ~ 2026-10）**：
 1. 误解事件的判定比 §5.4 更保守：纠正必须**重提该术语**（强证据），或紧接下一轮且中间 AI 改过文件（弱证据，单独标注「强证据占比」）；纠正不重提、也没改文件的一律不归因。
 2. AI 换词只在「用户本轮只提了一个术语、AI 只引入了一个新术语」时成对，多对多不判。
-3. 新词挖掘加了**邻接字多样性**过滤（两侧各 ≥2 种邻接，且至少一侧有 ≥2 种真实邻接字），否则 n-gram 会大量产出「战令系统第」「秒改成」这类跨词碎片。
+3. 新词挖掘加了**邻接字多样性**过滤（两侧各 ≥2 种邻接，且至少一侧有 ≥2 种真实邻接字）与可配置停用词表 `lexicon_stopword`，消除跨词碎片与高频通用工程词干扰。
 4. 时间窗（趋势 / 跨职能共用）以**数据最新时间**为锚点，而非服务器当前时间。
-5. 概念页隐藏顶部时间 / 成员 / 项目筛选（概念数据不按这些维度过滤，保留会误导）。
+5. 概念页隐藏顶部时间 / 成员 / 项目筛选；站点级角色与职能管理统一收口至管理员菜单「成员与权限」（`renderConceptsSite`）。
 
-**验证**：`tests/test_server_concepts.py`（31 例，含植入效应重建、授权撤回清除、红线、治理流程）；`seed_concepts.py` 造数 + 无头浏览器走查四个页面与起草提案流程。
+**P1.5 零模型闭环加固补充记录（2026-12）**：
+1. 服务端语料层补齐多源工具分类、历史 Antigravity 上传块转译、机器编排消息剥离及双路径子代理转录硬隔离，消除子代理 prompt 混入主会话用户发言导致的轮次漂移。
+2. 误解事件计价升级为 `exact_turn / exact_ts / block_share_est / unavailable` 四级精度与会话总成本守恒校准；新增会话级上下文读取观测与按 `session_key` 聚类的 Bootstrap 干预前后误解率对照。
+
+**现有验证基线**：`tests/test_server_concepts.py`（37 例全绿，含植入效应重建、多源子代理隔离、回合成本守恒、前后对照、授权撤回清除、停用词、红线与治理流程）；`seed_concepts.py` 造数脚本。

@@ -16,7 +16,7 @@ import time
 from collections import Counter, defaultdict
 
 import db
-from concepts import disclosure, governance, profile, rbac
+from concepts import disclosure, governance, profile, rbac, signals
 
 _DAY = 86400
 
@@ -74,18 +74,20 @@ def personal(username: str) -> dict:
     usage_rows = _q(
         "SELECT tu.term_slug AS slug, COUNT(*) AS n, COUNT(DISTINCT u.session_key) AS sessions "
         "FROM term_usage tu JOIN utterance u ON u.id=tu.utterance_id "
-        "WHERE u.owner=? AND u.speaker='user' GROUP BY tu.term_slug", (username,))
+        "WHERE u.owner=? AND u.speaker='user' GROUP BY tu.term_slug",
+        (username,))
     my_usage = {r["slug"]: r for r in usage_rows}
 
     # 全团队基准：每个术语的整体误解率（仅作参照，不含任何他人身份信息）。
     team_use = {r["slug"]: r["n"] for r in _q(
         "SELECT tu.term_slug AS slug, COUNT(*) AS n FROM term_usage tu "
-        "JOIN utterance u ON u.id=tu.utterance_id WHERE u.speaker='user' GROUP BY tu.term_slug")}
+        "JOIN utterance u ON u.id=tu.utterance_id "
+        "WHERE u.speaker='user' GROUP BY tu.term_slug")}
     team_mis = {r["slug"]: r["n"] for r in _q(
         "SELECT term_slug AS slug, COUNT(*) AS n FROM misread_event GROUP BY term_slug")}
 
     mis_rows = _q(
-        "SELECT m.term_slug AS slug, m.evidence, m.cost_usd_est, m.tokens_est, "
+        "SELECT m.term_slug AS slug, m.evidence, m.cost_usd_est, m.tokens_est, m.cost_precision, "
         "m.user_turns_between, uu.text AS usage_text, cu.text AS correction_text, uu.ts "
         "FROM misread_event m JOIN utterance uu ON uu.id=m.usage_utt_id "
         "JOIN utterance cu ON cu.id=m.correction_utt_id WHERE m.owner=? ORDER BY uu.ts DESC",
@@ -96,14 +98,18 @@ def personal(username: str) -> dict:
     ai_misreads = []
     for slug, evs in by_slug.items():
         uses = my_usage.get(slug, {}).get("n", 0) or len(evs)
-        cost = sum(e["cost_usd_est"] or 0 for e in evs)
+        has_cost = any(e["cost_usd_est"] is not None for e in evs)
+        cost = sum(e["cost_usd_est"] or 0 for e in evs) if has_cost else None
+        exact_cnt = sum(e.get("cost_precision") in ("exact_turn", "exact_ts") for e in evs)
         ai_misreads.append({
             "slug": slug, "label": labels.get(slug, {}).get("label", slug),
             "in_termbase": labels.get(slug, {}).get("status") == "active",
             "events": len(evs), "uses": uses, "rate": round(len(evs) / uses, 3) if uses else None,
             "strong_events": sum(e["evidence"] == "rementioned" for e in evs),
+            "exact_events": exact_cnt,
             "team_rate": round(team_mis.get(slug, 0) / team_use[slug], 3) if team_use.get(slug) else None,
-            "cost_usd_est": round(cost, 4), "tokens_est": sum(e["tokens_est"] or 0 for e in evs),
+            "cost_usd_est": round(cost, 4) if cost is not None else None,
+            "tokens_est": sum(e["tokens_est"] or 0 for e in evs) if has_cost else None,
             "examples": _dedupe_examples(evs, 3),
         })
     ai_misreads.sort(key=lambda x: (-x["events"], -(x["cost_usd_est"] or 0)))
@@ -179,7 +185,8 @@ def _concept_usage_stats() -> dict[str, dict]:
         out[r["slug"]]["misreads"] = r["n"]
         out[r["slug"]]["misread_cost"] = r["cost"] or 0.0
     for r in _q("SELECT tu.term_slug AS slug, COUNT(*) AS n FROM term_usage tu "
-                "JOIN utterance u ON u.id=tu.utterance_id WHERE u.speaker='doc' "
+                "JOIN utterance u ON u.id=tu.utterance_id "
+                "WHERE u.speaker='doc' "
                 "GROUP BY tu.term_slug"):
         out.setdefault(r["slug"], {"slug": r["slug"], "n": 0, "persons": 0, "projects": 0,
                                    "sessions": 0, "last_ts": None})
@@ -210,7 +217,10 @@ def org_overview() -> dict:
             "last_ts": s.get("last_ts"),
         })
     concepts.sort(key=lambda x: (x["status"] == "deprecated", -x["uses"], x["slug"]))
-    return {"concepts": concepts, "cooccurrence": cooccurrence(),
+    projects = [r["p"] for r in _q(
+        "SELECT DISTINCT project AS p FROM utterance WHERE origin='upload' AND project IS NOT NULL "
+        "AND project<>'' ORDER BY project")]
+    return {"concepts": concepts, "projects": projects, "cooccurrence": cooccurrence(),
             "trend": trend(), "health": governance.health(),
             "candidates": candidates_public(), "semantic": _semantic_placeholder(),
             "rules": disclosure.rules()}
@@ -223,12 +233,13 @@ def concept_detail(slug: str) -> dict | None:
     ev_rows = _q(
         "SELECT u.text, u.project, u.ts, u.public, tu.char_start, tu.char_end "
         "FROM term_usage tu JOIN utterance u ON u.id=tu.utterance_id "
-        "WHERE tu.term_slug=? AND u.speaker IN ('user','doc') ORDER BY u.ts DESC LIMIT 400",
+        "WHERE tu.term_slug=? AND u.speaker IN ('user','doc') "
+        "ORDER BY u.ts DESC LIMIT 400",
         (slug,))
     fmap = profile.function_map(allow_inferred=True)
     fn_rows = _q("SELECT u.person, COUNT(*) AS n FROM term_usage tu JOIN utterance u "
-                 "ON u.id=tu.utterance_id WHERE tu.term_slug=? AND u.speaker='user' "
-                 "GROUP BY u.person", (slug,))
+                 "ON u.id=tu.utterance_id WHERE tu.term_slug=? "
+                 "AND u.speaker='user' GROUP BY u.person", (slug,))
     by_fn: dict[str, dict] = {}
     for r in fn_rows:
         fn = fmap.get(r["person"] or "", "unknown")
@@ -282,7 +293,8 @@ def candidates_public() -> list[dict]:
 def cooccurrence(min_count: int = 3) -> dict:
     """同一条 user/doc utterance 内的概念共现，按 NPMI 排序（描述层，非结论）。"""
     rows = _q("SELECT tu.utterance_id AS uid, tu.term_slug AS slug FROM term_usage tu "
-              "JOIN utterance u ON u.id=tu.utterance_id WHERE u.speaker IN ('user','doc')")
+              "JOIN utterance u ON u.id=tu.utterance_id "
+              "WHERE u.speaker IN ('user','doc')")
     per: dict[int, set] = defaultdict(set)
     for r in rows:
         per[r["uid"]].add(r["slug"])
@@ -315,7 +327,8 @@ def trend(months: int = 6, top: int = 8) -> dict:
     since = _anchor_ts() - months * 31 * _DAY
     rows = _q("SELECT tu.term_slug AS slug, strftime('%Y-%m', u.ts, 'unixepoch') AS m, "
               "COUNT(*) AS n FROM term_usage tu JOIN utterance u ON u.id=tu.utterance_id "
-              "WHERE u.speaker='user' AND u.ts>=? GROUP BY slug, m", (since,))
+              "WHERE u.speaker='user' AND u.ts>=? GROUP BY slug, m",
+              (since,))
     total: Counter = Counter()
     for r in rows:
         total[r["slug"]] += r["n"]
@@ -331,10 +344,141 @@ def trend(months: int = 6, top: int = 8) -> dict:
                         "values": [series[s][m] for m in months_axis]} for s in keep]}
 
 
+# =============================== 上下文覆盖与前后对照 =============================== #
+def project_context_coverage(project: str | None = None) -> dict[tuple[str, str], dict]:
+    """计算每个 ``(project, slug)`` 的三态覆盖状态 ``covered | uncovered | unknown`` 与最早干预锚点 ``t0``。"""
+    obs_rows = _q(
+        "SELECT project, ts, complete_body, slugs_json FROM session_context_obs "
+        + ("WHERE project=? " if project else "")
+        + "ORDER BY ts ASC",
+        (project,) if project else (),
+    )
+    int_rows = governance.list_interventions(project)
+
+    by_proj_obs: dict[str, list[dict]] = defaultdict(list)
+    for r in obs_rows:
+        p = r["project"] or "未标注"
+        by_proj_obs[p].append({
+            "ts": int(r["ts"] or 0),
+            "complete": bool(r["complete_body"]),
+            "slugs": set(json.loads(r["slugs_json"] or "[]")),
+        })
+
+    manual_t0: dict[tuple[str, str], int] = {}
+    for ir in int_rows:
+        p = ir["project"] or "未标注"
+        eff = int(ir["effective_ts"])
+        for s in ir.get("slugs") or []:
+            cur = manual_t0.get((p, s))
+            if cur is None or eff < cur:
+                manual_t0[(p, s)] = eff
+
+    active_slugs = [c["slug"] for c in governance.list_concepts(include_deprecated=False)
+                    if c["status"] == "active"]
+    projects = sorted(
+        set(by_proj_obs)
+        | {p for (p, _) in manual_t0}
+        | {r["p"] for r in _q("SELECT DISTINCT project AS p FROM utterance WHERE origin='upload' AND project IS NOT NULL")}
+    )
+    if project:
+        projects = [project]
+
+    result: dict[tuple[str, str], dict] = {}
+    for p in projects:
+        if not p:
+            continue
+        seq = by_proj_obs.get(p, [])
+        for s in active_slugs:
+            mt0 = manual_t0.get((p, s))
+            saw_uncovered = False
+            auto_t0: int | None = None
+            status = "unknown"
+            for item in seq:
+                if s in item["slugs"]:
+                    status = "covered"
+                    if saw_uncovered and auto_t0 is None:
+                        auto_t0 = item["ts"]
+                elif item["complete"]:
+                    saw_uncovered = True
+                    if mt0 is None or item["ts"] >= mt0:
+                        status = "uncovered"
+            if status == "unknown" and mt0 is not None:
+                status = "covered"
+            t0 = mt0 if mt0 is not None else auto_t0
+            t0_src = "manual" if mt0 is not None else ("auto_observed" if auto_t0 is not None else None)
+            result[(p, s)] = {"status": status, "t0": t0, "t0_source": t0_src}
+    return result
+
+
+def context_intervention_effects(project: str | None = None, *, apply_disclosure: bool = True) -> list[dict]:
+    """计算所有具有干预时间锚点 ``t0`` 的 ``(project, slug)`` 前后误解率对照（文档 §5.7.3）。"""
+    cov_map = project_context_coverage(project)
+    candidates = {(p, s): info for (p, s), info in cov_map.items() if info.get("t0") is not None}
+    if not candidates:
+        return []
+
+    labels = _labels()
+    use_rows = _q(
+        "SELECT u.project, tu.term_slug AS slug, u.session_key, u.person, MIN(u.ts) AS ts, COUNT(*) AS n "
+        "FROM term_usage tu JOIN utterance u ON u.id=tu.utterance_id "
+        "WHERE u.speaker='user' "
+        + ("AND u.project=? " if project else "")
+        + "GROUP BY u.project, tu.term_slug, u.session_key, u.person",
+        (project,) if project else (),
+    )
+    mis_rows = _q(
+        "SELECT m.project, m.term_slug AS slug, m.session_key, COUNT(*) AS n "
+        "FROM misread_event m "
+        + ("WHERE m.project=? " if project else "")
+        + "GROUP BY m.project, m.term_slug, m.session_key",
+        (project,) if project else (),
+    )
+    mis_by_sess = {(r["project"] or "未标注", r["slug"], r["session_key"]): int(r["n"]) for r in mis_rows}
+    grouped: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for r in use_rows:
+        key = (r["project"] or "未标注", r["slug"])
+        if key in candidates:
+            grouped[key].append(r)
+
+    rows: list[dict] = []
+    min_p = disclosure.MIN_AGGREGATE_PERSONS if apply_disclosure else 1
+    for (p, s), info in sorted(candidates.items()):
+        t0 = int(info["t0"])
+        sess_list = grouped.get((p, s), [])
+        persons = {r["person"] for r in sess_list if r.get("person")}
+        pre: list[tuple[int, int]] = []
+        post: list[tuple[int, int]] = []
+        for r in sess_list:
+            m_cnt = mis_by_sess.get((p, s, r["session_key"]), 0)
+            pair = (int(r["n"]), m_cnt)
+            if int(r["ts"] or 0) < t0:
+                pre.append(pair)
+            else:
+                post.append(pair)
+        cmp = signals.compare_before_after(
+            pre, post, n_persons=len(persons), min_persons=min_p,
+        )
+        rows.append({
+            "key": f"{s}@{p}",
+            "label": f"{labels.get(s, {}).get('label', s)}（{p}）",
+            "project": p,
+            "slug": s,
+            "concept_label": labels.get(s, {}).get("label", s),
+            "context_status": info["status"],
+            "effective_ts": t0,
+            "t0_source": info["t0_source"],
+            **cmp,
+        })
+    order = {"improved": 0, "regressed": 1, "inconclusive": 2, "insufficient": 3}
+    rows.sort(key=lambda r: (order.get(r.get("verdict", "insufficient"), 9), r.get("delta") or 0))
+    return disclosure.suppress_small_groups(rows) if apply_disclosure else rows
+
+
 # =============================== 管理诊断 =============================== #
 def coverage() -> dict:
     r = _q("SELECT COUNT(*) AS sessions, SUM(semantic_consent) AS consented, "
            "SUM(CASE WHEN raw_json LIKE '%\"conversation\"%' THEN 1 ELSE 0 END) AS with_text, "
+           "SUM(CASE WHEN semantic_consent=1 AND raw_json LIKE '%\"turn_stats\"%' THEN 1 ELSE 0 END) AS with_turn_stats, "
            "COUNT(DISTINCT uploaded_by) AS uploaders FROM uploads WHERE kind='session'")[0]
     consenting = _q("SELECT COUNT(DISTINCT uploaded_by) AS n FROM uploads "
                     "WHERE kind='session' AND semantic_consent=1")[0]["n"]
@@ -349,6 +493,7 @@ def coverage() -> dict:
                           else "未设置职能", "n_persons": n,
                           "enough": disclosure.aggregate_ok(n)})
     return {"sessions": r["sessions"] or 0, "with_text": r["with_text"] or 0,
+            "with_turn_stats": r["with_turn_stats"] or 0,
             "consented": r["consented"] or 0, "uploaders": r["uploaders"] or 0,
             "consenting_uploaders": consenting, "analysed_persons": analysed_persons,
             "functions": functions,
@@ -365,12 +510,17 @@ def diagnosis() -> dict:
                 "health": governance.health(), "semantic": _semantic_placeholder(),
                 "rules": disclosure.rules()}
 
+    cov_map = project_context_coverage()
+    cov_by_slug: dict[str, Counter] = defaultdict(Counter)
+    for (proj, s), info in cov_map.items():
+        cov_by_slug[s][info["status"]] += 1
+
     # —— 人↔AI 误解代价（按概念）——
     use_rows = {r["slug"]: r for r in _q(
         "SELECT tu.term_slug AS slug, COUNT(*) AS n, COUNT(DISTINCT u.person) AS persons "
-        "FROM term_usage tu JOIN utterance u ON u.id=tu.utterance_id WHERE u.speaker='user' "
-        "GROUP BY tu.term_slug")}
-    mis = _q("SELECT term_slug AS slug, person, project, cost_usd_est, tokens_est, "
+        "FROM term_usage tu JOIN utterance u ON u.id=tu.utterance_id "
+        "WHERE u.speaker='user' GROUP BY tu.term_slug")}
+    mis = _q("SELECT term_slug AS slug, person, project, cost_usd_est, tokens_est, cost_precision, "
              "user_turns_between, evidence FROM misread_event")
     by_c: dict[str, list] = defaultdict(list)
     for m in mis:
@@ -379,14 +529,23 @@ def diagnosis() -> dict:
     for slug, evs in by_c.items():
         persons = {e["person"] for e in evs}
         uses = use_rows.get(slug, {}).get("n", 0)
+        has_cost = any(e["cost_usd_est"] is not None for e in evs)
+        exact_cnt = sum(e.get("cost_precision") in ("exact_turn", "exact_ts") for e in evs)
+        sc = cov_by_slug.get(slug, Counter())
+        ctx_summary = (
+            "covered" if sc["covered"] and not sc["uncovered"]
+            else ("uncovered" if sc["uncovered"] else "unknown")
+        )
         misread_concepts.append({
             "key": slug, "label": labels.get(slug, {}).get("label", slug),
             "in_termbase": labels.get(slug, {}).get("status") == "active",
             "n_persons": len(persons), "events": len(evs), "uses": uses,
             "rate": round(len(evs) / uses, 3) if uses else None,
             "strong_ratio": round(sum(e["evidence"] == "rementioned" for e in evs) / len(evs), 3),
-            "cost_usd_est": round(sum(e["cost_usd_est"] or 0 for e in evs), 4),
-            "tokens_est": sum(e["tokens_est"] or 0 for e in evs),
+            "exact_ratio": round(exact_cnt / len(evs), 3) if evs else 0.0,
+            "context_status": ctx_summary,
+            "cost_usd_est": round(sum(e["cost_usd_est"] or 0 for e in evs), 4) if has_cost else None,
+            "tokens_est": sum(e["tokens_est"] or 0 for e in evs) if has_cost else None,
             "median_turns": statistics.median(e["user_turns_between"] for e in evs),
         })
     misread_concepts.sort(key=lambda x: (-(x["cost_usd_est"] or 0), -x["events"]))
@@ -394,13 +553,16 @@ def diagnosis() -> dict:
     by_p: dict[str, list] = defaultdict(list)
     for m in mis:
         by_p[m["project"] or "未标注"].append(m)
-    misread_projects = [{
-        "key": p, "label": p, "n_persons": len({e["person"] for e in evs}), "events": len(evs),
-        "cost_usd_est": round(sum(e["cost_usd_est"] or 0 for e in evs), 4),
-        "top_concepts": [labels.get(s, {}).get("label", s)
-                         for s, _ in Counter(e["slug"] for e in evs).most_common(5)],
-    } for p, evs in by_p.items()]
-    misread_projects.sort(key=lambda x: -x["cost_usd_est"])
+    misread_projects = []
+    for p, evs in by_p.items():
+        has_cost = any(e["cost_usd_est"] is not None for e in evs)
+        misread_projects.append({
+            "key": p, "label": p, "n_persons": len({e["person"] for e in evs}), "events": len(evs),
+            "cost_usd_est": round(sum(e["cost_usd_est"] or 0 for e in evs), 4) if has_cost else None,
+            "top_concepts": [labels.get(s, {}).get("label", s)
+                             for s, _ in Counter(e["slug"] for e in evs).most_common(5)],
+        })
+    misread_projects.sort(key=lambda x: -(x["cost_usd_est"] or 0))
 
     # —— AI 换词 ——
     subs_raw = _q("SELECT from_slug, to_slug, person FROM substitution_event")
@@ -435,6 +597,7 @@ def diagnosis() -> dict:
         "coverage": cov, "insufficient": False,
         "misread_concepts": disclosure.suppress_small_groups(misread_concepts)[:30],
         "misread_projects": disclosure.suppress_small_groups(misread_projects)[:30],
+        "context_effects": context_intervention_effects(apply_disclosure=True)[:30],
         "substitutions": disclosure.suppress_small_groups(substitutions)[:30],
         "fidelity": disclosure.suppress_small_groups(fidelity)[:30],
         "cross_function": cross,
@@ -453,7 +616,8 @@ def cross_function_shared(window_days: int = 30) -> list[dict]:
     fmap = profile.function_map(allow_inferred=True)
     since = _anchor_ts() - window_days * _DAY
     rows = _q("SELECT tu.term_slug AS slug, u.project, u.person FROM term_usage tu "
-              "JOIN utterance u ON u.id=tu.utterance_id WHERE u.speaker='user' AND u.ts>=?",
+              "JOIN utterance u ON u.id=tu.utterance_id "
+              "WHERE u.speaker='user' AND u.ts>=?",
               (since,))
     grid: dict[tuple, dict[str, set]] = defaultdict(lambda: defaultdict(set))
     for r in rows:
@@ -465,7 +629,8 @@ def cross_function_shared(window_days: int = 30) -> list[dict]:
                                          "FROM misread_event GROUP BY term_slug")}
     use = {r["slug"]: r["n"] for r in _q(
         "SELECT tu.term_slug AS slug, COUNT(*) AS n FROM term_usage tu JOIN utterance u "
-        "ON u.id=tu.utterance_id WHERE u.speaker='user' GROUP BY tu.term_slug")}
+        "ON u.id=tu.utterance_id WHERE u.speaker='user' "
+        "GROUP BY tu.term_slug")}
     out = []
     for (slug, proj), fns in grid.items():
         n_persons = len(set().union(*fns.values()))

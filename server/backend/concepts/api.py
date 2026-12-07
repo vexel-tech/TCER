@@ -70,7 +70,15 @@ def handle_get(route: str, qs: dict, user: str) -> dict:
         return governance.export_termbase(include_draft=_one(qs, "draft") == "1")
     if sub == "/context":
         slugs = [s for s in (_one(qs, "slugs") or "").split(",") if s]
-        return {"markdown": governance.context_markdown(slugs or None)}
+        project = _one(qs, "project") or None
+        mode = _one(qs, "mode") or "compact"
+        return governance.context_pack(slugs or None, project=project, mode=mode)
+    if sub == "/context/interventions":
+        proj = _one(qs, "project") or None
+        items = governance.list_interventions(proj)
+        effects = (views.context_intervention_effects(proj, apply_disclosure=True)
+                   if rbac.has_role(user, "manager") else [])
+        return {"interventions": items, "effects": effects}
     if sub == "/profiles":
         _need(user, "admin")
         return {"profiles": list(profile.all_profiles().values()),
@@ -148,13 +156,27 @@ def handle_post(route: str, body: dict, user: str) -> dict:
             return {"ok": True, "id": governance.raise_dispute(user, b.get("slug") or "",
                                                                b.get("body") or "")}
         if sub == "/dispute/resolve":
-            governance.resolve_dispute(user, int(b["id"]), bool(b.get("accept")),
-                                       b.get("reply") or "")
-            return {"ok": True}
+            prop_id = governance.resolve_dispute(
+                user, int(b["id"]), bool(b.get("accept")), b.get("reply") or "",
+                append_misconception=b.get("append_misconception"),
+            )
+            return {"ok": True, "proposal_id": prop_id}
+        if sub == "/context/intervene":
+            iid = governance.record_intervention(
+                user, b.get("project") or "", list(b.get("slugs") or []),
+                mode=b.get("mode") or "compact",
+                effective_ts=int(b["effective_ts"]) if b.get("effective_ts") else None,
+                note=b.get("note") or "",
+            )
+            return {"ok": True, "id": iid}
         if sub == "/termbase/import":
-            res = governance.import_termbase(user, b.get("termbase") or {},
-                                             apply=bool(b.get("apply")))
-            if res.get("applied"):
+            res = governance.import_termbase(
+                user, b.get("termbase") or {},
+                apply=bool(b.get("apply")),
+                dry_run=bool(b.get("dry_run")),
+                reason=b.get("reason") or "导入术语库",
+            )
+            if res.get("applied") and not b.get("dry_run"):
                 pipeline.schedule()
             return res
         if sub == "/candidate":

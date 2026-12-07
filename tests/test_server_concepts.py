@@ -420,3 +420,201 @@ def test_stopwords_api_requires_admin_and_filters(env):
     utts = [{"text": "检查 vxcore 模块", "person": f"p{i}", "project": "g"} for i in range(6)]
     got = {c["surface"] for c in env["lexicon"].mine_candidates(utts, [], set(), stopwords={"vxcore"})}
     assert "vxcore" not in got
+
+
+# ------------------------------ 零模型闭环加固 ------------------------------ #
+def test_eight_source_tools_subagent_isolation_and_legacy_agy_shim(env):
+    """八源子代理派发工具、旧版 Antigravity 上传块转译与子代理发言硬隔离。"""
+    ing = env["ingest"]
+    blocks = [
+        # 旧版 Antigravity 上传格式（无 type，含 content / tool_call）
+        {"role": "user", "content": "排查热更和技能冷却的问题", "timestamp": "2026-11-20T10:00:00Z"},
+        {"role": "assistant", "tool_call": "invoke_subagent",
+         "tool_args": '{"Prompt": "检查热更脚本流程", "TypeName": "research"}', "call_id": "c1"},
+        {"role": "assistant", "type": "tool_use", "name": "mcp__t3-code__delegate_task",
+         "input": {"task": "核对技能冷却配置"}},
+        {"role": "assistant", "type": "tool_use", "name": "swarm",
+         "input": {"action": "add", "brief": "跟进热更灰度验证并输出检查清单"}},
+        # swarm 管理动作（status/kill）不应计入子代理派发
+        {"role": "assistant", "type": "tool_use", "name": "swarm",
+         "input": {"action": "status"}},
+        # 子代理内部转录块（subagent=True）严禁计入主会话真人发言或移动 user_turn
+        {"role": "user", "type": "text", "text": "不对，热更绝对不能重启服务", "subagent": True},
+        {"role": "assistant", "type": "text", "text": "子代理内部回复重启服务", "subagent": True},
+        {"role": "user", "type": "text", "text": "继续看第二项", "ts": 1_763_632_900_000},
+        # 未改动客户端拼接在末尾的子代理 JSONL（无 subagent 标记，首句命中已派发 prompt 指纹）同样硬隔离
+        {"role": "user", "type": "text", "text": "跟进热更灰度验证并输出检查清单"},
+        {"role": "assistant", "type": "text", "text": "子代理末尾拼接回复重启服务"},
+    ]
+    items = ing.split_conversation(blocks)
+    assert [i.kind for i in items] == [
+        "user", "subagent_prompt", "subagent_prompt", "subagent_prompt", "user"
+    ]
+    assert [i.user_turn for i in items if i.kind == "user"] == [0, 1]
+
+    _upload(env, "alice", "s-8src", blocks)
+    env["pipeline"].rebuild(full=True)
+    # 子代理内部的「不对，热更…」与「重启服务」已被隔离，不得制造主会话误解或换词事件
+    assert env["views"]._q("SELECT * FROM misread_event") == []
+    assert env["views"]._q("SELECT * FROM substitution_event") == []
+    me = env["views"].personal("alice")
+    assert me["fidelity"]["dispatches"] == 3
+
+
+def test_exact_turn_stats_cost_conservation_and_unmetered_unavailable(env):
+    """逐回合 turn_stats 精确计价 + 会话成本守恒校准 + 无计量源 unavailable 不填 0。"""
+    # 第 1 轮便宜（ut=1），第 2 轮昂贵（ut=2），误解发生在第 0 个 user_turn 之后、第 1 个 user_turn 纠正（即覆盖 ut=1）
+    convo = [
+        _u("把背包的热更脚本改一下", ts=1_760_000_010_000),
+        _a("好的，我来重启服务器。"),
+        _edit(),
+        _u("不对，热更不需要重启服务器", ts=1_760_000_020_000),
+        _a("已改为只替换脚本。"),
+    ]
+    turn_stats = [
+        {"t": 0, "ts": 1_760_000_012_000, "ut": 1, "m": "claude-sonnet-4-6",
+         "in": 1000, "cw": 0, "cr": 0, "out": 200},
+        {"t": 1, "ts": 1_760_000_025_000, "ut": 2, "m": "claude-sonnet-4-6",
+         "in": 9000, "cw": 0, "cr": 0, "out": 1800},
+    ]
+    # 比例为 1 : 9，session_cost=1.00 时守恒校准后 ut=1 应精确分得 $0.10（按块均摊则会错算成 $0.6667）
+    env["db"].insert_records(
+        uploaded_by="alice", person="alice", project="Arena", aggregate=None,
+        sessions=[{"session_id": "s-exact", "source": "codex", "cost_usd": 1.0,
+                   "total_tokens": 12000, "conversation": convo,
+                   "turn_stats": turn_stats, "started_at": 1_760_000_010_000}],
+        generated_at=1_760_000_000, semantic_consent=True,
+    )
+    # Claude 无 ut（ut=None），走 exact_ts 时间窗口对齐
+    ts_no_ut = [dict(x, ut=None) for x in turn_stats]
+    env["db"].insert_records(
+        uploaded_by="bob", person="bob", project="Arena", aggregate=None,
+        sessions=[{"session_id": "s-ts", "source": "claude", "cost_usd": 2.0,
+                   "total_tokens": 12000, "conversation": convo,
+                   "turn_stats": ts_no_ut, "started_at": 1_760_000_010_000}],
+        generated_at=1_760_000_000, semantic_consent=True,
+    )
+    # Devin 云端无计量会话：cost_usd=None，不得填 0
+    env["db"].insert_records(
+        uploaded_by="carol", person="carol", project="Arena", aggregate=None,
+        sessions=[{"session_id": "s-cloud", "source": "devin", "cost_usd": None,
+                   "total_tokens": None, "conversation": convo, "started_at": 1_760_000_010_000}],
+        generated_at=1_760_000_000, semantic_consent=True,
+    )
+    env["pipeline"].rebuild(full=True)
+    rows = {r["session_key"]: r for r in env["views"]._q(
+        "SELECT session_key, cost_usd_est, tokens_est, cost_precision FROM misread_event"
+    )}
+    assert rows["codex:s-exact"]["cost_precision"] == "exact_turn"
+    assert abs(rows["codex:s-exact"]["cost_usd_est"] - 0.10) < 1e-5
+    assert rows["codex:s-exact"]["tokens_est"] == 1200
+    assert rows["claude:s-ts"]["cost_precision"] == "exact_ts"
+    assert abs(rows["claude:s-ts"]["cost_usd_est"] - 0.20) < 1e-5
+    assert rows["devin:s-cloud"]["cost_precision"] == "unavailable"
+    assert rows["devin:s-cloud"]["cost_usd_est"] is None
+
+
+def test_context_coverage_three_states_and_bootstrap_before_after(env):
+    """上下文覆盖三态（covered/uncovered/unknown）与会话聚类 Bootstrap 前后误解率对照。"""
+    api = env["api"]
+    users = ("alice", "bob", "carol", "dave", "erin")
+    t0 = 1_765_000_000
+
+    # 干预前：10 个会话（5 人 × 2 会话），前 8 个触发误解（误解率 80%）
+    for i in range(10):
+        u = users[i % 5]
+        ts_ms = (t0 - 86400 * (15 - i)) * 1000
+        read_uncovered = [
+            {"role": "assistant", "type": "tool_use", "name": "Read", "id": "r1",
+             "input": {"file_path": "/repo/AGENTS.md"}, "ts": ts_ms},
+            {"role": "tool", "type": "tool_result", "tool_use_id": "r1",
+             "is_error": False, "text": "# AGENTS\n通用代码规范，尚未收录术语。", "ts": ts_ms},
+        ]
+        body = ([_u("把背包的热更脚本改一下", ts=ts_ms), _a("好的重启服务"), _edit(),
+                 _u("不对，热更不是重启", ts=ts_ms + 5000), _a("明白")]
+                if i < 8 else [_u("做一次热更检查", ts=ts_ms), _a("已检查脚本")])
+        _upload(env, u, f"pre-{i}", read_uncovered + body, project="Arena")
+
+    env["pipeline"].rebuild(full=True)
+    cov_before = env["views"].project_context_coverage("Arena")
+    assert cov_before[("Arena", "hot-update")]["status"] == "uncovered"
+    assert cov_before[("NoReadProj", "hot-update") if ("NoReadProj", "hot-update") in cov_before else ("Arena", "skill-cd")]["status"] == "uncovered"
+
+    # 登记干预生效锚点 T0，并上传干预后 10 个会话（含读取已写入热更定义的 AGENTS.md，误解降为 0%）
+    api.handle_post("/api/concepts/context/intervene",
+                    {"project": "Arena", "slugs": ["hot-update"], "mode": "compact", "effective_ts": t0},
+                    "alice")
+    for i in range(10):
+        u = users[i % 5]
+        ts_ms = (t0 + 86400 * (i + 1)) * 1000
+        read_covered = [
+            {"role": "assistant", "type": "tool_use", "name": "Read", "id": "r2",
+             "input": {"file_path": "/repo/AGENTS.md"}, "ts": ts_ms},
+            {"role": "tool", "type": "tool_result", "tool_use_id": "r2",
+             "is_error": False, "text": "## 团队术语\n- **热更**：不停服替换脚本", "ts": ts_ms},
+        ]
+        _upload(env, u, f"post-{i}",
+                read_covered + [_u("安排今晚的热更", ts=ts_ms), _a("已生成不停服替换脚本")],
+                project="Arena")
+
+    env["pipeline"].rebuild(full=True)
+    cov_after = env["views"].project_context_coverage("Arena")
+    assert cov_after[("Arena", "hot-update")]["status"] == "covered"
+
+    diag = api.handle_get("/api/concepts/diagnosis", {}, "mgr")
+    effs = {r["key"]: r for r in diag["context_effects"]}
+    hu = effs["hot-update@Arena"]
+    assert hu["verdict"] == "improved"
+    # 干预前 8 个误解会话各含触发+纠正重提共 2 次用法、2 个正常会话各 1 次 → 8/18 = 0.4444
+    assert hu["pre_misreads"] == 8 and hu["pre_uses"] == 18
+    assert hu["pre_rate"] == round(8 / 18, 4) and hu["post_rate"] == 0.0
+    assert hu["ci_high"] < 0
+
+    # 验证会话聚类保护：仅有 1 个干预前会话、哪怕里面重复提了 12 次术语，仍判 insufficient
+    sig = env["signals"]
+    single_cluster = sig.compare_before_after([(12, 10)], [(12, 0)], n_persons=5)
+    assert single_cluster["verdict"] == "insufficient"
+
+
+def test_project_scoped_context_export_dry_run_import_and_dispute_misconception(env):
+    """按项目裁剪精简版/完整版上下文导出、术语库导入 dry_run 预览与质疑结论沉淀边界反例。"""
+    gov, api = env["governance"], env["api"]
+    env["rbac"].set_roles("bob", ["reviewer"])
+    gov.import_termbase(
+        "admin",
+        {"terms": [dict(TERMS[0], renderings={"eng": "在线热替换脚本模块"})]},
+        apply=True,
+    )
+
+    # Arena 项目只用过 hot-update，未用过 skill-cd
+    _upload(env, "alice", "s-proj-1", [_u("检查热更脚本"), _a("已检查。")], project="Arena")
+    env["pipeline"].rebuild(full=True)
+
+    compact_pack = api.handle_get("/api/concepts/context", {"project": ["Arena"], "mode": ["compact"]}, "alice")
+    assert compact_pack["included_slugs"] == ["hot-update"]
+    assert "**热更**" in compact_pack["markdown"]
+    assert "技能冷却" not in compact_pack["markdown"]
+    assert "口中：" not in compact_pack["markdown"]
+
+    full_pack = api.handle_get("/api/concepts/context", {"project": ["Arena"], "mode": ["full"]}, "alice")
+    assert "口中：" in full_pack["markdown"]
+
+    # dry_run=True 返回差异明细但不写库
+    preview = gov.import_termbase("alice", {"terms": [{
+        "slug": "gray-release",
+        "pref_label": "灰度发布",
+        "definition": "按比例逐步放量的新版本发布方式",
+        "status": "active",
+    }]}, dry_run=True)
+    assert preview["proposed"] == 1 and preview["diffs"][0]["slug"] == "gray-release"
+    assert gov.get_concept("gray-release") is None
+
+    # 质疑处理附带反例 → 自动生成修改提案补充词条 misconceptions
+    did = gov.raise_dispute("alice", "hot-update", "是不是也包括替换二进制客户端包？")
+    res = api.handle_post("/api/concepts/dispute/resolve", {
+        "id": did, "accept": False, "reply": "仅限脚本与配置在线替换，二进制包需走应用商店强更",
+        "append_misconception": {"role": "eng", "wrong": "包括替换二进制客户端包"},
+    }, "bob")
+    assert res["proposal_id"] is not None
+    open_props = [p for p in gov.list_proposals("open") if p["id"] == res["proposal_id"]]
+    assert open_props and open_props[0]["entry"]["misconceptions"][-1]["wrong"] == "包括替换二进制客户端包"
