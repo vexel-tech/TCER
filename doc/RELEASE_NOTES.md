@@ -1,21 +1,25 @@
-# TCER v2.2.1 更新说明
+# TCER v2.2.2 更新说明
 
-## 性能：全源扫描解析加速
+## 模型价格表与数据源漂移同步
 
-八个数据源（Claude / Codex / OpenCode / omp / Pi / Antigravity / Devin / T3）的扫描解析层全部重构提速：
+- **上游模型新增与调价**（`model_pricing.json` 376 → 387 条）：新增 `gpt-6.3-astra`、`gpt-6-cyber`、`glm-5.4`、`minimax-m4`、`qwen4-35b-a3b`、`step-5`、`longcat-2.5`、`hy4` / `hy4-flash`（含 `hunyuan-hy4` 别名）；按厂商现行价校准 `gpt-5.6` 系列、`gemini-4-argon` / `gemini-4-carbon`、`gemini-2.5-pro`、`step-5-preview` 等 14 条价目。
+- **六源最新格式适配**（2026-12-12 基线，覆盖审计未知项清零）：
+  - **Claude**（2.1.341 / CLI 2.1.346）：跳过新增 `api-request-route` 路由元数据记录
+  - **Codex**（0.174.0 / CLI 0.177.3）：过滤机器编排注入消息，采集 `thread_settings_applied` 配置与模型信息
+  - **Devin**（3.17.16 / CLI 3000.17.16）：`sessions.model` 仅在无计量回合回退，避免 Fusion 包装名污染模型统计
+  - **T3 Code**（0.1.16-nightly.20261212）：跳过 `run_interrupt_result` / `system_notice`，将 `invoke_subagent` 归入 `Task`
+  - **omp**（19.5.1）与 **Antigravity**（2.40.0 / CLI 1.5.29）：同步覆盖审计登记表
 
-- **Claude**：JSONL 二进制直读，解析层提速 2.5 倍（端到端扫描约 1.4 倍）
-- **Devin**：SQLite blob 直取跳过字符串物化，大会话扫描提速 1.5 倍
-- **Antigravity**：protobuf 线格式解析器 fast-path，204MB 大会话扫描提速 1.4 倍
-- **T3**：解析层提速 1.8 倍；omp / Pi / Codex / OpenCode 同模式接入
+## 桌面端性能与界面修复
 
-首次引入可选加速依赖 msgspec（C 实现的 JSON 解码器）：打包版自动携带；源码运行可选 `pip install -r requirements.txt` 提速，未安装时自动回退标准库——**正确性完全不依赖它，只影响速度**。所有路径在解码失败时回退 legacy 语义，数值结果与改造前逐字节一致（全量测试 1438 项 + 各源独立重算审计验证）。
+- **大幅压减 Win32 控件与重绘卡顿**：启动期不再预建隐藏页签改为按需懒加载；重构 `MetricPanel` / `SessionColumn` 减少子 HWND 创建；窗口切换与列表刷新接入 Windows `WM_SETREDRAW` 挂起重绘，消除整屏黑块与闪烁。
+- **修复侧栏扫描态与空态裁切**：后台扫描期间独立显示「正在扫描项目…」，不再先闪「未发现会话」；空态说明改由 Canvas 按栏宽自动折行，不再左右截断。
+- **样式规范收口与文案精简**：修补深色下拉框/滚动条外观、移除违规「关闭」按钮并补全 `test_style_contract.py` 护栏；清理界面、洞察与 LLM 提示词里的套话与夸饰表达。
 
-## 修复
+## 服务端（概念对齐）
 
-- **源码运行不再误报「有新版」更新弹窗**：仓库内版本串是静态的，源码 checkout 领先 Release 时被错误提示「升级」到旧于自己的版本；非打包运行下启动自动检查不再弹窗（手动检查不受影响），发布版用户不受影响
-- **Devin role fast-path 非 ASCII 字节正确回退全量解析**（code review 发现）
+- 团队概念对齐闭环加固：多源语料归一化与子代理硬隔离、四级精度误解代价守恒校准、上下文覆盖三态与 Bootstrap 前后对比、术语导出与导入预检增强。
 
 ## 一句话总结
 
-全源扫描提速 1.4–2.5 倍，并修复源码运行被错误提示升级的问题。
+同步 12 月模型价目与六源最新格式，重构桌面端渲染压减卡顿闪烁，并收口样式与文案。
