@@ -1043,3 +1043,33 @@ def test_zst_rollout_discovered_and_read(tmp_path, monkeypatch):
     z.write_bytes(zstd.compress(body.encode()))
     assert z in codex_reader.discover_sessions()
     assert codex_reader.aggregate_usage(z).output_tokens == 5
+
+
+def test_codex_0_174_thread_settings_and_t3_machine_prompt_excluded(tmp_path):
+    """Codex 0.174+：thread_settings_applied 补充模型与推理强度；T3 注入 prompt 不计真人提问。"""
+    p = _write_jsonl(tmp_path / "rollout-2026-12-05T12-00-00-t2.jsonl", [
+        _meta("t2", "t2"),
+        {"timestamp": "2026-12-05T12:00:01Z", "type": "event_msg", "payload": {
+            "type": "thread_settings_applied",
+            "thread_settings": {
+                "model": "gpt-6.3-astra",
+                "reasoning_effort": "high",
+                "approval_policy": "never",
+            },
+        }},
+        {"timestamp": "2026-12-05T12:00:02Z", "type": "response_item", "payload": {
+            "type": "message", "role": "user",
+            "content": [{"type": "input_text",
+                         "text": '[T3 Code: the agent in T3 thread "abc" sent this message, not the user.]\n\nDo work'}],
+        }},
+        _tc({"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 20,
+             "reasoning_output_tokens": 0, "total_tokens": 120},
+            {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 20,
+             "reasoning_output_tokens": 0, "total_tokens": 120}),
+    ])
+    u = codex_reader.aggregate_usage(p)
+    meta = codex_reader.read_session_meta(p)
+    assert u.user_msgs == 0
+    assert codex_reader.read_user_messages(p) == []
+    assert "gpt-6.3-astra" in u.per_model
+    assert meta.reasoning_effort == "high"

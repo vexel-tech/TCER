@@ -170,8 +170,8 @@ def delete_session(any_path: Path) -> list[Path]:
     return removed
 
 
-# 不是会话事件的记录类型（存档/索引类），所有 Claude 读取路径一律跳过。
-_NON_EVENT_TYPES = frozenset({"api-request-blob"})
+# 不是会话事件的记录类型（存档/索引/路由元数据类），所有 Claude 读取路径一律跳过。
+_NON_EVENT_TYPES = frozenset({"api-request-blob", "api-request-route"})
 
 
 def iter_messages(path: Path, *, keep_meta: bool = False):

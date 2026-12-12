@@ -141,7 +141,7 @@ def test_note_for_multitrack_annotations():
     a single rate set can't express; surfaced by the GUI price tooltip."""
     # 促销/下线路由条目：当前生效价为主价，备注含促销期或下线路由说明
     assert "2026-09-11 起 V4 Flash 退役" in pricing.note_for("deepseek-v4-flash")
-    assert "促销价" in pricing.note_for("gpt-5.6-sol")
+    assert "官方标准价" in pricing.note_for("gpt-5.6-sol")
     assert "介绍价 0.75/3.75/0.075 至 2026-12-31" in pricing.note_for("gemini-3.8-flash")
     # 别名条目跟随主条目（resolve 路径不同，note 同样命中）
     assert "legacy 别名" in pricing.note_for("deepseek-chat")
@@ -338,9 +338,8 @@ def test_newly_added_models_and_current_time_pricing():
 
     # 价表口径（2026-11-13 用户裁决，同 DeepSeek 高峰档先例）：主价一律当前实际生效价，
     # 未来档/促销价记 _note 并写明翻价日期。
-    # GPT-5.6 Sol 促销现价 4/20/0.4/5 至 2026-11-30 为主价（2026-11-20 现价同步），
-    # 标准价 5/30/0.5/6.25 记 _note（到期须改表）
-    assert pricing.resolve("gpt-5.6-sol") == {"input": 4.0, "output": 20.0, "cache_read": 0.4, "cache_write": 5.0}
+    # GPT-5.6 Sol 促销期已于 2026-11-30 结束，2026-12-12 恢复官方标准价 5/30/0.5/6.25
+    assert pricing.resolve("gpt-5.6-sol") == {"input": 5.0, "output": 30.0, "cache_read": 0.5, "cache_write": 6.25}
     # Gemini 3.8 Flash 当前生效介绍价 0.75/3.75/0.075 至 2026-12-31，标准价 1.5/7.5/0.15 记 _note
     assert pricing.resolve("gemini-3.8-flash") == {"input": 0.75, "output": 3.75, "cache_read": 0.075, "cache_write": 0.0}
     # DeepSeek V4 Pro 恢复官方高峰档价（官方撤回路由公告）
@@ -520,9 +519,9 @@ def test_upstream_synced_models_2026_10():
     assert pricing.resolve("gpt-5.6-terra") == {"input": 2.0, "output": 12.0, "cache_read": 0.2, "cache_write": 2.5}
     assert pricing.resolve("gpt-5.6-luna") == {"input": 0.2, "output": 1.2, "cache_read": 0.02, "cache_write": 0.25}
 
-    # 4. Step 5 Preview（2026-11-20 缓存读由 0.35 元上调至 0.7 元≈$0.10）
+    # 4. Step 5 / Step 5 Preview（2026-12 正式版上线，国际站官方价 1/2.7/0.1）
     assert pricing.is_table_priced("step-5-preview")
-    assert pricing.resolve("step-5-preview") == {"input": 0.98, "output": 2.8, "cache_read": 0.1, "cache_write": 0.0}
+    assert pricing.resolve("step-5-preview") == {"input": 1.0, "output": 2.7, "cache_read": 0.1, "cache_write": 0.0}
     assert pricing.vendor("step-5-preview") == "StepFun"
 
     # 5. Hunyuan Hy4 Preview
@@ -568,9 +567,8 @@ def test_upstream_synced_models_2026_10():
     assert pricing.vendor("claude-haiku-5-5") == "Anthropic"
 
     # 12. Active frontier common models (Daybreak, LongCat, Qwen Omni)
-    # gpt-daybreak-blue-latest 跟随 GPT-5.6 Sol：2026-11-20 翻为促销现价
-    # 4/20/0.4/5（至 2026-11-30，标准价 5/30/0.5/6.25 记 _note）
-    assert pricing.resolve("gpt-daybreak-blue-latest") == {"input": 4.0, "output": 20.0, "cache_read": 0.4, "cache_write": 5.0}
+    # gpt-daybreak-blue-latest 跟随 GPT-5.6 Sol：2026-11 促销结束后恢复标准价 5/30/0.5/6.25
+    assert pricing.resolve("gpt-daybreak-blue-latest") == {"input": 5.0, "output": 30.0, "cache_read": 0.5, "cache_write": 6.25}
     assert pricing.resolve("gpt-daybreak-red-latest") == {"input": 12.5, "output": 75.0, "cache_read": 1.25, "cache_write": 15.625}
     assert pricing.resolve("longcat-2.0") == {"input": 0.75, "output": 2.95, "cache_read": 0.015, "cache_write": 0.0}
     assert pricing.vendor("longcat-2.0") == "Meituan"
@@ -584,16 +582,13 @@ def test_2026_10_22_sync_new_entries():
     assert pricing.resolve("claude-sonnet-5-5") == {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5}
     assert pricing.resolve("claude-sonnet-5-5") != pricing.resolve("claude-sonnet-5")
     assert pricing.table_key("claude-sonnet-5-5[1m]") == "claude-sonnet-5-5"
-    # Gemini 4 Argon must not fall to default or a gemini-3.x key
-    # (2026-11-13: flipped back to the currently effective intro price 2/10/0.1
-    #  through 2026-11-30 per the current-effective-price ruling; the standard
-    #  4/20/0.2 from 2026-12-01 lives in _note)
+    # Gemini 4 Argon / Carbon: 2026-11-30 介绍价结束，12-01 起恢复标准价 4/20/0.2
     assert pricing.table_key("gemini-4-argon") == "gemini-4-argon"
-    assert pricing.resolve("gemini-4-argon") == {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 0.0}
+    assert pricing.resolve("gemini-4-argon") == {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 0.0}
     assert pricing.table_key("gemini-4-argon-preview") == "gemini-4-argon"
     # Gemini 4 Carbon: same-price sibling of Argon, must not bind to Argon
     assert pricing.table_key("gemini-4-carbon") == "gemini-4-carbon"
-    assert pricing.resolve("gemini-4-carbon") == {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 0.0}
+    assert pricing.resolve("gemini-4-carbon") == {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 0.0}
     assert pricing.resolve("gemini-4-carbon") == pricing.resolve("gemini-4-argon")
     # Claude Fable/Mythos 5.2: must not prefix-match onto 5.1 or 5
     assert pricing.table_key("claude-fable-5-2") == "claude-fable-5-2"
@@ -639,15 +634,14 @@ def test_2026_11_12_standard_price_flips():
     assert "1.50/7.50/0.15" in (pricing.note_for("gemini-3.8-flash") or "")
     assert "介绍价 0.75/3.75/0.075 至 2026-12-31" in (pricing.note_for("gemini-3.8-flash") or "")
 
-    # 2026-11-20 现价同步：促销价 4/20/0.4/5 为当前生效主价（至 2026-11-30），
-    # 标准价 5/30/0.5/6.25 记 _note（到期须改表与断言）
-    promo_sol = {"input": 4.0, "output": 20.0, "cache_read": 0.4, "cache_write": 5.0}
+    # 2026-12-12 现价同步：GPT-5.6 Sol 促销已于 2026-11-30 结束，全系恢复标准价 5/30/0.5/6.25
+    std_sol = {"input": 5.0, "output": 30.0, "cache_read": 0.5, "cache_write": 6.25}
     for key in ("gpt-5.6", "gpt-5.6-sol", "gpt-5.6-low", "gpt-5.6-medium",
                 "gpt-5.6-high", "gpt-5.6-xhigh", "gpt-5.6-minimal",
                 "gpt-daybreak-blue-latest"):
-        assert pricing.resolve(key) == promo_sol, key
-        assert "促销价" in (pricing.note_for(key) or ""), key
-    assert "5/30/0.5/6.25" in (pricing.note_for("gpt-5.6-sol") or "")
+        assert pricing.resolve(key) == std_sol, key
+        assert "标准价" in (pricing.note_for(key) or ""), key
+    assert "4/20/0.4/5" in (pricing.note_for("gpt-5.6-sol") or "")
     # Terra/Luna 的 2026-07 降价是永久降价，不是促销——主价不动
     assert pricing.resolve("gpt-5.6-terra") == {"input": 2.0, "output": 12.0, "cache_read": 0.2, "cache_write": 2.5}
     assert pricing.resolve("gpt-5.6-luna") == {"input": 0.2, "output": 1.2, "cache_read": 0.02, "cache_write": 0.25}
@@ -695,3 +689,26 @@ def test_prefix_boundary_rules():
 def test_cloud_namespace_prefix_stripped(model, key):
     """Bedrock 等云厂商点号命名空间剥离（cc-switch 同规则）。"""
     assert pricing.table_key(model) == key
+
+
+def test_2026_12_12_sync_new_and_flipped_prices():
+    """2026-12-12 上游新品与到期翻价校验。"""
+    # 新增旗舰 / 热门模型
+    assert pricing.table_key("gpt-6.3-astra") == "gpt-6.3-astra"
+    assert pricing.resolve("gpt-6.3-astra") == {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0}
+    # gpt-6-cyber 必须命中自身，不得前缀错落到 gpt-6（5/30，差 4 倍）
+    assert pricing.table_key("gpt-6-cyber") == "gpt-6-cyber"
+    assert pricing.resolve("gpt-6-cyber") == {"input": 20.0, "output": 100.0, "cache_read": 2.0, "cache_write": 25.0}
+    assert pricing.resolve("glm-5.4") == {"input": 1.4, "output": 4.4, "cache_read": 0.26, "cache_write": 0.0}
+    assert pricing.resolve("minimax-m4") == {"input": 0.8, "output": 3.1, "cache_read": 0.05, "cache_write": 0.0}
+    assert pricing.resolve("qwen4-35b-a3b") == {"input": 0.06, "output": 0.36, "cache_read": 0.003, "cache_write": 0.075}
+    assert pricing.resolve("step-5") == {"input": 1.0, "output": 2.7, "cache_read": 0.1, "cache_write": 0.0}
+    assert pricing.resolve("longcat-2.5") == {"input": 0.3, "output": 1.2, "cache_read": 0.006, "cache_write": 0.0}
+    assert pricing.resolve("hy4-flash") == {"input": 0.07, "output": 0.281, "cache_read": 0.003, "cache_write": 0.0}
+    assert pricing.resolve("hunyuan-hy4-flash") == pricing.resolve("hy4-flash")
+    assert pricing.resolve("hy4") == {"input": 0.834, "output": 2.501, "cache_read": 0.042, "cache_write": 0.0}
+    # 到期翻价 & 停用路由
+    std_g4 = {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 0.0}
+    for k in ("gemini-4-argon", "gemini-4-carbon", "pg-gemini-4-argon", "gemini-pro-orchestrator"):
+        assert pricing.resolve(k) == std_g4, k
+    assert pricing.resolve("gemini-2.5-pro") == {"input": 0.75, "output": 3.75, "cache_read": 0.075, "cache_write": 0.0}

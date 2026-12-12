@@ -899,8 +899,6 @@ def _aggregate_db(db_path: Path, session_id: str, *, loc_acc=None,
         ).fetchall() if _has_table(con, "tool_call_state") else []
 
     sess_model = pricing.normalize(srow["model"]) if srow["model"] else ""
-    if sess_model:
-        u.models.add(sess_model)
     u.started_at = parse_timestamp_ms(srow["created_at"] * 1000
                                     if isinstance(srow["created_at"], (int, float)) else None)
     u.ended_at = parse_timestamp_ms(srow["last_activity_at"] * 1000
@@ -1043,6 +1041,10 @@ def _aggregate_db(db_path: Path, session_id: str, *, loc_acc=None,
         if tool == "WebSearch":
             u.web_search_count += 1
             u.web_search_end_count += 1
+    # 仅在全空/无计量回合时才回退到 sessions.model（如 Fusion 会话选择器的
+    # fusion-*-sidekick-* 包装串并非计费模型，真实逐回合模型已由 generation_model 归集）。
+    if not u.models and sess_model:
+        u.models.add(sess_model)
     return u
 
 

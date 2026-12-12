@@ -30,8 +30,8 @@ IGNORED = "ignored"
 UNKNOWN = "unknown"
 UNEXPECTED = "unexpected"
 
-# 普查已覆盖到的最高版本：登记表按此版本及以下的真实数据整理（2026-10-27）。
-CLAUDE_CENSUS_VERSION = "2.1.330"
+# 普查已覆盖到的最高版本：登记表按此版本及以下的真实数据整理（2026-12-12 复核）。
+CLAUDE_CENSUS_VERSION = "2.1.341"
 
 # --------------------------------------------------------------------------- #
 # Claude 登记表：维度 → {值: (状态, 说明)}
@@ -51,6 +51,7 @@ CLAUDE_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "api-request-blob": (_I, "请求存档，不是会话事件（#15）"),
         "api-request": (_I, "请求参数存档（2.1.300+），无用量；只用于请求↔回复守恒"),
         "api-request-shape": (_I, "请求结构哈希存档，无用量"),
+        "api-request-route": (_I, "API 路由元数据（provider/credential，2.1.337+），无用量"),
         "last-prompt": (_I, "上次输入缓存，非提问事件"),
         "atis-latch": (_I, "客户端内部标记"),
         "ai-title": (_I, "自动标题文本；生成它的 LLM 调用用量不落盘"),
@@ -531,9 +532,9 @@ def report_dict(rep: CoverageReport) -> dict:
 # =========================================================================== #
 # 普查已覆盖到的各端版本（language server 版本，取自 ``<root>/log/*.log``）。
 ANTIGRAVITY_CENSUS_VERSIONS: dict[str, str] = {
-    "antigravity-cli": "1.5.24",  # CLI（agy）/ T3 embedded ACP 同族语言服务器
-    "antigravity-acp": "1.5.24",  # T3 embedded ACP profile
-    "antigravity": "2.32.0",      # 桌面 App 2.0
+    "antigravity-cli": "1.5.29",  # CLI（agy）
+    "antigravity-acp": "1.5.29",  # T3 embedded ACP profile
+    "antigravity": "2.40.0",      # 桌面 App 2.0（2.40 起日志迁至 Electron 用户目录）
 }
 
 _NONUSE = "无用量，不影响指标"
@@ -638,14 +639,41 @@ def _agy_tool_status(name: str, mcp_servers: set[str]) -> tuple[str, str]:
 
 
 def _agy_log_version(root: Path) -> str:
-    """``<root>/log/*.log`` 里最新的 ``Language server version: X``（只读最近几个文件头）。"""
+    """``<root>/log/*.log`` 里最新的 ``Language server version: X``（只读最近几个文件头）。
+
+    桌面 App 2.40+ 将语言服务器日志迁至 Electron 用户目录（Windows 为
+    ``%APPDATA%/Antigravity/logs/language_server.log``），仅在扫描默认桌面根
+    ``~/.gemini/antigravity`` 时追加读取，保持临时目录测试隔离。
+    """
     import re as _re
-    d = Path(root) / "log"
-    if not d.is_dir():
-        return ""
+    import sys as _sys
     pat = _re.compile(r"Language server version:\s*(\S+)")
+    candidates: list[Path] = []
+    d = Path(root) / "log"
+    if d.is_dir():
+        candidates.extend(sorted(d.glob("*.log"))[-5:])
+    try:
+        is_default_desktop = (
+            Path(root).resolve() == (Path.home() / ".gemini" / "antigravity").resolve()
+        )
+    except OSError:
+        is_default_desktop = False
+    if is_default_desktop:
+        app_logs: list[Path] = []
+        if _sys.platform == "win32":
+            appdata = os.environ.get("APPDATA")
+            if appdata:
+                app_logs.append(Path(appdata) / "Antigravity" / "logs" / "language_server.log")
+        elif _sys.platform == "darwin":
+            app_logs.append(
+                Path.home() / "Library" / "Application Support" / "Antigravity"
+                / "logs" / "language_server.log"
+            )
+        else:
+            app_logs.append(Path.home() / ".config" / "Antigravity" / "logs" / "language_server.log")
+        candidates.extend(lp for lp in app_logs if lp.is_file())
     best = ""
-    for f in sorted(d.glob("*.log"))[-5:]:
+    for f in candidates:
         try:
             with open(f, encoding="utf-8", errors="replace") as fh:
                 for _, line in zip(range(40), fh):
@@ -851,8 +879,8 @@ def antigravity_coverage(roots: Iterable[Path] | None = None, *,
 # =========================================================================== #
 # Codex 覆盖审计（2026-11-19 起；rollout JSONL / .jsonl.zst）
 # =========================================================================== #
-# 普查已覆盖到的最高版本：登记表按此版本及以下的真实数据整理。
-CODEX_CENSUS_VERSION = "0.163"
+# 普查已覆盖到的最高版本：登记表按此版本及以下的真实数据整理（2026-12-12 复核）。
+CODEX_CENSUS_VERSION = "0.174.0"
 
 CODEX_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
     "type": {
@@ -865,6 +893,7 @@ CODEX_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "ghost_snapshot": (_I, "undo 快照，无用量"),
         "turn_diff": (_I, "diff 补丁存档（patch_apply_end 之外另计），无用量"),
         "list_mcp_templates": (_I, "MCP 目录列表，无用量"),
+        "world_state": (_I, "工作区环境/AGENTS.md 状态快照（0.174+），无用量"),
     },
     "event": {  # event_msg payload.type
         "user_message": (_H, "提问（user_input SSOT 一路；与 response_item 去重）"),
@@ -877,6 +906,8 @@ CODEX_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "web_search_end": (_H, "网页搜索次数兜底"),
         "patch_apply_end": (_H, "补丁应用结果（LOC 兜底来源）"),
         "token_count": (_H, "用量差分权威（total_token_usage）"),
+        "thread_settings_applied": (_H, "线程设置生效（0.174+ 模型/推理强度/权限，补充 turn_context）"),
+        "item_completed": (_I, "结构化项完成镜像（0.174+，与 response_item 重复，防双计忽略）"),
         "agent_message": (_I, "与 response_item.message 重复，仅作事件边界"),
         "agent_reasoning": (_I, "与 reasoning 项重复，防双计忽略"),
         "agent_reasoning_delta": (_I, "流式增量，存档去重后忽略"),
@@ -899,6 +930,7 @@ CODEX_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "local_shell_call": (_H, "旧版 shell 调用 → Bash"),
         "reasoning": (_H, "思考块计数"),
         "web_search_call": (_H, "网页搜索"),
+        "additional_tools": (_I, "developer 角色注入的工具 schema 声明（0.174+），非工具调用、无用量"),
         "item_reference": (_I, "跨项引用（item 重写器），无独立用量"),
         "ghost_snapshot": (_I, "undo 快照，无用量"),
     },
@@ -1141,7 +1173,7 @@ def codex_coverage(files: Iterable[Path] | None = None, *,
 # =========================================================================== #
 # omp / Pi 覆盖审计（2026-11-19 起；同族 JSONL，登记表共用、Pi 字段为超集）
 # =========================================================================== #
-OMP_CENSUS_VERSION = "19.0.0"
+OMP_CENSUS_VERSION = "19.5.1"
 PI_CENSUS_VERSION = ""  # Pi 无已知版本锚点（上游仓库未发版号到本地数据）
 
 OMP_PI_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
@@ -1163,6 +1195,7 @@ OMP_PI_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "session_init": (_I, "子代理初始化元数据（系统提示/输出 schema），无用量"),
         "service_tier_change": (_I, "服务档位切换标记；用量仍在 message.usage"),
         "ttsr_injection": (_I, "规则注入标记，无用量"),
+        "credential_pin": (_I, "供应商凭据哈希绑定标记（19.4+），无用量"),
     },
     "role": {
         "user": (_H, "提问（agent 注入有 attribution/synthetic 标记，剔除）"),
@@ -2065,6 +2098,8 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "layout_command_approvals": (_I, "界面命令批准状态，非会话计量"),
         "workflow_opened_run_receipts": (_I, "工作流已打开回执，非会话计量"),
         "workflow_pool_places": (_I, "工作流池位置元数据，非会话计量"),
+        "pending_settle_scripts": (_I, "worktree 结算脚本队列（migration 129），非会话计量"),
+        "workflow_run_result_previews": (_I, "工作流结果预览缓存（migration 131），非会话计量"),
     },
     "item.type": {
         "user_message": (_H, "提问"),
@@ -2080,6 +2115,8 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "handoff": (_H, "provider 上下文交接事件；编排时间线，非工具调用"),
         "error": (_H, "provider/编排错误事件；不计工具调用"),
         "run_interrupt_request": (_H, "运行中断请求；非工具调用"),
+        "run_interrupt_result": (_I, "运行中断结果信号（对应 run_interrupt_request），非工具调用"),
+        "system_notice": (_I, "服务端恢复/系统提示（如 Server restarted），非工具调用"),
         "user_input_request": (_H, "向用户请求输入；非提问本身"),
         "checkpoint": (_I, "检查点，非会话事件"),
         "notification": (_I, "通知，非会话事件"),
@@ -2092,6 +2129,7 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "in_progress": (_H, "进行中"),
         "running": (_H, "运行中"),
         "waiting": (_H, "等待外部输入/事件"),
+        "idle": (_H, "子代理空闲待命（可继续接收 send_message），非错误"),
         "interrupted": (_H, "被用户/编排器中断"),
         "cancelled": (_H, "取消"),
     },
@@ -2147,11 +2185,14 @@ def _t3_tool_status(name: str) -> tuple[str, str]:
         return _H, "后台任务管理（非写文件类），原名计入工具画像"
     if lower in {"read shell", "kill shell"}:
         return _H, "终端后台任务查看/终止（非写文件类），原名计入工具画像"
-    if lower in {"toolsearch", "run mcp_t3_code_tool_search",
+    if lower in {"toolsearch", "tool_search", "run mcp_t3_code_tool_search",
                  "listed mcp tools for t3_code"}:
         return _H, "工具发现/检索（非写文件类），原名计入工具画像"
-    if lower in {"sendmessage", "taskstop", "t3_background_wait"}:
+    if lower in {"sendmessage", "send_message", "run send_message",
+                 "taskstop", "t3_background_wait"}:
         return _H, "子代理/后台任务编排控制（非写文件类），原名计入工具画像"
+    if lower in {"html_preview", "html_render"}:
+        return _H, "T3 HTML 预览/渲染展示工具（非写文件类），原名计入工具画像"
     if lower == "run schedule":
         return _H, "定时唤醒/调度控制（非写文件类），原名计入工具画像"
     if lower == "run ask_question":

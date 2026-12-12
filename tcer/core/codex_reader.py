@@ -19,6 +19,7 @@ from tcer.core.parse_util import basename_of as _basename_of
 from tcer.core.parse_util import normalize_cwd
 from tcer.core.paths import codex_dir, codex_sessions_dir, encode_hash
 from tcer.core.reader import parse_timestamp_ms, truncate_summary
+from tcer.core.user_input import is_machine_orchestration_text
 
 _NO_CWD_KEY = "__codex_no_cwd__"
 _NO_CWD_LABEL = "Codex 无工作目录"
@@ -117,6 +118,8 @@ def _user_message(obj: dict) -> dict | None:
                      for c in content) if isinstance(content, list) else 0
         local_images = 0
     else:
+        return None
+    if text and is_machine_orchestration_text(text):
         return None
     if not text and not images and not local_images:
         return None
@@ -507,6 +510,14 @@ def read_session_meta(path: Path) -> SessionMeta:
             collaboration_mode = _json_label(payload.get("collaboration_mode")) or collaboration_mode
             reasoning_effort = _json_label(payload.get("effort")) or reasoning_effort
             got_turn_ctx = True
+        elif (typ == "event_msg" and isinstance(payload, dict)
+              and payload.get("type") == "thread_settings_applied"):
+            ts_obj = payload.get("thread_settings")
+            if isinstance(ts_obj, dict):
+                approval_policy = approval_policy or _json_label(ts_obj.get("approval_policy"))
+                permission_profile = permission_profile or _json_label(ts_obj.get("permission_profile"))
+                collaboration_mode = collaboration_mode or _json_label(ts_obj.get("collaboration_mode"))
+                reasoning_effort = reasoning_effort or _json_label(ts_obj.get("reasoning_effort"))
         if user_msg is not None and fallback_title is None:
             fallback_title = truncate_summary(user_msg["text"], 80)
             got_title = True
@@ -751,6 +762,13 @@ def _aggregate_single(path: Path) -> TokenUsage:
                 u.compaction_event_count += 1
             elif ptype == "web_search_end":
                 u.web_search_end_count += 1
+            elif ptype == "thread_settings_applied":
+                ts_obj = payload.get("thread_settings")
+                if isinstance(ts_obj, dict):
+                    model = ts_obj.get("model")
+                    if isinstance(model, str) and model:
+                        current_model = pricing.normalize(model)
+                        u.models.add(current_model)
             elif ptype == "patch_apply_end":
                 u.patch_apply_count += 1
                 if payload.get("success") is True or payload.get("status") == "success":

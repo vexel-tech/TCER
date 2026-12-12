@@ -59,7 +59,9 @@ _T3_PTHREADS = "orchestration_v2_projection_provider_threads"
 _T3_SUBAGENTS = "orchestration_v2_projection_subagents"
 _T3_PROJECTS = "projection_projects"
 
-_SKIP_ITEM_TYPES = frozenset({"checkpoint", "notification"})
+_SKIP_ITEM_TYPES = frozenset({
+    "checkpoint", "notification", "run_interrupt_result", "system_notice",
+})
 
 
 # --------------------------------------------------------------------------- #
@@ -613,6 +615,7 @@ _T3_TOOL_MAP = {
     "fetch": "WebFetch",
     "task": "Task",
     "run_subagent": "Task",
+    "invoke_subagent": "Task",
     "subagent": "Task",
     "todowrite": "TodoWrite",
     "todo_write": "TodoWrite",

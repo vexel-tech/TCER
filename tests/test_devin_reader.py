@@ -348,3 +348,19 @@ def test_sidekick_and_new_acp_lifecycle_events():
                   "imessage_connect_prompt", "approve_test_app", "enter_test_mode",
                   "recording_started", "recording_stopped"):
         assert dr._acp_tool({"sourceEventType": event}, {}) == ""
+
+
+def test_fusion_wrapper_model_not_polluting_metered_models(root):
+    """Fusion 会话的 sessions.model 是配对包装名；有真实回合模型时不得混入 u.models。"""
+    db = _sessions_db(root)
+    _session(db, "f1", "c:/repo/a",
+             model="fusion-claude-fable-5-2-medium-sidekick-swe-2-high")
+    _node(db, "f1", 1, _assistant("r1", model="claude-fable-5-2-medium"))
+    _node(db, "f1", 2, _assistant("r2", model="swe-2-high"))
+    u = dr.aggregate_usage(dr.DevinSession("db", db, "f1"))
+    assert u.models == {"claude-fable-5-2", "swe-2"}
+    assert set(u.per_model.keys()) == {"claude-fable-5-2", "swe-2"}
+    # 全空会话仍回退 sessions.model
+    _session(db, "f_empty", "c:/repo/a", model="swe-2-high")
+    u_empty = dr.aggregate_usage(dr.DevinSession("db", db, "f_empty"))
+    assert u_empty.models == {"swe-2"}

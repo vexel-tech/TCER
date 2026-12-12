@@ -244,7 +244,7 @@ def test_antigravity_drift_is_named(tmp_path):
         + _make_proto_field(10, 0, 3) + _make_proto_field(7, 2, "r2")
         + _make_proto_field(42, 0, 1))))
     rep = coverage.antigravity_coverage(
-        [_agy_root(tmp_path, steps, [gen, bad], version="2.40.0")])
+        [_agy_root(tmp_path, steps, [gen, bad], version="2.99.0")])
     keys = {(e.dim, e.value, e.status) for e in rep.entries}
     assert ("step_type", "999", coverage.UNKNOWN) in keys
     assert ("tool", "teleport_file", coverage.UNKNOWN) in keys
@@ -254,7 +254,7 @@ def test_antigravity_drift_is_named(tmp_path):
     assert ("gen.usage", "42", coverage.UNKNOWN) in keys
     assert not _check(rep, "output_equals_thinking_plus_reply").ok
     assert _check(rep, "prompt_text_not_metadata").ok        # 第 1 项修复后不再出 UUID
-    assert not _check(rep, "version_within_census").ok       # 2.40.0 > 普查 2.32.0
+    assert not _check(rep, "version_within_census").ok       # 2.99.0 > 普查 2.40.0
     assert not rep.ok
     text = coverage.format_report(rep)
     assert "说明：未登记" in text
@@ -636,3 +636,41 @@ def test_opencode_step_finish_token_drift_named(tmp_path: Path):
 def test_t3_run_schedule_registered():
     status, _note = coverage._t3_tool_status("Run schedule")
     assert status == coverage._H
+
+
+def test_2026_12_12_drift_items_registered(tmp_path: Path):
+    """2026-12-12 漂移复核新增登记项：Claude / Codex / omp / T3 均不报未知。"""
+    # Claude: api-request-route
+    c_rows = _clean_rows() + [
+        {"type": "api-request-route", "provider": "customEndpoint", "credential": "token"},
+    ]
+    assert _run([_write(tmp_path / "cl" / "s.jsonl", c_rows)]).ok
+
+    # Codex 0.174+: world_state, additional_tools, thread_settings_applied, item_completed
+    cx_rows = _cx_rows() + [
+        {"type": "world_state", "payload": {"full": True, "state": {}}},
+        {"type": "response_item", "payload": {"type": "additional_tools", "role": "developer", "tools": []}},
+        {"type": "event_msg", "payload": {"type": "thread_settings_applied",
+                                          "thread_settings": {"model": "gpt-6.3-astra"}}},
+        {"type": "event_msg", "payload": {"type": "item_completed",
+                                          "item": {"type": "AgentMessage"}}},
+    ]
+    assert coverage.codex_coverage([_write(tmp_path / "cx" / "r.jsonl", cx_rows)]).ok
+
+    # omp 19.5+: credential_pin
+    omp_rows = _omp_rows() + [
+        {"type": "credential_pin", "provider": "google-ai-ultra", "hash": "abc",
+         "runtime": {"version": "19.5.1"}},
+    ]
+    assert coverage.omp_coverage([_write(tmp_path / "omp" / "s.jsonl", omp_rows)]).ok
+
+    # T3 0.1.16: tools + status + item.types + tables
+    for tool_name in ("invoke_subagent", "send_message", "Run send_message",
+                      "t3-code.html_preview", "t3-code.html_render", "t3-code.tool_search"):
+        st, _ = coverage._t3_tool_status(tool_name)
+        assert st == coverage._H, tool_name
+    assert coverage.T3_REGISTRY["db.table"]["pending_settle_scripts"][0] == coverage._I
+    assert coverage.T3_REGISTRY["db.table"]["workflow_run_result_previews"][0] == coverage._I
+    assert coverage.T3_REGISTRY["item.type"]["run_interrupt_result"][0] == coverage._I
+    assert coverage.T3_REGISTRY["item.type"]["system_notice"][0] == coverage._I
+    assert coverage.T3_REGISTRY["item.status"]["idle"][0] == coverage._H

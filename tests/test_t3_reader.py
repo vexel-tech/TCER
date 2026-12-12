@@ -609,3 +609,17 @@ def test_cross_source_loc_partial_overlap_by_native_write_call_id():
     adj = dedupe_adjustments([row], {("antigravity", "nid")})
     assert (adj["loc_added"], adj["loc_deleted"], adj["loc_net"]) == (3, 0, 3)
     assert adj["loc_keys"] == ["unit:x"]
+
+
+def test_t3_0_1_16_new_items_and_tools(db):
+    """T3 0.1.16 新增项：invoke_subagent→Task；run_interrupt_result/system_notice 跳过；idle 非错。"""
+    _project(db, "p1", "c:/repo/a")
+    _thread(db, "t1", model="gemini-4-neon")
+    _pturn(db, "pt1", "t1", 0, _complete())
+    _item(db, "i1", "t1", "dynamic_tool", {"toolName": "invoke_subagent"})
+    _item(db, "i2", "t1", "run_interrupt_result", {"title": "Interrupted"}, status="interrupted")
+    _item(db, "i3", "t1", "system_notice", {"title": "Server restarted"}, status="completed")
+    _item(db, "i4", "t1", "subagent", {"subagentId": "s1"}, status="idle")
+    u = t3r.aggregate_usage(db, "t1")
+    assert u.tool_calls == {"Task": 1}
+    assert u.tool_errors == 0
