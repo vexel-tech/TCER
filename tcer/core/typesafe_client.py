@@ -335,7 +335,7 @@ def evaluate_dynamics_cascade(
     )
 
     if on_progress:
-        on_progress("阶段 2/2：深挖关键转折点成因与反事实推演…")
+        on_progress("阶段 2/2：分析关键转折点原因…")
     s2_state, s2_questions = llm_prompts.build_jev_pass2_autopsy_payload(
         report,
         derived,

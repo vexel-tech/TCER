@@ -580,8 +580,8 @@ def test_evaluate_dynamics_cascade_end_to_end():
     assert call_count == 2
     assert len(progress_msgs) >= 3
     assert dyn_data["convergence_type"] == "escaped"
-    assert "关键转折点深挖" in text
-    assert "反事实验证" in text
+    assert "关键转折点分析" in text
+    assert "可避免概率" in text
     assert "85.0%" in text
     assert "连带破坏" in text
 
@@ -714,7 +714,7 @@ def test_cascade_pass2_uses_cache_not_failure_path():
 
     assert len(calls) == 2
     # 逃生口选项经合成层渲染为中立中文（不会渲染成 None 或误落 clean_breakthrough）
-    assert "其他根因" in text2
+    assert "其他原因" in text2
 
 
 # =========================================================================

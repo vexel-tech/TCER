@@ -39,6 +39,8 @@ from .platform import CLICK_CURSOR, FILE_MANAGER_NAME, bind_mousewheel, open_in_
 from .views import source_icon, ui_icon
 from .widgets import (
     FlatMenu,
+    RoundedEntry,
+    RoundedFrame,
     RoundedPill,
     SegmentedControl,
     StatusBadge,
@@ -407,7 +409,7 @@ class _MarkerRail:
                     labels.append("上下文演进（切模型/子代理）")
                 if tel.is_deep_turn and "hotspot" not in tags:
                     tags.append("deep")
-                    labels.append(f"深度推演（{len(turn.steps)} 步）")
+                    labels.append(f"多步推理（{len(turn.steps)} 步）")
                 if tel.is_severe_abort:
                     tags.append("abort")
                     labels.append("会话中断 / 系统异常")
@@ -1058,19 +1060,19 @@ class TranscriptWindow:
             self._resume_box, "chevron-down", "进入目录并恢复…", self._open_resume_menu,
             bg=theme.TRANSCRIPT_ACTION_BG, hover_bg=theme.TRANSCRIPT_ACTION_HOVER)
         self._resume_menu_btn.pack(side="left", fill="y")
-        self._nav_box = tk.Frame(row1, bg=theme.PANEL, padx=2, pady=1,
-                                 highlightthickness=1, highlightbackground=theme.BORDER_SUBTLE)
+        self._nav_box = RoundedFrame(row1, fill=theme.PANEL, parent_bg=theme.PANEL_2,
+                                     outline=theme.BORDER_SUBTLE, radius=theme.RADIUS_S)
         self._nav_box.pack(side="right", padx=(theme.PAD_M, 0))
         self._prev_btn = self._icon_btn(self._nav_box, "chevron-left", "上一个会话",
                                         lambda: self._step_session(-1), bg=theme.PANEL)
-        self._prev_btn.pack(side="left")
+        self._prev_btn.pack(side="left", padx=(2, 0), pady=1)
         self._nav_lbl = tk.Label(self._nav_box, text="1/1", bg=theme.PANEL, fg=theme.MUTED,
-                                 font=(theme.FONT_MONO[0], theme.FONT_UI_SMALL[1]), padx=4)
-        self._nav_lbl.pack(side="left")
+                                 font=theme.FONT_MONO_SMALL, padx=4)
+        self._nav_lbl.pack(side="left", pady=1)
         self._next_btn = self._icon_btn(self._nav_box, "chevron-right", "下一个会话",
                                         lambda: self._step_session(+1), bg=theme.PANEL)
-        self._next_btn.pack(side="left")
-        self._src_lbl = tk.Label(row1, bg=theme.PANEL_2)
+        self._next_btn.pack(side="left", padx=(0, 2), pady=1)
+        self._src_lbl = tk.Label(row1, bg=theme.PANEL_2, fg=theme.FG)
         self._src_lbl.pack(side="left", padx=(0, theme.PAD_S))
         self._proj_badge_box = tk.Frame(row1, bg=theme.PANEL_2)
         self._proj_badge_box.pack(side="left", padx=(0, theme.PAD_S))
@@ -1136,14 +1138,13 @@ class TranscriptWindow:
         fi = tk.Frame(self._findbar, bg=theme.PANEL_2)
         fi.pack(fill="x", padx=theme.PAD_L, pady=theme.PAD_S)
         self._find_var = tk.StringVar()
-        find_box = tk.Frame(fi, bg=theme.CONTROL_BG, padx=theme.PAD_S, pady=2)
-        find_box.pack(side="left", padx=(0, theme.PAD_M))
-        self._find_entry = tk.Entry(find_box, textvariable=self._find_var, width=28,
-                                    bg=theme.CONTROL_BG, fg=theme.FG, insertbackground=theme.FG,
-                                    relief="flat", bd=0, highlightthickness=0,
-                                    font=theme.FONT_UI, selectbackground=theme.HOVER_ACCENT,
-                                    selectforeground=theme.FG_WHITE)
-        self._find_entry.pack(side="left", ipady=1)
+        self._find_box = RoundedEntry(fi, textvariable=self._find_var, width=28, height=26,
+                                      bg=theme.PANEL_2, fill=theme.CONTROL_BG,
+                                      font=theme.FONT_UI, placeholder="查找对话内容…")
+        self._find_box.pack(side="left", padx=(0, theme.PAD_M))
+        self._find_entry = self._find_box.entry
+        self._find_entry.configure(selectbackground=theme.HOVER_ACCENT,
+                                   selectforeground=theme.FG_WHITE)
         self._find_var.trace_add("write", lambda *_a: self._schedule_find())
         self._find_entry.bind("<Return>", lambda _e: (self._find_step(+1), "break")[1])
         self._find_entry.bind("<Shift-Return>", lambda _e: (self._find_step(-1), "break")[1])

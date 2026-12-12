@@ -464,6 +464,59 @@ def _max_mtime_ms(paths) -> int | None:
     return latest
 
 
+def scan_projects_status(refs: list[ProjectRef]) -> tuple[set[int], dict[int, int | None]]:
+    """一次遍历计算全部项目 ref 的 ``(empty_indices, latest_activity_ms_map)``。
+
+    与逐项调 ``project_has_sessions`` + ``project_latest_activity_ms`` 语义逐字节
+    一致，但避免重复枚举：Claude/Antigravity/Devin 每项目只扫一次；Antigravity
+    空会话 ref 共用同一次 ``_workspace_sessions()`` 快照（不再为 80+ 空工作区
+    重复 scandir 全根 575 个会话库）。"""
+    empty: set[int] = set()
+    activity: dict[int, int | None] = {}
+    agy_groups: dict[str, list[Path]] | None = None
+    for i, ref in enumerate(refs):
+        src = ref.source
+        if src == "claude":
+            from tcer.core import reader
+            root = ref_root(ref)
+            files = reader.discover_jsonl(ref.key, roots=[root] if root is not None else None)
+            if not files:
+                empty.add(i)
+                activity[i] = None
+            else:
+                activity[i] = _max_mtime_ms(f for f in files if f.name != "journal.jsonl")
+        elif src in ("codex", "omp", "pi"):
+            if not ref.session_paths:
+                empty.add(i)
+                activity[i] = None
+            else:
+                activity[i] = _max_mtime_ms(ref.session_paths)
+        elif src == "antigravity":
+            from tcer.core import antigravity_reader
+            try:
+                if ref.session_paths:
+                    sessions = [p for p in ref.session_paths if p.is_file()]
+                else:
+                    if agy_groups is None:
+                        agy_groups = antigravity_reader._workspace_sessions()
+                    sessions = [p for p in agy_groups.get(ref.cwd or "", []) if p.is_file()]
+            except Exception:
+                sessions = []
+            if not sessions:
+                empty.add(i)
+                activity[i] = None
+            else:
+                activity[i] = _max_mtime_ms(sessions)
+        else:
+            has = project_has_sessions(ref)
+            if not has:
+                empty.add(i)
+                activity[i] = None
+            else:
+                activity[i] = project_latest_activity_ms(ref)
+    return empty, activity
+
+
 def project_latest_activity_ms(ref: ProjectRef) -> int | None:
     """Epoch ms of *ref*'s most-recent session activity (approx ≈ last write).
 

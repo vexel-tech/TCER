@@ -149,7 +149,10 @@ FONT_VALUE = (FONT_MONO_NAME, 12, "bold")   # 数值醒目有力（Consolas 12 b
 FONT_VALUE_LG = (FONT_MONO_NAME, 14, "bold") # 焦点指标大字阶（metric_defs.FEATURED_KEYS）
 FONT_UI_LG_BOLD = (FONT_CJK, 13, "bold")     # 大字阶的中文回退字体
 FONT_UI_12_BOLD = (FONT_CJK, 12, "bold")
+FONT_UI_ITALIC = (FONT_CJK, 10, "italic")
 FONT_MONO = (FONT_MONO_NAME, 10)
+FONT_MONO_SMALL = (FONT_MONO_NAME, 9)       # 等宽小字（遵循 9pt 底线，替代散落 8pt）
+FONT_DIALOG_ICON = (FONT_MONO_NAME, 16, "bold")  # 模态对话框页头警示符号
 FONT_STAT = (FONT_CJK, 9)                   # 状态栏字号清晰可辨
 
 
@@ -162,9 +165,9 @@ def has_cjk(text: str) -> bool:
 def value_font(text: str, mono=FONT_VALUE, cjk=FONT_UI_12_BOLD):
     """数值字体：纯数字 / ASCII 用等宽粗体（Consolas 12 bold，对齐扎实）；带中文说明时回退至同字号 UI 粗体。"""
     return cjk if has_cjk(text) else mono
-def setup_style(ttk) -> None:
+def setup_style(ttk, master=None) -> None:
     """Configure the ttk Style for the dark theme (call once after Style() creation)."""
-    style = ttk.Style()
+    style = ttk.Style(master) if master is not None else ttk.Style()
     try:
         style.theme_use("clam")
     except ttk.TclError:

@@ -5,6 +5,7 @@ simple constants / functions instead of scattering OS checks.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import sys
 
 PLATFORM = sys.platform  # 'win32', 'darwin', 'linux'
@@ -265,6 +266,65 @@ def apply_dark_titlebar(widget) -> None:
                 target, attr, ctypes.byref(v), ctypes.sizeof(v))
     except (OSError, AttributeError):
         pass
+
+
+_REDRAW_DEPTH: dict[int, int] = {}
+_WM_SETREDRAW = 0x000B
+_RDW_FLAGS = 0x0004 | 0x0400 | 0x0001 | 0x0080  # ERASE | FRAME | INVALIDATE | ALLCHILDREN
+
+
+@contextmanager
+def suspend_redraw(widget):
+    """Windows: 批量建删/显隐子控件期间暂挂顶层窗口重绘，避免 DWM 逐 HWND
+    合成导致的 4–5× 耗时膨胀与纯黑（#000000）未绘制矩形闪烁。
+
+    可重入（按顶层 HWND 计深度）；非 Windows、窗口未映射（如测试 withdraw
+    态或启动构建期）时为空操作。退出最外层前冲刷一次 ``update_idletasks``
+    让所有 CreateWindow/MoveWindow 在冻结期落地，再一次性重绘。"""
+    if PLATFORM != "win32" or widget is None:
+        yield
+        return
+    try:
+        top = widget.winfo_toplevel()
+        if not top.winfo_ismapped():
+            yield
+            return
+        import ctypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetParent(top.winfo_id()) or top.winfo_id()
+    except Exception:
+        yield
+        return
+    if not hwnd:
+        yield
+        return
+    depth = _REDRAW_DEPTH.get(hwnd, 0)
+    _REDRAW_DEPTH[hwnd] = depth + 1
+    if depth == 0:
+        try:
+            user32.SendMessageW(hwnd, _WM_SETREDRAW, 0, 0)
+        except Exception:
+            _REDRAW_DEPTH.pop(hwnd, None)
+            yield
+            return
+    try:
+        yield
+    finally:
+        rem = _REDRAW_DEPTH.get(hwnd, 1) - 1
+        if rem <= 0:
+            _REDRAW_DEPTH.pop(hwnd, None)
+            try:
+                if top.winfo_exists():
+                    top.update_idletasks()
+            except Exception:
+                pass
+            try:
+                user32.SendMessageW(hwnd, _WM_SETREDRAW, 1, 0)
+                user32.RedrawWindow(hwnd, None, None, _RDW_FLAGS)
+            except Exception:
+                pass
+        else:
+            _REDRAW_DEPTH[hwnd] = rem
 
 # ---------------------------------------------------------------------------
 # 多显示器工作区检测（精准获取任意控件或坐标所在屏幕的可用工作区）

@@ -22,6 +22,7 @@ from .widgets import (
     ToggleSwitch,
     Tooltip,
     ask_yes_no,
+    draw_rounded_box,
     flat_button,
     new_window,
     show_error,
@@ -226,11 +227,11 @@ class ToolCallsPopup:
                 det.pack(fill="x")
                 tk.Label(det, text=f"成功 {ok} 次",
                          bg=theme.SURFACE_CARD, fg=self._COLORS["success"],
-                         font=(theme.FONT_MONO_NAME, 8), anchor="w").pack(side="left", padx=(0, 8))
+                         font=theme.FONT_MONO_SMALL, anchor="w").pack(side="left", padx=(0, 8))
                 if errs:
                     tk.Label(det, text=f"错误 {errs} 次（{errs/count*100:.0f}%）",
                              bg=theme.SURFACE_CARD, fg=self._COLORS["error"],
-                             font=(theme.FONT_MONO_NAME, 8), anchor="w").pack(side="left", padx=8)
+                             font=theme.FONT_MONO_SMALL, anchor="w").pack(side="left", padx=8)
 
 
 class ModelsPopup:
@@ -360,7 +361,7 @@ class ModelsPopup:
                     label_text = f"{self._LABELS[k]} {v:,}（{sub_pct:.0f}%）"
                     lbl = tk.Label(det, text=label_text,
                                    bg=theme.SURFACE_CARD, fg=self._COLORS[k],
-                                   font=(theme.FONT_MONO_NAME, 8), anchor="w")
+                                   font=theme.FONT_MONO_SMALL, anchor="w")
                     lbl.pack(side="left", padx=(0, 12))
 
 
@@ -465,7 +466,7 @@ class CostBreakdownPopup:
             det.pack(fill="x")
             tk.Label(det, text=f"Token {tok:,}",
                      bg=theme.SURFACE_CARD, fg=theme.MUTED,
-                     font=(theme.FONT_MONO_NAME, 8), anchor="w").pack(side="left", padx=(0, 8))
+                     font=theme.FONT_MONO_SMALL, anchor="w").pack(side="left", padx=(0, 8))
             if tpd == float("inf"):
                 eff_text = "效率 ∞（免费）"
                 eff_color = theme.SUCCESS
@@ -475,7 +476,7 @@ class CostBreakdownPopup:
                 eff_color = self._MEDAL[rank] if rank is not None else theme.MUTED
             tk.Label(det, text=eff_text,
                      bg=theme.SURFACE_CARD, fg=eff_color,
-                     font=(theme.FONT_MONO_NAME, 8), anchor="w").pack(side="left", padx=8)
+                     font=theme.FONT_MONO_SMALL, anchor="w").pack(side="left", padx=8)
 
 
 class HtmlSectionsPopup:
@@ -587,14 +588,14 @@ class FilesTouchedPopup:
                 row = tk.Frame(dir_card.body, bg=theme.SURFACE_CARD, pady=1)
                 row.pack(fill="x")
                 SelectableLabel(row, text=d_disp, bg=theme.SURFACE_CARD, fg=theme.MUTED,
-                                font=(theme.FONT_MONO_NAME, 8),
+                                font=theme.FONT_MONO_SMALL,
                                 width=48).pack(side="left")
                 bar_bg = tk.Frame(row, bg=theme.CONTROL_BG, height=6)
                 bar_bg.pack(side="left", fill="x", expand=True, padx=4)
                 tk.Frame(bar_bg, bg=theme.WARNING, height=6).place(
                     relx=0, rely=0, relwidth=cnt / max_dir, relheight=1.0)
                 tk.Label(row, text=str(cnt), bg=theme.SURFACE_CARD, fg=theme.MUTED,
-                         font=(theme.FONT_MONO_NAME, 8), width=5,
+                         font=theme.FONT_MONO_SMALL, width=5,
                          anchor="e").pack(side="right")
 
         # 搜索足迹：被 Grep/Glob 扫过的路径（含目录）——AI 的探索范围，与上方
@@ -602,7 +603,8 @@ class FilesTouchedPopup:
         if searched:
             top_searched = sorted(searched.items(), key=lambda x: -x[1])[:8]
             s_card = SurfaceCard(
-                inner, bg=theme.BG, title=f"搜索足迹（{len(searched)} 处）",
+                inner, bg=theme.SURFACE_CARD, parent_bg=theme.BG,
+                title=f"搜索足迹（{len(searched)} 处）",
                 subtitle="Grep/Glob 扫过的路径及次数，反映探索范围（不计入涉及文件）。",
                 pad_x=12, pad_y=8,
             )
@@ -614,14 +616,14 @@ class FilesTouchedPopup:
                 row = tk.Frame(s_card.body, bg=theme.SURFACE_CARD, pady=1)
                 row.pack(fill="x")
                 SelectableLabel(row, text=p_disp, bg=theme.SURFACE_CARD, fg=theme.MUTED,
-                                font=(theme.FONT_MONO_NAME, 8),
+                                font=theme.FONT_MONO_SMALL,
                                 width=48).pack(side="left")
                 bar_bg = tk.Frame(row, bg=theme.CONTROL_BG, height=6)
                 bar_bg.pack(side="left", fill="x", expand=True, padx=4)
                 tk.Frame(bar_bg, bg=theme.SECTION_ACCENT, height=6).place(
                     relx=0, rely=0, relwidth=cnt / max_s, relheight=1.0)
                 tk.Label(row, text=str(cnt), bg=theme.SURFACE_CARD, fg=theme.MUTED,
-                         font=(theme.FONT_MONO_NAME, 8), width=5,
+                         font=theme.FONT_MONO_SMALL, width=5,
                          anchor="e").pack(side="right")
 
         files_card = SurfaceCard(inner, bg=theme.SURFACE_CARD, parent_bg=theme.BG, pad_x=12, pad_y=8)
@@ -768,7 +770,7 @@ class ConfirmDeletePopup:
         head.pack(fill="x", padx=20, pady=(18, 8))
         StatusBadge(head, text="高危操作", kind="error", dot=True, bg=theme.BG).pack(side="right")
         tk.Label(head, text="⚠", bg=theme.BG, fg=self._DANGER,
-                 font=(theme.FONT_MONO_NAME, 18, "bold")).pack(side="left", padx=(0, 8))
+                 font=theme.FONT_DIALOG_ICON).pack(side="left", padx=(0, 8))
         tk.Label(head, text=window_title, bg=theme.BG, fg=theme.FG_WHITE,
                  font=theme.FONT_TITLE).pack(side="left")
 
@@ -853,10 +855,9 @@ class UploadDialog:
         act_row = tk.Frame(action, bg=theme.BG)
         act_row.pack(fill="x")
 
-        self._upload_btn = tk.Button(  # style-exempt: style.md §3 豁免：UploadDialog
-            act_row, text="立即上传", command=self._do_upload, bg=theme.ACCENT,
-            fg=theme.FG_WHITE, relief="flat", padx=20, pady=6, font=theme.FONT_UI_BOLD,
-            cursor=CLICK_CURSOR)
+        self._upload_btn = flat_button(
+            act_row, "立即上传", self._do_upload, primary=True,
+            padx=20, pady=6, font=theme.FONT_UI_BOLD)
         self._upload_btn.pack(side="right", padx=(12, 0))
 
         self._auto_upload_var = tk.BooleanVar(value=bool(config.get("auto_upload", False)))
@@ -951,27 +952,22 @@ class UploadDialog:
         # 顶部工具栏（全选、清空、全部展开、全部收起、显示隐藏、已选计数）
         sel_btn_row = tk.Frame(card3, bg=theme.SURFACE_CARD)
         sel_btn_row.pack(fill="x", pady=(0, 8))
-        tk.Button(sel_btn_row, text="全选",  # style-exempt: style.md §3 豁免：UploadDialog
-                  command=self._select_all,
-                  bg=theme.PANEL_2, fg=theme.FG, relief="flat", padx=8,
-                  font=theme.FONT_UI_SMALL).pack(side="left", padx=(0, 4))
-        tk.Button(sel_btn_row, text="清空",  # style-exempt: style.md §3 豁免：UploadDialog
-                  command=self._clear_all,
-                  bg=theme.PANEL_2, fg=theme.FG, relief="flat", padx=8,
-                  font=theme.FONT_UI_SMALL).pack(side="left", padx=(0, 8))
-        tk.Button(sel_btn_row, text="全部展开",  # style-exempt: style.md §3 豁免：UploadDialog
-                  command=self._expand_all,
-                  bg=theme.PANEL, fg=theme.MUTED, relief="flat", padx=6,
-                  font=theme.FONT_UI_SMALL).pack(side="left", padx=(0, 4))
-        tk.Button(sel_btn_row, text="全部收起",  # style-exempt: style.md §3 豁免：UploadDialog
-                  command=self._collapse_all,
-                  bg=theme.PANEL, fg=theme.MUTED, relief="flat", padx=6,
-                  font=theme.FONT_UI_SMALL).pack(side="left", padx=(0, 4))
-        self._show_hidden_btn = tk.Button(  # style-exempt: style.md §3 豁免：UploadDialog
-            sel_btn_row, text="显示隐藏",
-            command=self._toggle_show_hidden,
-            bg=theme.PANEL, fg=theme.MUTED, relief="flat", padx=6,
-            font=theme.FONT_UI_SMALL, cursor=CLICK_CURSOR)
+        flat_button(sel_btn_row, "全选", self._select_all,
+                    bg=theme.PANEL_2, fg=theme.FG, padx=8, pady=2,
+                    font=theme.FONT_UI_SMALL).pack(side="left", padx=(0, 4))
+        flat_button(sel_btn_row, "清空", self._clear_all,
+                    bg=theme.PANEL_2, fg=theme.FG, padx=8, pady=2,
+                    font=theme.FONT_UI_SMALL).pack(side="left", padx=(0, 8))
+        flat_button(sel_btn_row, "全部展开", self._expand_all,
+                    bg=theme.PANEL, fg=theme.MUTED, padx=6, pady=2,
+                    font=theme.FONT_UI_SMALL).pack(side="left", padx=(0, 4))
+        flat_button(sel_btn_row, "全部收起", self._collapse_all,
+                    bg=theme.PANEL, fg=theme.MUTED, padx=6, pady=2,
+                    font=theme.FONT_UI_SMALL).pack(side="left", padx=(0, 4))
+        self._show_hidden_btn = flat_button(
+            sel_btn_row, "显示隐藏", self._toggle_show_hidden,
+            bg=theme.PANEL, fg=theme.MUTED, padx=6, pady=2,
+            font=theme.FONT_UI_SMALL)
         self._show_hidden_btn.pack(side="left", padx=(0, 8))
 
         self._count_lbl = tk.Label(sel_btn_row, text="", bg=theme.SURFACE_CARD, fg=theme.MUTED,
@@ -1062,35 +1058,32 @@ class UploadDialog:
         return f"{path[:head_len]}...{path[-tail_len:]}"
 
     def _create_checkbox_widget(self, parent, var: tk.BooleanVar, on_toggle=None):
-        """深色微型复选框（13×13 像素小巧尺寸），选中时强调色底 + 纯白粗体 ✓。"""
-        is_on = var.get()
-        box = tk.Frame(
+        """深色矢量圆角复选框（15×15 像素，无平台字体硬编码，无系统边框）。"""
+        size = 15
+        p_bg = str(parent.cget("bg")) if hasattr(parent, "cget") else theme.PANEL
+        box = tk.Canvas(
             parent,
-            width=13,
-            height=13,
-            bg=theme.ACCENT if is_on else theme.PANEL_2,
-            highlightthickness=1,
-            highlightbackground=theme.ACCENT if is_on else theme.BORDER,
-            cursor=CLICK_CURSOR,
-        )
-        box.pack_propagate(False)
-        check_lbl = tk.Label(
-            box,
-            text="✓" if is_on else "",
-            bg=theme.ACCENT if is_on else theme.PANEL_2,
-            fg=theme.FG_WHITE,
-            font=("Segoe UI", 7, "bold"),
+            width=size,
+            height=size,
+            bg=p_bg,
+            highlightthickness=0,
             bd=0,
             cursor=CLICK_CURSOR,
         )
-        check_lbl.place(relx=0.5, rely=0.5, anchor="center")
 
         def _refresh():
             val = var.get()
-            c = theme.ACCENT if val else theme.PANEL_2
-            bc = theme.ACCENT if val else theme.BORDER
-            box.configure(bg=c, highlightbackground=bc)
-            check_lbl.configure(text="✓" if val else "", bg=c)
+            fill = theme.ACCENT if val else theme.CONTROL_BG
+            outline = theme.ACCENT if val else theme.BORDER
+            box.delete("chk_mark")
+            draw_rounded_box(box, size, size, theme.RADIUS_S, fill, p_bg,
+                             outline=outline, tag="chk_bg")
+            if val:
+                box.create_line(
+                    3.5, 7.5, 6.5, 10.5, 11.5, 4.5,
+                    fill=theme.FG_WHITE, width=1.8,
+                    capstyle="round", joinstyle="round", tags="chk_mark",
+                )
 
         def _toggle(_e=None):
             var.set(not var.get())
@@ -1098,69 +1091,70 @@ class UploadDialog:
             if on_toggle:
                 on_toggle()
 
+        _refresh()
         box.bind("<Button-1>", _toggle)
-        check_lbl.bind("<Button-1>", _toggle)
         box._refresh = _refresh
         return box, _toggle
 
     def _render_grouped_projects(self, parent) -> None:
-        """绘制按工作目录分组的卡片，默认收起以保持紧凑，提供选本组与展开/收起切换。"""
+        """绘制按工作目录分组的圆角卡片，默认收起以保持紧凑，提供选本组与展开/收起切换。"""
         from . import views
 
         for g in self._groups:
-            grp_box = tk.Frame(parent, bg=theme.PANEL, highlightthickness=1,
-                               highlightbackground=theme.BORDER)
+            grp_box = RoundedFrame(
+                parent, fill=theme.PANEL, parent_bg=theme.SURFACE_CARD,
+                outline=theme.BORDER_SUBTLE, radius=theme.RADIUS_M,
+            )
             grp_box.pack(fill="x", pady=(0, 6))
 
-            # 分组头部
-            grp_hdr = tk.Frame(grp_box, bg=theme.PANEL_2, padx=8, pady=5, cursor=CLICK_CURSOR)
-            grp_hdr.pack(fill="x")
+            # 分组头部（留 4px 外边距露出圆角细描边）
+            grp_hdr = tk.Frame(grp_box, bg=theme.PANEL, padx=6, pady=4, cursor=CLICK_CURSOR)
+            grp_hdr.pack(fill="x", padx=4, pady=3)
 
             # 右侧操作区先 pack(side="right")，确保最高占位优先级，无论路径多长都不被挤压
-            btn_frame = tk.Frame(grp_hdr, bg=theme.PANEL_2)
+            btn_frame = tk.Frame(grp_hdr, bg=theme.PANEL)
             btn_frame.pack(side="right")
 
-            toggle_btn = tk.Button(  # style-exempt: style.md §3 豁免：UploadDialog
-                btn_frame, text="展开 ▾",
-                command=lambda grp=g: self._toggle_collapse(grp),
-                bg=theme.PANEL, fg=theme.FG, relief="flat", padx=6,
-                font=theme.FONT_UI_SMALL, cursor=CLICK_CURSOR)
+            toggle_btn = flat_button(
+                btn_frame, "展开 ▾",
+                lambda grp=g: self._toggle_collapse(grp),
+                bg=theme.PANEL_2, fg=theme.FG, padx=6, pady=1,
+                font=theme.FONT_UI_SMALL)
             toggle_btn.pack(side="right", padx=(4, 0))
             g["toggle_btn"] = toggle_btn
 
             g_uids = [it["uid"] for it in g["items"]]
-            select_btn = tk.Button(  # style-exempt: style.md §3 豁免：UploadDialog
-                btn_frame, text="选本组",
-                command=lambda u=g_uids: self._toggle_group(u),
-                bg=theme.PANEL, fg=theme.FG, relief="flat", padx=6,
-                font=theme.FONT_UI_SMALL, cursor=CLICK_CURSOR)
+            select_btn = flat_button(
+                btn_frame, "选本组",
+                lambda u=g_uids: self._toggle_group(u),
+                bg=theme.PANEL_2, fg=theme.FG, padx=6, pady=1,
+                font=theme.FONT_UI_SMALL)
             select_btn.pack(side="right")
             g["select_btn"] = select_btn
 
-
             # 左侧依次 pack
-            arrow_lbl = tk.Label(grp_hdr, text="▸", bg=theme.PANEL_2, fg=theme.MUTED,
+            arrow_lbl = tk.Label(grp_hdr, text="▸", bg=theme.PANEL, fg=theme.MUTED,
                                  font=theme.FONT_UI_BOLD, width=2)
             arrow_lbl.pack(side="left")
             g["arrow_lbl"] = arrow_lbl
 
             dir_icon = views.ui_icon(grp_hdr, "project")
             if dir_icon is not None:
-                tk.Label(grp_hdr, image=dir_icon, bg=theme.PANEL_2).pack(side="left", padx=(0, 6))
+                tk.Label(grp_hdr, image=dir_icon, bg=theme.PANEL).pack(side="left", padx=(0, 6))
 
             disp_text = self._truncate_path(g["display"])
-            hdr_title = tk.Label(grp_hdr, text=disp_text, bg=theme.PANEL_2, fg=theme.FG,
+            hdr_title = tk.Label(grp_hdr, text=disp_text, bg=theme.PANEL, fg=theme.FG,
                                  font=theme.FONT_UI_BOLD, anchor="w")
             hdr_title.pack(side="left")
             if disp_text != g["display"]:
                 Tooltip(hdr_title, g["display"])
 
-            count_lbl = tk.Label(grp_hdr, text="", bg=theme.PANEL_2, fg=theme.MUTED,
+            count_lbl = tk.Label(grp_hdr, text="", bg=theme.PANEL, fg=theme.MUTED,
                                  font=theme.FONT_UI_SMALL)
             count_lbl.pack(side="left", padx=(6, 0))
             g["count_lbl"] = count_lbl
 
-            hidden_tag = tk.Label(grp_hdr, text="", bg=theme.PANEL_2, fg=theme.MUTED,
+            hidden_tag = tk.Label(grp_hdr, text="", bg=theme.PANEL, fg=theme.MUTED,
                                   font=theme.FONT_UI_SMALL)
             hidden_tag.pack(side="left", padx=(4, 0))
             g["hidden_tag"] = hidden_tag
@@ -1262,9 +1256,13 @@ class UploadDialog:
             if btn is not None and btn.winfo_exists():
                 all_selected = (total > 0 and sel == total)
                 if all_selected:
+                    btn._base_bg = theme.ACCENT
+                    btn._hover_bg = theme.HOVER_ACCENT
                     btn.configure(text="已选", bg=theme.ACCENT, fg=theme.FG_WHITE)
                 else:
-                    btn.configure(text="选本组", bg=theme.PANEL, fg=theme.FG)
+                    btn._base_bg = theme.PANEL_2
+                    btn._hover_bg = theme.HOVER_BG
+                    btn.configure(text="选本组", bg=theme.PANEL_2, fg=theme.FG)
 
     def _hide_group(self, key: str) -> None:
         """把指定目录分组标记为隐藏并立即刷新界面且落盘持久化。"""
@@ -1282,8 +1280,12 @@ class UploadDialog:
         """切换是否显示被隐藏的目录分组。"""
         self._show_hidden = not self._show_hidden
         if self._show_hidden:
+            self._show_hidden_btn._base_bg = theme.ACCENT
+            self._show_hidden_btn._hover_bg = theme.HOVER_ACCENT
             self._show_hidden_btn.configure(bg=theme.ACCENT, fg=theme.FG_WHITE)
         else:
+            self._show_hidden_btn._base_bg = theme.PANEL
+            self._show_hidden_btn._hover_bg = theme.HOVER_BG
             self._show_hidden_btn.configure(bg=theme.PANEL, fg=theme.MUTED)
         self._refresh_visibility()
 
@@ -2029,7 +2031,7 @@ class TermLookupPopup:
                 text=f"本地术语库未找到与「{q}」匹配的词条。\n\n"
                      "若已在「设置 → LLM 配置」中填入 TypeSafe API Key，"
                      "系统可调用 Jev System One 语义反向推断该黑话最可能所属的已有概念。",
-                bg=theme.PANEL,
+                bg=theme.BG,
                 fg=theme.FG,
                 font=theme.FONT_UI,
                 justify="left",
@@ -2111,7 +2113,7 @@ class TermLookupPopup:
             if term:
                 self._render_term_card(self._sf.inner, term)
             else:
-                tk.Label(self._sf.inner, text=f"命中标识 '{slug}'，但在当前活跃列表中未找到。", bg=theme.PANEL, fg=theme.WARNING).pack()
+                tk.Label(self._sf.inner, text=f"命中标识 '{slug}'，但在当前活跃列表中未找到。", bg=theme.BG, fg=theme.WARNING).pack()
         elif status == "candidates":
             self._status_lbl.config(
                 text="Jev 语义推荐可能相关的概念候选（置信度 < 60%）",
@@ -2121,7 +2123,7 @@ class TermLookupPopup:
             tk.Label(
                 self._sf.inner,
                 text=f"「{query}」未达到单一强吻合阈值，以下为最接近的已有概念（点击可查看详情）：",
-                bg=theme.PANEL,
+                bg=theme.BG,
                 fg=theme.FG,
                 font=theme.FONT_UI,
             ).pack(anchor="w", padx=12, pady=(8, 4))
@@ -2142,7 +2144,7 @@ class TermLookupPopup:
             tk.Label(
                 self._sf.inner,
                 text=f"Jev 分析「{query}」后未发现与现有术语库相符的概念。\n原因: {reason}\n\n建议在开发中通过「术语考古」扫描收录为全新词条。",
-                bg=theme.PANEL,
+                bg=theme.BG,
                 fg=theme.FG,
                 font=theme.FONT_UI,
                 justify="left",
@@ -2159,7 +2161,7 @@ class TermLookupPopup:
         tk.Label(
             parent,
             text="命中多个可能词条，请选择查看：",
-            bg=theme.PANEL,
+            bg=theme.BG,
             fg=theme.FG,
             font=theme.FONT_UI,
         ).pack(anchor="w", padx=12, pady=(8, 4))
@@ -2316,7 +2318,7 @@ class AmbiguityDetectPopup:
         head.pack(fill="x")
         top_row = tk.Frame(head, bg=theme.BG)
         top_row.pack(fill="x")
-        StatusBadge(top_row, text="D3 探针 · 跨职能误读检测", kind="info", dot=True, bg=theme.BG).pack(side="right")
+        StatusBadge(top_row, text="跨职能误读检测", kind="info", dot=True, bg=theme.BG).pack(side="right")
         tk.Label(
             top_row,
             text="需求文本术语歧义探测",
@@ -2345,6 +2347,8 @@ class AmbiguityDetectPopup:
             insertbackground=theme.FG,
             font=theme.FONT_MONO,
             relief="flat",
+            bd=0,
+            highlightthickness=0,
             padx=8,
             pady=6,
         )
@@ -2390,7 +2394,7 @@ class AmbiguityDetectPopup:
         tk.Label(
             self._content,
             text=text,
-            bg=theme.PANEL,
+            bg=theme.SURFACE_CARD,
             fg=theme.MUTED,
             font=theme.FONT_UI,
             pady=40,
@@ -2559,7 +2563,7 @@ class AmbiguityDetectPopup:
         else:
             tk.Label(
                 sum_left,
-                text="✓ 未检测到强误读倾向（各探针 P ≤ 50%）",
+                text="✓ 未检测到明显误读倾向",
                 bg=theme.PANEL_2,
                 fg=theme.SUCCESS,
                 font=theme.FONT_UI_BOLD,
@@ -2589,10 +2593,12 @@ class AmbiguityDetectPopup:
         out_text = tk.Text(
             self._content,
             height=20,
-            bg=theme.PANEL,
+            bg=theme.SURFACE_CARD,
             fg=theme.FG,
             font=theme.FONT_UI,
             relief="flat",
+            bd=0,
+            highlightthickness=0,
             padx=8,
             pady=8,
         )
@@ -2645,6 +2651,8 @@ class TermImportPopup:
             insertbackground=theme.FG,
             font=theme.FONT_MONO,
             relief="flat",
+            bd=0,
+            highlightthickness=0,
             padx=8,
             pady=8,
         )
@@ -2818,7 +2826,7 @@ class TermImportPopup:
                 if not ask_yes_no(
                     self._win,
                     "覆盖确认",
-                    f"词条 slug '{entry.slug}' 已存在，是否覆盖更新？",
+                    f"词条标识「{entry.slug}」已存在，是否覆盖更新？",
                 ):
                     continue
                 tb.terms = [t for t in tb.terms if t.slug != entry.slug]

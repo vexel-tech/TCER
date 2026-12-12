@@ -121,6 +121,109 @@ class Tooltip:
             self.tip = None
 
 
+class CanvasTooltip:
+    """共享单实例悬浮提示（供单 Canvas 虚拟列表/指标网格复用，避免每项建一个 Tooltip）。
+
+    共享 ``Tooltip._active`` 单例，与普通控件 Tooltip 互斥，绝不叠窗。
+    """
+
+    _DELAY_MS = Tooltip._DELAY_MS
+
+    def __init__(self, canvas: tk.Canvas) -> None:
+        self.canvas = canvas
+        self.tip = None
+        self._after_id = None
+        self._key = None
+        self._text = ""
+        self._x_root = 0
+        self._y_root = 0
+        try:
+            canvas.bind("<Leave>", lambda _e: self._hide(), add="+")
+            canvas.bind("<ButtonPress>", lambda _e: self._hide(), add="+")
+            canvas.bind("<Destroy>", lambda _e: self._hide(), add="+")
+        except tk.TclError:
+            pass
+
+    def hover(self, key, text: str, x_root: int, y_root: int) -> None:
+        if not text:
+            self._hide()
+            return
+        if key == self._key and (self.tip is not None or self._after_id is not None):
+            self._x_root = x_root
+            self._y_root = y_root
+            return
+        self._hide()
+        self._key = key
+        self._text = text
+        self._x_root = x_root
+        self._y_root = y_root
+        try:
+            self._after_id = self.canvas.after(self._DELAY_MS, self._spawn)
+        except tk.TclError:
+            self._after_id = None
+
+    def _cancel_pending(self) -> None:
+        aid = self._after_id
+        if aid is not None:
+            try:
+                self.canvas.after_cancel(aid)
+            except tk.TclError:
+                pass
+            self._after_id = None
+
+    def _spawn(self) -> None:
+        self._after_id = None
+        if self.tip or not self._text:
+            return
+        try:
+            if not self.canvas.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        prev = Tooltip._active
+        if prev is not None and prev is not self:
+            prev._hide()
+        self.tip = tk.Toplevel(self.canvas)
+        Tooltip._active = self
+        self.tip.wm_overrideredirect(True)
+        self.tip.configure(bg=theme.BORDER)
+        lbl = tk.Label(self.tip, text=self._text, justify="left",
+                       bg=theme.PANEL_2, fg=theme.FG,
+                       wraplength=540, font=theme.FONT_UI, padx=10, pady=6)
+        lbl.pack(padx=1, pady=1)
+        self.tip.update_idletasks()
+        tip_w = max(160, self.tip.winfo_reqwidth())
+        tip_h = max(40, self.tip.winfo_reqheight())
+
+        from .platform import get_monitor_work_area
+        m_left, m_top, m_right, m_bottom = get_monitor_work_area(self._x_root, self._y_root)
+        x = self._x_root + 14
+        y = self._y_root + 18
+        if x + tip_w > m_right - 10:
+            x = self._x_root - tip_w - 10
+        if x < m_left + 4:
+            x = m_left + 4
+        if y + tip_h > m_bottom - 10:
+            y = self._y_root - tip_h - 10
+        if y < m_top + 4:
+            y = m_top + 4
+        self.tip.wm_geometry(f"+{x}+{y}")
+
+    def _hide(self, _event=None) -> None:
+        self._cancel_pending()
+        self._key = None
+        if Tooltip._active is self:
+            Tooltip._active = None
+        if self.tip:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+            self.tip = None
+
+    hide = _hide
+
+
 class CheckRow:
     """深色扁平勾选行：整行点击 toggle，选中=整行高亮（淡蓝底 + 白字），
     未选=普通行。**无传统 checkbox 方块**——靠行背景表达选中，现代一体，不再有
@@ -277,7 +380,7 @@ class AccordionSection:
                     curr = getattr(curr, "master", None)
             except Exception:
                 pass
-        bg = theme.PANEL_2 if is_hover else self._header_bg
+        bg = theme.HOVER_BG if is_hover else self._header_bg
         self.header.configure(bg=bg)
         self._arrow.configure(bg=bg)
         self._title_lbl.configure(bg=bg)
@@ -426,17 +529,29 @@ class ScrollFrame:
             self._unbind_wheel()
             self._unbind_wheel = None
     def update_scroll(self, *, reset: bool = False) -> None:
-        self._reset_pending = reset
-        self.inner.update_idletasks()
-        self._apply_scrollregion()
         if reset:
-            self.canvas.yview_moveto(0)
-            self.canvas.after_idle(self._finish_reset)
+            self._reset_pending = True
+        if getattr(self, "_scroll_after", None) is not None:
+            return
+        try:
+            self._scroll_after = self.canvas.after_idle(self._flush_scroll_update)
+        except tk.TclError:
+            self._scroll_after = None
+
+    def _flush_scroll_update(self) -> None:
+        self._scroll_after = None
+        try:
+            if not self.canvas.winfo_exists():
+                return
+            self._apply_scrollregion()
+            if self._reset_pending:
+                self.canvas.yview_moveto(0)
+                self._reset_pending = False
+        except tk.TclError:
+            pass
 
     def _finish_reset(self) -> None:
-        self._apply_scrollregion()
-        self.canvas.yview_moveto(0)
-        self._reset_pending = False
+        self._flush_scroll_update()
 
     def see(self, widget) -> None:
         """Scroll canvas to ensure ``widget`` is visible."""
@@ -753,7 +868,7 @@ class MetricCell:
         """完整标题、说明及最长数值词元所需的格宽。"""
         widths = []
         for label in (self.title, self.mid_lbl, self.sub_lbl, self.value):
-            font = tkfont.Font(font=label.cget("font"))
+            font = cached_font(label, label.cget("font"))
             text = self.var.get() if label is self.value else str(label.cget("text"))
             parts = text.split() if label is self.value else [text]
             widths.extend(font.measure(part) for part in parts)
@@ -1000,6 +1115,7 @@ def flat_button(parent, text, command=None, *, primary=False, padx=None, pady=No
     custom_bg = kw.pop("bg", None)
     custom_fg = kw.pop("fg", None)
     custom_hover = kw.pop("hover_bg", None)
+    font = kw.pop("font", theme.FONT_UI)
     base_bg = custom_bg if custom_bg is not None else (theme.ACCENT if primary else theme.PANEL)
     hover_bg = custom_hover if custom_hover is not None else (theme.HOVER_ACCENT if primary else theme.HOVER_BG)
     fg = custom_fg if custom_fg is not None else (theme.FG_WHITE if primary else theme.FG)
@@ -1009,13 +1125,13 @@ def flat_button(parent, text, command=None, *, primary=False, padx=None, pady=No
         kw["compound"] = "left"
     if PLATFORM == "darwin":
         return _MacButton(parent, command=command, base_bg=base_bg, hover_bg=hover_bg,
-                          text=text, bg=base_bg, fg=fg, font=theme.FONT_UI,
+                          text=text, bg=base_bg, fg=fg, font=font,
                           padx=pad_x, pady=pad_y, cursor=CLICK_CURSOR,
                           highlightthickness=0, **kw)
     btn = tk.Button(parent, text=text, command=command, relief="flat",  # style-exempt: flat_button 本体
                     bg=base_bg, fg=fg, bd=0, cursor=CLICK_CURSOR,
                     activebackground=hover_bg, activeforeground=fg,
-                    padx=pad_x, pady=pad_y, font=theme.FONT_UI,
+                    padx=pad_x, pady=pad_y, font=font,
                     highlightthickness=0,  # tk 层聚焦带（mac 分支同款，规范⑥）
                     takefocus=0,           # Windows 经典按钮持焦时的 DrawFocusRect
                                           # 蚂蚁线无法用 highlight 选项关闭，只能
@@ -1816,6 +1932,45 @@ def draw_rounded_box(canvas: tk.Canvas, w: int, h: int, r: int, fill: str, paren
     setattr(canvas, f"_{tag}_9state", curr_state)
 
 
+def draw_canvas_card(canvas: tk.Canvas, x0: int, y0: int, x1: int, y1: int,
+                     r: int, fill: str, parent_bg: str,
+                     outline: str | None = None, outline_width: int = 1,
+                     tags: tuple[str, ...] | str = ()) -> None:
+    """在共享 Canvas 的任意矩形区域绘制 9-slice 抗锯齿圆角卡片（零子 HWND）。
+
+    复用 ``get_rounded_corners`` 全局缓存，四角切片引用挂在
+    ``canvas._card_corner_refs`` 防 GC；用于单 Canvas 指标网格 / 虚拟列表。
+    """
+    w = x1 - x0
+    h = y1 - y0
+    if w < 4 or h < 4:
+        return
+    cs, quads = get_rounded_corners(canvas, max(1, r), fill, parent_bg, outline, outline_width)
+    if quads is None or w < 2 * cs + 2 or h < 2 * cs + 2:
+        canvas.create_rectangle(x0, y0, x1, y1, fill=fill, outline=outline or "",
+                                width=outline_width if outline else 0, tags=tags)
+        return
+    refs = getattr(canvas, "_card_corner_refs", None)
+    if refs is None:
+        refs = set()
+        canvas._card_corner_refs = refs  # type: ignore[attr-defined]
+    refs.add(quads)
+    tl, tr, bl, br = quads
+    ow = max(0, int(outline_width)) if outline else 0
+    canvas.create_rectangle(x0 + cs, y0 + ow, x1 - cs, y1 - ow, fill=fill, outline="", tags=tags)
+    canvas.create_rectangle(x0 + ow, y0 + cs, x0 + cs, y1 - cs, fill=fill, outline="", tags=tags)
+    canvas.create_rectangle(x1 - cs, y0 + cs, x1 - ow, y1 - cs, fill=fill, outline="", tags=tags)
+    if ow > 0 and outline:
+        canvas.create_rectangle(x0 + cs, y0, x1 - cs, y0 + ow, fill=outline, outline="", tags=tags)
+        canvas.create_rectangle(x0 + cs, y1 - ow, x1 - cs, y1, fill=outline, outline="", tags=tags)
+        canvas.create_rectangle(x0, y0 + cs, x0 + ow, y1 - cs, fill=outline, outline="", tags=tags)
+        canvas.create_rectangle(x1 - ow, y0 + cs, x1, y1 - cs, fill=outline, outline="", tags=tags)
+    canvas.create_image(x0, y0, anchor="nw", image=tl, tags=tags)
+    canvas.create_image(x1 - cs, y0, anchor="nw", image=tr, tags=tags)
+    canvas.create_image(x0, y1 - cs, anchor="nw", image=bl, tags=tags)
+    canvas.create_image(x1 - cs, y1 - cs, anchor="nw", image=br, tags=tags)
+
+
 def _opt_info(key: str, value) -> tuple:
     """Tk configure(key) 查询形契约：返回 5 元组
     ``(key, dbName, dbClass, defaultValue, currentValue)``。
@@ -1913,6 +2068,30 @@ class RoundedFrame(tk.Canvas):
 
 
 _FIT_FONTS: dict = {}
+_FIT_LINESPACE: dict = {}
+
+
+def cached_font(widget, spec):
+    """按 (tk 解释器, 字体规格) 缓存 tkfont.Font，避免每次量宽重复创建/销毁 Tcl 字体。"""
+    tk_id = id(getattr(widget, "tk", None))
+    key = (tk_id, spec if isinstance(spec, tuple) else str(spec))
+    font = _FIT_FONTS.get(key)
+    if font is None:
+        if len(_FIT_FONTS) > 256:
+            _FIT_FONTS.clear()
+            _FIT_LINESPACE.clear()
+        font = _FIT_FONTS[key] = tkfont.Font(root=widget, font=spec)
+    return font
+
+
+def cached_linespace(widget, spec) -> int:
+    """缓存字体行高（像素），避免每次网格重排对 Tcl 重复调用 ``font metrics``。"""
+    tk_id = id(getattr(widget, "tk", None))
+    key = (tk_id, spec if isinstance(spec, tuple) else str(spec))
+    ls = _FIT_LINESPACE.get(key)
+    if ls is None:
+        ls = _FIT_LINESPACE[key] = int(cached_font(widget, spec).metrics("linespace"))
+    return ls
 
 
 def entry_box(parent, *, font=theme.FONT_UI, width: int | None = None,
@@ -1959,19 +2138,18 @@ def fit_label(label: tk.Label, text: str) -> tk.Label:
     按字符数截断会切在半个字上、且中英文字宽不同误差大（侧栏卡片标题曾出现
     「hover扌」「3.4 小」这类半截字）。标签设 ``width=1`` 不按全文请求宽度，
     须以 ``fill="x", expand=True`` 布局，由容器分配宽度后再截。"""
-    import tkinter.font as tkfont
-    spec = str(label.cget("font"))
-    font = _FIT_FONTS.get(spec)
-    if font is None:
-        font = _FIT_FONTS[spec] = tkfont.Font(font=spec)
+    font = cached_font(label, label.cget("font"))
     label._fit_full = text  # type: ignore[attr-defined]
 
     def refit(_e=None) -> None:
-        w = label.winfo_width() - 2 * to_int(label.cget("padx")) - 4
-        full = label._fit_full  # type: ignore[attr-defined]
-        txt = full if w <= 8 else fit_text(font, full, w)
-        if str(label.cget("text")) != txt:
-            label.configure(text=txt)
+        try:
+            w = label.winfo_width() - 2 * to_int(label.cget("padx")) - 4
+            full = label._fit_full  # type: ignore[attr-defined]
+            txt = full if w <= 8 else fit_text(font, full, w)
+            if str(label.cget("text")) != txt:
+                label.configure(text=txt)
+        except tk.TclError:
+            pass
 
     if not getattr(label, "_fit_bound", False):
         label.bind("<Configure>", refit, add="+")
@@ -2072,8 +2250,7 @@ class RoundedPill(tk.Canvas):
             self._fg = fg
         if text is not None:
             self._text = text
-            import tkinter.font as tkfont
-            txt_w = tkfont.Font(font=self._font).measure(text)
+            txt_w = cached_font(self, self._font).measure(text)
             ico_extra = (getattr(self._icon, "width", lambda: 16)() + 4) if self._icon else 0
             needed_w = txt_w + ico_extra + 20
             if needed_w > self._width_px:
@@ -2092,8 +2269,7 @@ class RoundedPill(tk.Canvas):
 
     def set_text(self, text: str) -> None:
         self._text = text
-        import tkinter.font as tkfont
-        txt_w = tkfont.Font(font=self._font).measure(text)
+        txt_w = cached_font(self, self._font).measure(text)
         ico_extra = (getattr(self._icon, "width", lambda: 16)() + 4) if self._icon else 0
         needed_w = txt_w + ico_extra + 20
         if needed_w > self._width_px:
@@ -2128,9 +2304,8 @@ class RoundedPill(tk.Canvas):
             self._fg = kw.pop("fg", kw.pop("foreground", None))
         if "text" in kw:
             self._text = kw.pop("text")
-            import tkinter.font as tkfont
             try:
-                txt_w = tkfont.Font(font=self._font).measure(self._text)
+                txt_w = cached_font(self, self._font).measure(self._text)
                 ico_extra = (getattr(self._icon, "width", lambda: 16)() + 4) if self._icon else 0
                 needed_w = txt_w + ico_extra + 18
                 if needed_w > self._width_px:
@@ -2165,10 +2340,9 @@ class RoundedPill(tk.Canvas):
         else:
             self.create_rectangle(0, 0, self._width_px, self._height_px, fill=self._fill, outline="")
         if self._icon and self._text:
-            import tkinter.font as tkfont
             ico_w = getattr(self._icon, "width", lambda: 16)()
             gap = 4
-            text_w = tkfont.Font(font=self._font).measure(self._text)
+            text_w = cached_font(self, self._font).measure(self._text)
             start_x = max(5, (self._width_px - (ico_w + gap + text_w)) // 2)
             self.create_image(start_x, self._height_px // 2, anchor="w", image=self._icon)
             self.create_text(start_x + ico_w + gap, self._height_px // 2, anchor="w",
@@ -2830,9 +3004,12 @@ class RoundedEntry(tk.Frame):
         # 同 ToggleSwitch：Variable 活在解释器级，销毁时解除 trace 防泄漏
         self.bind("<Destroy>", self._release_var_trace, add="+")
         self._canvas.bind("<Button-1>", lambda _e: self.entry.focus_set())
-        self._canvas.bind("<Configure>", self._on_configure)
+        self.bind("<Configure>", self._on_configure, add="+")
+        self._canvas.bind("<Configure>", self._on_configure, add="+")
+        self.bind("<Map>", lambda _e: self._sync_width(), add="+")
         self._redraw()
         self._sync_placeholder()
+        self.after_idle(self._sync_width)
 
     def _attach_var_trace(self) -> None:
         if self._var is None:
@@ -2876,9 +3053,21 @@ class RoundedEntry(tk.Frame):
         except tk.TclError:
             pass
 
+    def _sync_width(self) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+            w = max(self.winfo_width(), self._canvas.winfo_width())
+            if w > 16 and w != self._width_px:
+                self._width_px = w
+                self._redraw()
+        except tk.TclError:
+            pass
+
     def _on_configure(self, event) -> None:
-        if event.width > 16 and event.width != self._width_px:
-            self._width_px = event.width
+        w = max(event.width, self.winfo_width(), self._canvas.winfo_width())
+        if w > 16 and w != self._width_px:
+            self._width_px = w
             self._redraw()
 
     def _redraw(self) -> None:
@@ -3105,15 +3294,15 @@ def message_dialog(parent, title, message, *, kind="info", detail="",
     StatusBadge(head, text=badge_text, kind=badge_kind, dot=True, bg=theme.BG).pack(side="right")
     if glyph:
         tk.Label(head, text=glyph, bg=theme.BG, fg=glyph_fg,
-                 font=(theme.FONT_MONO_NAME, 16, "bold")).pack(side="left", padx=(0, 8))
+                 font=theme.FONT_DIALOG_ICON).pack(side="left", padx=(0, 8))
     tk.Label(head, text=title, bg=theme.BG, fg=theme.FG_WHITE,
              font=theme.FONT_TITLE).pack(side="left")
 
     card = SurfaceCard(win, bg=theme.SURFACE_CARD, parent_bg=theme.BG, pad_x=16, pad_y=12)
     card.pack(fill="both", expand=True, padx=20, pady=(0, 8))
     if scroll:
+        # ScrollFrame 构造时已将 canvas 与 vbar pack 进 parent，勿对其调用 .pack()
         sf = ScrollFrame(card.body, bg=theme.SURFACE_CARD)
-        sf.pack(fill="both", expand=True)
         msg_parent, msg_w = sf.inner, 72
     else:
         msg_parent, msg_w = card.body, 52

@@ -10,11 +10,8 @@ GUI = pathlib.Path(__file__).resolve().parent.parent / "tcer" / "gui"
 # theme.py 是色值 SSOT；html_report.py 是 HTML/CSS 字符串，暂豁免（待收编）。
 HEX_EXEMPT = {"theme.py", "html_report.py"}
 
-# 棘轮允许集：这些 hex 是历史残留（语义套色，待收编进 theme）。
-# 只可从此集合删除条目，禁止添加——新增颜色一律定义在 theme.py。
-# （2026-09-15 收紧：模型对比 _COL_COLORS 六色删除改用 CHART_PALETTE；
-#  widgets 提白白名单死值 #888888/#6B7077 删除。仅剩 charts/popups 画布暗刻度两值）
-ALLOWED_RESIDUAL_HEX = {"#444444", "#555555"}
+# 棘轮允许集：历史残留 hex 已全部清零，禁止新增——新颜色一律定义在 theme.py。
+ALLOWED_RESIDUAL_HEX: set[str] = set()
 
 def _gui_sources():
     for f in sorted(GUI.glob("*.py")):
@@ -68,10 +65,10 @@ def test_format_plot_no_scientific_notation():
 def test_card_no_border_state():
     """Card 体系边框退出状态表达（style.md §Card）：widgets/views 不得再出现
     highlightbackground 状态/装饰边框——hover/selected 全靠 bg + 左 rail，
-    容器靠明度阶。豁免：PhasePortraitWidget 类段（相图功能专区，待专项收编）。"""
+    容器靠明度阶。"""
     import ast
 
-    EXEMPT_CLASSES = {"PhasePortraitWidget"}
+    EXEMPT_CLASSES: set[str] = set()
 
     def _bad_lines(src: str) -> list[int]:
         tree = ast.parse(src)
@@ -118,3 +115,54 @@ def test_no_hardcoded_radius():
             if re.search(r"\bradius=\d", line):
                 bad.append(f"{f.name}:{i}")
     assert not bad, "圆角请用 theme.RADIUS_S/RADIUS_M：\n" + "\n".join(bad)
+
+
+def test_no_text_or_canvas_missing_highlightthickness_zero():
+    """style.md §6：tk.Text / tk.Canvas 必须显式传 highlightthickness=0，消除系统聚焦白框。"""
+    import ast
+
+    bad = []
+    for f, src in _gui_sources():
+        if f.name in ("theme.py", "html_report.py"):
+            continue
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if (isinstance(node.func.value, ast.Name) and node.func.value.id == "tk"
+                        and node.func.attr in ("Canvas", "Text")):
+                    kws = {k.arg: k.value for k in node.keywords if k.arg}
+                    hl = kws.get("highlightthickness")
+                    if not (isinstance(hl, ast.Constant) and hl.value == 0):
+                        bad.append(f"{f.name}:{node.lineno}: tk.{node.func.attr}")
+    assert not bad, "tk.Canvas / tk.Text 必须传 highlightthickness=0：\n" + "\n".join(bad)
+
+
+def test_no_platform_hardcoded_font_or_sub9pt_mono():
+    """style.md §2：禁止硬编码平台字体名（如 Segoe UI）及 ≤8pt 的散落字号元组。"""
+    bad = []
+    for f, src in _gui_sources():
+        if f.name in ("theme.py", "platform.py", "html_report.py"):
+            continue
+        for i, line in enumerate(src.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if re.search(r'font\s*=\s*\(\s*["\']Segoe UI["\']', line):
+                bad.append(f"{f.name}:{i}: hardcoded Segoe UI")
+            m = re.search(r'font\s*=\s*\(\s*(?:theme\.)?FONT_(?:CJK|MONO_NAME)\s*,\s*(\d+)', line)
+            if m and int(m.group(1)) <= 8:
+                bad.append(f"{f.name}:{i}: sub-9pt font ({m.group(1)}pt)")
+    assert not bad, "字体必须走 theme.FONT_* 且遵守 ≥9pt 底线 (style.md §2)：\n" + "\n".join(bad)
+
+
+def test_no_leaked_internal_probe_codes():
+    """gui-notes：界面文案不得暴露内部探针/字段代号（如 D3 探针、词条 slug）。"""
+    bad = []
+    for f, src in _gui_sources():
+        if f.name in ("theme.py", "html_report.py"):
+            continue
+        for i, line in enumerate(src.splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            if re.search(r'["\'][^"\']*(?:D3\s*探针|词条\s*slug)[^"\']*["\']', line):
+                bad.append(f"{f.name}:{i}: {line.strip()[:80]}")
+    assert not bad, "界面文案暴露了内部代号：\n" + "\n".join(bad)

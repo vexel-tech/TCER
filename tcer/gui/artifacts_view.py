@@ -271,7 +271,7 @@ class ArtifactsWindow:
         pv_body.pack(fill="both", expand=True)
         self._pv_text = tk.Text(
             pv_body, wrap="word", bg=theme.PANEL_2, fg=theme.FG,
-            insertbackground=theme.FG, relief="flat", bd=0,
+            insertbackground=theme.FG, relief="flat", bd=0, highlightthickness=0,
             font=theme.FONT_UI_SMALL, padx=8, pady=6,
             state="disabled", cursor="arrow")
         pv_sb = ttk.Scrollbar(pv_body, orient="vertical",

@@ -807,23 +807,22 @@ class SessionTimelinePopup:
         use_typesafe = False
         if ts_avail and gen_avail:
             ans = ask_yes_no_cancel(
-                self._win, "相空间动力学分析引擎选择",
-                "检测到您已同时配置 TypeSafe Jev 与通用大模型。\n\n"
-                "是否优先使用【TypeSafe Jev 极速判定】？\n\n"
-                "• [是(Y)]：使用 Jev 快速判定（测定整体形态、各阶段轨迹与四项能力评分）\n"
-                f"• [否(N)]：使用通用大模型（{llm_prefs.model()}）生成长文本解读报告\n"
-                "• [取消]：放弃分析")
+                self._win, "选择分析方式",
+                "已同时配置 TypeSafe Jev 与通用大模型。\n\n"
+                "是否优先使用 TypeSafe Jev 判定？\n\n"
+                "• [是(Y)]：用 Jev 快速判定（整体走势、各阶段轨迹和四项评分）\n"
+                f"• [否(N)]：用通用大模型（{llm_prefs.model()}）生成文字复盘报告\n"
+                "• [取消]：取消")
             if ans is None:
                 return
             use_typesafe = (ans == "yes")
         elif ts_avail:
             if not ask_yes_no(
                     self._win,
-                    "TypeSafe Jev 极速相空间分析",
-                    f"将向 TypeSafe System One 发起单请求并行评估：\n"
+                    "TypeSafe Jev 轨迹分析",
+                    f"将向 TypeSafe System One 发起单次评估：\n"
                     f"模型：{llm_prefs.typesafe_model()} @ {llm_prefs.typesafe_base_url()}\n\n"
-                    "分析内容：整体收敛形态、关键卡点突破、各关键回合所处阶段与推动力、四项工程能力评分。\n"
-                    "单次请求耗时仅约 300~500ms。\n\n是否立即开始？"):
+                    "内容：整体走势、关键转折、各阶段状态与四项评分，约 300~500ms。\n\n是否开始？"):
                 return
             use_typesafe = True
         else:
@@ -873,7 +872,7 @@ class SessionTimelinePopup:
         for w_ in self._llm_panel.winfo_children():
             w_.destroy()
         target_lbl = f"{llm_prefs.model()} @ {llm_prefs.base_url()}"
-        tk.Label(self._llm_panel, text=f"正在向 {target_lbl} 发起相空间动力学推演…（请稍候）",
+        tk.Label(self._llm_panel, text=f"正在向 {target_lbl} 请求轨迹分析…",
                  bg=theme.PANEL, fg=theme.FG_WHITE, font=theme.FONT_UI_SMALL).pack(
                      fill="x", padx=6, pady=4)
         self._llm_panel.pack(fill="x", padx=10, pady=(0, 6), before=self.canvas)
@@ -1088,7 +1087,7 @@ class SessionTimelinePopup:
             for w_ in self._llm_panel.winfo_children():
                 w_.destroy()
             if provider == "typesafe":
-                label_text = "✓ TypeSafe Jev 极速相空间动力学报告已生成并入库（主界面「LLM 报告」页签查看）"
+                label_text = "✓ TypeSafe Jev 相空间动力学报告已生成并入库（主界面「LLM 报告」页签查看）"
             elif is_dynamics:
                 label_text = "✓ 相空间动力学报告已生成并入库（主界面「LLM 报告」页签查看）"
             else:
@@ -1658,41 +1657,39 @@ class WeeklyReportPopup:
         # 1. 窗口创建（居中暗色窗口，深色沉浸标题栏，Esc 键快速关闭）
         self.win = _new_window(parent, "生成研发周报", "980x720")
 
-        top_wrap = RoundedFrame(self.win, fill=theme.PANEL, parent_bg=theme.BG,
+        top_wrap = RoundedFrame(self.win, fill=theme.SURFACE_CARD, parent_bg=theme.BG,
                                 outline=theme.BORDER_SUBTLE, radius=theme.RADIUS_L)
         top_wrap.pack(fill="x", padx=12, pady=(10, 8))
-        top_card = tk.Frame(top_wrap, bg=theme.PANEL, padx=16, pady=12)
+        top_card = tk.Frame(top_wrap, bg=theme.SURFACE_CARD, padx=16, pady=12)
         top_card.pack(fill="x", padx=4, pady=4)
 
         # 2.1 第一行：Header 标题栏与主操作按钮
-        head_row = tk.Frame(top_card, bg=theme.PANEL)
+        head_row = tk.Frame(top_card, bg=theme.SURFACE_CARD)
         head_row.pack(fill="x", pady=(0, 10))
 
-        title_left = tk.Frame(head_row, bg=theme.PANEL)
+        title_left = tk.Frame(head_row, bg=theme.SURFACE_CARD)
         title_left.pack(side="left")
 
         ico = ui_icon(title_left, "calendar", size=22)
         if ico is not None:
-            tk.Label(title_left, image=ico, bg=theme.PANEL).pack(side="left", padx=(0, 8))
-        tk.Label(title_left, text="AI 研发周报生成器", bg=theme.PANEL, fg=theme.FG_WHITE,
+            tk.Label(title_left, image=ico, bg=theme.SURFACE_CARD).pack(side="left", padx=(0, 8))
+        tk.Label(title_left, text="研发周报", bg=theme.SURFACE_CARD, fg=theme.FG_WHITE,
                  font=theme.FONT_HEADING).pack(side="left")
-        tk.Label(title_left, text="全源会话事实提取 · 自动归档至 LLM 报告",
-                 bg=theme.PANEL, fg=theme.MUTED, font=theme.FONT_UI_SMALL).pack(side="left", padx=(8, 0))
+        tk.Label(title_left, text="按周期汇总会话记录并归档至 LLM 报告",
+                 bg=theme.SURFACE_CARD, fg=theme.MUTED, font=theme.FONT_UI_SMALL).pack(side="left", padx=(8, 0))
 
-        # 主操作生成按钮（中性暗底，文字与图标并排，无突兀亮蓝底）
         gen_ico = ui_icon(head_row, "sparkle")
         self.gen_btn = flat_button(head_row, "生成周报", self._start_generation,
-                                   image=gen_ico, compound="left",
-                                   bg=theme.CONTROL_BG, fg=theme.FG_WHITE,
+                                   image=gen_ico, compound="left", primary=True,
                                    padx=14, pady=5)
         self.gen_btn.pack(side="right")
         Tooltip(self.gen_btn, "提取所选周期与范围内的会话事实，生成研发周报并入库")
 
         # 2.2 第二行：时间周期设置（自适应扁平按钮组 + 联动起止输入框）
-        row_time = tk.Frame(top_card, bg=theme.PANEL)
+        row_time = tk.Frame(top_card, bg=theme.SURFACE_CARD)
         row_time.pack(fill="x", pady=(0, 7))
 
-        tk.Label(row_time, text="时间周期:", bg=theme.PANEL, fg=theme.MUTED,
+        tk.Label(row_time, text="时间周期:", bg=theme.SURFACE_CARD, fg=theme.MUTED,
                  font=theme.FONT_UI_BOLD, width=8, anchor="w").pack(side="left")
 
         self.preset_var = tk.StringVar(value="this_week")
@@ -1714,7 +1711,7 @@ class WeeklyReportPopup:
             self._time_btns[val] = btn
 
         # 细微竖向分隔符
-        tk.Label(row_time, text="│", bg=theme.PANEL, fg=theme.BORDER,
+        tk.Label(row_time, text="│", bg=theme.SURFACE_CARD, fg=theme.BORDER,
                  font=theme.FONT_UI_SMALL).pack(side="left", padx=(2, 6))
 
         # 独立附加口径：是否包含周末（完全正交，零歧义）
@@ -1730,36 +1727,36 @@ class WeeklyReportPopup:
                 Tooltip(btn, "按研发迭代周统计完整 7 天（周六至周五），周五写周报可覆盖上周末")
             self._weekend_btns[w_only] = btn
         # 联动起止日期输入槽
-        date_box = tk.Frame(row_time, bg=theme.PANEL)
+        date_box = tk.Frame(row_time, bg=theme.SURFACE_CARD)
         date_box.pack(side="left", padx=(10, 0))
 
-        tk.Label(date_box, text="起", bg=theme.PANEL, fg=theme.MUTED,
+        tk.Label(date_box, text="起", bg=theme.SURFACE_CARD, fg=theme.MUTED,
                  font=theme.FONT_UI_SMALL).pack(side="left", padx=(0, 4))
-        self.since_entry = tk.Entry(date_box, textvariable=self.since_var, width=11,
-                                    bg=theme.CONTROL_BG, fg=theme.FG,
-                                    insertbackground=theme.FG, relief="flat", bd=0,
-                                    font=theme.FONT_MONO, highlightthickness=0)
-        self.since_entry.pack(side="left", padx=(0, 8), ipady=2)
+        self._since_box = RoundedEntry(date_box, textvariable=self.since_var, width=11, height=26,
+                                       bg=theme.SURFACE_CARD, fill=theme.CONTROL_BG,
+                                       font=theme.FONT_MONO)
+        self._since_box.pack(side="left", padx=(0, 8))
+        self.since_entry = self._since_box.entry
 
-        tk.Label(date_box, text="至", bg=theme.PANEL, fg=theme.MUTED,
+        tk.Label(date_box, text="至", bg=theme.SURFACE_CARD, fg=theme.MUTED,
                  font=theme.FONT_UI_SMALL).pack(side="left", padx=(0, 4))
-        self.until_entry = tk.Entry(date_box, textvariable=self.until_var, width=11,
-                                    bg=theme.CONTROL_BG, fg=theme.FG,
-                                    insertbackground=theme.FG, relief="flat", bd=0,
-                                    font=theme.FONT_MONO, highlightthickness=0)
-        self.until_entry.pack(side="left", padx=(0, 6), ipady=2)
+        self._until_box = RoundedEntry(date_box, textvariable=self.until_var, width=11, height=26,
+                                       bg=theme.SURFACE_CARD, fill=theme.CONTROL_BG,
+                                       font=theme.FONT_MONO)
+        self._until_box.pack(side="left", padx=(0, 6))
+        self.until_entry = self._until_box.entry
 
         # 动态显示星期范围与天数（明确周六至周五 vs 周一至周五）
-        self.span_lbl = tk.Label(row_time, text="", bg=theme.PANEL,
+        self.span_lbl = tk.Label(row_time, text="", bg=theme.SURFACE_CARD,
                                  fg=theme.FG_WHITE, font=theme.FONT_UI_SMALL_BOLD)
         self.span_lbl.pack(side="left", padx=(10, 0))
         self.since_var.trace_add("write", lambda *_: self._update_span_label())
         self.until_var.trace_add("write", lambda *_: self._update_span_label())
         self._update_span_label()
-        row_scope = tk.Frame(top_card, bg=theme.PANEL)
+        row_scope = tk.Frame(top_card, bg=theme.SURFACE_CARD)
         row_scope.pack(fill="x", pady=(0, 7))
 
-        tk.Label(row_scope, text="项目范围:", bg=theme.PANEL, fg=theme.MUTED,
+        tk.Label(row_scope, text="项目范围:", bg=theme.SURFACE_CARD, fg=theme.MUTED,
                  font=theme.FONT_UI_BOLD, width=8, anchor="w").pack(side="left")
 
         self.scope_var = tk.StringVar(value="all")
@@ -1781,10 +1778,10 @@ class WeeklyReportPopup:
                 Tooltip(btn, f"仅分析当前选中的项目: {curr_name}")
             self._scope_btns[s_val] = btn
         # 2.4 第四行：生成引擎选择（独立一行，自适应宽度不截断）
-        row_engine = tk.Frame(top_card, bg=theme.PANEL)
+        row_engine = tk.Frame(top_card, bg=theme.SURFACE_CARD)
         row_engine.pack(fill="x")
 
-        tk.Label(row_engine, text="生成引擎:", bg=theme.PANEL, fg=theme.MUTED,
+        tk.Label(row_engine, text="生成引擎:", bg=theme.SURFACE_CARD, fg=theme.MUTED,
                  font=theme.FONT_UI_BOLD, width=8, anchor="w").pack(side="left")
 
         self.engine_var = tk.StringVar(value="llm" if llm_prefs.enabled() else "offline")
@@ -1799,22 +1796,22 @@ class WeeklyReportPopup:
             btn = self._create_tab_btn(row_engine, e_val, e_lbl, self._select_engine, e_val == self.engine_var.get())
             btn.pack(side="left", padx=(0, 8))
             if e_val == "llm":
-                Tooltip(btn, f"调用已配置的大模型 ({m_name}) 进行智能业务成果提炼与协作复盘")
+                Tooltip(btn, f"用已配置的大模型 ({m_name}) 按会话记录整理工作摘要")
             else:
-                Tooltip(btn, "纯本地规则确定性聚合，免任何网络与 Token 消耗")
+                Tooltip(btn, "纯本地规则汇总，不联网、不消耗 Token")
             self._engine_btns[e_val] = btn
 
         # 3. 中间正文阅读区（圆角细边框卡片）
-        body_wrap = RoundedFrame(self.win, fill=theme.PANEL, parent_bg=theme.BG,
+        body_wrap = RoundedFrame(self.win, fill=theme.SURFACE_CARD, parent_bg=theme.BG,
                                  outline=theme.BORDER_SUBTLE, radius=theme.RADIUS_L)
         body_wrap.pack(fill="both", expand=True, padx=12, pady=(0, 8))
-        body_frame = tk.Frame(body_wrap, bg=theme.PANEL)
+        body_frame = tk.Frame(body_wrap, bg=theme.SURFACE_CARD)
         body_frame.pack(fill="both", expand=True, padx=6, pady=6)
 
         vsb = ttk.Scrollbar(body_frame, orient="vertical")
         self.text_widget = tk.Text(
-            body_frame, wrap="word", bg=theme.PANEL, fg=theme.FG,
-            font=(theme.FONT_CJK, 10), relief="flat", bd=0, highlightthickness=0,
+            body_frame, wrap="word", bg=theme.SURFACE_CARD, fg=theme.FG,
+            font=theme.FONT_UI, relief="flat", bd=0, highlightthickness=0,
             padx=20, pady=16, yscrollcommand=vsb.set,
             selectbackground=theme.SEL_ROW_ACTIVE, selectforeground=theme.FG_WHITE,
             inactiveselectbackground=theme.SEL_ROW_BG, cursor="arrow")
@@ -1839,7 +1836,7 @@ class WeeklyReportPopup:
                                     bg=theme.CONTROL_BG, fg=theme.FG_WHITE,
                                     state="disabled", padx=14, pady=5)
         self.jump_btn.pack(side="right", padx=(8, 0))
-        Tooltip(self.jump_btn, "前往主界面「LLM 报告」页签查看已沉淀的历史周报")
+        Tooltip(self.jump_btn, "前往「LLM 报告」页签查看历史周报")
 
         copy_ico = ui_icon(bot_bar, "copy")
         self.copy_btn = flat_button(bot_bar, "复制周报", self._copy_content,
@@ -1851,27 +1848,30 @@ class WeeklyReportPopup:
 
     def _config_markdown_tags(self) -> None:
         tw = self.text_widget
-        tw.tag_configure("md_h1", font=(theme.FONT_CJK, 14, "bold"),
+        tw.tag_configure("md_h1", font=theme.FONT_TITLE,
                          foreground=theme.FG_WHITE, spacing1=16, spacing3=8)
-        tw.tag_configure("md_h2", font=(theme.FONT_CJK, 11, "bold"),
+        tw.tag_configure("md_h2", font=theme.FONT_HEADING,
                          foreground=theme.ACCENT, spacing1=14, spacing3=4)
-        tw.tag_configure("md_h3", font=(theme.FONT_CJK, 10, "bold"),
+        tw.tag_configure("md_h3", font=theme.FONT_UI_BOLD,
                          foreground=theme.FG_WHITE, spacing1=10, spacing3=2)
-        tw.tag_configure("md_bold", font=(theme.FONT_CJK, 10, "bold"),
+        tw.tag_configure("md_hr", font=theme.FONT_UI_SMALL,
+                         foreground=theme.DIVIDER, overstrike=True,
+                         spacing1=6, spacing3=6)
+        tw.tag_configure("md_bold", font=theme.FONT_UI_BOLD,
                          foreground=theme.FG_WHITE)
-        tw.tag_configure("md_muted", font=(theme.FONT_CJK, 9),
+        tw.tag_configure("md_muted", font=theme.FONT_UI_SMALL,
                          foreground=theme.MUTED)
-        tw.tag_configure("md_code", font=(theme.FONT_MONO_NAME, 9),
-                         foreground=theme.CHART_PALETTE[1], background=theme.CONTROL_BG)
+        tw.tag_configure("md_code", font=theme.FONT_MONO_SMALL,
+                         foreground=theme.CODE_MINT, background=theme.CONTROL_BG)
         tw.tag_configure("md_bullet", lmargin1=12, lmargin2=24,
-                         font=(theme.FONT_CJK, 10), foreground=theme.FG)
-        tw.tag_configure("md_normal", font=(theme.FONT_CJK, 10),
+                         font=theme.FONT_UI, foreground=theme.FG)
+        tw.tag_configure("md_normal", font=theme.FONT_UI,
                          foreground=theme.FG)
 
     def _create_tab_btn(self, parent, val: str, label: str, on_click, is_act: bool) -> tk.Label:
-        """纯文字 Tab：背景始终为透明平齐的 theme.PANEL，hover 仅文字微光，永不弹正方形灰框。"""
+        """纯文字 Tab：背景与卡片平齐，hover 仅文字提亮。"""
         btn = tk.Label(parent, text=f"● {label}" if is_act else label,
-                       bg=theme.PANEL,
+                       bg=theme.SURFACE_CARD,
                        fg=theme.FG_WHITE if is_act else theme.MUTED,
                        font=theme.FONT_UI_BOLD if is_act else theme.FONT_UI,
                        cursor=CLICK_CURSOR, padx=6, pady=2)
@@ -1898,7 +1898,7 @@ class WeeklyReportPopup:
             lbl = "仅工作日" if w_only else "包含周末"
             btn.config(
                 text=f"● {lbl}" if is_act else lbl,
-                bg=theme.PANEL,
+                bg=theme.SURFACE_CARD,
                 fg=theme.FG_WHITE if is_act else theme.MUTED,
                 font=theme.FONT_UI_BOLD if is_act else theme.FONT_UI,
             )
@@ -1917,7 +1917,7 @@ class WeeklyReportPopup:
             lbl = self._time_labels.get(val, val)
             btn.config(
                 text=f"● {lbl}" if is_act else lbl,
-                bg=theme.PANEL,
+                bg=theme.SURFACE_CARD,
                 fg=theme.FG_WHITE if is_act else theme.MUTED,
                 font=theme.FONT_UI_BOLD if is_act else theme.FONT_UI,
             )
@@ -1943,7 +1943,7 @@ class WeeklyReportPopup:
             lbl = self._scope_labels.get(val, val)
             btn.config(
                 text=f"● {lbl}" if is_act else lbl,
-                bg=theme.PANEL,
+                bg=theme.SURFACE_CARD,
                 fg=theme.FG_WHITE if is_act else theme.MUTED,
                 font=theme.FONT_UI_BOLD if is_act else theme.FONT_UI,
             )
@@ -1956,7 +1956,7 @@ class WeeklyReportPopup:
             lbl = self._engine_labels.get(val, val)
             btn.config(
                 text=f"● {lbl}" if is_act else lbl,
-                bg=theme.PANEL,
+                bg=theme.SURFACE_CARD,
                 fg=theme.FG_WHITE if is_act else theme.MUTED,
                 font=theme.FONT_UI_BOLD if is_act else theme.FONT_UI,
             )
@@ -1975,12 +1975,14 @@ class WeeklyReportPopup:
         lines = raw_md.split("\n")
         for ln in lines:
             s = ln.strip()
-            if s.startswith("# "):
-                tw.insert("end", ln + "\n", ("md_h1",))
+            if s in ("---", "***", "___"):
+                tw.insert("end", " " * 72 + "\n", ("md_hr",))
+            elif s.startswith("# "):
+                tw.insert("end", s[2:].strip() + "\n", ("md_h1",))
             elif s.startswith("## "):
-                tw.insert("end", ln + "\n", ("md_h2",))
+                tw.insert("end", s[3:].strip() + "\n", ("md_h2",))
             elif s.startswith("### "):
-                tw.insert("end", ln + "\n", ("md_h3",))
+                tw.insert("end", s[4:].strip() + "\n", ("md_h3",))
             elif s.startswith("- ") or s.startswith("* "):
                 tw.insert("end", "  • ", ("md_muted",))
                 self._insert_formatted_line(ln[2:])

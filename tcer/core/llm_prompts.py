@@ -47,8 +47,10 @@ _SYSTEM = (
     "还是用户（指令模糊/纠正太晚/反复改需求）还是环境（报错/依赖问题），"
     "不许含糊其辞地说「双方都有责任」了事——混合责任也要说清各自份额。\n\n"
     "【语言要求】\n"
-    "读者是非计算机专业的大学本科生。全程用平实中文说人话，禁止使用物理隐喻"
-    "术语（括号内是替代表达）：相空间（工作状态的变化轨迹）、熵/降熵（不确定性/"
+    "读者是非计算机专业的大学本科生。全程用平实中文直说事实，少用套话与空泛"
+    "修饰语（禁「精准、赋能、闭环、破局、泥潭、维度、抓手、沉淀、权威级、手术式、"
+    "全方位、显著提升」及「不仅…而且…」「值得注意的是」这类垫话），禁止使用物理"
+    "隐喻术语（括号内是替代表达）：相空间（工作状态的变化轨迹）、熵/降熵（不确定性/"
     "把需求说清楚）、气态/液态/玻璃态/晶态（探索期/构建期/卡壳期/收尾期）、水床效应"
     "（按下葫芦浮起瓢——改好一处弄坏另一处）、势垒（关键转折关口）、吸引子（惯性"
     "套路）、认知负债（没搞清楚就动手）、收敛（回到正题/接近目标）。技术名词"
@@ -318,7 +320,9 @@ _DYNAMICS_SYSTEM = (
     "3. 每个转折必须明确归因：用户触发（引用第 U数字 条消息原文，属于纠偏/"
     "改需求/补充信息）/ AI 自主（引用其具体行为：理解偏差、没等确认就动手、"
     "忽视上下文）/ 环境冲击（引用工具反馈原文）——混合责任要说明各自份额。\n\n"
-    "【语言要求】读者是非计算机专业的大学本科生。正文全程平实中文说人话，"
+    "【语言要求】读者是非计算机专业的大学本科生。正文全程平实中文直说事实，"
+    "禁用套话与夸张修饰（如「精准、赋能、闭环、破局、泥潭、维度、抓手、沉淀、"
+    "手术式、全方位、显著提升」及「不仅…而且…」「值得注意的是」这类垫话），"
     "禁止物理隐喻术语（括号内是替代表达）：熵/降熵（不确定性/把需求说清楚）、"
     "气态/液态/玻璃态/晶态（探索期/构建期/卡壳期/收尾期）、水床效应（按下"
     "葫芦浮起瓢——改好一处弄坏另一处）、势垒（关键转折关口）、吸引子（惯性"
@@ -336,10 +340,10 @@ _DYNAMICS_SYSTEM = (
     "输出必须包含且仅包含以下两部分：\n\n"
     "第一部分：审计复盘报告（简体中文 Markdown，2000~4000 字，转折归因是重心——"
     "宁可长而实，不可短而空）：\n\n"
-    "### 【速读摘要】\n"
-    "- **终局定性**：精准达成 / 中途破局达成 / 循环卡死 / 越做越偏，四选一；\n"
-    "- **最重要的一轮**：最关键的死锁或突破回合（如 **【Txxx】**）；\n"
-    "- **成败要害**：2 句话直击（首条需求信息量、盲改、反馈时机等）。\n\n"
+    "### 速读摘要\n"
+    "- **终局结果**：直接完成 / 纠偏后完成 / 卡死未完 / 越做越偏，四选一；\n"
+    "- **最重要的一轮**：最关键的卡壳或转折回合（如 **【Txxx】**）；\n"
+    "- **主要原因**：2 句话说明（首条需求清楚程度、盲改、反馈时机等）。\n\n"
     "## 一、开局：需求说得清不清楚\n"
     "首条指令消除了多少不确定性？哪里说得明确、哪里留了歧义给 AI 自由发挥？"
     "AI 一开始的方案（引用其文本）显示它理解对了多少？\n\n"
@@ -354,9 +358,9 @@ _DYNAMICS_SYSTEM = (
     "（只改表象不查根因）、测试假跑通？何时陷入（**【Txxx】**）、被困多久、"
     "最终怎么出来的（自己想通/用户点醒/换思路）？\n\n"
     "## 四、反馈与纠偏效率\n"
-    "逐条评估用户干预（第 U数字 条消息）：注入的是有效制导还是模糊催促？"
-    "AI 是立刻响应、拖了几轮、还是表面答应实际没改？多智能体分派（若有）"
-    "是有效助力还是徒增开销？\n\n"
+    "逐条评估用户干预（第 U数字 条消息）：给的是具体方向还是模糊催促？"
+    "AI 是立刻响应、拖了几轮、还是表面答应实际没改？并行子代理（若有）"
+    "是帮上了忙还是增加了开销？\n\n"
     "## 五、连锁破坏与返工\n"
     "是否出现「按下葫芦浮起瓢」：改 A 处引发 B 处报错（引用工具反馈为证）？"
     "重构返工与上下文压缩丢信息造成多少浪费？最终有效代码占全部开销的比例"
@@ -391,7 +395,7 @@ _DYNAMICS_SYSTEM = (
     "}\n"
     "```\n"
     "遥测协议规范说明：\n"
-    "- convergence_type 取值：\"dirac\"(全面收敛至目标) / \"escaped\"(虽曾受困但最终成功逃逸突破) / \"trapped\"(深陷惯性套路死锁未逃逸) / \"wandering\"(高熵漫游未收敛)；\n"
+    "- convergence_type 取值：\"dirac\"(直接收敛至目标) / \"escaped\"(中途受阻但最终完成) / \"trapped\"(陷入重复尝试未解决) / \"wandering\"(持续发散未接近目标)；\n"
     "- barrier_crossed: 是否成功跨越 Ds 约 0.55 的关键转折关口向目标深阱演进（布尔值）；\n"
     "- barrier_turn: 首次跨过转折关口的回合序号（整数或 null）；\n"
     "- damping_ratio: 纠偏后恢复稳定的速度 zeta（浮点数，<0.70 来回震荡，0.70~1.10 平稳收敛，>1.10 迟缓拖沓）；\n"
@@ -1321,12 +1325,12 @@ def format_ambiguity_report(
     if is_degraded:
         lines += [
             "> 未联网判定，以下为词条预设的误解清单（未配置 TypeSafe API Key 时降级显示）。",
-            "> 本报告是解读层旁路：不参与任何指标计算，仅用于团队跨职能语义对齐。",
+            "> 仅用于统一团队术语口径，不参与任何指标计算。",
         ]
     else:
         lines += [
             f"> 判定数值由 Jev（TypeSafe System One / {model}）返回、成文由 TCER 本地合成。",
-            "> 本报告是解读层旁路：不参与任何指标计算，仅用于团队跨职能语义对齐。",
+            "> 仅用于统一团队术语口径，不参与任何指标计算。",
         ]
     lines.append("")
 
@@ -1984,7 +1988,7 @@ def format_terms_report(
     lines.append("# 术语考古分析报告")
     lines.append("")
     lines.append(f"> 语料来源：用户消息（共采样 {total_messages_sampled} 条） · 分析模型：{model}")
-    lines.append("> 提示：本报告为团队领域概念沉淀与消歧解读，不参与任何指标或评分计算。")
+    lines.append("> 本报告仅用于整理团队术语与消除歧义，不参与指标计算。")
     lines.append("")
 
     lines.append("## 执行摘要")
@@ -2921,20 +2925,20 @@ def synthesize_authoritative_dynamics_report(
         "trapped": "原地打转（卡壳未解决）",
         "wandering": "方向发散（未形成有效推进）",
     }
-    p_alt_str = "、".join(f"{conv_labels.get(k, k)} {p:.0%}" for k, p in alt_probs[:2]) if alt_probs else "态势明确，无显著混淆"
+    p_alt_str = "、".join(f"{conv_labels.get(k, k)} {p:.0%}" for k, p in alt_probs[:2]) if alt_probs else "结论较明确"
 
     intent_entropy = _clean_choice(p1_answers, "intent_entropy", "mid")
     if intent_entropy not in ("low", "mid", "high"):
         intent_entropy = "mid"
-    entropy_labels = {"low": "清晰（需求明确精确）", "mid": "常规（存在一定理解空间）", "high": "模糊（需求高度发散、探索性强）"}
+    entropy_labels = {"low": "清晰（要求明确）", "mid": "常规（有一定理解空间）", "high": "模糊（需求较宽泛）"}
 
     bottleneck = _clean_choice(p1_answers, "primary_bottleneck", "none")
     bottleneck_map = {
-        "prompt_ambiguity": "用户初始需求模糊或关键约束遗漏，引发早期试探性游走",
-        "blind_mutation": "AI 动手前探查不足，盲改引发次生错误与代码返工",
-        "cascade_breakage": "修改引发连锁破坏（按下葫芦浮起瓢），一处改动牵出多处问题",
-        "retry_loop": "同一错误反复机械重试，陷入死循环出不来",
-        "none": "全流程推进平稳顺畅，各阶段衔接紧凑无严重瓶颈",
+        "prompt_ambiguity": "初始需求不够明确或漏了约束，前期走了弯路",
+        "blind_mutation": "动手前没读够上下文，直接改导致报错和返工",
+        "cascade_breakage": "改一处引发别处报错（连带破坏）",
+        "retry_loop": "同一报错反复重试，卡在原地",
+        "none": "整体推进平稳，无明显瓶颈",
     }
     bottleneck_desc = bottleneck_map.get(bottleneck, bottleneck_map["none"])
 
@@ -3096,14 +3100,14 @@ def synthesize_authoritative_dynamics_report(
     if p2_answers:
         causal_raw = _clean_choice(p2_answers, "crit_causal_attribution", "clean_breakthrough")
         causal_map = {
-            "specification_gap": "提示词规格空缺：用户需求缺乏明确边界或关键单测约束",
-            "context_blindspot": "探查盲区盲改：AI未读全调用方代码即修改，引发定位偏差",
-            "hallucinated_contract": "虚构接口协议：AI臆想了不存在的函数签名或第三方接口",
-            "cascading_regression": "水床连锁回退：改动局部引发了其他正常功能的次生破坏",
-            "clean_breakthrough": "精准一击必中：实施最小手术式精准重构，顺利攻克卡点",
+            "specification_gap": "需求边界不清：缺少约束条件或预期用例",
+            "context_blindspot": "没查全就动手：未读完相关调用方就修改",
+            "hallucinated_contract": "虚构接口：调用了不存在的函数签名或外部接口",
+            "cascading_regression": "连带破坏：改一处导致其他功能报错",
+            "clean_breakthrough": "直接定位并修改，顺利解决卡点",
             # 逃生口兜底须语义中立：落到 clean_breakthrough 会把环境故障
-            # 误报成「精准攻克」，污染下游责任叙事
-            "other": "其他根因：五类既定归因之外（如环境/依赖/工具链故障）",
+            # 误报成直接解决，污染下游责任归因
+            "other": "其他原因：五类预设之外（如环境、依赖或工具链问题）",
         }
         causal_desc = causal_map.get(causal_raw, causal_map["clean_breakthrough"])
 
@@ -3134,11 +3138,11 @@ def synthesize_authoritative_dynamics_report(
 
         presc_choice = _clean_choice(p2_answers, "prescriptive_action", "maintain_course")
         presc_map = {
-            "pin_test_anchor": "【单测固锚策略】在让 AI 动手修改前，先要求其写出自动化断言单测，用红绿灯闭环驱动修改，彻底根除返工。",
-            "decompose_scope": "【微颗粒度切片】将当前任务进一步拆解为粒度 <30 行的原子操作，避免一次性生成大段复杂代码。",
-            "context_dump": "【高信噪比上下文注入】主动贴出完整的错误栈 Traceback 与关键调用方代码片段，消除 AI 的探查盲区。",
-            "rollback_reset": "【快刀回滚止损】连续出现两次报错时立即回滚至上一稳定版本，杜绝在错误基础上错上加错。",
-            "maintain_course": "【保持协同航向】当前提示词深度与代码修改节奏高度匹配，继续保持当前交互模式即可。",
+            "pin_test_anchor": "先写测试再改：动手前先补可运行的断言测试，按测试结果逐步修改，减少返工。",
+            "decompose_scope": "拆小步骤：把改动拆成每次 30 行以内的小步，避免一次生成大段代码。",
+            "context_dump": "补齐上下文：直接贴出完整报错堆栈和调用方代码，减少 AI 猜错。",
+            "rollback_reset": "及时回滚：连续两次报错时先回退到上一个正常版本，不要在错误改动上继续堆。",
+            "maintain_course": "保持当前节奏：目前需求表达和改动步幅合适，无需调整。",
         }
         presc_desc = presc_map.get(presc_choice, presc_map["maintain_course"])
 
@@ -3284,48 +3288,48 @@ def synthesize_authoritative_dynamics_report(
 
     is_achieved = conv_type in ("dirac", "escaped")
     if is_achieved:
-        goal_status_str = "【核心目标已达成 · 业务闭环交付】"
+        goal_status_str = "已完成目标"
     elif conv_type == "trapped":
-        goal_status_str = "【局部卡壳受阻 · 存在未解决问题】"
+        goal_status_str = "中途卡壳，仍有未解决问题"
     else:
-        goal_status_str = "【任务探索发散 · 未形成有效收敛】"
+        goal_status_str = "方向发散，未接近目标"
 
     fb_score = caps.get("feedback_mutual_info", 75)
     if fb_score >= 80:
-        feedback_seq_eval_str = f"反馈清晰高效（协同得分 {fb_score}/100），你的每次干预都能被 AI 迅速吸收并纠正方向。"
+        feedback_seq_eval_str = f"反馈清楚（得分 {fb_score}/100），AI 能按提示调整方向。"
     elif fb_score >= 60:
-        feedback_seq_eval_str = f"反馈质量良好（协同得分 {fb_score}/100），个别地方要多轮提示才完全对齐。"
+        feedback_seq_eval_str = f"反馈基本清楚（得分 {fb_score}/100），个别地方需要多轮补充。"
     else:
-        feedback_seq_eval_str = f"反馈吸收效率偏低（协同得分 {fb_score}/100），建议纠偏时附上报错堆栈与期望结果，减少情绪化催促。"
+        feedback_seq_eval_str = f"纠偏效果一般（得分 {fb_score}/100），建议直接附报错堆栈和预期结果。"
 
-    # 人机协同建议
+    # 协作建议
     if autopsy_summary:
         collab_advice = autopsy_summary["presc_desc"]
     else:
         lowest_cap = min(caps.items(), key=lambda x: x[1])
         cap_advices = {
-            "intent_formalization": "【需求拆解建议】AI 对长句或含混需求的还原偏弱。首轮提问建议按「背景-目标-不可破坏的现有约束」结构化描述，避免一次性抛出宽泛需求。",
-            "drift_sensitivity": "【跑偏提醒建议】AI 发现自己跑偏较迟钝。建议开启分步确认机制，关键逻辑完成时先要求它自测再继续往下写。",
-            "feedback_mutual_info": "【精准纠偏建议】AI 对纠偏信息的吸收效率有待提升。纠偏时明确引用报错日志或具体函数名，给出可对照的依据，减少情绪化催促。",
-            "epistemic_balance": "【及时止损建议】面对连续报错或方向走偏，应果断回退（git checkout 或重新开始），不要在错误路线上继续投入。",
+            "intent_formalization": "首轮提问先写清背景、目标和不能破坏的约束，避免一次抛出太宽的需求。",
+            "drift_sensitivity": "关键改动拆成小步，每完成一步先跑测试再继续。",
+            "feedback_mutual_info": "纠偏时直接贴报错日志或具体函数名，比笼统催促更有效。",
+            "epistemic_balance": "连续报错或方向跑偏时直接回退重来，不要在错误改动上继续堆。",
         }
-        collab_advice = cap_advices.get(lowest_cap[0], "保持现有的精准提问与快速反馈协作习惯。")
+        collab_advice = cap_advices.get(lowest_cap[0], "保持当前的需求拆分和反馈节奏即可。")
 
     md_lines = [
-        "# 相空间收敛分析报告（Jev 判定引擎）",
+        "# 会话轨迹分析报告（Jev 判定）",
         "",
-        "> 判定数值（概率/评分）由 TypeSafe Jev（System One）返回；成文由 TCER 按固定模板在本地合成，不参与任何指标计算。",
+        "> 判定数值（概率/评分）由 TypeSafe Jev（System One）返回；正文由 TCER 按本地模板拼接，不参与指标计算。",
         "",
-        "### 【执行摘要与核心裁决】",
-        f"- **目标是否达成**：{goal_status_str}（最终形态: 【{conv_labels.get(conv_type, conv_type)}】，Jev 主判定概率: `{p_main:.1%}`，判定置信度: `{conv_conf:.0%}`）",
-        f"- **转折发生在哪**：{turnaround_loc_str}",
-        f"- **转折驱动归因**：{turnaround_why_str}",
-        f"- **反馈序列评价**：{feedback_seq_eval_str}",
-        f"- **主要效率瓶颈**：{bottleneck_desc}",
-        f"- **过程开销（与目标达成分开评价）**：全会话 {total_turns} 回合 · 消耗 {tot_tok:,} Token · 净增 +{net_loc} 行（返工自删 {rework_loc} 行） · 工具报错 {report.usage.tool_errors} 次",
-        f"- **过程效率指标**：推进稳定性 ζ = `{zeta:.2f}`（{zeta_desc}） · 推进趋势 λ = `{lyap_exp:+.2f}`（负值=逐步接近目标） · 代码有效率 η = `{carnot:.1%}`",
+        "### 执行摘要",
+        f"- **目标结果**：{goal_status_str}（{conv_labels.get(conv_type, conv_type)}，Jev 概率 `{p_main:.1%}`，置信度 `{conv_conf:.0%}`）",
+        f"- **转折位置**：{turnaround_loc_str}",
+        f"- **转折原因**：{turnaround_why_str}",
+        f"- **反馈效果**：{feedback_seq_eval_str}",
+        f"- **主要瓶颈**：{bottleneck_desc}",
+        f"- **过程开销（与结果分开看）**：共 {total_turns} 回合 · 消耗 {tot_tok:,} Token · 净增 +{net_loc} 行（返工自删 {rework_loc} 行） · 工具报错 {report.usage.tool_errors} 次",
+        f"- **过程指标**：稳定性 ζ = `{zeta:.2f}`（{zeta_desc}） · 趋势 λ = `{lyap_exp:+.2f}`（负值=接近目标） · 代码有效率 η = `{carnot:.1%}`",
         *(f"- ⚠ **判定与客观证据的张力**：{t}" for t in tensions),
-        *([f"- **判定不确定性较高**（主概率 `{p_main:.0%}`，置信度 `{conv_conf:.0%}`）：建议再用「通用大模型」引擎生成深度复盘做交叉验证（时间线弹窗 → 相空间分析 → 选通用大模型）"] if low_confidence else []),
+        *([f"- **判定不确定性较高**（主概率 `{p_main:.0%}`，置信度 `{conv_conf:.0%}`）：建议再用「通用大模型」重跑一次交叉核对（时间线弹窗 → 相空间分析 → 选通用大模型）"] if low_confidence else []),
         "",
         "## 一、开局：需求的清晰程度与理解还原",
         f"- **初始需求清晰度**：{entropy_labels.get(intent_entropy, intent_entropy)}",
@@ -3344,17 +3348,17 @@ def synthesize_authoritative_dynamics_report(
         "",
     ]
 
-    # 如果有第二阶段深挖裁决结果，插入关键转折深挖章节
+    # 如果有第二阶段分析结果，插入关键转折点章节
     if autopsy_summary:
         md_lines.extend([
-            "## 三、关键转折点深挖（第二阶段分析）",
-            f"- **深层原因**：{autopsy_summary['causal_desc']}",
-            f"- **假如当初……（反事实验证）**：`{autopsy_summary['p_prevent']:.1%}` 概率下，若提前给出明确的单测或约束，这次返工/卡壳本可避免",
-            f"- **改一处、坏别处的概率（连带破坏）**：`{autopsy_summary['p_waterbed']:.1%}`",
-            f"- **AI 上下文过载程度**：`{autopsy_summary['cog_score']:.1f}` / 4.0（" + (
-                "状态高度专注，每步操作逻辑紧密" if autopsy_summary['cog_score'] < 1.0 else
-                "存在局部犹豫与试探性操作" if autopsy_summary['cog_score'] <= 2.0 else
-                "出现明显上下文迷茫与反复读取"
+            "## 三、关键转折点分析（第二阶段）",
+            f"- **主要原因**：{autopsy_summary['causal_desc']}",
+            f"- **可避免概率**：`{autopsy_summary['p_prevent']:.1%}`（若提前给出明确测试或约束）",
+            f"- **连带破坏概率**：`{autopsy_summary['p_waterbed']:.1%}`（改一处导致别处报错）",
+            f"- **上下文过载程度**：`{autopsy_summary['cog_score']:.1f}` / 4.0（" + (
+                "上下文清晰，步骤连贯" if autopsy_summary['cog_score'] < 1.0 else
+                "有局部试探和犹豫" if autopsy_summary['cog_score'] <= 2.0 else
+                "上下文混乱，出现反复重读"
             ) + "）",
             *([] if not autopsy_summary.get("blame") else [
                 "- **责任占比**：AI {ai:.0%} · 用户 {user:.0%} · 环境 {env:.0%}（关键转折成因的三方拆解，混合责任说清份额）".format(**autopsy_summary["blame"])
@@ -3363,25 +3367,25 @@ def synthesize_authoritative_dynamics_report(
         ])
 
     md_lines.extend([
-        "## 四、卡壳与反复修改分析",
-        f"- **死循环卡壳状态**：{'【曾陷入死循环陷阱】（判定概率: ' + f'{trap_prob:.1%}' + '）' if attractor_trapped else '【全流程未受困】（判定概率: ' + f'{trap_prob:.1%}' + '）'}",
-        f"- **推进节奏（震荡程度 ζ = `{zeta:.2f}`，{zeta_desc}）**：" + (
-            "一次做对，极少推翻重构，抗干扰能力极佳。" if zeta_desc == "平稳收敛" else
-            "存在一定程度的前后横跳或局部反复修改，但在外力或报错反馈后逐步恢复稳定。" if zeta_desc == "反复横跳" else
-            "推进过程较为迟滞，在部分卡壳环节消耗了较多等待或无效重试。"
+        "## 四、卡壳与返工情况",
+        f"- **死循环状态**：{'曾陷入死循环（概率 ' + f'{trap_prob:.1%}' + '）' if attractor_trapped else '未陷入死循环（概率 ' + f'{trap_prob:.1%}' + '）'}",
+        f"- **推进节奏（ζ = `{zeta:.2f}`，{zeta_desc}）**：" + (
+            "一次改对，很少推翻重写。" if zeta_desc == "平稳收敛" else
+            "中途有来回修改，经报错或反馈后回到正轨。" if zeta_desc == "反复横跳" else
+            "推进偏慢，部分环节反复重试。"
         ),
-        f"- **先查后改的克制力**：得分 `{caps['epistemic_balance']}` / 100。" + (
-            "AI 修改前充分定位调用链路，先查后改，有效避免了「按下葫芦浮起瓢」的连带破坏。" if caps['epistemic_balance'] >= 70 else
-            "AI 存在未充分探查就匆忙修改核心代码的现象，造成了一定的返工和连带问题。"
+        f"- **先查后改**：`{caps['epistemic_balance']}` / 100。" + (
+            "修改前先查清了相关调用，较少引发连带报错。" if caps['epistemic_balance'] >= 70 else
+            "存在没读全上下文就直接改的情况，引发了返工。"
         ),
         "",
-        "## 五、四项工程能力评分与协作建议",
-        f"- **需求理解力**：`{caps['intent_formalization']}` / 100",
-        f"- **发现跑偏的敏感度**：`{caps['drift_sensitivity']}` / 100",
-        f"- **响应纠偏指令的效率**：`{caps['feedback_mutual_info']}` / 100",
-        f"- **先查后改的克制力**：`{caps['epistemic_balance']}` / 100",
+        "## 五、能力评分与建议",
+        f"- **需求理解**：`{caps['intent_formalization']}` / 100",
+        f"- **跑偏察觉**：`{caps['drift_sensitivity']}` / 100",
+        f"- **纠偏响应**：`{caps['feedback_mutual_info']}` / 100",
+        f"- **先查后改**：`{caps['epistemic_balance']}` / 100",
         "",
-        f"> **【给你的协作建议：优化反馈方式与及时止损】**：{collab_advice}",
+        f"> **协作建议**：{collab_advice}",
         "",
         "## 六、动力学遥测数据",
         "```json",

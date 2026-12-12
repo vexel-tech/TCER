@@ -22,7 +22,7 @@ from tcer.core import analyze, export as export_mod, metrics
 from tcer.core import hidden_store, ui_prefs, update_check, updater, upload_client, upload_prefs
 from tcer.core.paths import (
     list_project_refs, project_has_sessions, project_latest_activity_ms,
-    ref_root, since_date_to_ms,
+    ref_root, scan_projects_status, since_date_to_ms,
 )
 from tcer.core.reader import discover_jsonl
 from . import html_report, popups, theme, views
@@ -67,7 +67,7 @@ class TcerGui:
 
         root.title("TCER")
         root.configure(bg=theme.BG)
-        theme.setup_style(ttk)
+        theme.setup_style(ttk, root)
         # Combobox 下拉列表是独立 Listbox，不吃 ttk style，只能经 option db 深色化。
         for opt, val in (("*TCombobox*Listbox*background", theme.PANEL),
                          ("*TCombobox*Listbox*foreground", theme.FG),
@@ -383,12 +383,22 @@ class TcerGui:
             nb.add(child, text=text, icon=icon)
 
         self.metric_panel = MetricPanel(tab_m, self)
-        self.model_compare = ModelCompareView(tab_c, controller=self)
-        self.trend_chart = TrendChart(tab_t, controller=self)
-        self.real_projects_view = views.RealProjectsView(tab_r, controller=self)
-        self.llm_reports_view = views.LlmReportsView(
-            tab_l, controller=self, on_cancel_tasks=self._on_cancel_llm_tasks)
-        self.termbase_view = views.TermbaseView(tab_term, controller=self)
+        # 非首屏页签（Tabs 1-5）按需惰性构建：避免启动期同步创建 ~490 个隐藏
+        # Win32 HWND（TrendChart/TermbaseView 曾各占 234/167 个且经 ScrollFrame
+        # 泄漏 338 个 mapped HWND），同时保持属性访问透明兼容。
+        self._tab_frames = {
+            "model_compare": tab_c,
+            "trend_chart": tab_t,
+            "real_projects": tab_r,
+            "llm_reports": tab_l,
+            "termbase": tab_term,
+        }
+        self._model_compare = None
+        self._trend_chart = None
+        self._real_projects_view = None
+        self._llm_reports_view = None
+        self._termbase_view = None
+        self._pending_llm_sid: str | None = None
         self._llm_tab = tab_l
         self._term_tab = tab_term
         # 项目聚合页签独立于当前分析（后台扫全部项目），首次切入加载。
@@ -421,6 +431,62 @@ class TcerGui:
             except (TypeError, ValueError, tk.TclError):
                 pass
 
+    @property
+    def model_compare(self):
+        if self._model_compare is None:
+            self._model_compare = ModelCompareView(
+                self._tab_frames["model_compare"], controller=self)
+        return self._model_compare
+
+    @model_compare.setter
+    def model_compare(self, value) -> None:
+        self._model_compare = value
+
+    @property
+    def trend_chart(self):
+        if self._trend_chart is None:
+            self._trend_chart = TrendChart(
+                self._tab_frames["trend_chart"], controller=self)
+        return self._trend_chart
+
+    @trend_chart.setter
+    def trend_chart(self, value) -> None:
+        self._trend_chart = value
+
+    @property
+    def real_projects_view(self):
+        if self._real_projects_view is None:
+            self._real_projects_view = views.RealProjectsView(
+                self._tab_frames["real_projects"], controller=self)
+        return self._real_projects_view
+
+    @real_projects_view.setter
+    def real_projects_view(self, value) -> None:
+        self._real_projects_view = value
+
+    @property
+    def llm_reports_view(self):
+        if self._llm_reports_view is None:
+            self._llm_reports_view = views.LlmReportsView(
+                self._tab_frames["llm_reports"], controller=self,
+                on_cancel_tasks=self._on_cancel_llm_tasks)
+        return self._llm_reports_view
+
+    @llm_reports_view.setter
+    def llm_reports_view(self, value) -> None:
+        self._llm_reports_view = value
+
+    @property
+    def termbase_view(self):
+        if self._termbase_view is None:
+            self._termbase_view = views.TermbaseView(
+                self._tab_frames["termbase"], controller=self)
+        return self._termbase_view
+
+    @termbase_view.setter
+    def termbase_view(self, value) -> None:
+        self._termbase_view = value
+
     # --------------------------------------------------------------- projects
     def refresh_projects(self) -> None:
         """异步项目发现：窗口先渲染，重 IO（167 refs 跨 8 源枚举/活性判定）进后台。
@@ -441,7 +507,7 @@ class TcerGui:
         self._activity_cache = {}
         # 刷新即从磁盘重新推导：之前分析证实的空项目结论作废（期间可能有新活动）。
         self._proven_empty = {}
-        self.project_col.update([], set())
+        self.project_col.update([], set(), scanning=True)
         self.filter.set_status("正在扫描项目…")
         # 启动时恢复上次选中的项目（一次性；之后的刷新回到默认选首个）。
         preferred = self._restore_project_uid
@@ -451,9 +517,8 @@ class TcerGui:
 
         def _work() -> None:
             refs = list_project_refs(source)
-            empty = {i for i, p in enumerate(refs) if not project_has_sessions(p)}
-            # 每个项目最近活动时间（切 source 时算一次；切时间筛选只比缓存，零 IO）。
-            activity = {i: project_latest_activity_ms(p) for i, p in enumerate(refs)}
+            # 单遍求空项目集 + 最近活动时间（切 source 时算一次；切时间筛选零 IO）。
+            empty, activity = scan_projects_status(refs)
             self._q.put(("projects", generation, refs, empty, activity, preferred))
 
         self._spawn_bg(_work, "项目扫描")
@@ -480,9 +545,11 @@ class TcerGui:
         self._rendered_report = None
         self._set_session_view(None)
         self.session_col.update([])
-        self.trend_chart.update([])
+        if self._trend_chart is not None:
+            self._trend_chart.update([])
         self._update_status_context()
-        self.model_compare.update([])
+        if self._model_compare is not None:
+            self._model_compare.update([])
         self.metric_panel.clear()
         if hasattr(self, "status_bar") and self.status_bar is not None:
             self.status_bar.clear_badges()
@@ -702,6 +769,8 @@ class TcerGui:
                     _, label, err_text, reset = item
                     if reset:
                         setattr(self, reset, False)
+                    if label == "项目扫描":
+                        self.project_col.update([], set(), scanning=False)
                     self.filter.set_status(f"{label}失败：{err_text}")
                 elif kind == "upload":
                     _, dialog, ok, message = item
@@ -785,8 +854,14 @@ class TcerGui:
         self._refresh_views(full=False)
         self._update_status_bar_metrics()
         self._update_status_context()
-        if sid and hasattr(self, "llm_reports_view"):
-            self.llm_reports_view.select_session_report(sid)
+        if sid:
+            llm_view = getattr(self, "_llm_reports_view", None)
+            if llm_view is None and "llm_reports_view" in getattr(self, "__dict__", {}):
+                llm_view = self.llm_reports_view
+            if llm_view is not None:
+                llm_view.select_session_report(sid)
+            else:
+                self._pending_llm_sid = sid
     # --------------------------------------------------------------- session marks
     def _session_mark_key(self, sid):
         proj = self._selected_project()
@@ -1013,6 +1088,9 @@ class TcerGui:
         if idx == 4:
             # LLM 报告页签不依赖 self._current（读持久化文件），每次切入重载。
             self.llm_reports_view.on_show()
+            if self._pending_llm_sid:
+                pending_sid, self._pending_llm_sid = self._pending_llm_sid, None
+                self.llm_reports_view.select_session_report(pending_sid)
             return
         if idx == 3:
             # 项目聚合页签不依赖 self._current（自扫全部项目），首次切入加载。
@@ -1954,23 +2032,22 @@ class TcerGui:
                 return
             if ts_avail and gen_avail:
                 ans = ask_yes_no_cancel(
-                    self.root, "相空间动力学分析引擎选择",
-                    "检测到您已同时配置 TypeSafe Jev 与通用大模型。\n\n"
-                    "是否优先使用【TypeSafe Jev 多阶段级联判定】？\n\n"
-                    "• [是(Y)]：使用 Jev 两阶段级联分析（快速判定整体形态、关键转折成因与反事实推演）\n"
-                    f"• [否(N)]：使用通用大模型（{llm_prefs.model()}）生成长文本解读报告\n"
-                    "• [取消]：放弃分析")
+                    self.root, "选择分析方式",
+                    "已同时配置 TypeSafe Jev 与通用大模型。\n\n"
+                    "是否优先使用 TypeSafe Jev 两阶段判定？\n\n"
+                    "• [是(Y)]：用 Jev 两阶段判定（整体走势、关键转折原因与可避免性）\n"
+                    f"• [否(N)]：用通用大模型（{llm_prefs.model()}）生成文字复盘报告\n"
+                    "• [取消]：取消")
                 if ans is None:
                     return
                 use_typesafe = (ans == "yes")
             elif ts_avail:
                 if not ask_yes_no(
                         self.root,
-                        "TypeSafe Jev 级联相空间分析",
-                        f"将向 TypeSafe System One 发起两阶段级联评估：\n"
+                        "TypeSafe Jev 轨迹分析",
+                        f"将向 TypeSafe System One 发起两阶段评估：\n"
                         f"模型：{llm_prefs.typesafe_model()} @ {llm_prefs.typesafe_base_url()}\n\n"
-                        "分析内容：整体形态判定、关键卡点突破、关键转折点深挖、反事实检验与四项能力评分。\n"
-                        "总耗时仅约 1~2 秒。\n\n是否立即开始？"):
+                        "内容：整体走势、关键转折原因、可避免性与四项评分，约 1~2 秒。\n\n是否开始？"):
                     return
                 use_typesafe = True
             else:
@@ -2228,10 +2305,11 @@ class TcerGui:
                 f"✓ 入库: {title}（还有 {remain} 项生成中…）", fg=theme.ACCENT)
         else:
             self.filter.set_status(f"✓ 已入库: {title}", fg=theme.SUCCESS)
-        try:
-            self.llm_reports_view._refresh_list()
-        except Exception as e:
-            print(f"[LLM Task] refresh inbox failed: {e}", file=sys.stderr)
+        if self._llm_reports_view is not None:
+            try:
+                self._llm_reports_view._refresh_list()
+            except Exception as e:
+                print(f"[LLM Task] refresh inbox failed: {e}", file=sys.stderr)
         if jump:
             self._on_llm_report_saved(entry_id)
             return
@@ -2719,10 +2797,15 @@ class TcerGui:
         _enable_windows_hidpi()
         _set_windows_app_id()
         root = tk.Tk()
+        # 构建全过程保持隐藏，杜绝启动阶段暴露 200x200 空白窗或未绘制黑块；
+        # DWM 暗色标题栏在 withdraw 态即可生效且 deiconify 后保持。
+        root.withdraw()
         _apply_tk_scaling(root)
         _set_window_icon(root)
-        _apply_dark_titlebar(root)
         cls(root)
+        root.update_idletasks()
+        _apply_dark_titlebar(root)
+        root.deiconify()
         root.mainloop()
         return 0
 

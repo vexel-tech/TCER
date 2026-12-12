@@ -18,7 +18,7 @@ from . import theme
 from .metric_defs import (GROUPS, Metric, METRIC_BY_KEY, format_plot,
                           metric_name, raw_value)
 from .widgets import (CheckRow, FlatMenu, RoundedFrame,
-                      ScrollFrame, Tooltip, flat_button)
+                      ScrollFrame, StatusBadge, Tooltip, flat_button)
 from .platform import CLICK_CURSOR
 
 # 兼容旧名：图表代码里沿用 views 时代的别名。
@@ -235,9 +235,9 @@ class MetricTrendSelector:
         tk.Label(self._overlay_box, text="叠加对比", bg=theme.SURFACE_CARD, fg=theme.FG,
                  font=theme.FONT_UI_SMALL_BOLD).pack(side="left", pady=4)
 
-        self._overlay_state_lbl = tk.Label(
-            self._overlay_box, text="已开启", bg=theme.CONTROL_BG,
-            fg=theme.SUCCESS, font=theme.FONT_UI_SMALL_BOLD, padx=8, pady=1)
+        self._overlay_state_lbl = StatusBadge(
+            self._overlay_box, text="已开启", kind="success", dot=True,
+            height=20, bg=theme.SURFACE_CARD)
         self._overlay_state_lbl.pack(side="right", padx=8, pady=4)
 
         Tooltip(self._overlay_box, "点击切换：开启叠加模式可同时勾选最多 4 个指标；关闭时为单选。")
@@ -308,12 +308,12 @@ class MetricTrendSelector:
             row._draw()
 
     def _update_overlay_box(self) -> None:
-        """同步叠加框视觉：开启=绿色「已开启」；关闭=灰字「单选」。"""
+        """同步叠加框视觉：开启=绿色「已开启」；关闭=中性「单选」。"""
         on = self._overlay_mode
-        self._overlay_state_lbl.config(
-            text="已开启" if on else "单选",
-            fg=theme.SUCCESS if on else theme.MUTED,
-            bg=theme.CONTROL_BG,
+        self._overlay_state_lbl.set_status(
+            "已开启" if on else "单选",
+            kind="success" if on else "neutral",
+            dot=on,
         )
 
     def _toggle_overlay(self) -> None:
@@ -406,9 +406,10 @@ class _ChartTooltip:
         self.hide()
         self._win = tk.Toplevel(self._canvas)
         self._win.wm_overrideredirect(True)
-        fr = tk.Frame(self._win, bg=theme.PANEL_2, relief="solid",
-                      borderwidth=1, padx=8, pady=5)
-        fr.pack()
+        self._win.configure(bg=theme.BORDER)
+        fr = tk.Frame(self._win, bg=theme.PANEL_2,
+                      padx=theme.PAD_M, pady=theme.PAD_S)
+        fr.pack(padx=1, pady=1)
         for i, line in enumerate(lines):
             color = (colors[i] if colors and i < len(colors) else theme.FG)
             tk.Label(fr, text=line, bg=theme.PANEL_2, fg=color,
@@ -527,6 +528,21 @@ class TrendChart:
             lbl.bind("<Button-1>", click)
             members.append(lbl)
             pill._members = members
+
+            def _bind_pill_hover(p=pill, m=members, v=val):
+                def _set_bg(bg_col):
+                    if self._mode.get() == v:
+                        return
+                    p.config(bg=bg_col)
+                    for w in m:
+                        try:
+                            w.config(bg=bg_col)
+                        except tk.TclError:
+                            pass
+                for w in (p, *m):
+                    w.bind("<Enter>", lambda _e: _set_bg(theme.HOVER_BG), add="+")
+                    w.bind("<Leave>", lambda _e: _set_bg(theme.CONTROL_BG), add="+")
+            _bind_pill_hover()
             self._mode_pills[val] = pill
         self._update_mode_pills()
         return header
@@ -1263,7 +1279,7 @@ class TrendChart:
         c.create_text(pad_l - 6, pad_t + plot_h, text="0.0", anchor="e",
                       fill=theme.MUTED, font=theme.FONT_UI_SMALL)
         c.create_text(pad_l - 6, pad_t + plot_h / 2, text="0.5", anchor="e",
-                      fill="#444444", font=theme.FONT_UI_SMALL)
+                      fill=theme.MUTED, font=theme.FONT_UI_SMALL)
         c.create_line(pad_l, pad_t + plot_h / 2, pad_l + plot_w,
                       pad_t + plot_h / 2, fill=theme.CHART_GRID, dash=(2, 4))
 

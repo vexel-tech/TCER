@@ -145,8 +145,11 @@ def test_session_column_t3_orchestration_card(root):
     from types import SimpleNamespace
     from tcer.gui.views import SessionColumn, root_cost_text
 
-    frame = tk.Frame(root)
-    frame.pack()
+    win = tk.Toplevel(root)
+    win.withdraw()
+    win.geometry("360x360")
+    frame = tk.Frame(win)
+    frame.pack(fill="both", expand=True)
     ctl = SimpleNamespace(
         toggle_session_pin=lambda sid: None,
         toggle_session_flag=lambda sid: None,
@@ -169,18 +172,21 @@ def test_session_column_t3_orchestration_card(root):
     )
     col.update([rep])
     root.update_idletasks()
-    assert len(col._all_cards) == 1
-    card = col._all_cards[0]
-    assert getattr(card, "_orch_child_box", None) is not None
-    assert not card._orch_child_box.winfo_manager()       # 默认折叠
-    assert root_cost_text(rep).startswith("≥$")          # partial 不伪装精确成本
-    col._set_card_orch_expanded(card, True, user=True)
+    assert len(col._rows) == 1
+    assert col._rows[0].units
+    assert not col.is_orch_expanded("root-t3")            # 默认折叠
+    assert root_cost_text(rep).startswith("≥$")           # partial 不伪装精确成本
+    col.set_orch_expanded("root-t3", True, user=True)
     root.update_idletasks()
-    assert card._orch_child_box.winfo_manager() == "pack"
+    assert col.is_orch_expanded("root-t3")
+    canvas_texts = [col._canvas.itemcget(it, "text")
+                    for it in col._canvas.find_all()
+                    if col._canvas.type(it) == "text"]
+    assert any("并行审查" in t for t in canvas_texts)
     col._filter_var.set("并行审查")
     root.update_idletasks()
     assert len(col._reports) == 1                         # 子标题命中根任务
-    frame.destroy()
+    win.destroy()
 
 
 def test_metric_panel_hidpi_reflows(root, reports, monkeypatch):
@@ -200,13 +206,14 @@ def test_metric_panel_hidpi_reflows(root, reports, monkeypatch):
     state = next(s for s in panel._grids if any(c.key == "chr" for c in s.cells))
     monkeypatch.setattr(state.frame, "winfo_width", lambda: 350)
     panel._apply_grid(state)
-    shown = [c for c in state.cells if c.frame.winfo_manager()]
-    assert any(int(c.frame.grid_info()["row"]) > 0 for c in shown)
+    shown = [c for c in state.cells if c._shown]
+    assert any(c._row > 0 for c in shown)
     cell = panel._cells["chr"]
     cell.set_value("49.3901%")
-    cell._fit_wrap(SimpleNamespace(width=60))
-    assert float(cell.value.cget("wraplength")) == 0
-    assert cell.minimum_width() >= cell.title.winfo_reqwidth() + 2 * cell._pad_x
+    panel._apply_grid(state)
+    assert float(cell.cget("wraplength")) == 0
+    title_w = widgets.cached_font(state.frame, views.theme.FONT_UI).measure(cell.metric.name)
+    assert cell.minimum_width() >= title_w + 2 * cell._pad_x
     panel.clear()
     frame.destroy()
 
@@ -235,16 +242,15 @@ def test_metric_panel_hidpi_wrap_converges(root):
         panel.update(report)
         root.update_idletasks()
         for cell in panel._cells.values():
-            if cell.metric.fmt in ("", "text"):
-                assert int(str(cell.value.cget("width"))) == 1
-                assert cell.value.pack_info()["fill"] == "x"
+            if cell._shown and cell.metric.fmt in ("", "text"):
+                assert cell.cget("wraplength") > 0
         for text in ("Claude Opus 4.8", "", "不适用"):
             panel._cells["models"].set_value(text)
             root.update_idletasks()
         cell = panel._cells["chr"]
         cell.set_value("49.3901%")
         root.update_idletasks()
-        assert float(cell.value.cget("wraplength")) == 0
+        assert float(cell.cget("wraplength")) == 0
         panel.clear()
         root.update_idletasks()
         root.destroy()
@@ -742,12 +748,12 @@ def test_project_column_set_hidden(root):
     col = ProjectColumn(frame, ctl)
     col.update([_P("a"), _P("b"), _P("c")], hidden_projects={1})
     root.update_idletasks()
-    assert col._cards[1].frame.winfo_manager() == ""    # 隐藏 → 未被几何管理器管理
-    assert col._cards[0].frame.winfo_manager() != ""    # 可见
+    assert 1 not in col.visible_indices()                # 隐藏 → 不在可见列表
+    assert 0 in col.visible_indices()                    # 可见
     assert "隐藏 1" in col.count_label.cget("text")
     col.set_hidden(set())                                # 恢复全显
     root.update_idletasks()
-    assert col._cards[1].frame.winfo_manager() != ""
+    assert 1 in col.visible_indices()
     assert "隐藏" not in col.count_label.cget("text")
     ctl.selected = "UNSET"
     col.select_idx(0, notify=False)                      # 不回调 controller
@@ -856,7 +862,7 @@ def test_session_column_pin_flag_marks(root, reports):
     # s1 置顶(即便不是最新也排第一),s2 红旗(建 flag-on 图标)
     col.update(reports, pinned={"s1"}, flagged={"s2"})
     root.update_idletasks()
-    assert len(col._cards) == 3
+    assert len(col._rows) == 3
     assert col._reports[0].meta.session_id == "s1"   # 置顶优先于时间序
     assert "s2" in col._flagged
 
@@ -864,7 +870,7 @@ def test_session_column_pin_flag_marks(root, reports):
     col._apply_marks({"s3"}, {"s2"}, keep_sid="s3", reset=False)
     root.update_idletasks()
     assert col._reports[0].meta.session_id == "s3"
-    assert len(col._cards) == 3
+    assert len(col._rows) == 3
     # 红旗快速过滤：开启只看 flagged 会话(s2)
     col._flag_only.set(True)
     col._render()
@@ -882,41 +888,48 @@ def test_session_column_pin_flag_marks(root, reports):
 
 
 def test_session_card_mark_icon_bg_tracks_card(root, reports):
-    """标记图标底色随卡片 hover/选中联动（历史 bug：硬编码 PANEL_2 色斑），
-    且左键 toggle 不触发卡片选中（track_bg 只联动变色不绑事件）。"""
+    """单 Canvas 卡片标记图标：已标记卡常驻 pin/flag 热区，未标记卡仅悬浮显露，
+    左键点 pin/flag 只 toggle 标记不触发卡片选中（图标直接绘于卡面，永无底色斑）。"""
+    from types import SimpleNamespace
     from tcer.gui.views import SessionColumn
-    from tcer.gui import theme
+
+    events = []
 
     class _Ctl:
+        def toggle_session_pin(self, sid):
+            events.append(("pin", sid))
+        def toggle_session_flag(self, sid):
+            events.append(("flag", sid))
+        def on_select_session(self, sid):
+            events.append(("select", sid))
         def __getattr__(self, name):
             return lambda *a, **kw: None
 
-    col = SessionColumn(root, _Ctl())
+    frame = tk.Frame(root)
+    frame.pack()
+    col = SessionColumn(frame, _Ctl())
     col.update(reports, pinned={"s1"})          # s1 常驻 pin 图标
     root.update_idletasks()
 
-    def _marks_row(card):
-        row1 = next(w for w in card.frame.winfo_children() if w is not card.rail)
-        return next(w for w in row1.winfo_children() if isinstance(w, tk.Frame))
+    # 已置顶 s1 排第一：未悬浮时即有 pin/flag 热区；未标记卡无热区
+    s1_hits = [h for h in col._hit_rects if h[4] in ("pin", "flag") and h[5] == "s1"]
+    assert {h[4] for h in s1_hits} == {"pin", "flag"}
+    s2_sid = col._rows[1].sid
+    assert not [h for h in col._hit_rects if h[4] in ("pin", "flag") and h[5] == s2_sid]
 
-    # 置顶卡（排第一）：图标常驻，底色随卡片联动
-    card = col._cards[0]
-    icons = _marks_row(card).winfo_children()
-    assert len(icons) == 2                       # pin + flag
+    # 悬浮未标记卡 → 显露 pin/flag 热区
+    col._hovered_sid = s2_sid
+    col._redraw()
+    s2_hits = [h for h in col._hit_rects if h[4] in ("pin", "flag") and h[5] == s2_sid]
+    assert {h[4] for h in s2_hits} == {"pin", "flag"}
 
-    card._on_hover()
-    root.update_idletasks()
-    assert all(w.cget("bg") == theme.HOVER_BG for w in icons)
-
-    card.set_selected(True)
-    root.update_idletasks()
-    assert all(w.cget("bg") == theme.SEL_ROW_ACTIVE for w in icons)
-    card.set_selected(False)
-    card._on_unhover()
-
-    # 未标记卡：marks_row 初始隐藏（悬浮才显示）
-    card2 = col._cards[1]
-    assert _marks_row(card2).winfo_manager() == ""
+    # 点击 pin 热区只 toggle pin，不选中卡片（取最新重绘后的坐标）
+    pin_rect = next(h for h in col._hit_rects if h[4] == "pin" and h[5] == "s1")
+    cx = (pin_rect[0] + pin_rect[2]) // 2
+    cy = (pin_rect[1] + pin_rect[3]) // 2
+    col._on_click(SimpleNamespace(x=cx, y=cy))
+    assert events == [("pin", "s1")]
+    frame.destroy()
 
 
 def test_session_card_vendor_icon_and_compact_duration(root, reports):
@@ -956,23 +969,23 @@ def test_session_card_vendor_icon_and_compact_duration(root, reports):
     col.update(reports)
     root.update_idletasks()
 
-    card = col._cards[0]
-    row3 = [w for w in card.frame.winfo_children() if w is not card.rail][2]
-    row3_children = row3.winfo_children()
+    c = col._canvas
+    text_items = [(c.itemcget(it, "text"), c.itemcget(it, "fill"))
+                  for it in c.find_all() if c.type(it) == "text"]
+    img_items = [it for it in c.find_all() if c.type(it) == "image"]
 
     # 右侧金额常驻 WARNING 橙色
-    cost_lbl = next(w for w in row3_children if isinstance(w, tk.Label) and "$" in w.cget("text"))
-    assert cost_lbl.cget("fg") == theme.WARNING
+    cost_item = next((t, fg) for t, fg in text_items if "$" in t)
+    assert cost_item[1] == theme.WARNING
 
-    # 包含供应商图标 Label
-    icon_lbl = next(w for w in row3_children if isinstance(w, tk.Label) and w.cget("image"))
-    assert icon_lbl is not None
+    # 包含供应商图标 image
+    assert len(img_items) >= 1
 
     # 紧凑时长（包含 h，不含「·」或「小时」）
-    dur_lbl = next(w for w in row3_children if isinstance(w, tk.Label) and "h" in w.cget("text"))
-    assert "·" not in dur_lbl.cget("text")
-    assert "小时" not in dur_lbl.cget("text")
-    assert dur_lbl.cget("text") == "1.0h"
+    dur_text = next(t for t, _ in text_items if t.endswith("h"))
+    assert "·" not in dur_text
+    assert "小时" not in dur_text
+    assert dur_text == "1.0h"
 
 
 def test_metric_panel_deck_chips_ssot(root):
@@ -1528,7 +1541,7 @@ def test_llm_reports_view(root, monkeypatch, tmp_path):
         ]
     }
     v._phase_portrait.render(dyn_escaped, {"cost_display": "$10.00", "turns": 500})
-    assert "成功破局 · 达成收敛" in v._phase_portrait.state_badge.cget("text")
+    assert "纠偏后收敛" in v._phase_portrait.state_badge.cget("text")
 
     # 验证鼠标移动到质点文本标签位置时依然能灵敏触发 Tooltip
     pt_t200 = v._phase_portrait._pts[1]
@@ -2050,15 +2063,10 @@ def test_session_column_batched_build_and_pending_select(root):
     frame.pack()
     sc = SessionColumn(frame, _Ctl())
     sc.update([mk(i) for i in range(60)])
-    assert 0 < len(sc._all_cards) <= 25          # 首批同步
-    # 构建未完成时请求选中 → 挂起
-    assert sc.select_by_sid("sess-000", notify=False) is False  # 最旧 → 末批
-    for _ in range(200):                          # 驱动主循环补完剩余批
-        root.update()
-        if not getattr(sc, "_pending_reports", None):
-            break
-    assert len(sc._all_cards) == 60
-    assert sc._selected is not None               # 延迟选中已补发
+    assert len(sc._rows) == 60                   # 单 Canvas 虚拟列表：全量即时就绪
+    # 最旧会话无需等待分批，立即可选中
+    assert sc.select_by_sid("sess-000", notify=False) is True
+    assert sc._selected_sid == "sess-000"
     frame.destroy()
 
 
@@ -2085,16 +2093,11 @@ def test_project_card_shows_drive_letter(root):
     assert project_drive(_P("d--GitHub-TCER")) == "D"
     assert project_drive(_P("c--GitHub-TCER")) == "C"
 
-    def labels_of(card):
-        out = []
-        for w in card.frame.winfo_children():
-            for c in w.winfo_children():
-                if isinstance(c, tk.Label) and c.cget("text"):
-                    out.append(c.cget("text"))
-        return out
-
-    assert any(t == "D:" for t in labels_of(col._cards[0]))
-    assert any(t == "C:" for t in labels_of(col._cards[1]))
+    texts = [col._canvas.itemcget(it, "text")
+             for it in col._canvas.find_all()
+             if col._canvas.type(it) == "text"]
+    assert "D:" in texts
+    assert "C:" in texts
     frame.destroy()
 
 

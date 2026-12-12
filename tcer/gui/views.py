@@ -7,6 +7,7 @@ Charts classes live in ``charts`` and are re-exported below.
 """
 from __future__ import annotations
 
+import bisect
 import os
 import re
 import math
@@ -48,13 +49,13 @@ def format_card_title(title: str, max_len: int = 38) -> str:
     return t[:max_len] + "..." if len(t) > max_len else t
 
 
-from .widgets import (Card, FlatMenu, FlowRow, fit_label,
+from .widgets import (Card, CanvasTooltip, FlatMenu, FlowRow, cached_font, cached_linespace, fit_label, fit_text,
                       MetricCell, ScrollFrame, SelectableLabel, Tooltip, flat_button, WorkbenchTab,
                       RoundedPill, RoundedSearchBox, RoundedKpiChip, RoundedFrame, SurfaceCard,
                       SegmentedControl, StatusBadge, ToggleSwitch, RoundedEntry,
                       ask_yes_no, ask_yes_no_cancel, show_error, show_info,
-                      get_rounded_rect_img, draw_rounded_box)
-from .platform import CLICK_CURSOR, dpi_pixels
+                      get_rounded_rect_img, draw_rounded_box, draw_canvas_card)
+from .platform import CLICK_CURSOR, bind_mousewheel, dpi_pixels, suspend_redraw
 
 _PER_ROW = 6  # metric tiles per grid row inside a group
 
@@ -695,7 +696,7 @@ class EditorWorkbench(tk.Frame):
         close_btn = None
         if closable:
             close_btn = tk.Label(content_box, text="✕", bg=theme.PANEL_2, fg=theme.MUTED,
-                                 font=(theme.FONT_UI[0], 9), width=2, cursor=CLICK_CURSOR)
+                                 font=theme.FONT_UI_SMALL, width=2, cursor=CLICK_CURSOR)
             close_btn.pack(side="right", padx=(2, 0))
             close_btn.bind("<Button-1>", lambda _e, tid=tab_id: self.close_tab(tid))
             close_btn.bind("<Enter>", lambda _e, cb=close_btn: cb.configure(fg=theme.FG_WHITE))
@@ -781,45 +782,46 @@ class EditorWorkbench(tk.Frame):
         if prev_tab and prev_tab != tab_id and prev_tab not in self._history:
             self._history.append(prev_tab)
 
-        for tid, tab_info in self._tabs.items():
-            box = tab_info["btn"]
-            if not box.winfo_exists():
-                continue
-            is_active = (tid == tab_id)
-            bg_col = theme.BG if is_active else theme.PANEL_2
-            accent_col = theme.CYAN if is_active else theme.PANEL_2
-            fg_col = theme.FG_WHITE if is_active else theme.MUTED
-            opacity = 1.0 if is_active else 0.7
+        with suspend_redraw(self):
+            for tid, tab_info in self._tabs.items():
+                box = tab_info["btn"]
+                if not box.winfo_exists():
+                    continue
+                is_active = (tid == tab_id)
+                bg_col = theme.BG if is_active else theme.PANEL_2
+                accent_col = theme.CYAN if is_active else theme.PANEL_2
+                fg_col = theme.FG_WHITE if is_active else theme.MUTED
+                opacity = 1.0 if is_active else 0.7
 
-            box.configure(bg=bg_col)
-            box._accent.configure(bg=accent_col)
-            box._content_box.configure(bg=bg_col)
-            box._ico.configure(bg=bg_col)
-            img = ui_icon(box._content_box, box._icon_name, size=16, opacity=opacity)
-            box._ico.configure(image=img)
-            box._ico.image = img
-            box._lbl.configure(bg=bg_col, fg=fg_col)
-            if box._close_btn:
-                box._close_btn.configure(bg=bg_col)
+                box.configure(bg=bg_col)
+                box._accent.configure(bg=accent_col)
+                box._content_box.configure(bg=bg_col)
+                box._ico.configure(bg=bg_col)
+                img = ui_icon(box._content_box, box._icon_name, size=16, opacity=opacity)
+                box._ico.configure(image=img)
+                box._ico.image = img
+                box._lbl.configure(bg=bg_col, fg=fg_col)
+                if box._close_btn:
+                    box._close_btn.configure(bg=bg_col)
 
-            frame = tab_info["frame"]
-            if frame.winfo_exists():
-                if is_active:
-                    target_w = tab_info.get("target_w", 0)
-                    if target_w and target_w < 900:
-                        frame.pack(fill="y", expand=True, pady=12)
-                        frame.configure(width=target_w)
-                        frame.pack_propagate(False)
+                frame = tab_info["frame"]
+                if frame.winfo_exists():
+                    if is_active:
+                        target_w = tab_info.get("target_w", 0)
+                        if target_w and target_w < 900:
+                            frame.pack(fill="y", expand=True, pady=12)
+                            frame.configure(width=target_w)
+                            frame.pack_propagate(False)
+                        else:
+                            frame.pack(fill="both", expand=True)
                     else:
-                        frame.pack(fill="both", expand=True)
-                else:
-                    frame.pack_forget()
+                        frame.pack_forget()
 
-        for h in self._handlers:
-            try:
-                h()
-            except Exception:
-                pass
+            for h in self._handlers:
+                try:
+                    h()
+                except Exception:
+                    pass
 
     def close_tab(self, tab_id: str):
         if tab_id not in self._tabs:
@@ -1392,7 +1394,7 @@ class FilterBar:
         self._time_lbl: tk.Label | None = None
 
         # 兼容状态 Label（底层状态通信用）
-        self.status = tk.Label(parent, text="就绪", bg=theme.BG, fg=theme.SECTION_ACCENT)
+        self.status = tk.Label(parent, text="就绪", bg=theme.BG, fg=theme.MUTED)
 
     def mount_sidebar(self, parent_frame) -> None:
         """挂载数据来源与时间下拉胶囊至侧边栏顶栏（带抗锯齿圆角）。"""
@@ -1519,20 +1521,38 @@ class FilterBar:
         # 时间不恢复——启动固定为「今天」预设（until 恒空，无 UI 入口）。
 
     def set_status(self, text: str, *, fg: str | None = None) -> None:
-        self.status.config(text=text, fg=fg or theme.SECTION_ACCENT)
+        self.status.config(text=text, fg=fg or theme.MUTED)
         # 可见反馈走底部状态栏（self.status 兼容保留，测试直读）
         if hasattr(self.controller, "status_bar") and self.controller.status_bar is not None:
             self.controller.status_bar.set_status(text, fg=fg)
 
 class ProjectColumn:
-    """Left column: a scrollable list of selectable project cards."""
+    """Left column: viewport-culled single-Canvas list of selectable project rows (1 HWND)."""
+
+    _ROW_H = 26
+    _ROW_GAP = 2
+    _STEP = 28
+    _ACTION_H = 30
 
     def __init__(self, parent, controller) -> None:
         self.controller = controller
-        self._cards: list[Card] = []
-        self._selected = None
-        self._selected_idx: int | None = None
+        self._projects: list = []
+        self._empty: set = set()
         self._hidden: set[int] = set()
+        self._visible_indices: list[int] = []
+        self._scanning: bool = False
+        self._selected_idx: int | None = None
+        self._hovered_idx: int | None = None
+        self._action_hovered: bool = False
+        self._action_bbox: tuple[int, int, int, int] | None = None
+        self._want_action: bool = False
+        self._action_text: str = ""
+        self._action_tip: str = ""
+        self._img_refs: list = []
+        self._unbind_wheel = None
+        self._last_w: int = 0
+        self._last_h: int = 0
+        self._last_y0: int = -1
 
         col = tk.Frame(parent, bg=theme.PANEL)
         col.pack(side="left", fill="both", expand=True)
@@ -1553,7 +1573,7 @@ class ProjectColumn:
             command=None)
         self._count_badge.pack(side="left", padx=(4, 0))
         self._count_tip = Tooltip(self._count_badge, "")
-        self.count_label = tk.Label(header, text="项目")
+        self.count_label = tk.Label(header, text="项目", bg=theme.SECTION_HEADER_BG, fg=theme.FG)
 
         self._filter_var = tk.StringVar(value="")
         self._search_box = RoundedSearchBox(
@@ -1564,156 +1584,142 @@ class ProjectColumn:
         Tooltip(self._search_box.entry, "按项目名称 / 路径 / 来源过滤 · Esc 清空")
         Tooltip(self._search_box, "按项目名称 / 路径 / 来源过滤 · Esc 清空")
         self._filter_var.trace_add("write", lambda *_a: self._render_filter())
-        sf = ScrollFrame(col, bg=theme.PANEL, fill_viewport=True)
-        sf.canvas.pack(fill="both", expand=True, padx=6, pady=(1, 4))
-        self.scroll = sf
-        self.container = sf.inner
-        self._empty_hint = None
-        self._filter_hint = None
-        self._filter_action = None
+
+        body_wrap = tk.Frame(col, bg=theme.PANEL)
+        body_wrap.pack(fill="both", expand=True, padx=6, pady=(1, 4))
+        self._vbar = ttk.Scrollbar(body_wrap, orient="vertical", command=self._on_yview)
+        self._canvas = tk.Canvas(body_wrap, bg=theme.PANEL, highlightthickness=0, bd=0,
+                                 yscrollcommand=self._on_yscroll)
+        self._vbar.pack(side="right", fill="y")
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self.container = self._canvas
+        self._tip = CanvasTooltip(self._canvas)
+
+        self._canvas.bind("<Configure>", self._on_configure)
+        self._canvas.bind("<Motion>", self._on_motion)
+        self._canvas.bind("<Leave>", self._on_leave)
+        self._canvas.bind("<Enter>", self._on_enter)
+        self._canvas.bind("<Button-1>", self._on_click)
+        self._canvas.bind("<Button-3>", self._on_right_click_ev)
+
+    def _on_yview(self, *args) -> None:
+        self._canvas.yview(*args)
+        self._redraw()
+
+    def _on_yscroll(self, first, last) -> None:
+        self._vbar.set(first, last)
+        y0 = int(self._canvas.canvasy(0))
+        if y0 != self._last_y0:
+            self._redraw()
+
+    def _on_enter(self, _event=None) -> None:
+        if self._unbind_wheel is None:
+            self._unbind_wheel = bind_mousewheel(self._canvas, self._wheel_scroll)
+
+    def _wheel_scroll(self, units) -> None:
+        first, last = self._canvas.yview()
+        if last - first >= 1.0:
+            return
+        self._canvas.yview_scroll(units, "units")
+        self._redraw()
+
+    def _on_leave(self, _event=None) -> None:
+        if self._unbind_wheel is not None:
+            self._unbind_wheel()
+            self._unbind_wheel = None
+        changed = (self._hovered_idx is not None or self._action_hovered)
+        self._hovered_idx = None
+        self._action_hovered = False
+        if str(self._canvas.cget("cursor")) != "arrow":
+            self._canvas.configure(cursor="arrow")
+        self._tip.hide()
+        if changed:
+            self._redraw()
+
+    def _on_configure(self, event) -> None:
+        w, h = event.width, event.height
+        if w != self._last_w or h != self._last_h:
+            self._last_w, self._last_h = w, h
+            self._update_scrollregion()
+            self._redraw()
+
+    def visible_indices(self) -> list[int]:
+        """当前过滤与隐藏后可见的项目索引列表。"""
+        return list(self._visible_indices)
 
     def update(self, projects, empty_projects: set | None = None,
                preferred_uid: str | None = None,
-               hidden_projects: set[int] | None = None) -> None:
-        for card in self._cards:
-            card.frame.destroy()
-        self._cards.clear()
-        if getattr(self, "_empty_hint", None) is not None:
-            self._empty_hint.destroy()
-            self._empty_hint = None
-        if getattr(self, "_filter_hint", None) is not None:
-            self._filter_hint.destroy()
-            self._filter_hint = None
-        self._selected = None
+               hidden_projects: set[int] | None = None,
+               *, scanning: bool = False) -> None:
         self._selected_idx = None
-        self._projects = projects
-        self._empty = empty_projects or set()
-        self._hidden = set(hidden_projects or set())
-        for idx, d in enumerate(projects):
-            card = self._make_card(d, idx, is_empty=(idx in self._empty))
-            self._cards.append(card)
-        self._render_filter()
-        if not projects:
-            # 空状态引导：告诉用户去哪里产生数据，而不是留一片空白。
-            self._empty_hint = SelectableLabel(
-                self.container,
-                text="未发现任何会话数据\n\n"
-                     "请确认本机存在以下任一目录：\n"
-                     "~/.claude（Claude Code）\n"
-                     "~/.codex（Codex）\n"
-                     "~/.local/share/opencode（OpenCode）\n"
-                     "~/.omp（Oh My Pi）\n"
-                     "~/.pi（Pi）\n"
-                     "~/.gemini/antigravity-cli（Antigravity）\n"
-                     "%APPDATA%/devin（Devin）\n"
-                     "~/.t3/userdata（T3 Code）\n\n"
-                     "或切换顶部「来源」筛选后重试。",
-                bg=theme.PANEL, fg=theme.MUTED, font=theme.FONT_UI,
-                justify="left", pady=theme.PAD_L * 2)
-            # 视口中心（ScrollFrame 已把 inner 撑满视口高，place 居中即整窗居中）
-            self._empty_hint.place(relx=0.5, rely=0.5, anchor="center")
-        self.scroll.update_scroll(reset=True)
+        self._hovered_idx = None
+        self._action_hovered = False
+        self._scanning = bool(scanning)
+        self._projects = list(projects)
+        self._empty = set(empty_projects or ())
+        self._hidden = set(hidden_projects or ())
+
+        self._render_filter(reset=True)
+
+        if not self._projects:
+            return
+
         # 选中项目：优先恢复上次选中（启动时），否则第一个有数据且未隐藏的项目。
-        if self._cards:
-            idx = None
-            if preferred_uid is not None:
-                idx = next(
-                    (i for i, p in enumerate(projects)
-                     if (ref_uid(p) == preferred_uid
-                         or getattr(p, "key", None) == preferred_uid)
-                     and i not in self._empty and i not in self._hidden),
-                    None,
-                )
-            if idx is None:
-                idx = next(
-                    (i for i in range(len(self._cards))
-                     if i not in self._empty and i not in self._hidden),
-                    None,
-                )
-            if idx is not None:
-                self._select(self._cards[idx], idx)
+        idx = None
+        if preferred_uid is not None:
+            idx = next(
+                (i for i, p in enumerate(self._projects)
+                 if (ref_uid(p) == preferred_uid
+                     or getattr(p, "key", None) == preferred_uid)
+                 and i not in self._empty and i not in self._hidden),
+                None,
+            )
+        if idx is None:
+            idx = next(
+                (i for i in range(len(self._projects))
+                 if i not in self._empty and i not in self._hidden),
+                None,
+            )
+        if idx is not None:
+            self._select(idx)
 
-    def _make_card(self, project_dir, idx, *, is_empty=False):
-        # 与会话卡同款：PANEL_2 微抬升卡面（去色后边界靠「面差 + 1px 缝」表达）
-        card = Card(self.container,
-                    on_click=lambda c, i=idx, e=is_empty: self._on_card_click(c, i, e),
-                    on_right_click=lambda e, _i=idx, _d=project_dir: self._on_right_click(e, _i, _d),
-                    bg=theme.PANEL_2, padx=2, pady=1)
-        name = project_label(project_dir)
-        label = project_source_label(project_dir)
-        if is_empty:
-            name += " （无会话）"
-        fg = theme.MUTED if is_empty else theme.FG
-        icon = source_icon(card.frame, project_icon_key(project_dir))
-
-        # VS Code 紧凑文件树行 (height 24px)
-        row = tk.Frame(card.frame, bg=theme.PANEL, height=24)
-        row.pack(fill="x", padx=(4, 6))
-        row.pack_propagate(False)
-
-        bindees = [row]
-        if icon is not None:
-            img_lbl = tk.Label(row, image=icon, bg=theme.PANEL)
-            img_lbl.pack(side="left", padx=(2, 6))
-            Tooltip(img_lbl, label)
-            bindees.append(img_lbl)
-
-        name_lbl = tk.Label(row, bg=theme.PANEL, fg=fg, font=theme.FONT_UI, anchor="w")
-        bindees.append(name_lbl)
-
-        drive = project_drive(project_dir)
-        if str(getattr(project_dir, "key", "") or "").startswith("devin::cloud::"):
-            # 云端项目无盘符：同一槽位放云图标
-            c_img = ui_icon(row, "cloud")
-            if c_img is not None:
-                c_lbl = tk.Label(row, image=c_img, bg=theme.PANEL)
-                c_lbl.pack(side="right", padx=(4, 0))
-                Tooltip(c_lbl, "云端")
-                bindees.append(c_lbl)
-        elif drive:
-            drive_lbl = tk.Label(row, text=f"{drive.upper()}:", bg=theme.PANEL,
-                                 fg=theme.MUTED, font=theme.FONT_UI_SMALL, anchor="e")
-            drive_lbl.pack(side="right", padx=(4, 0))
-            bindees.append(drive_lbl)
-        # 名称后 pack（盘符先占右侧），按像素宽截断加省略号
-        name_lbl.pack(side="left", fill="x", expand=True)
-        fit_label(name_lbl, name)
-
-        for w in bindees:
-            card.bind_to(w)
-        return card
-
-    def _on_card_click(self, card, idx, is_empty):
-        if is_empty:
-            return  # 空项目不响应点击
-        self._select(card, idx)
-    def _select(self, card, idx, *, notify=True):
-        if self._selected is not None:
-            self._selected.set_state_rail(None)   # 清选中蓝条，防残留
-            self._selected.set_selected(False)
-        self._selected = card
+    def _select(self, idx: int, *, notify: bool = True) -> None:
         self._selected_idx = idx
-        card.set_state_rail(theme.ACCENT)
-        card.set_selected(True)
+        self._see_idx(idx)
+        self._redraw()
         if idx is not None and notify:
             self.controller.on_select_project(idx)
+
     def select_idx(self, idx: int, *, notify: bool = True) -> None:
         """按索引视觉选中（bounds 安全）。notify=False 不回调 controller。"""
-        if 0 <= idx < len(self._cards):
-            self._select(self._cards[idx], idx, notify=notify)
+        if 0 <= idx < len(self._projects):
+            self._select(idx, notify=notify)
+
+    def _see_idx(self, idx: int) -> None:
+        try:
+            pos = self._visible_indices.index(idx)
+        except ValueError:
+            return
+        ch = self._canvas.winfo_height()
+        if ch <= 1:
+            return
+        total_h = self._total_height()
+        if total_h <= ch:
+            return
+        y0 = pos * self._STEP
+        y1 = y0 + self._ROW_H
+        top = self._canvas.canvasy(0)
+        if y0 < top:
+            self._canvas.yview_moveto(y0 / total_h)
+        elif y1 > top + ch:
+            self._canvas.yview_moveto(max(0.0, (y1 - ch) / total_h))
 
     def set_hidden(self, hidden) -> None:
-        """轻量显隐：不重建卡片，按索引序 re-pack 可见项、forget 隐藏项。
-
-        若当前选中卡被隐藏，清其高亮（改选由 controller 决定）。
-        """
+        """轻量显隐：纯列表重算 + 单 Canvas 重绘（0 HWND 建删）。"""
         self._hidden = set(hidden)
-        self._render_filter()
         if self._selected_idx is not None and self._selected_idx in self._hidden:
-            if self._selected is not None:
-                self._selected.set_selected(False)
-            self._selected = None
             self._selected_idx = None
+        self._render_filter()
 
     def _refresh_count_label(self) -> None:
         n = len(self._projects)
@@ -1723,81 +1729,239 @@ class ProjectColumn:
         else:
             self.count_label.config(text=f"项目（{n}）")
 
-    def _render_filter(self) -> None:
+    def _render_filter(self, *, reset: bool = False) -> None:
         needle = self._filter_var.get().strip().casefold()
         tokens = needle.split()
-        n_matched = 0
-        n_vis = 0
-        for idx, (p, card) in enumerate(zip(self._projects, self._cards)):
+        vis: list[int] = []
+        n_vis_unfiltered = 0
+        for idx, p in enumerate(self._projects):
             if idx in self._hidden:
-                card.frame.pack_forget()
                 continue
-            n_vis += 1
+            n_vis_unfiltered += 1
             if tokens:
                 p_text = f"{project_label(p)} {getattr(p, 'path', '')} {getattr(p, 'cwd', '')} {getattr(p, 'source', '')}".casefold()
                 if not all(tok in p_text for tok in tokens):
-                    card.frame.pack_forget()
                     continue
-            card.frame.pack(fill="x", padx=1, pady=1)
-            n_matched += 1
+            vis.append(idx)
+        self._visible_indices = vis
 
         n_total = len(self._projects)
+        n_matched = len(vis)
         h = len(self._hidden)
         if tokens:
-            self._count_badge.set_text(f"{n_matched}/{n_vis}")
-            self._count_tip.text = f"搜索匹配 {n_matched} 项 / 当前活跃 {n_vis} / 总计 {n_total} 个项目"
+            self._count_badge.set_text(f"{n_matched}/{n_vis_unfiltered}")
+            self._count_tip.text = f"搜索匹配 {n_matched} 项 / 当前活跃 {n_vis_unfiltered} / 总计 {n_total} 个项目"
         else:
-            self._count_badge.set_text(str(n_vis))
-            self._count_tip.text = f"当前活跃 {n_vis} 项 / 隐藏 {h} 项 / 总计 {n_total} 个项目"
+            self._count_badge.set_text(str(n_vis_unfiltered))
+            self._count_tip.text = f"当前活跃 {n_vis_unfiltered} 项 / 隐藏 {h} 项 / 总计 {n_total} 个项目"
 
-        # 全部被隐藏（时间/来源过滤）或搜索无匹配时的居中提示——
-        # 「无项目」空态由 update() 的 _empty_hint 负责，两者互斥。
-        want_hint = bool(self._projects) and (n_vis == 0 or n_matched == 0)
-        if want_hint and self._filter_hint is None:
-            self._filter_hint = tk.Label(
-                self.container,
-                text=("无匹配项目，按 Esc 清空搜索框" if tokens
-                      else "当前筛选范围内无项目活动"),
-                bg=theme.PANEL, fg=theme.MUTED, font=theme.FONT_UI,
-                justify="center")
-            self._filter_hint.place(relx=0.5, rely=0.5, anchor="center")
-        elif not want_hint and self._filter_hint is not None:
-            self._filter_hint.destroy()
-            self._filter_hint = None
-        elif want_hint and self._filter_hint is not None:
-            self._filter_hint.configure(
-                text=("无匹配项目，按 Esc 清空搜索框" if tokens
-                      else "当前筛选范围内无项目活动"))
-
-        # 时间/来源筛选导致部分项目被隐藏时的可点击提示行（固定在列表底部）：
-        # 计数只说「隐藏 N」，这里给出原因与一键出口——筛选状态必须在场。
-        want_action = False
-        action_text = ""
+        self._want_action = False
+        self._action_text = ""
+        self._action_tip = ""
         if h and not tokens:
             preset = getattr(getattr(self.controller, "filter", None), "_current_preset", "all")
             if preset != "all":
-                want_action = True
-                action_text = f"显示全部项目（{n_total}） →"
-        if want_action:
-            if self._filter_action is None:
-                lbl = tk.Label(self.container, text=action_text, bg=theme.PANEL,
-                               fg=theme.MUTED, font=theme.FONT_UI_SMALL,
-                               cursor=CLICK_CURSOR, anchor="center", pady=6)
-                lbl.pack(side="bottom", fill="x", padx=1, pady=(4, 2))
-                lbl.bind("<Button-1>", lambda _e: self.controller.filter._set_preset("all"))
-                lbl.bind("<Enter>", lambda _e: lbl.configure(fg=theme.ACCENT))
-                lbl.bind("<Leave>", lambda _e: lbl.configure(fg=theme.MUTED))
-                Tooltip(lbl, f"另有 {h} 个项目在当前时间范围无会话活动\n"
-                             "点击把时间筛选切换为「全部」")
-                self._filter_action = lbl
-            else:
-                self._filter_action.configure(text=action_text)
-        elif self._filter_action is not None:
-            self._filter_action.destroy()
-            self._filter_action = None
+                self._want_action = True
+                self._action_text = f"显示全部项目（{n_total}） →"
+                self._action_tip = f"另有 {h} 个项目在当前时间范围无会话活动\n点击把时间筛选切换为「全部」"
 
         self._refresh_count_label()
-        self.scroll.update_scroll()
+        self._update_scrollregion()
+        if reset:
+            self._canvas.yview_moveto(0)
+        self._redraw()
+
+    def _total_height(self) -> int:
+        content_h = len(self._visible_indices) * self._STEP
+        if self._want_action:
+            content_h += self._ACTION_H + 6
+        return max(1, content_h)
+
+    def _update_scrollregion(self) -> None:
+        w = max(1, self._canvas.winfo_width())
+        ch = max(1, self._canvas.winfo_height())
+        total_h = self._total_height()
+        if ch > 1 and total_h <= ch + 6:
+            total_h = ch
+        self._canvas.configure(scrollregion=(0, 0, w, total_h))
+
+    def _redraw(self) -> None:
+        c = self._canvas
+        if not c.winfo_exists():
+            return
+        c.delete("all")
+        self._img_refs.clear()
+        self._action_bbox = None
+
+        w = c.winfo_width()
+        ch = c.winfo_height()
+        if w <= 8:
+            w = self._last_w or 220
+        if ch <= 8:
+            ch = self._last_h or 200
+
+        y_top = int(c.canvasy(0))
+        self._last_y0 = y_top
+
+        if not self._projects:
+            wrap_w = max(w - 20, 80)
+            if self._scanning:
+                c.create_text(
+                    w // 2, y_top + ch // 2, text="正在扫描项目…",
+                    fill=theme.MUTED, font=theme.FONT_UI,
+                    justify="center", width=wrap_w,
+                )
+            else:
+                tid = c.create_text(
+                    10, 14, anchor="nw",
+                    text=(
+                        "未发现任何会话数据\n\n"
+                        "请确认本机存在以下任一目录：\n"
+                        "~/.claude（Claude Code）\n"
+                        "~/.codex（Codex）\n"
+                        "~/.local/share/opencode（OpenCode）\n"
+                        "~/.omp（Oh My Pi）\n"
+                        "~/.pi（Pi）\n"
+                        "~/.gemini/antigravity-cli（Antigravity）\n"
+                        "%APPDATA%/devin（Devin）\n"
+                        "~/.t3/userdata（T3 Code）\n\n"
+                        "或切换顶部「来源」筛选后重试。"
+                    ),
+                    fill=theme.MUTED, font=theme.FONT_UI,
+                    justify="left", width=wrap_w,
+                )
+                bb = c.bbox(tid)
+                if bb is not None:
+                    c.configure(scrollregion=(0, 0, w, max(ch, bb[3] + 16)))
+            return
+
+        n = len(self._visible_indices)
+        if n == 0:
+            needle = self._filter_var.get().strip()
+            msg = "无匹配项目，按 Esc 清空搜索框" if needle else "当前筛选范围内无项目活动"
+            c.create_text(w // 2, y_top + ch // 2, text=msg, fill=theme.MUTED,
+                          font=theme.FONT_UI, justify="center", width=max(w - 20, 80))
+        else:
+            first = max(0, y_top // self._STEP - 2)
+            last = min(n, (y_top + ch) // self._STEP + 3)
+            font_name = cached_font(c, theme.FONT_UI)
+            font_drive = cached_font(c, theme.FONT_UI_SMALL)
+            x0 = 1
+            x1 = max(x0 + 20, w - 1)
+            for pos in range(first, last):
+                idx = self._visible_indices[pos]
+                p = self._projects[idx]
+                is_empty = idx in self._empty
+                is_sel = (idx == self._selected_idx)
+                is_hov = (idx == self._hovered_idx and not is_empty)
+                fill = (theme.SEL_ROW_ACTIVE if is_sel
+                        else (theme.HOVER_BG if is_hov else theme.PANEL_2))
+                y0 = pos * self._STEP + 1
+                y1 = y0 + self._ROW_H
+                cy = (y0 + y1) // 2
+
+                draw_canvas_card(c, x0, y0, x1, y1, theme.RADIUS_M,
+                                 fill, theme.PANEL, outline=theme.BORDER)
+                if is_sel:
+                    c.create_rectangle(x0 + 2, y0 + 3, x0 + 2 + theme.RAIL_W, y1 - 3,
+                                       fill=theme.ACCENT, outline="")
+
+                tx_left = x0 + 9
+                icon = source_icon(c, project_icon_key(p))
+                if icon is not None:
+                    self._img_refs.append(icon)
+                    c.create_image(tx_left, cy, anchor="w", image=icon)
+                    tx_left += 22
+
+                tx_right = x1 - 7
+                drive = project_drive(p)
+                if str(getattr(p, "key", "") or "").startswith("devin::cloud::"):
+                    c_img = ui_icon(c, "cloud")
+                    if c_img is not None:
+                        self._img_refs.append(c_img)
+                        c.create_image(tx_right, cy, anchor="e", image=c_img)
+                        tx_right -= 20
+                elif drive:
+                    d_txt = f"{drive.upper()}:"
+                    c.create_text(tx_right, cy, anchor="e", text=d_txt,
+                                  fill=theme.FG_WHITE if is_sel else theme.MUTED,
+                                  font=theme.FONT_UI_SMALL)
+                    tx_right -= font_drive.measure(d_txt) + 6
+
+                name = project_label(p)
+                if is_empty:
+                    name += " （无会话）"
+                avail_w = max(24, tx_right - tx_left)
+                disp = fit_text(font_name, name, avail_w)
+                fg = theme.FG_WHITE if is_sel else (theme.MUTED if is_empty else theme.FG)
+                c.create_text(tx_left, cy, anchor="w", text=disp, fill=fg, font=theme.FONT_UI)
+
+        if self._want_action:
+            ay0 = max(n * self._STEP + 4, ch - self._ACTION_H - 2) if n * self._STEP + self._ACTION_H + 6 <= ch else n * self._STEP + 4
+            ay1 = ay0 + self._ACTION_H
+            self._action_bbox = (0, ay0, w, ay1)
+            c.create_text(w // 2, (ay0 + ay1) // 2, text=self._action_text,
+                          fill=theme.ACCENT if self._action_hovered else theme.MUTED,
+                          font=theme.FONT_UI_SMALL, anchor="center")
+
+    def _hit_idx(self, canvas_y: float) -> int | None:
+        if canvas_y < 0:
+            return None
+        pos = int(canvas_y // self._STEP)
+        if 0 <= pos < len(self._visible_indices):
+            y_in = canvas_y - pos * self._STEP
+            if 1 <= y_in <= 1 + self._ROW_H:
+                return self._visible_indices[pos]
+        return None
+
+    def _hit_action(self, x: int, canvas_y: float) -> bool:
+        bb = self._action_bbox
+        return bb is not None and bb[0] <= x <= bb[2] and bb[1] <= canvas_y <= bb[3]
+
+    def _on_motion(self, event) -> None:
+        cy = self._canvas.canvasy(event.y)
+        in_act = self._hit_action(event.x, cy)
+        idx = None if in_act else self._hit_idx(cy)
+        changed = (idx != self._hovered_idx or in_act != self._action_hovered)
+        self._hovered_idx = idx
+        self._action_hovered = in_act
+        if changed:
+            self._redraw()
+        clickable = in_act or (idx is not None and idx not in self._empty)
+        want_cursor = CLICK_CURSOR if clickable else "arrow"
+        if str(self._canvas.cget("cursor")) != want_cursor:
+            self._canvas.configure(cursor=want_cursor)
+        if in_act:
+            self._tip.hover("action", self._action_tip, event.x_root, event.y_root)
+        elif idx is not None:
+            p = self._projects[idx]
+            name = project_label(p)
+            src = project_source_label(p)
+            is_cloud = str(getattr(p, "key", "") or "").startswith("devin::cloud::")
+            tip = f"{name}\n来源：{src}" + (" · 云端" if is_cloud else "")
+            if idx in self._empty:
+                tip += "\n（无会话数据）"
+            self._tip.hover(("proj", idx), tip, event.x_root, event.y_root)
+        else:
+            self._tip.hide()
+
+    def _on_click(self, event) -> None:
+        cy = self._canvas.canvasy(event.y)
+        if self._hit_action(event.x, cy):
+            self._tip.hide()
+            self.controller.filter._set_preset("all")
+            return
+        idx = self._hit_idx(cy)
+        if idx is None or idx in self._empty:
+            return
+        self._select(idx)
+
+    def _on_right_click_ev(self, event) -> None:
+        cy = self._canvas.canvasy(event.y)
+        idx = self._hit_idx(cy)
+        if idx is not None:
+            self._on_right_click(event, idx, self._projects[idx])
+
     def _on_right_click(self, event, idx, project_dir):
         """Right-click context menu on a project card."""
         name = project_label(project_dir)
@@ -1846,14 +2010,63 @@ class ProjectColumn:
         self.controller.filter.set_status(f'已复制 "{shown}"', transient=True)
 
 
+@dataclass
+class _SessRowModel:
+    """单 Canvas SessionColumn 的纯数据卡片条目（零子 HWND）。"""
+    report: object
+    sid: str
+    time_str: str
+    title_full: str
+    thread_source: str | None
+    model_key: str | None
+    model_name: str
+    vendor_name: str
+    dur_ms: int
+    act_ms: int
+    dur_short: str
+    dur_full: str
+    cost_text: str
+    has_orch: bool
+    orch_head: str
+    chain_txt: str
+    units: list
+    recon_rows: list
+    meter_bits: list
+    n_strong: int
+    n_found: int
+    n_internal: int
+    y0: int = 0
+    y1: int = 0
+
+
 class SessionColumn:
-    """Middle column: a scrollable list of selectable session cards."""
+    """Middle column: viewport-culled single-Canvas list of selectable session cards (1 HWND)."""
+
+    _BASE_H = 68
+    _ORCH_HEAD_H = 18
+    _ORCH_CHAIN_H = 18
+    _UNIT_H = 20
+    _CARD_GAP = 3
 
     def __init__(self, parent, controller) -> None:
         self.controller = controller
-        self._cards: list[Card] = []       # 当前过滤后可见的卡片
-        self._all_cards: list[Card] = []   # 全量卡片（过滤只 pack/pack_forget 复用）
-        self._selected = None
+        self._reports: list = []
+        self._all_reports: list = []
+        self._rows: list[_SessRowModel] = []
+        self._y_starts: list[int] = []
+        self._y_ends: list[int] = []
+        self._total_h: int = 1
+        self._selected_sid: str | None = None
+        self._hovered_sid: str | None = None
+        self._hovered_sub: tuple | None = None  # ("pin"|"flag"|"arrow"|"open", sid, ...)
+        self._orch_expanded: set[str] = set()
+        self._orch_user_expanded: set[str] = set()
+        self._hit_rects: list[tuple[int, int, int, int, str, object]] = []
+        self._img_refs: list = []
+        self._unbind_wheel = None
+        self._last_w: int = 0
+        self._last_h: int = 0
+        self._last_y0: int = -1
 
         col = tk.Frame(parent, bg=theme.PANEL)
         col.pack(side="left", fill="both", expand=True)
@@ -1874,7 +2087,7 @@ class SessionColumn:
             command=None)
         self._count_badge.pack(side="left", padx=(4, 0))
         self._count_tip = Tooltip(self._count_badge, "")
-        self.count_label = tk.Label(header, text="会话")
+        self.count_label = tk.Label(header, text="会话", bg=theme.SECTION_HEADER_BG, fg=theme.FG)
 
         # 搜索框与红旗过滤（带抗锯齿圆角底）
         self._filter_var = tk.StringVar(value="")
@@ -1905,72 +2118,80 @@ class SessionColumn:
                 image=self._ff_img["on"] if self._flag_only.get() else _ff0))
         Tooltip(self._flag_filter, "只看红旗会话")
         self._filter_var.trace_add("write", lambda *_a: self._render())
-        self._all_reports: list = []
-        # 当前项目下被置顶 / 标红的 sid 集合（由 controller 下发，排序与卡片图标用）。
         self._pinned: set[str] = set()
         self._flagged: set[str] = set()
 
-        sf = ScrollFrame(col, bg=theme.PANEL, fill_viewport=True)
-        sf.canvas.pack(fill="both", expand=True, padx=6, pady=(1, 4))
-        self.scroll = sf
-        self.container = sf.inner
+        body_wrap = tk.Frame(col, bg=theme.PANEL)
+        body_wrap.pack(fill="both", expand=True, padx=6, pady=(1, 4))
+        self._vbar = ttk.Scrollbar(body_wrap, orient="vertical", command=self._on_yview)
+        self._canvas = tk.Canvas(body_wrap, bg=theme.PANEL, highlightthickness=0, bd=0,
+                                 yscrollcommand=self._on_yscroll)
+        self._vbar.pack(side="right", fill="y")
+        self._canvas.pack(side="left", fill="both", expand=True)
+        self.container = self._canvas
+        self._tip = CanvasTooltip(self._canvas)
+
+        self._canvas.bind("<Configure>", self._on_configure)
+        self._canvas.bind("<Motion>", self._on_motion)
+        self._canvas.bind("<Leave>", self._on_leave)
+        self._canvas.bind("<Enter>", self._on_enter)
+        self._canvas.bind("<Button-1>", self._on_click)
+        self._canvas.bind("<Double-Button-1>", self._on_double_click)
+        self._canvas.bind("<Button-3>", self._on_right_click_ev)
+
+    def _on_yview(self, *args) -> None:
+        self._canvas.yview(*args)
+        self._redraw()
+
+    def _on_yscroll(self, first, last) -> None:
+        self._vbar.set(first, last)
+        y0 = int(self._canvas.canvasy(0))
+        if y0 != self._last_y0:
+            self._redraw()
+
+    def _on_enter(self, _event=None) -> None:
+        if self._unbind_wheel is None:
+            self._unbind_wheel = bind_mousewheel(self._canvas, self._wheel_scroll)
+
+    def _wheel_scroll(self, units) -> None:
+        first, last = self._canvas.yview()
+        if last - first >= 1.0:
+            return
+        self._canvas.yview_scroll(units, "units")
+        self._redraw()
+
+    def _on_leave(self, _event=None) -> None:
+        if self._unbind_wheel is not None:
+            self._unbind_wheel()
+            self._unbind_wheel = None
+        changed = (self._hovered_sid is not None or self._hovered_sub is not None)
+        self._hovered_sid = None
+        self._hovered_sub = None
+        if str(self._canvas.cget("cursor")) != "arrow":
+            self._canvas.configure(cursor="arrow")
+        self._tip.hide()
+        if changed:
+            self._redraw()
+
+    def _on_configure(self, event) -> None:
+        w, h = event.width, event.height
+        if w != self._last_w or h != self._last_h:
+            self._last_w, self._last_h = w, h
+            self._update_scrollregion()
+            self._redraw()
 
     def update(self, reports, pinned=None, flagged=None, reset=True) -> None:
         if pinned is not None:
             self._pinned = set(pinned)
         if flagged is not None:
             self._flagged = set(flagged)
+        self._selected_sid = None
+        self._hovered_sid = None
+        self._hovered_sub = None
+        self._orch_expanded.clear()
+        self._orch_user_expanded.clear()
         self._all_reports = self._sorted(reports)
-        self._rebuild_cards()
         self._render(reset=reset)
-
-    def _rebuild_cards(self) -> None:
-        """销毁并按当前排序/标记重建全部卡片（数据或置顶/红旗标记变化时）。
-
-        搜索/红旗**过滤**不重建——见 _render（打字每键都重建 100 张卡要
-        ~600ms，主线程明显卡顿；pack 复用降到毫秒级）。构建本身也分批走
-        ``after_idle``：首批同步建好即可见，其余每空闲批补齐，长列表不再
-        一次性冻结主线程。
-        """
-        if getattr(self, "_build_after", None) is not None:
-            try:
-                self.container.after_cancel(self._build_after)
-            except tk.TclError:
-                pass
-            self._build_after = None
-        for card in getattr(self, "_all_cards", ()):
-            card.frame.destroy()
-        self._all_cards = []
-        self._selected = None
-        self._pending_reports = list(self._all_reports)
-        self._pending_select_sid = None
-        self._build_batch()
-
-    _BUILD_BATCH = 25
-
-    def _build_batch(self) -> None:
-        """建一批卡片（同步 ~150ms 上限），未完待续走 after_idle。"""
-        batch = self._pending_reports[: self._BUILD_BATCH]
-        del self._pending_reports[: self._BUILD_BATCH]
-        needle = self._filter_var.get().strip().casefold()
-        flag_only = self._flag_only.get()
-        for r in batch:
-            card = self._make_card(r)  # Card 自 pack（尾部追加，顺序正确）
-            self._all_cards.append(card)
-            if self._filtered_out(r, needle, flag_only):
-                card.frame.pack_forget()
-        if self._pending_reports:
-            # 用 after(1) 而非 after_idle：idle 回调会被 update_scroll 里的
-            # update_idletasks() 一次性全部触发（等于没分批）；带延迟的定时器
-            # 只在主循环正常轮转时到期，批与批之间 UI 可响应输入。
-            self._build_after = self.container.after(1, self._build_batch)
-            return
-        self._build_after = None
-        # 全部建完：刷新计数/空提示，并补发构建期间被请求的选中。
-        self._render()
-        if self._pending_select_sid is not None:
-            sid, self._pending_select_sid = self._pending_select_sid, None
-            self.select_by_sid(sid, notify=False)
 
     def _filtered_out(self, r, needle: str, flag_only: bool) -> bool:
         if flag_only and (r.meta.session_id or r.meta.path.stem) not in self._flagged:
@@ -2008,14 +2229,10 @@ class SessionColumn:
                       reverse=True)
 
     def _apply_marks(self, pinned, flagged, keep_sid=None, reset=False) -> None:
-        """toggle 后局部刷新：更新 marks → 重排 → 重绘 → 恢复选中。
-
-        reset=True 滚到顶（置顶后看效果），False 保留滚动位置（红旗不改顺序）。
-        """
+        """toggle 后局部刷新：更新 marks → 重排 → 重绘 → 恢复选中。"""
         self._pinned = set(pinned)
         self._flagged = set(flagged)
         self._all_reports = self._sorted(self._all_reports)
-        self._rebuild_cards()  # 置顶/红旗图标在卡片上，标记变化须重建
         self._render(reset=reset)
         if keep_sid is not None:
             self.select_by_sid(keep_sid, notify=False)
@@ -2033,56 +2250,156 @@ class SessionColumn:
                                         fg=theme.ERROR if new else theme.MUTED)
         self._render()
 
-    def _render(self, reset: bool = False) -> None:
-        """搜索 / 红旗过滤：只 pack/pack_forget 复用已建卡片，不销毁重建。
+    def _build_row_model(self, r) -> _SessRowModel:
+        from tcer.core.format import fmt_duration_ms
+        from tcer.core import analyze as _analyze, pricing as _pricing
 
-        搜索框每个键入字符都会走到这里——重建 100 张卡 ~600ms 会卡成幻灯片，
-        pack 调整是毫秒级。保持可见卡片按 _all_reports 顺序重 pack（pack 顺序
-        即显示顺序）。"""
+        sid = r.meta.session_id or r.meta.path.stem
+        title = r.meta.title or "(无标题)"
+        time_ms = r.usage.ended_at or r.usage.started_at
+        time_str = fmt_dt(time_ms, FMT_SHORT_MINUTE) if time_ms else "-"
+        model_key = _analyze._dominant_model_key(r.usage) if r.usage else None
+        model_name = _pricing.label(model_key) if model_key else dominant_model_label(r.usage)
+        vendor_name = _pricing.vendor(model_key) if model_key else ""
+        dur_ms = getattr(r.usage, "session_duration_ms", 0) or 0
+        if not dur_ms and getattr(r.usage, "ended_at", None) and getattr(r.usage, "started_at", None):
+            dur_ms = max(0, r.usage.ended_at - r.usage.started_at)
+        act_ms = getattr(r.usage, "active_duration_ms", None) or 0
+        dur_short = fmt_duration_ms(dur_ms, short=True) if dur_ms else ""
+        if dur_short == "-":
+            dur_short = ""
+        dur_full = fmt_duration_ms(dur_ms) if dur_ms else "-"
+
+        orch = getattr(r, "orchestration", None)
+        units = list(orch.units) if orch and orch.units else []
+        chain_txt = provider_chain_text(orch.provider_chain) if orch else ""
+        has_orch = bool(orch and (units or len(orch.provider_chain) > 1))
+        orch_head = ""
+        meter_bits: list[str] = []
+        recon_rows: list = []
+        n_strong = n_found = n_internal = 0
+        if has_orch:
+            if r.usage.partial_usage_turns:
+                meter_bits.append(f"部分计量{r.usage.partial_usage_turns}回合")
+            if r.usage.empty_usage_skipped:
+                meter_bits.append(f"未计量{r.usage.empty_usage_skipped}回合")
+            unattr_in = r.usage.unattributed_input_tokens
+            unattr_out = r.usage.unattributed_output_tokens
+            if unattr_in or unattr_out:
+                meter_bits.append(
+                    f"未归因{compact_token_count(unattr_in)}入/{compact_token_count(unattr_out)}出")
+            head_bits = []
+            if units:
+                stat_txt = orchestration_status_counts(units)
+                head_bits.append(f"编排{len(units)}" + (f" · {stat_txt}" if stat_txt else ""))
+            if meter_bits:
+                head_bits.append("计量不完整")
+            try:
+                from tcer.core.cross_source import orchestration_link_summary
+                n_strong, n_found, n_internal = orchestration_link_summary(orch)
+            except Exception:
+                pass
+            if n_strong:
+                head_bits.append(f"原生命中{n_found}/{n_strong}")
+            recon_rows = list(getattr(r, "reconciliation", ()) or ())
+            if recon_rows:
+                from collections import Counter as _Counter
+                rc = _Counter(x.status for x in recon_rows)
+                head_bits.append(
+                    f"对账 原生{rc.get('native_authoritative', 0)}"
+                    f"/一致{rc.get('consistent', 0) + rc.get('native_detailed', 0)}"
+                    f"/覆盖{rc.get('native_covering', 0)}/缺失{rc.get('native_missing', 0)}"
+                    + (f"/冲突{rc.get('divergent', 0)}" if rc.get('divergent', 0) else ""))
+            orch_head = " · ".join(head_bits)
+
+        return _SessRowModel(
+            report=r,
+            sid=sid,
+            time_str=time_str,
+            title_full=format_card_title(title, 200),
+            thread_source=getattr(r.meta, "thread_source", None),
+            model_key=model_key,
+            model_name=model_name,
+            vendor_name=vendor_name,
+            dur_ms=dur_ms,
+            act_ms=act_ms,
+            dur_short=dur_short,
+            dur_full=dur_full,
+            cost_text=root_cost_text(r),
+            has_orch=has_orch,
+            orch_head=orch_head,
+            chain_txt=chain_txt,
+            units=units,
+            recon_rows=recon_rows,
+            meter_bits=meter_bits,
+            n_strong=n_strong,
+            n_found=n_found,
+            n_internal=n_internal,
+        )
+
+    def _compute_layout(self) -> None:
+        y = 1
+        starts: list[int] = []
+        ends: list[int] = []
+        for row in self._rows:
+            h = self._BASE_H
+            if row.has_orch:
+                h += self._ORCH_HEAD_H
+                if row.chain_txt:
+                    h += self._ORCH_CHAIN_H
+                if row.units and row.sid in self._orch_expanded:
+                    h += len(row.units) * self._UNIT_H + 4
+            row.y0 = y
+            row.y1 = y + h
+            starts.append(row.y0)
+            ends.append(row.y1)
+            y = row.y1 + self._CARD_GAP
+        self._y_starts = starts
+        self._y_ends = ends
+        self._total_h = max(1, y)
+        self._update_scrollregion()
+
+    def _update_scrollregion(self) -> None:
+        w = max(1, self._canvas.winfo_width())
+        ch = max(1, self._canvas.winfo_height())
+        total_h = self._total_h
+        if ch > 1 and total_h <= ch + 6:
+            total_h = ch
+        self._canvas.configure(scrollregion=(0, 0, w, total_h))
+
+    def _render(self, reset: bool = False) -> None:
         needle = self._filter_var.get().strip().casefold()
         flag_only = self._flag_only.get()
         self._reports = []
-        self._cards = []
-        for r, card in zip(self._all_reports, self._all_cards):
+        self._rows = []
+        visible_sids: set[str] = set()
+        for r in self._all_reports:
             if self._filtered_out(r, needle, flag_only):
-                card.frame.pack_forget()
                 continue
-            card.frame.pack(fill="x", padx=1, pady=1)
-            # 搜索命中子执行单元时自动展开根任务；清空搜索后恢复默认折叠，
-            # 但用户手动展开的卡片保持展开。
-            if getattr(card, "_orch_child_box", None) is not None:
-                if getattr(card, "_orch_user_expanded", False):
-                    self._set_card_orch_expanded(card, True, update=False)
+            row = self._build_row_model(r)
+            sid = row.sid
+            visible_sids.add(sid)
+            if row.has_orch and row.units:
+                if sid in self._orch_user_expanded:
+                    self._orch_expanded.add(sid)
                 elif needle:
-                    orch = getattr(r, "orchestration", None)
-                    units = orch.units if orch else ()
                     child_corpus = " ".join(
-                        part for u in units for part in (
+                        part for u in row.units for part in (
                             u.title or "", u.model or "", u.provider_instance_id or "",
                             u.provider_key or "", u.status or "", u.origin or "")
                     ).casefold()
-                    hit_child = any(tok in child_corpus for tok in needle.split())
-                    self._set_card_orch_expanded(card, hit_child, update=False)
+                    if any(tok in child_corpus for tok in needle.split()):
+                        self._orch_expanded.add(sid)
+                    else:
+                        self._orch_expanded.discard(sid)
                 else:
-                    self._set_card_orch_expanded(card, False, update=False)
+                    self._orch_expanded.discard(sid)
             self._reports.append(r)
-            self._cards.append(card)
-        # 被过滤掉的卡片若处于选中态，视觉随隐藏消失；引用一并清掉。
-        if self._selected is not None and self._selected not in self._cards:
-            self._selected = None
-            self._selected_idx = None
-        if getattr(self, "_empty_hint", None) is not None:
-            self._empty_hint.destroy()
-            self._empty_hint = None
-        if not self._reports:
-            hint = ("无匹配会话，按 Esc 清空搜索框"
-                    if (needle or flag_only)
-                    else "该项目暂无会话\n（或尚未完成分析）")
-            self._empty_hint = tk.Label(self.container, text=hint,
-                                        bg=theme.PANEL, fg=theme.MUTED,
-                                        font=theme.FONT_UI, justify="center")
-            # 视口中心（ScrollFrame 已把 inner 撑满视口高，place 居中即整窗居中）
-            self._empty_hint.place(relx=0.5, rely=0.5, anchor="center")
+            self._rows.append(row)
+
+        if self._selected_sid is not None and self._selected_sid not in visible_sids:
+            self._selected_sid = None
+
         n_all = len(self._all_reports)
         n_cur = len(self._reports)
         has_orch = any(getattr(r, "orchestration", None) for r in self._all_reports)
@@ -2107,471 +2424,437 @@ class SessionColumn:
             self._count_tip.text = (
                 f"共 {n_all} 个{noun}"
                 + (f"，折叠包含 {n_units_all} 个执行单元" if has_orch else ""))
-        self.scroll.update_scroll(reset=reset)
 
-    def _make_card(self, r):
-        sid = r.meta.session_id or r.meta.path.stem
+        self._compute_layout()
+        if reset:
+            self._canvas.yview_moveto(0)
+        self._redraw()
+
+    def set_orch_expanded(self, sid: str, expanded: bool, *, user: bool = False) -> None:
+        """展开/折叠指定 T3 根任务的执行单元列表。"""
+        if expanded:
+            self._orch_expanded.add(sid)
+        else:
+            self._orch_expanded.discard(sid)
+        if user:
+            if expanded:
+                self._orch_user_expanded.add(sid)
+            else:
+                self._orch_user_expanded.discard(sid)
+        self._compute_layout()
+        self._redraw()
+
+    def is_orch_expanded(self, sid: str) -> bool:
+        return sid in self._orch_expanded
+
+    def _redraw(self) -> None:
+        c = self._canvas
+        if not c.winfo_exists():
+            return
+        c.delete("all")
+        self._img_refs.clear()
+        self._hit_rects.clear()
+
+        w = c.winfo_width()
+        ch = c.winfo_height()
+        if w <= 8:
+            w = self._last_w or 260
+        if ch <= 8:
+            ch = self._last_h or 300
+
+        y_top = int(c.canvasy(0))
+        self._last_y0 = y_top
+
+        if not self._rows:
+            needle = self._filter_var.get().strip()
+            flag_only = self._flag_only.get()
+            hint = ("无匹配会话，按 Esc 清空搜索框"
+                    if (needle or flag_only)
+                    else "该项目暂无会话\n（或尚未完成分析）")
+            c.create_text(w // 2, y_top + ch // 2, text=hint, fill=theme.MUTED,
+                          font=theme.FONT_UI, justify="center", width=max(w - 20, 80))
+            return
+
+        # 仅绘制视口范围内的卡片（O(log N) 定位）
+        first = max(0, bisect.bisect_left(self._y_ends, y_top) - 1)
+        last = min(len(self._rows), bisect.bisect_right(self._y_starts, y_top + ch) + 1)
+
+        f_small = cached_font(c, theme.FONT_UI_SMALL)
+        f_val = cached_font(c, theme.FONT_VALUE)
+        x0 = 1
+        x1 = max(x0 + 30, w - 1)
+
+        for idx in range(first, last):
+            row = self._rows[idx]
+            sid = row.sid
+            is_sel = (sid == self._selected_sid)
+            is_hov = (sid == self._hovered_sid)
+            fill = (theme.SEL_ROW_ACTIVE if is_sel
+                    else (theme.HOVER_BG if is_hov else theme.PANEL_2))
+            y0, y1 = row.y0, row.y1
+
+            draw_canvas_card(c, x0, y0, x1, y1, theme.RADIUS_M,
+                             fill, theme.PANEL, outline=theme.BORDER)
+            if is_sel:
+                c.create_rectangle(x0 + 2, y0 + 3, x0 + 2 + theme.RAIL_W, y1 - 3,
+                                   fill=theme.ACCENT, outline="")
+
+            lx = x0 + 9
+            rx = x1 - 7
+
+            # Row 1: 时间 + 置顶/红旗图标
+            r1_cy = y0 + 13
+            c.create_text(lx, r1_cy, anchor="w", text=row.time_str,
+                          fill=theme.FG_WHITE if is_sel else theme.MUTED,
+                          font=theme.FONT_MONO)
+
+            is_pinned = sid in self._pinned
+            is_flagged = sid in self._flagged
+            if is_pinned or is_flagged or is_hov:
+                # 右侧依次排 flag（最右）、pin（其左）
+                fx = rx - 8
+                px = fx - 19
+                for kind, cx_ic, is_on in (("flag", fx, is_flagged), ("pin", px, is_pinned)):
+                    ic_hov = (self._hovered_sub == (kind, sid))
+                    op = 1.0 if (is_on or ic_hov) else 0.6
+                    img = ui_icon(c, f"{kind}-on" if is_on else kind, opacity=op)
+                    if img is not None:
+                        self._img_refs.append(img)
+                        c.create_image(cx_ic, r1_cy, anchor="center", image=img)
+                    else:
+                        ch_sym = "▾" if kind == "pin" else "◆"
+                        fg_sym = (theme.ACCENT if kind == "pin" else theme.ERROR) if is_on else theme.MUTED
+                        c.create_text(cx_ic, r1_cy, anchor="center", text=ch_sym,
+                                      fill=fg_sym, font=theme.FONT_UI_SMALL)
+                    self._hit_rects.append((cx_ic - 9, r1_cy - 9, cx_ic + 9, r1_cy + 9, kind, sid))
+
+            # Row 2: 可选来源图标 + 会话标题
+            r2_cy = y0 + 33
+            t_lx = lx
+            p_img = None
+            if row.thread_source == "cloud":
+                p_img = ui_icon(c, "cloud")
+            elif getattr(row.report.meta, "source", None) == "t3" and row.thread_source:
+                p_img = source_icon(c, row.thread_source)
+            if p_img is not None:
+                self._img_refs.append(p_img)
+                c.create_image(t_lx, r2_cy, anchor="w", image=p_img)
+                t_lx += 19
+            title_disp = fit_text(f_small, row.title_full, max(24, rx - t_lx))
+            c.create_text(t_lx, r2_cy, anchor="w", text=title_disp,
+                          fill=theme.FG_WHITE if is_sel else theme.FG,
+                          font=theme.FONT_UI_SMALL)
+
+            # Row 3: 左侧供应商 Logo + 紧凑时长 ‖ 右侧成本金额（常驻 WARNING 橙）
+            r3_cy = y0 + 54
+            c.create_text(rx, r3_cy, anchor="e", text=row.cost_text,
+                          fill=theme.WARNING, font=theme.FONT_VALUE)
+            cost_w = f_val.measure(row.cost_text) + 8
+            s_lx = lx
+            v_img = vendor_icon(c, row.vendor_name or row.model_key or row.model_name)
+            if v_img is not None:
+                self._img_refs.append(v_img)
+                c.create_image(s_lx, r3_cy, anchor="w", image=v_img)
+                s_lx += 20
+                if row.dur_short:
+                    c.create_text(s_lx, r3_cy, anchor="w", text=row.dur_short,
+                                  fill=theme.FG_WHITE if is_sel else theme.MUTED,
+                                  font=theme.FONT_UI_SMALL)
+            else:
+                sum_txt = " ".join(p for p in (row.model_name, row.dur_short) if p) or "-"
+                sum_disp = fit_text(f_small, sum_txt, max(20, rx - cost_w - s_lx))
+                c.create_text(s_lx, r3_cy, anchor="w", text=sum_disp,
+                              fill=theme.FG_WHITE if is_sel else theme.MUTED,
+                              font=theme.FONT_UI_SMALL)
+
+            # Row 4+: T3 编排摘要 + 执行链 + 折叠/展开子执行单元
+            if row.has_orch:
+                oy = y0 + self._BASE_H + 8
+                oh_x = lx
+                if row.units:
+                    exp = sid in self._orch_expanded
+                    c.create_text(oh_x, oy, anchor="w", text="▾" if exp else "▸",
+                                  fill=theme.FG_WHITE if is_sel else theme.MUTED,
+                                  font=theme.FONT_UI_SMALL)
+                    self._hit_rects.append((oh_x - 3, oy - 9, oh_x + 14, oy + 9, "arrow", sid))
+                    oh_x += 14
+                oh_disp = fit_text(f_small, row.orch_head, max(20, rx - oh_x))
+                c.create_text(oh_x, oy, anchor="w", text=oh_disp,
+                              fill=theme.FG_WHITE if is_sel else theme.MUTED,
+                              font=theme.FONT_UI_SMALL)
+                self._hit_rects.append((oh_x, oy - 9, rx, oy + 9, "orch", row))
+                oy += self._ORCH_HEAD_H
+
+                if row.chain_txt:
+                    ch_disp = fit_text(f_small, f"执行链 {row.chain_txt}", max(20, rx - (lx + 16)))
+                    c.create_text(lx + 16, oy, anchor="w", text=ch_disp,
+                                  fill=theme.FG_WHITE if is_sel else theme.MUTED,
+                                  font=theme.FONT_UI_SMALL)
+                    self._hit_rects.append((lx + 16, oy - 9, rx, oy + 9, "orch", row))
+                    oy += self._ORCH_CHAIN_H
+
+                if row.units and sid in self._orch_expanded:
+                    for u_idx, unit in enumerate(row.units):
+                        ux = lx + 6 + 10 * max(0, unit.depth - 1)
+                        st_txt = _ORCH_STATUS_LABEL.get(unit.status, unit.status or "未知")
+                        st_fg = _ORCH_STATUS_COLOR.get(unit.status, theme.MUTED)
+                        c.create_text(ux, oy, anchor="w", text=st_txt, fill=st_fg,
+                                      font=theme.FONT_UI_SMALL)
+                        ux += f_small.measure(st_txt) + 4
+                        u_img = source_icon(c, unit.provider_key)
+                        if u_img is not None:
+                            self._img_refs.append(u_img)
+                            c.create_image(ux, oy, anchor="w", image=u_img)
+                            ux += 19
+                        uc_txt = unit_cost_text(unit)
+                        uc_fg = theme.WARNING if unit.cost_usd is not None else theme.MUTED
+                        c.create_text(rx, oy, anchor="e", text=uc_txt, fill=uc_fg,
+                                      font=theme.FONT_UI_SMALL)
+                        uc_w = f_small.measure(uc_txt) + 6
+                        open_rx = rx - uc_w
+                        open_w = f_small.measure("记录")
+                        c.create_text(open_rx, oy, anchor="e", text="记录", fill=theme.ACCENT,
+                                      font=theme.FONT_UI_SMALL)
+                        self._hit_rects.append((open_rx - open_w - 2, oy - 9, open_rx + 2, oy + 9,
+                                                "open_unit", (row.report, unit)))
+                        ut_max = max(20, open_rx - open_w - 8 - ux)
+                        ut_disp = fit_text(f_small, unit.title or "(未命名子任务)", ut_max)
+                        c.create_text(ux, oy, anchor="w", text=ut_disp,
+                                      fill=theme.FG_WHITE if is_sel else theme.FG,
+                                      font=theme.FONT_UI_SMALL)
+                        self._hit_rects.append((x0 + 4, oy - 9, open_rx - open_w - 4, oy + 9,
+                                                "unit", (row, unit, u_idx)))
+                        oy += self._UNIT_H
+
+    def _hit_row(self, canvas_y: float) -> _SessRowModel | None:
+        if not self._y_ends or canvas_y < 0:
+            return None
+        pos = bisect.bisect_left(self._y_ends, canvas_y)
+        if pos < len(self._rows):
+            row = self._rows[pos]
+            if row.y0 <= canvas_y <= row.y1:
+                return row
+        return None
+
+    def _hit_sub(self, x: int, canvas_y: float):
+        for rx0, ry0, rx1, ry1, kind, payload in self._hit_rects:
+            if rx0 <= x <= rx1 and ry0 <= canvas_y <= ry1:
+                return kind, payload
+        return None, None
+
+    @staticmethod
+    def _build_card_tip(row: _SessRowModel) -> str:
+        r = row.report
         title = r.meta.title or "(无标题)"
-        # 卡面 PANEL_2 微抬升（容器 PANEL）：去色后卡片边界靠「面差 + 1px 缝」表达
-        card = Card(self.container,
-                    on_click=lambda c, s=sid: self._select(c, s),
-                    on_right_click=lambda e, _r=r, _s=sid: self._on_right_click(e, _r, _s),
-                    on_double_click=lambda c, _r=r: self.controller.show_transcript(_r, self._reports),
-                    bg=theme.PANEL_2, padx=2, pady=1)
-
-        # 卡片刻意无状态着色（2026-10 去色决策）：原左侧 rail 与日期圆点按
-        # 综合效率分评级变色，评分体系移除后颜色失去可解释性——视觉状态只
-        # 保留「选中高亮」（Card.set_selected / set_state_rail(ACCENT)）。
-
-        time_ms = r.usage.ended_at or r.usage.started_at
-        time_str = fmt_dt(time_ms, FMT_SHORT_MINUTE) if time_ms else "-"
-
-        # Row 1: 时间（左） + 标记按钮（右，常驻静止防晃动）
-        row1 = tk.Frame(card.frame, bg=card._bg)
-        row1.pack(fill="x", padx=6, pady=(3, 1))
-
-        t_lbl = tk.Label(row1, text=time_str, bg=card._bg, fg=theme.MUTED,
-                         font=theme.FONT_MONO, anchor="w")
-        t_lbl.pack(side="left", padx=(0, 4))
-
-        marks_row = tk.Frame(row1, bg=card._bg)
-        card.track_bg(marks_row)
-        self._mark_icon(marks_row, card, sid, "pin",
-                        is_on=sid in self._pinned, tip="置顶 / 取消置顶")
-        self._mark_icon(marks_row, card, sid, "flag",
-                        is_on=sid in self._flagged, tip="红旗 / 取消红旗")
-        is_marked = (sid in self._pinned) or (sid in self._flagged)
-        if is_marked:
-            marks_row.pack(side="right", padx=(2, 0))
-        else:
-            def _on_enter_marks(_e):
-                marks_row.pack(side="right", padx=(2, 0))
-            def _on_leave_marks(_e):
-                if (sid in self._pinned) or (sid in self._flagged):
-                    return
-                try:
-                    px, py = card.frame.winfo_pointerx(), card.frame.winfo_pointery()
-                    fx, fy = card.frame.winfo_rootx(), card.frame.winfo_rooty()
-                    if fx <= px < fx + card.frame.winfo_width() \
-                            and fy <= py < fy + card.frame.winfo_height():
-                        return
-                except Exception:
-                    pass
-                marks_row.pack_forget()
-            card.frame.bind("<Enter>", _on_enter_marks, add="+")
-            card.frame.bind("<Leave>", _on_leave_marks, add="+")
-
-        # Row 2: 会话标题（独立全宽行，排版舒展，字号适中，绝不拥挤截断）
-        row2 = tk.Frame(card.frame, bg=card._bg)
-        row2.pack(fill="x", padx=6, pady=(1, 2))
-        card.track_bg(row2)
-        _ts = getattr(r.meta, "thread_source", None)
-        _p_img, _p_tip = None, ""
-        if _ts == "cloud":
-            _p_img, _p_tip = ui_icon(card.frame, "cloud"), "云端"
-        elif getattr(r.meta, "source", None) == "t3" and _ts:
-            # T3 是编排器：thread_source 是真正干活的驱动来源（devin/antigravity…）
-            _p_img = source_icon(card.frame, _ts)
-            _p_tip = f"驱动来源：{source_label(_ts)}"
-        if _p_img is not None:
-            _p_lbl = tk.Label(row2, image=_p_img, bg=card._bg)
-            _p_lbl.pack(side="left", padx=(0, 3))
-            Tooltip(_p_lbl, _p_tip)
-            card.track_bg(_p_lbl)
-            card.bind_to(_p_lbl)
-        ti_lbl = tk.Label(row2, bg=card._bg, fg=theme.FG,
-                          font=theme.FONT_UI_SMALL, anchor="w")
-        ti_lbl.pack(side="left", fill="x", expand=True)
-        fit_label(ti_lbl, format_card_title(title, 200))   # 按像素宽截断加省略号
-
-        # Row 3: 摘要行——左「供应商Logo + 紧凑时长」，右成本金额
-        from tcer.core.format import fmt_duration_ms
-        from tcer.core import analyze as _analyze, pricing as _pricing
-        model_key = _analyze._dominant_model_key(r.usage) if r.usage else None
-        model_name = _pricing.label(model_key) if model_key else dominant_model_label(r.usage)
-        vendor_name = _pricing.vendor(model_key) if model_key else ""
-        dur_ms = getattr(r.usage, "session_duration_ms", 0) or 0
-        if not dur_ms and getattr(r.usage, "ended_at", None) and getattr(r.usage, "started_at", None):
-            dur_ms = max(0, r.usage.ended_at - r.usage.started_at)
-        act_ms = getattr(r.usage, "active_duration_ms", None) or 0
-        dur_short = fmt_duration_ms(dur_ms, short=True) if dur_ms else ""
-        if dur_short == "-":
-            dur_short = ""
-        dur_full = fmt_duration_ms(dur_ms) if dur_ms else "-"
-
-        sum_row = tk.Frame(card.frame, bg=card._bg)
-        sum_row.pack(fill="x", padx=6, pady=(1, 3))
-        card.track_bg(sum_row)
-
-        # 关键：先 pack 右侧金额（固定宽度优先保证），再 pack 左侧，绝不发生金额截断
-        cost_fg = theme.WARNING  # 成本金额常驻警示橙，强化成本意识
-        cost_lbl = tk.Label(sum_row, text=root_cost_text(r), bg=card._bg, fg=cost_fg,
-                            font=theme.FONT_VALUE, anchor="e")
-        cost_lbl.pack(side="right", padx=(4, 0))
-
-        # 左侧：AI 供应商 Logo + 紧凑时长，绝不发生金额截断
-        v_img = vendor_icon(card.frame, vendor_name or model_key or model_name)
-        if v_img is not None:
-            v_lbl = tk.Label(sum_row, image=v_img, bg=card._bg, anchor="w")
-            v_lbl.pack(side="left", padx=(0, 4))
-            card.track_bg(v_lbl)
-            card.bind_to(v_lbl)
-            if dur_short:
-                d_lbl = tk.Label(sum_row, text=dur_short, bg=card._bg, fg=theme.MUTED,
-                                 font=theme.FONT_UI_SMALL, anchor="w")
-                d_lbl.pack(side="left")
-                card.track_bg(d_lbl)
-                card.bind_to(d_lbl)
-            else:
-                d_lbl = None
-            sum_widget_for_tip = v_lbl
-        else:
-            # 降级：无 Logo 时显示模型短名与紧凑时长（空格分隔，无「·」）
-            sum_parts = [p for p in (model_name, dur_short) if p]
-            sum_lbl = tk.Label(sum_row, bg=card._bg, fg=theme.MUTED,
-                               font=theme.FONT_UI_SMALL, anchor="w")
-            sum_lbl.pack(side="left", fill="x", expand=True)
-            fit_label(sum_lbl, " ".join(sum_parts) or "-")
-            card.track_bg(sum_lbl)
-            card.bind_to(sum_lbl)
-            d_lbl = None
-            sum_widget_for_tip = sum_lbl
-
-        # Row 4: T3 编排摘要（默认折叠执行单元，点箭头展开）
-        orch = getattr(r, "orchestration", None)
-        units = list(orch.units) if orch and orch.units else []
-        chain_txt = provider_chain_text(orch.provider_chain) if orch else ""
-        if orch and (units or len(orch.provider_chain) > 1):
-            orch_row = tk.Frame(card.frame, bg=card._bg)
-            orch_row.pack(fill="x", padx=6, pady=(0, 2))
-            card.track_bg(orch_row)
-
-            arrow_lbl = tk.Label(
-                orch_row, text="▸", bg=card._bg, fg=theme.MUTED,
-                font=theme.FONT_UI_SMALL, cursor=CLICK_CURSOR, width=2, anchor="w")
-            if units:
-                arrow_lbl.pack(side="left")
-                card.track_bg(arrow_lbl)
-
-            meter_bits = []
-            if r.usage.partial_usage_turns:
-                meter_bits.append(f"部分计量{r.usage.partial_usage_turns}回合")
-            if r.usage.empty_usage_skipped:
-                meter_bits.append(f"未计量{r.usage.empty_usage_skipped}回合")
-            unattr_in = r.usage.unattributed_input_tokens
-            unattr_out = r.usage.unattributed_output_tokens
-            if unattr_in or unattr_out:
-                meter_bits.append(
-                    f"未归因{compact_token_count(unattr_in)}入/{compact_token_count(unattr_out)}出")
-
-            head_bits = []
-            if units:
-                stat_txt = orchestration_status_counts(units)
-                head_bits.append(f"编排{len(units)}" + (f" · {stat_txt}" if stat_txt else ""))
-            if meter_bits:
-                head_bits.append("计量不完整")
-            try:
-                from tcer.core.cross_source import orchestration_link_summary
-                n_strong, n_found, n_internal = orchestration_link_summary(orch)
-            except Exception:
-                n_strong = n_found = n_internal = 0
-            if n_strong:
-                head_bits.append(f"原生命中{n_found}/{n_strong}")
-            recon_rows = list(getattr(r, "reconciliation", ()) or ())
-            rc = {}
-            loc_rc = {}
-            if recon_rows:
-                from collections import Counter as _Counter
-                rc = _Counter(x.status for x in recon_rows)
-                loc_rc = _Counter(x.loc_status for x in recon_rows)
-                loc_partial = sum(1 for x in recon_rows
-                                  if x.loc_status == "divergent" and (x.loc_overlap_added or x.loc_overlap_deleted))
-                head_bits.append(
-                    f"对账 原生{rc.get('native_authoritative', 0)}"
-                    f"/一致{rc.get('consistent', 0) + rc.get('native_detailed', 0)}"
-                    f"/覆盖{rc.get('native_covering', 0)}/缺失{rc.get('native_missing', 0)}"
-                    + (f"/冲突{rc.get('divergent', 0)}" if rc.get('divergent', 0) else ""))
-            orch_head = tk.Label(orch_row, bg=card._bg, fg=theme.MUTED,
-                                 font=theme.FONT_UI_SMALL, anchor="w")
-            orch_head.pack(side="left", fill="x", expand=True)
-            fit_label(orch_head, " · ".join(head_bits))
-            card.track_bg(orch_head)
-            card.bind_to(orch_head)
-
-            chain_lbl = None
-            chain_row = None
-            if chain_txt:
-                chain_row = tk.Frame(card.frame, bg=card._bg)
-                chain_row.pack(fill="x", padx=6, pady=(0, 2))
-                card.track_bg(chain_row)
-                chain_lbl = tk.Label(chain_row, bg=card._bg, fg=theme.MUTED,
-                                     font=theme.FONT_UI_SMALL, anchor="w")
-                chain_lbl.pack(side="left", fill="x", expand=True, padx=(24, 0))
-                fit_label(chain_lbl, f"执行链 {chain_txt}")
-                card.track_bg(chain_lbl)
-                card.bind_to(chain_lbl)
-
-            child_box = tk.Frame(card.frame, bg=card._bg)
-            card.track_bg(child_box)
-            card._orch_child_box = child_box
-            card._orch_arrow = arrow_lbl
-            card._orch_expanded = False
-            card._orch_user_expanded = False
-
-            recon_by_key = {x.key: x for x in recon_rows}
-            for unit in units:
-                urow = tk.Frame(child_box, bg=card._bg)
-                urow.pack(fill="x", padx=(10 + 12 * max(0, unit.depth - 1), 2), pady=0)
-                card.track_bg(urow)
-                card.bind_to(urow)
-                st_txt = _ORCH_STATUS_LABEL.get(unit.status, unit.status or "未知")
-                st_fg = _ORCH_STATUS_COLOR.get(unit.status, theme.MUTED)
-                st_lbl = tk.Label(urow, text=st_txt, bg=card._bg, fg=st_fg,
-                                  font=theme.FONT_UI_SMALL, width=3, anchor="w")
-                st_lbl.pack(side="left")
-                card.track_bg(st_lbl)
-                card.bind_to(st_lbl)
-
-                u_img = source_icon(card.frame, unit.provider_key)
-                if u_img is not None:
-                    ui_lbl = tk.Label(urow, image=u_img, bg=card._bg)
-                    ui_lbl.pack(side="left", padx=(2, 3))
-                    card.track_bg(ui_lbl)
-                    card.bind_to(ui_lbl)
-
-                uc_lbl = tk.Label(urow, text=unit_cost_text(unit), bg=card._bg,
-                                  fg=theme.WARNING if unit.cost_usd is not None else theme.MUTED,
-                                  font=theme.FONT_UI_SMALL, anchor="e")
-                uc_lbl.pack(side="right", padx=(4, 0))
-                card.track_bg(uc_lbl)
-                card.bind_to(uc_lbl)
-
-                open_lbl = tk.Label(urow, text="记录", bg=card._bg, fg=theme.ACCENT,
-                                    font=theme.FONT_UI_SMALL, cursor=CLICK_CURSOR)
-                open_lbl.pack(side="right", padx=(4, 0))
-                card.track_bg(open_lbl)
-
-                def _open_unit(_e, u=unit, root_report=r):
-                    """Open this delegated child thread directly in the transcript reader."""
-                    from types import SimpleNamespace
-                    from tcer.core.models import SessionMeta
-                    meta = SessionMeta(
-                        session_id=u.unit_id,
-                        cwd=root_report.meta.cwd,
-                        title=u.title or "(未命名子任务)",
-                        path=root_report.meta.path,
-                        is_subagent=True,
-                        entrypoint="t3",
-                        source="t3",
-                        model_provider=u.model or None,
-                        thread_source=u.provider_key or None,
-                    )
-                    child_report = SimpleNamespace(meta=meta)
-                    self.controller.show_transcript(child_report, [child_report])
-                    return "break"
-
-                open_lbl.bind("<Button-1>", _open_unit)
-                Tooltip(open_lbl, "打开该子任务的会话记录")
-
-                title_lbl = tk.Label(urow, bg=card._bg, fg=theme.FG,
-                                     font=theme.FONT_UI_SMALL, anchor="w")
-                title_lbl.pack(side="left", fill="x", expand=True)
-                fit_label(title_lbl, unit.title or "(未命名子任务)")
-                card.track_bg(title_lbl)
-                card.bind_to(title_lbl)
-
-                u_dur_ms = ((unit.completed_at - unit.started_at)
-                            if unit.started_at and unit.completed_at else 0)
-                link_line = ""
-                if unit.native_ref is not None:
-                    try:
-                        from tcer.core.cross_source import resolve_native_ref
-                        link = resolve_native_ref(unit.native_ref)
-                    except Exception:
-                        link = None
-                    ref = unit.native_ref
-                    hit = ("本地已命中" if link is not None and link.exists
-                           else (link.note if link is not None and link.note else "未解析"))
-                    link_line = (f"\n原生引用：{ref.provider_instance_id or ref.driver}:"
-                                 f"{ref.native_id}（{ref.strength or '未知强度'} · {hit}）")
-                u_recon = recon_by_key.get(f"unit:{unit.unit_id}")
-                if u_recon is not None:
-                    link_line += "\n" + _recon_detail(u_recon)
-                u_tip = (
-                    f"{unit.title or '(未命名子任务)'}\n"
-                    f"状态：{st_txt} · 类型：{'跨端委派' if unit.origin == 'app_owned' else '原生子代理' if unit.origin == 'provider_native' else unit.origin or '未知'}\n"
-                    f"执行：{provider_instance_label(unit.provider_instance_id)}"
-                    f"（{unit.provider_instance_id or '未知实例'}）\n"
-                    f"模型：{unit.model or '未知'}\n"
-                    f"Token：净输入 {unit.input_tokens:,} / 输出 {unit.output_tokens:,} / "
-                    f"缓存读 {unit.cache_read_input_tokens:,} / 缓存写 {unit.cache_creation_input_tokens:,}\n"
-                    f"成本：{unit_cost_text(unit)}"
-                    + (f" · 时长 {fmt_duration_ms(u_dur_ms, short=True)}" if u_dur_ms else "")
-                    + link_line
-                    + (f"\n计量警告：部分 {unit.partial_usage_turns} 回合，"
-                       f"未计量 {unit.empty_usage_skipped} 回合，"
-                       f"未归因 {unit.unattributed_input_tokens:,} 入 / "
-                       f"{unit.unattributed_output_tokens:,} 出"
-                       if (unit.partial_usage_turns or unit.empty_usage_skipped
-                           or unit.unattributed_input_tokens or unit.unattributed_output_tokens)
-                       else "")
-                )
-                for w in (urow, st_lbl, title_lbl, uc_lbl):
-                    Tooltip(w, u_tip)
-
-            if units:
-                def _toggle_orch(_e, c=card):
-                    self._set_card_orch_expanded(c, not c._orch_expanded, user=True)
-                    return "break"
-                arrow_lbl.bind("<Button-1>", _toggle_orch)
-                Tooltip(arrow_lbl, "展开 / 折叠子执行单元")
-            else:
-                arrow_lbl.configure(text="")
-            orch_tip = (
-                "T3 编排任务：顶层卡片聚合全部执行单元；子行只作归因展示，不再单独计会话。\n"
-                + (f"执行链：{chain_txt}\n" if chain_txt else "")
-                + (f"跨源原生引用：{n_found}/{n_strong} 个 strong 引用在本地命中"
-                   + (f"；另有 {n_internal} 个 harness 内部任务引用" if n_internal else "") + "\n"
-                   if n_strong or n_internal else "")
-                + (f"计量对账：原生权威 {rc.get('native_authoritative', 0)} · 两侧一致 {rc.get('consistent', 0)} · "
-                   f"原生更精确 {rc.get('native_detailed', 0)} · 原生覆盖 {rc.get('native_covering', 0)} · 原生缺失 {rc.get('native_missing', 0)}"
-                   + (f" · 冲突 {rc.get('divergent', 0)}" if rc.get('divergent', 0) else "") + "\n"
-                   f"LOC 对账：一致 {loc_rc.get('consistent', 0)} · 部分事件匹配 {loc_partial} · "
-                   f"冲突 {loc_rc.get('divergent', 0)} · 未知 {loc_rc.get('unknown', 0)}"
-                   "（整行一致或 strong Write call 精确匹配才扣）\n"
-                   + "跨源分段：\n" + "\n".join("· " + _recon_brief(x) for x in recon_rows if x.key.startswith("root:")) + "\n"
-                   if recon_rows else "")
-                + (f"计量完整性：{'；'.join(meter_bits)}" if meter_bits else "计量完整性：未发现 partial/unavailable/未归因记录")
-            )
-            Tooltip(orch_row, orch_tip)
-            Tooltip(orch_head, orch_tip)
-            if chain_lbl is not None:
-                Tooltip(chain_lbl, orch_tip)
-
-        # Tooltip：完整标题 + ID + 详细摘要（包含完整模型名称、时长、回合/LOC/返工）
         turns = r.usage.assistant_msgs
         net_loc = r.net_loc or 0
         loc_str = f"{net_loc:+,} 行"
         churn = r.churn_ratio or 0.0
         rework_str = ("极少返工" if churn < 0.05
                       else f"{'高' if churn >= 0.20 else ''}返工 {churn*100:.0f}%")
-        timing_str = f"持续 {dur_full}"
-        if act_ms > 0 and act_ms < dur_ms * 0.95:
-            timing_str += f"（AI 耗时 {fmt_duration_ms(act_ms, short=True)}）"
-
+        timing_str = f"持续 {row.dur_full}"
+        if row.act_ms > 0 and row.act_ms < row.dur_ms * 0.95:
+            from tcer.core.format import fmt_duration_ms
+            timing_str += f"（AI 耗时 {fmt_duration_ms(row.act_ms, short=True)}）"
         detail_items = []
-        if model_name:
-            detail_items.append(f"模型: {model_name}")
-        if dur_full != "-":
+        if row.model_name:
+            detail_items.append(f"模型: {row.model_name}")
+        if row.dur_full != "-":
             detail_items.append(timing_str)
         if turns:
             detail_items.append(f"{turns:,} 回合")
         detail_items.append(loc_str)
         detail_items.append(rework_str)
-        detail = " | ".join(detail_items)
+        return (f"{title}\nID: {row.sid}\n{' | '.join(detail_items)}\n"
+                "双击查看会话详情，右键更多操作")
 
-        tip_text = (f"{title}\nID: {sid}\n{detail}\n"
-                    "双击查看会话详情，右键更多操作")
-        Tooltip(card.frame, tip_text)
-        Tooltip(ti_lbl, tip_text)
-        Tooltip(sum_widget_for_tip, tip_text)
-        if d_lbl is not None:
-            Tooltip(d_lbl, tip_text)
+    @staticmethod
+    def _build_orch_tip(row: _SessRowModel) -> str:
+        from collections import Counter as _Counter
+        recon_rows = row.recon_rows
+        rc = _Counter(x.status for x in recon_rows) if recon_rows else {}
+        loc_rc = _Counter(x.loc_status for x in recon_rows) if recon_rows else {}
+        loc_partial = sum(1 for x in recon_rows
+                          if x.loc_status == "divergent" and (x.loc_overlap_added or x.loc_overlap_deleted))
+        return (
+            "T3 编排任务：顶层卡片聚合全部执行单元；子行只作归因展示，不再单独计会话。\n"
+            + (f"执行链：{row.chain_txt}\n" if row.chain_txt else "")
+            + (f"跨源原生引用：{row.n_found}/{row.n_strong} 个 strong 引用在本地命中"
+               + (f"；另有 {row.n_internal} 个 harness 内部任务引用" if row.n_internal else "") + "\n"
+               if row.n_strong or row.n_internal else "")
+            + (f"计量对账：原生权威 {rc.get('native_authoritative', 0)} · 两侧一致 {rc.get('consistent', 0)} · "
+               f"原生更精确 {rc.get('native_detailed', 0)} · 原生覆盖 {rc.get('native_covering', 0)} · 原生缺失 {rc.get('native_missing', 0)}"
+               + (f" · 冲突 {rc.get('divergent', 0)}" if rc.get('divergent', 0) else "") + "\n"
+               f"LOC 对账：一致 {loc_rc.get('consistent', 0)} · 部分事件匹配 {loc_partial} · "
+               f"冲突 {loc_rc.get('divergent', 0)} · 未知 {loc_rc.get('unknown', 0)}"
+               "（整行一致或 strong Write call 精确匹配才扣）\n"
+               + "跨源分段：\n" + "\n".join("· " + _recon_brief(x) for x in recon_rows if x.key.startswith("root:")) + "\n"
+               if recon_rows else "")
+            + (f"计量完整性：{'；'.join(row.meter_bits)}" if row.meter_bits else "计量完整性：未发现 partial/unavailable/未归因记录")
+        )
 
-        card.bind_to(row1)
-        card.bind_to(t_lbl)
-        card.bind_to(row2)
-        card.bind_to(ti_lbl)
-        card.bind_to(sum_row)
-        card.bind_to(cost_lbl)
+    @staticmethod
+    def _build_unit_tip(row: _SessRowModel, unit) -> str:
+        from tcer.core.format import fmt_duration_ms
+        st_txt = _ORCH_STATUS_LABEL.get(unit.status, unit.status or "未知")
+        u_dur_ms = ((unit.completed_at - unit.started_at)
+                    if unit.started_at and unit.completed_at else 0)
+        link_line = ""
+        if unit.native_ref is not None:
+            try:
+                from tcer.core.cross_source import resolve_native_ref
+                link = resolve_native_ref(unit.native_ref)
+            except Exception:
+                link = None
+            ref = unit.native_ref
+            hit = ("本地已命中" if link is not None and link.exists
+                   else (link.note if link is not None and link.note else "未解析"))
+            link_line = (f"\n原生引用：{ref.provider_instance_id or ref.driver}:"
+                         f"{ref.native_id}（{ref.strength or '未知强度'} · {hit}）")
+        recon_by_key = {x.key: x for x in row.recon_rows}
+        u_recon = recon_by_key.get(f"unit:{unit.unit_id}")
+        if u_recon is not None:
+            link_line += "\n" + _recon_detail(u_recon)
+        return (
+            f"{unit.title or '(未命名子任务)'}\n"
+            f"状态：{st_txt} · 类型：{'跨端委派' if unit.origin == 'app_owned' else '原生子代理' if unit.origin == 'provider_native' else unit.origin or '未知'}\n"
+            f"执行：{provider_instance_label(unit.provider_instance_id)}"
+            f"（{unit.provider_instance_id or '未知实例'}）\n"
+            f"模型：{unit.model or '未知'}\n"
+            f"Token：净输入 {unit.input_tokens:,} / 输出 {unit.output_tokens:,} / "
+            f"缓存读 {unit.cache_read_input_tokens:,} / 缓存写 {unit.cache_creation_input_tokens:,}\n"
+            f"成本：{unit_cost_text(unit)}"
+            + (f" · 时长 {fmt_duration_ms(u_dur_ms, short=True)}" if u_dur_ms else "")
+            + link_line
+            + (f"\n计量警告：部分 {unit.partial_usage_turns} 回合，"
+               f"未计量 {unit.empty_usage_skipped} 回合，"
+               f"未归因 {unit.unattributed_input_tokens:,} 入 / "
+               f"{unit.unattributed_output_tokens:,} 出"
+               if (unit.partial_usage_turns or unit.empty_usage_skipped
+                   or unit.unattributed_input_tokens or unit.unattributed_output_tokens)
+               else "")
+        )
 
-        return card
+    def _on_motion(self, event) -> None:
+        cy = self._canvas.canvasy(event.y)
+        row = self._hit_row(cy)
+        new_sid = row.sid if row is not None else None
+        sub_kind, sub_payload = self._hit_sub(event.x, cy) if row is not None else (None, None)
+        new_sub = (sub_kind, sub_payload) if sub_kind in ("pin", "flag") else None
 
-    def _set_card_orch_expanded(self, card, expanded: bool, *, user: bool = False,
-                                update: bool = True) -> None:
-        """Show/hide a T3 card's delegated execution units."""
-        box = getattr(card, "_orch_child_box", None)
-        arrow = getattr(card, "_orch_arrow", None)
-        if box is None:
+        if new_sid != self._hovered_sid or new_sub != self._hovered_sub:
+            self._hovered_sid = new_sid
+            self._hovered_sub = new_sub
+            self._redraw()
+
+        want_cursor = CLICK_CURSOR if row is not None else "arrow"
+        if str(self._canvas.cget("cursor")) != want_cursor:
+            self._canvas.configure(cursor=want_cursor)
+
+        if row is None:
+            self._tip.hide()
             return
-        if expanded:
-            box.pack(fill="x", padx=2, pady=(0, 3))
+        if sub_kind == "pin":
+            self._tip.hover(("pin", row.sid), "置顶 / 取消置顶", event.x_root, event.y_root)
+        elif sub_kind == "flag":
+            self._tip.hover(("flag", row.sid), "红旗 / 取消红旗", event.x_root, event.y_root)
+        elif sub_kind == "arrow":
+            self._tip.hover(("arrow", row.sid), "展开 / 折叠子执行单元", event.x_root, event.y_root)
+        elif sub_kind == "open_unit":
+            self._tip.hover(("open_unit", row.sid, sub_payload[1].unit_id),
+                            "打开该子任务的会话记录", event.x_root, event.y_root)
+        elif sub_kind == "unit":
+            r_obj, u_obj, u_idx = sub_payload
+            self._tip.hover(("unit", row.sid, u_idx),
+                            self._build_unit_tip(r_obj, u_obj), event.x_root, event.y_root)
+        elif sub_kind == "orch":
+            self._tip.hover(("orch", row.sid), self._build_orch_tip(row), event.x_root, event.y_root)
         else:
-            box.pack_forget()
-        card._orch_expanded = bool(expanded)
-        if user:
-            card._orch_user_expanded = bool(expanded)
-        if arrow is not None:
-            arrow.configure(text="▾" if expanded else "▸")
-        if update:
-            self.scroll.update_scroll(reset=False)
+            self._tip.hover(("sess", row.sid), self._build_card_tip(row), event.x_root, event.y_root)
 
-    def _mark_icon(self, parent, card, sid, kind, *, is_on, tip):
-        """卡片右上角可点击标记图标：左键 toggle（不选中卡片），右键复用卡片菜单。
+    def _open_unit(self, root_report, unit) -> None:
+        from types import SimpleNamespace
+        from tcer.core.models import SessionMeta
+        meta = SessionMeta(
+            session_id=unit.unit_id,
+            cwd=root_report.meta.cwd,
+            title=unit.title or "(未命名子任务)",
+            path=root_report.meta.path,
+            is_subagent=True,
+            entrypoint="t3",
+            source="t3",
+            model_provider=unit.model or None,
+            thread_source=unit.provider_key or None,
+        )
+        child_report = SimpleNamespace(meta=meta)
+        self.controller.show_transcript(child_report, [child_report])
 
-        kind 为 "pin"（置顶）/ "flag"（红旗）。激活态用彩色 ``<kind>-on`` 图标，
-        未激活用灰色 ``<kind>`` 图标；缺资源回退到着色字符（置顶 ▾ / 红旗 ◆）。
-        底色随卡片 hover/选中联动（track_bg），图标自身 hover 高亮、离开还原。
-        """
+    def _on_click(self, event) -> None:
+        cy = self._canvas.canvasy(event.y)
+        row = self._hit_row(cy)
+        if row is None:
+            return
+        sub_kind, sub_payload = self._hit_sub(event.x, cy)
+        if sub_kind == "pin":
+            self.controller.toggle_session_pin(sub_payload)
+            return
+        if sub_kind == "flag":
+            self.controller.toggle_session_flag(sub_payload)
+            return
+        if sub_kind == "arrow":
+            self.set_orch_expanded(sub_payload, sub_payload not in self._orch_expanded, user=True)
+            return
+        if sub_kind == "open_unit":
+            root_report, unit = sub_payload
+            self._open_unit(root_report, unit)
+            return
+        self._select(row.sid)
 
-        def _card_bg():
-            """卡片当前有效底色（选中 > 悬浮 > 常态）。"""
-            if card._selected:
-                return theme.SEL_ROW_ACTIVE
-            if card._hovered:
-                return theme.HOVER_BG
-            return card._bg
+    def _on_double_click(self, event) -> None:
+        cy = self._canvas.canvasy(event.y)
+        row = self._hit_row(cy)
+        if row is None:
+            return
+        sub_kind, _ = self._hit_sub(event.x, cy)
+        if sub_kind in ("pin", "flag", "arrow", "open_unit"):
+            return
+        self.controller.show_transcript(row.report, self._reports)
 
-        effective_bg = _card_bg()
-        img_normal = ui_icon(self.container, f"{kind}-on" if is_on else kind, opacity=1.0 if is_on else 0.6)
-        img_hover = ui_icon(self.container, f"{kind}-on" if is_on else kind, opacity=1.0)
-        if img_normal is not None:
-            lbl = tk.Label(parent, image=img_normal, bg=effective_bg, cursor=CLICK_CURSOR)
-            lbl.image = img_normal  # 防 GC
-        else:
-            ch = "▾" if kind == "pin" else "◆"
-            fg = (theme.ACCENT if kind == "pin" else theme.ERROR) if is_on else theme.MUTED
-            lbl = tk.Label(parent, text=ch, bg=effective_bg, fg=fg,
-                           font=theme.FONT_UI_SMALL, cursor=CLICK_CURSOR)
-        lbl.pack(side="left", padx=(2, 0))
-        card.track_bg(lbl)   # 随卡片 hover/选中联动变色（不绑事件，保 toggle 语义）
+    def _on_right_click_ev(self, event) -> None:
+        cy = self._canvas.canvasy(event.y)
+        row = self._hit_row(cy)
+        if row is not None:
+            self._on_right_click(event, row.report, row.sid)
 
-        def toggle(_e):
-            if kind == "pin":
-                self.controller.toggle_session_pin(sid)
-            else:
-                self.controller.toggle_session_flag(sid)
-
-        lbl.bind("<Button-1>", toggle)
-        lbl.bind("<Button-3>", card._on_right_click)   # 右键仍走卡片菜单
-        # 悬停仅提亮图标透明度，底色始终随卡片底保持无缝一致，绝无灰块色斑
-        if img_hover is not None:
-            lbl.bind("<Enter>", lambda _e: lbl.configure(image=img_hover))
-            lbl.bind("<Leave>", lambda _e: lbl.configure(image=img_normal))
-        Tooltip(lbl, tip)
-        return lbl
-
-    def _select(self, card, sid, *, notify=True):
-        if (notify and card is self._selected
+    def _select(self, sid: str, *, notify: bool = True) -> None:
+        if (notify and sid == self._selected_sid
                 and sid == getattr(self.controller, "_selected_session_id", None)):
-            # 再次点击已选会话卡 = 取消选中 → 回项目汇总视角（智能视角的回程，
-            # 取代已移除的「项目/会话」切换开关）。
             self.clear_selection()
             self.controller.on_select_session(None)
             return
-        if self._selected is not None:
-            self._selected.set_selected(False)
-        self._selected = card
-        card.set_selected(True)
+        self._selected_sid = sid
+        self._see_sid(sid)
+        self._redraw()
         if notify:
             self.controller.on_select_session(sid)
 
+    def _see_sid(self, sid: str) -> None:
+        ch = self._canvas.winfo_height()
+        if ch <= 1 or self._total_h <= ch:
+            return
+        row = next((r for r in self._rows if r.sid == sid), None)
+        if row is None:
+            return
+        top = self._canvas.canvasy(0)
+        if row.y0 < top:
+            self._canvas.yview_moveto(row.y0 / self._total_h)
+        elif row.y1 > top + ch:
+            self._canvas.yview_moveto(max(0.0, (row.y1 - ch) / self._total_h))
+
     def _on_right_click(self, event, report, sid):
         """Right-click context menu on a session card."""
-        from . import popups
         menu = FlatMenu(self.container)
 
-        # 标记操作（高频卡片状态管理，放最上面，与卡片角标一致）。
         menu.add_command(
             label="取消置顶" if sid in self._pinned else "置顶",
             command=lambda: self.controller.toggle_session_pin(sid),
@@ -2585,14 +2868,12 @@ class SessionColumn:
 
         menu.add_separator()
 
-        # Session info sub-items
         menu.add_command(
             label="查看会话记录",
             command=lambda: self.controller.show_transcript(report, self._reports),
             image=ui_icon(self.container, "outline"), compound="left",
         )
 
-        # LLM 深度解读分组（独立一组，高阶洞察直达）
         _sparkle = ui_icon(self.container, "sparkle")
         _layers = ui_icon(self.container, "layers")
         menu.add_command(
@@ -2619,14 +2900,11 @@ class SessionColumn:
         )
 
         menu.add_separator()
-        # File location
         menu.add_command(
             label=f"在{_file_manager_label()}中打开",
             command=lambda: self._open_session_file(report),
             image=ui_icon(self.container, "folder"), compound="left",
         )
-
-        # Copy actions（复制后状态栏反馈「已复制 "…"」）
         menu.add_command(
             label="复制会话路径",
             command=lambda: self._copy_text(str(report.meta.path)),
@@ -2635,8 +2913,6 @@ class SessionColumn:
 
         menu.add_separator()
 
-        # Destructive action — last item, gated behind a二次确认对话框.
-        # 物理删除优先；Devin 云端 / T3 无法安全物理删除 → 菜单直说「隐藏」。
         from tcer.core import delete as core_delete
         ident = core_delete.identity_from_meta(report.meta)
         mode = core_delete.deletion_mode(ident)
@@ -2675,28 +2951,375 @@ class SessionColumn:
         open_in_file_manager(str(report.meta.path))
 
     def clear_selection(self) -> None:
-        if self._selected is not None:
-            self._selected.set_selected(False)
-        self._selected = None
+        if self._selected_sid is not None:
+            self._selected_sid = None
+            self._redraw()
 
-    def select_by_sid(self, sid: str, *, notify=True) -> bool:
+    def select_by_sid(self, sid: str, *, notify: bool = True) -> bool:
         """Select the card whose session id matches ``sid``; return True if found."""
-        for card, r in zip(self._cards, self._reports):
-            if (r.meta.session_id or r.meta.path.stem) == sid:
-                self._select(card, sid, notify=notify)
-                return True
-        # 分批构建尚未完成：记下待选，最后一批建完时补发。
-        if getattr(self, "_pending_reports", None):
-            self._pending_select_sid = sid
+        if any(row.sid == sid for row in self._rows):
+            self._select(sid, notify=notify)
+            return True
         return False
+
+class _TileVar:
+    """轻量 StringVar 替身（零 Tcl 变量开销），供 ``_CanvasMetricTile`` 兼容 ``.var.get()``。"""
+
+    __slots__ = ("_val",)
+
+    def __init__(self, value: str = "-") -> None:
+        self._val = value
+
+    def get(self) -> str:
+        return self._val
+
+    def set(self, value: str) -> None:
+        self._val = str(value)
+
+
+
+
+class _CanvasMetricTile:
+    """MetricPanel 单指标槽位（纯 Python 对象，零子 HWND，由所属 ``_MetricGridCanvas`` 统一绘制）。
+
+    提供与 ``widgets.MetricCell`` 一致的取值/设值/量宽/``cget("text"|"fg")`` 接口，
+    单分组整张指标网格仅占 1 个 Win32 HWND（原 93 格 × 5 = 465 个 HWND → 4 个）。
+    """
+
+    def __init__(self, grid_canvas: "_MetricGridCanvas", metric, on_click=None, *,
+                 approx: bool = False) -> None:
+        from .metric_defs import FEATURED_KEYS
+        self.metric = metric
+        self._grid_canvas = grid_canvas
+        self._approx = approx
+        self._featured = metric.key in FEATURED_KEYS
+        self._on_click = on_click
+        self._pad_x = dpi_pixels(grid_canvas, 10)
+        self._title_fg = theme.LEVEL_COLORS.get(metric.level, theme.LEVEL_BASIC)
+        self._mid_text: str = metric.unit or ""
+        self._mid_font = theme.FONT_UI_SMALL
+        self._sub_text: str = ""
+        self._sub_font = theme.FONT_UI_SMALL
+        self.var = _TileVar("-")
+        self._fg: str = theme.VALUE_NEUTRAL
+        self._value_font = theme.FONT_VALUE_LG if self._featured else theme.FONT_VALUE
+        self._shown: bool = False
+        self._row: int = 0
+        self._col: int = 0
+        self._colspan: int = 1
+        self._bbox: tuple[int, int, int, int] | None = None
+        self._wraplength: int = 0
+
+    @property
+    def key(self) -> str:
+        return self.metric.key
+
+    def cget(self, attr: str):
+        if attr == "text":
+            return self.var.get()
+        if attr in ("fg", "foreground"):
+            return self._fg
+        if attr == "wraplength":
+            return self._wraplength
+        return ""
+
+    def minimum_width(self) -> int:
+        """完整标题、说明及最长数值词元所需的格宽。"""
+        c = self._grid_canvas
+        widths = [cached_font(c, theme.FONT_UI).measure(self.metric.name)]
+        if self._mid_text:
+            widths.append(cached_font(c, self._mid_font).measure(self._mid_text))
+        if self._sub_text:
+            widths.append(cached_font(c, self._sub_font).measure(self._sub_text))
+        val_txt = self.var.get()
+        if val_txt:
+            vf = cached_font(c, self._value_font)
+            for part in val_txt.split():
+                widths.append(vf.measure(part))
+        return max(widths, default=0) + 2 * self._pad_x + 4
+
+    def set_value(self, text: str, fg: str | None = None, sub_text: str | None = None) -> None:
+        self.var.set(text)
+        if self._featured:
+            self._value_font = theme.value_font(
+                text, mono=theme.FONT_VALUE_LG, cjk=theme.FONT_UI_LG_BOLD)
+        else:
+            self._value_font = theme.value_font(text)
+        if sub_text is not None:
+            self.set_sub_text(sub_text)
+        elif self._approx:
+            try:
+                num = float(text.replace(",", "").replace("%", "").replace("$", ""))
+                from tcer.core.format import fmt_approx_cn
+                self.set_sub_text(fmt_approx_cn(num) or "")
+            except (ValueError, TypeError):
+                self.set_sub_text("")
+        if fg is not None:
+            self._fg = fg
+        elif text == UNSUPPORTED_LABEL:
+            self._fg = theme.UNSUPPORTED_FG
+        elif text == "-":
+            self._fg = theme.VALUE_NEUTRAL
+        else:
+            self._fg = theme.FIXED_METRIC_COLORS.get(self.metric.key, theme.VALUE_NEUTRAL)
+        self._grid_canvas.schedule_redraw()
+
+    def set_mid_text(self, text: str) -> None:
+        display_text = text if text else (self.metric.unit or "")
+        self._mid_text = display_text
+        self._mid_font = theme.value_font(display_text, mono=theme.FONT_MONO, cjk=theme.FONT_UI_SMALL)
+        self._grid_canvas.schedule_redraw()
+
+    def set_sub_text(self, text: str) -> None:
+        self._sub_text = text
+        self._sub_font = theme.value_font(text, mono=theme.FONT_MONO, cjk=theme.FONT_UI_SMALL)
+        self._grid_canvas.schedule_redraw()
+
+
+class _MetricGridCanvas(tk.Canvas):
+    """单 Canvas 指标网格：整组全部指标格在 1 个 HWND 内绘制，消除数百子 HWND 的 Win32 布局/重绘开销。"""
+
+    def __init__(self, parent) -> None:
+        super().__init__(parent, bg=theme.SURFACE_CARD, highlightthickness=0, bd=0, height=1)
+        self._shown: list[_CanvasMetricTile] = []
+        self._all_tiles: list[_CanvasMetricTile] = []
+        self._hovered_key: str | None = None
+        self._last_w: int = 0
+        self._last_h: int = 1
+        self._columns: int = _PER_ROW
+        self._redraw_after: str | None = None
+        self._resize_after: str | None = None
+        self._batching: bool = False
+        self._tip = CanvasTooltip(self)
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._on_click)
+
+    def schedule_redraw(self) -> None:
+        if self._batching or self._redraw_after is not None:
+            return
+        try:
+            self._redraw_after = self.after_idle(self._flush_redraw)
+        except tk.TclError:
+            self._redraw_after = None
+
+    def _flush_redraw(self) -> None:
+        self._redraw_after = None
+        if not self.winfo_exists():
+            return
+        self.render(self._shown)
+
+    def _on_configure(self, event) -> None:
+        w = getattr(event, "width", 0)
+        if w > 8 and abs(w - self._last_w) >= 2:
+            self._last_w = w
+            if self._resize_after is not None:
+                try:
+                    self.after_cancel(self._resize_after)
+                except tk.TclError:
+                    pass
+            try:
+                self._resize_after = self.after(16, self._flush_resize)
+            except tk.TclError:
+                self._resize_after = None
+
+    def _flush_resize(self) -> None:
+        self._resize_after = None
+        if self.winfo_exists():
+            self.render(self._shown, width=self._last_w)
+
+    def render(self, shown: list[_CanvasMetricTile], *, width: int | None = None) -> None:
+        if self._redraw_after is not None:
+            try:
+                self.after_cancel(self._redraw_after)
+            except tk.TclError:
+                pass
+            self._redraw_after = None
+        self._shown = list(shown)
+        shown_set = set(self._shown)
+        for t in self._all_tiles:
+            if t not in shown_set:
+                t._shown = False
+                t._bbox = None
+        if not self._shown:
+            self.delete("all")
+            if self._last_h != 1:
+                self._last_h = 1
+                self.configure(height=1)
+            return
+
+        if width is None:
+            w = self.winfo_width()
+            if w <= 8:
+                w = self._last_w or dpi_pixels(self, 960)
+        else:
+            w = width
+        if w > 8:
+            self._last_w = w
+
+        is_hidpi = dpi_pixels(self, 96) > 96
+        columns = _PER_ROW
+        if is_hidpi and self._shown:
+            minimum_width = max(t.minimum_width() for t in self._shown) + 4
+            columns = metric_columns(w - 4, minimum_width)
+        self._columns = columns
+
+        gap_x = 4
+        gap_y = 4
+        pad_outer = 2
+        avail = max(120, w - 2 * pad_outer)
+        col_w = (avail - gap_x * (columns - 1)) / columns
+
+        title_h = cached_linespace(self, theme.FONT_UI)
+        top_pad = 6
+        bot_pad = 7
+
+        # 按行分组；先绘文字并读真实 bbox 高，再按整行最大高在底层画等高圆角卡（永不裁切折行文本）
+        rows: list[list[tuple[_CanvasMetricTile, int, int, int, int]]] = []
+        n_shown = len(self._shown)
+        for i, t in enumerate(self._shown):
+            r = i // columns
+            c = i % columns
+            span = columns if (columns < _PER_ROW and i == n_shown - 1 and c == 0) else 1
+            t._shown = True
+            t._row = r
+            t._col = c
+            t._colspan = span
+            x0 = int(round(pad_outer + c * (col_w + gap_x)))
+            x1 = int(round(pad_outer + (c + span) * col_w + (c + span - 1) * gap_x))
+            inner_w = max(40, (x1 - x0) - 2 * t._pad_x)
+            val_txt = t.var.get()
+            f_val = cached_font(self, t._value_font)
+            if is_hidpi:
+                wrap_w = max(1, inner_w - 4) if t.metric.fmt in ("", "text") else 0
+            else:
+                wrap_w = inner_w if (t.metric.fmt in ("", "text") or f_val.measure(val_txt) > inner_w) else 0
+            t._wraplength = wrap_w
+            while len(rows) <= r:
+                rows.append([])
+            rows[r].append((t, x0, x1, title_h, bot_pad))
+
+        self.delete("all")
+        y = pad_outer
+        for row_items in rows:
+            drawn: list[tuple[_CanvasMetricTile, int, int, int]] = []
+            row_h = 0
+            for t, x0, x1, th_title, bpad in row_items:
+                tag = f"mt_{t.key}"
+                bg_tag = f"mt_{t.key}_bg"
+                is_hov = (t.key == self._hovered_key and t._on_click is not None)
+                title_fg = theme.ACCENT if is_hov else t._title_fg
+                tx = x0 + t._pad_x
+                ty = y + top_pad
+                self.create_text(tx, ty, text=t.metric.name, fill=title_fg,
+                                 font=theme.FONT_UI, anchor="nw", tags=(tag, f"{tag}_title"))
+                ty += th_title
+                if t._mid_text:
+                    self.create_text(tx, ty, text=t._mid_text, fill=theme.MUTED,
+                                     font=t._mid_font, anchor="nw", tags=tag)
+                    ty += cached_linespace(self, t._mid_font)
+                ty += 1
+                val_txt = t.var.get()
+                if t._wraplength > 0:
+                    vid = self.create_text(tx, ty, text=val_txt, fill=t._fg, font=t._value_font,
+                                           anchor="nw", width=t._wraplength, tags=tag)
+                else:
+                    vid = self.create_text(tx, ty, text=val_txt, fill=t._fg, font=t._value_font,
+                                           anchor="nw", tags=tag)
+                bb = self.bbox(vid)
+                ty = (bb[3] + 1) if bb else (ty + cached_linespace(self, t._value_font) + 1)
+                if t._sub_text:
+                    self.create_text(tx, ty, text=t._sub_text, fill=theme.MUTED,
+                                     font=t._sub_font, anchor="nw", tags=tag)
+                    ty += cached_linespace(self, t._sub_font)
+                elif t._approx:
+                    ty += cached_linespace(self, t._sub_font)
+                tile_h = (ty - y) + bpad
+                if tile_h > row_h:
+                    row_h = tile_h
+                drawn.append((t, x0, x1, y))
+            for t, x0, x1, y0 in drawn:
+                y1 = y0 + row_h
+                t._bbox = (x0, y0, x1, y1)
+                self._draw_tile_bg(t)
+            y += row_h + gap_y
+        total_h = max(1, y - gap_y + pad_outer)
+        if total_h != self._last_h:
+            self._last_h = total_h
+            self.configure(height=total_h)
+
+    def _draw_tile_bg(self, t: _CanvasMetricTile) -> None:
+        if t._bbox is None:
+            return
+        x0, y0, x1, y1 = t._bbox
+        tag = f"mt_{t.key}"
+        bg_tag = f"{tag}_bg"
+        self.delete(bg_tag)
+        is_hov = (t.key == self._hovered_key and t._on_click is not None)
+        outline = theme.ACCENT if is_hov else theme.BORDER_SUBTLE
+        title_fg = theme.ACCENT if is_hov else t._title_fg
+        draw_canvas_card(
+            self, x0, y0, x1, y1, theme.RADIUS_M,
+            theme.PANEL, theme.SURFACE_CARD, outline=outline, tags=(tag, bg_tag),
+        )
+        self.tag_lower(bg_tag)
+        self.itemconfigure(f"{tag}_title", fill=title_fg)
+
+    def _draw_tile(self, t: _CanvasMetricTile) -> None:
+        self._draw_tile_bg(t)
+
+    def _hit_tile(self, x: int, y: int) -> _CanvasMetricTile | None:
+        for t in self._shown:
+            bb = t._bbox
+            if bb is not None and bb[0] <= x <= bb[2] and bb[1] <= y <= bb[3]:
+                return t
+        return None
+
+    def _on_motion(self, event) -> None:
+        t = self._hit_tile(event.x, event.y)
+        new_hov = t.key if (t is not None and t._on_click is not None) else None
+        if new_hov != self._hovered_key:
+            old_hov = self._hovered_key
+            self._hovered_key = new_hov
+            for k in (old_hov, new_hov):
+                if k is None:
+                    continue
+                tile = next((x for x in self._shown if x.key == k), None)
+                if tile is not None:
+                    self._draw_tile(tile)
+        want_cursor = CLICK_CURSOR if (t is not None and t._on_click is not None) else "arrow"
+        if str(self.cget("cursor")) != want_cursor:
+            self.configure(cursor=want_cursor)
+        if t is not None:
+            self._tip.hover(t.key, f"{t.metric.name}\n{t.metric.tip}", event.x_root, event.y_root)
+        else:
+            self._tip.hide()
+
+    def _on_leave(self, _event=None) -> None:
+        if self._hovered_key is not None:
+            old_hov = self._hovered_key
+            self._hovered_key = None
+            tile = next((x for x in self._shown if x.key == old_hov), None)
+            if tile is not None:
+                self._draw_tile(tile)
+        if str(self.cget("cursor")) != "arrow":
+            self.configure(cursor="arrow")
+        self._tip.hide()
+
+    def _on_click(self, event) -> None:
+        t = self._hit_tile(event.x, event.y)
+        if t is not None and t._on_click is not None:
+            self._tip.hide()
+            t._on_click()
+
 
 @dataclass
 class _MetricGrid:
-    """Per-grid collapse state for MetricPanel: the cells, the expander label,
-    and whether empty (「-」) cells are currently shown."""
-    frame: tk.Frame
+    """Per-grid collapse state for MetricPanel: the cells and single-Canvas grid."""
+    frame: _MetricGridCanvas
     cells: list
-    expander: tk.Label
+    expander: tk.Label | None
     expander_row: int
     expanded: bool = False
     width: int = 0
@@ -2852,8 +3475,8 @@ class MetricPanel:
         Tooltip(self._mode_btn, "点击切换：【简要版】仅展示有数据的指标；【完整版】展开全量指标槽位。")
 
         # 保持旧属性与测试兼容别名
-        self._h_cost = tk.Label(h, text="$0.00")
-        self._h_loc = tk.Label(h, text="+0 行")
+        self._h_cost = tk.Label(h, text="$0.00", bg=theme.SURFACE_CARD, fg=theme.WARNING)
+        self._h_loc = tk.Label(h, text="+0 行", bg=theme.SURFACE_CARD, fg=theme.FG)
         self._chips["_sum_token"] = (self._h_cost, self._h_cost)
         self._chips["_sum_code"] = (self._h_loc, self._h_loc)
         self._chips["_sum_prompt"] = (self._h_dur, self._h_dur)
@@ -2924,10 +3547,11 @@ class MetricPanel:
 
     def _build_metric_grid(self, metrics, parent=None) -> None:
         parent = parent or self.container
-        grid = tk.Frame(parent, bg=theme.SURFACE_CARD, padx=2, pady=2)
+        grid = _MetricGridCanvas(parent)
         grid.pack(fill="x", pady=(0, 0))
-        cells: list[MetricCell] = []
-        for i, metric in enumerate(metrics):
+        cells: list[_CanvasMetricTile] = []
+        from .metric_defs import APPROX_KEYS
+        for metric in metrics:
             if metric.key == "tools":
                 on_click = self.controller.show_tool_calls
             elif metric.key == "models":
@@ -2940,64 +3564,54 @@ class MetricPanel:
                 on_click = self.controller.show_cost_breakdown
             else:
                 on_click = None
-            from .metric_defs import APPROX_KEYS
-            cell = MetricCell(grid, metric, on_click=on_click,
-                              approx=metric.key in APPROX_KEYS)
-            cell.frame.grid(row=i // _PER_ROW, column=i % _PER_ROW, sticky="nsew", padx=2, pady=2)
+            cell = _CanvasMetricTile(grid, metric, on_click=on_click,
+                                     approx=metric.key in APPROX_KEYS)
             self._cells[metric.key] = cell
-            self._chips[metric.key] = (cell.value, cell.approx_lbl or cell.value)
+            self._chips[metric.key] = (cell, cell)
             cells.append(cell)
-
-        # 等宽列（uniform）：各分组网格同宽，列线跨组对齐；超长值（模型列表等）由
-        # MetricCell 按格宽自动折行，不撑宽本列。
-        for c in range(_PER_ROW):
-            grid.grid_columnconfigure(c, weight=1, uniform="metric")
-
-        exp_row = len(metrics)
-        expander = tk.Label(grid, text="", bg=theme.PANEL, fg=theme.MUTED,
-                            font=theme.FONT_UI_SMALL_BOLD, anchor="w", cursor=CLICK_CURSOR)
-        expander.grid(row=exp_row, column=0, columnspan=_PER_ROW,
-                      sticky="w", pady=(1, 0))
-        expander.grid_remove()
-        state = _MetricGrid(frame=grid, cells=cells, expander=expander,
-                            expander_row=exp_row, expanded=False)
-        expander.bind("<Button-1>", lambda e, s=state: self._toggle(s))
+        grid._all_tiles = cells
+        state = _MetricGrid(frame=grid, cells=cells, expander=None,
+                            expander_row=len(metrics), expanded=False)
         self._grids.append(state)
-        if dpi_pixels(grid, 96) > 96:
-            grid.bind("<Configure>", lambda e, s=state: self._resize_grid(s, e.width))
 
     def update(self, report) -> None:
         vals = report_values(report)
-        for key, cell in self._cells.items():
-            cell.set_value(vals.get(key, "-"))
-        u = report.usage
-        turns_cell = self._cells.get("turns")
-        if turns_cell:
-            skipped = getattr(u, "empty_usage_skipped", 0)
-            turns_cell.set_sub_text(f"+{skipped} 跳过" if skipped else "")
+        for state in self._grids:
+            state.frame._batching = True
+        try:
+            for key, cell in self._cells.items():
+                cell.set_value(vals.get(key, "-"))
+            u = report.usage
+            turns_cell = self._cells.get("turns")
+            if turns_cell:
+                skipped = getattr(u, "empty_usage_skipped", 0)
+                turns_cell.set_sub_text(f"+{skipped} 跳过" if skipped else "")
 
-        from tcer.core import format as _fmt
-        started_cell = self._cells.get("started")
-        if started_cell:
-            st_ms = getattr(u, "started_at", None)
-            date_str = _fmt.fmt_dt(st_ms, _fmt.FMT_DATE) if st_ms else ""
-            started_cell.set_mid_text(date_str if date_str != "-" else "")
-            started_cell.set_sub_text("")
+            from tcer.core import format as _fmt
+            started_cell = self._cells.get("started")
+            if started_cell:
+                st_ms = getattr(u, "started_at", None)
+                date_str = _fmt.fmt_dt(st_ms, _fmt.FMT_DATE) if st_ms else ""
+                started_cell.set_mid_text(date_str if date_str != "-" else "")
+                started_cell.set_sub_text("")
 
-        last_time_cell = self._cells.get("last_time")
-        if last_time_cell:
-            end_ms = getattr(u, "ended_at", None)
-            date_str = _fmt.fmt_dt(end_ms, _fmt.FMT_DATE) if end_ms else ""
-            last_time_cell.set_mid_text(date_str if date_str != "-" else "")
-            last_time_cell.set_sub_text("")
+            last_time_cell = self._cells.get("last_time")
+            if last_time_cell:
+                end_ms = getattr(u, "ended_at", None)
+                date_str = _fmt.fmt_dt(end_ms, _fmt.FMT_DATE) if end_ms else ""
+                last_time_cell.set_mid_text(date_str if date_str != "-" else "")
+                last_time_cell.set_sub_text("")
 
-        tools_cell = self._cells.get("tools")
-        if tools_cell:
-            tc = getattr(u, "tool_calls", None) or {}
-            n_types = len(tc)
-            tools_cell.set_mid_text(f"{n_types} 种工具" if n_types else "")
-            tools_cell.set_sub_text("")
-        self._apply_key_value_colors(report)
+            tools_cell = self._cells.get("tools")
+            if tools_cell:
+                tc = getattr(u, "tool_calls", None) or {}
+                n_types = len(tc)
+                tools_cell.set_mid_text(f"{n_types} 种工具" if n_types else "")
+                tools_cell.set_sub_text("")
+            self._apply_key_value_colors(report)
+        finally:
+            for state in self._grids:
+                state.frame._batching = False
         for state in self._grids:
             self._apply_grid(state)
 
@@ -3037,10 +3651,16 @@ class MetricPanel:
         self._h_dur.config(text="耗时 -")
         self._h_cost.config(text="$0.00")
         self._h_loc.config(text="+0 行")
-        for cell in self._cells.values():
-            cell.set_value("-")
-            cell.set_mid_text("")
-            cell.set_sub_text("")
+        for state in self._grids:
+            state.frame._batching = True
+        try:
+            for cell in self._cells.values():
+                cell.set_value("-")
+                cell.set_mid_text("")
+                cell.set_sub_text("")
+        finally:
+            for state in self._grids:
+                state.frame._batching = False
         for state in self._grids:
             self._apply_grid(state)
 
@@ -3082,28 +3702,10 @@ class MetricPanel:
         full = getattr(self, "_full_mode", False) or state.expanded
         if full:
             shown = state.cells
-            hidden = []
         else:
             shown = [c for c in state.cells
                      if c.key in BRIEF_METRIC_KEYS and c.var.get() not in ("-", UNSUPPORTED_LABEL)]
-            hidden = [c for c in state.cells if c not in shown]
-
-        columns = _PER_ROW
-        if dpi_pixels(state.frame, 96) > 96 and shown:
-            minimum_width = max(c.minimum_width() for c in shown) + 4
-            columns = metric_columns(state.frame.winfo_width() - 4, minimum_width)
-        for column in range(_PER_ROW):
-            state.frame.grid_columnconfigure(column, weight=int(column < columns),
-                                             uniform="metric" if column < columns else "")
-        for i, c in enumerate(shown):
-            span = columns if columns < _PER_ROW and i == len(shown) - 1 and i % columns == 0 else 1
-            c.frame.grid(row=i // columns, column=i % columns,
-                         columnspan=span, sticky="nsew", padx=2, pady=2)
-        for c in hidden:
-            c.frame.grid_remove()
-
-        # 彻底移除各网格底部的机械展开行，由顶部的【简要版/完整版】全局切换
-        state.expander.grid_remove()
+        state.frame.render(shown)
 # --------------------------------------------------------------------------- #
 
 
@@ -3133,19 +3735,20 @@ class ModelCompareView:
     def update(self, reports) -> None:
         from tcer.core.metrics import compare_models
         self._models = compare_models(reports)
-        # Rebuild entire grid
-        for w in self._container.winfo_children():
-            w.destroy()
-        if not self._models:
-            tk.Label(self._container, text="无模型数据", bg=theme.BG, fg=theme.MUTED,
-                     font=theme.FONT_UI, pady=40).pack()
-            return
-        self._build_header()
-        # Per-model metric groups now come from the SSOT (metric_defs.MODEL_GROUPS):
-        # labels, formatting, tooltips and 好坏方向 all live there, shared with the
-        # other tabs' metric metadata.
-        for group in MODEL_GROUPS:
-            self._build_group(group)
+        with suspend_redraw(self._container):
+            # Rebuild entire grid
+            for w in self._container.winfo_children():
+                w.destroy()
+            if not self._models:
+                tk.Label(self._container, text="无模型数据", bg=theme.BG, fg=theme.MUTED,
+                         font=theme.FONT_UI, pady=40).pack()
+                return
+            self._build_header()
+            # Per-model metric groups now come from the SSOT (metric_defs.MODEL_GROUPS):
+            # labels, formatting, tooltips and 好坏方向 all live there, shared with the
+            # other tabs' metric metadata.
+            for group in MODEL_GROUPS:
+                self._build_group(group)
 
     def _build_header(self) -> None:
         """Model summary（多模型时附成本占比条与圆角细描边模型卡片组）。"""
@@ -3160,7 +3763,7 @@ class ModelCompareView:
         tk.Label(hdr_row, text="模型对比", bg=theme.SURFACE_CARD, fg=theme.FG_WHITE,
                  font=theme.FONT_HEADING, anchor="w").pack(side="left")
         n_mod = len(self._models)
-        subtitle = f"共 {n_mod} 个模型对比" if n_mod > 1 else "单模型深度表现"
+        subtitle = f"共 {n_mod} 个模型对比" if n_mod > 1 else "单模型数据"
         tk.Label(hdr_row, text=f" · {subtitle}", bg=theme.SURFACE_CARD, fg=theme.MUTED,
                  font=theme.FONT_UI_SMALL, anchor="w").pack(side="left")
 
@@ -3327,7 +3930,7 @@ class ModelCompareView:
                 mc = self._models[0]
                 val = model_display(mc, key)
                 val_lbl = tk.Label(row, text=val, bg=row_bg,
-                                   fg=row_colors.get(0, theme.FG_WHITE),
+                                   fg=row_colors.get(0, theme.VALUE_NEUTRAL),
                                    font=theme.value_font(val), anchor="e")
                 val_lbl.pack(side="right", padx=(8, 16))
                 if tip_text:
@@ -3851,12 +4454,12 @@ def _dynamics_terminal_state(dyn: dict) -> str:
     return "wandering"
 
 
-# 终态四态 → 态势徽章文案/配色（与 _dynamics_terminal_state 键位一一对应）
+# 终态四态 → 徽章文案/配色（与 _dynamics_terminal_state 键位一一对应）
 _DYNAMIC_STATE_BADGES = {
-    "dirac": ("精准收敛 · 达成目标", theme.SUCCESS, theme.DIRAC_CORE_BG),
-    "escaped": ("成功破局 · 达成收敛", theme.SUCCESS, theme.DIRAC_CORE_BG),
-    "trapped": ("陷入泥潭 · 循环死锁", theme.ERROR, theme.ERROR_TINT_BG),
-    "wandering": ("方向发散 · 未能收敛", theme.WARNING, theme.WARN_TINT_BG),
+    "dirac": ("平稳收敛 · 达成目标", theme.SUCCESS, theme.DIRAC_CORE_BG),
+    "escaped": ("纠偏后收敛", theme.SUCCESS, theme.DIRAC_CORE_BG),
+    "trapped": ("循环卡壳 · 未完成", theme.ERROR, theme.ERROR_TINT_BG),
+    "wandering": ("方向发散 · 未收敛", theme.WARNING, theme.WARN_TINT_BG),
 }
 
 
@@ -3876,10 +4479,10 @@ class PhasePortraitWidget:
     def __init__(self, parent) -> None:
         from .charts import _ChartTooltip, _aa_layer_flat
         self._aa_layer_flat = _aa_layer_flat
-        self.container = tk.Frame(parent, bg=theme.PANEL_2, highlightthickness=1,
-                                  highlightbackground=theme.BORDER)
+        self.container = RoundedFrame(parent, fill=theme.SURFACE_CARD,
+                                      outline=theme.BORDER_SUBTLE, radius=theme.RADIUS_L)
         self.head = tk.Frame(self.container, bg=theme.CARD_HEADER_BG, padx=10, pady=5)
-        self.head.pack(fill="x")
+        self.head.pack(fill="x", padx=4, pady=(4, 0))
 
         # 第一行：主控栏（标题 + 视图模式切换 | 右侧四能力条）
         row_top = tk.Frame(self.head, bg=theme.CARD_HEADER_BG)
@@ -3945,11 +4548,11 @@ class PhasePortraitWidget:
         btn_rst.pack(side="left", padx=(3, 1))
 
         Tooltip(self.zoom_frame,
-                "视口缩放与平移漫游：\n"
-                "• 鼠标滚轮：以当前光标为中心自适应无级缩放 (100%~500%)；\n"
-                "• 拖拽漫游：鼠标中键/右键或按住空白处拖拽平滑漫游；\n"
-                "• 单击复位：一键归位；\n"
-                "• 分级展现 (LOD)：放大时自动展开被折叠抽稀的微观轮次。")
+                "缩放与平移：\n"
+                "• 滚轮：以光标为中心缩放 (100%~500%)；\n"
+                "• 拖拽：中键/右键或拖空白处平移；\n"
+                "• 复位：恢复默认视角；\n"
+                "• 放大时自动展开折叠的中间轮次。")
         self.caps_frame = tk.Frame(row_top, bg=theme.CARD_HEADER_BG)
         self.caps_frame.pack(side="right")
 
@@ -3961,11 +4564,11 @@ class PhasePortraitWidget:
                                     font=theme.FONT_UI_SMALL, padx=6, pady=1)
         self.state_badge.pack(side="left")
         Tooltip(self.state_badge,
-                "整场会话最终交付态势：\n"
-                "• 精准收敛：无多余冗余生成，代码直达用户真实目标；\n"
-                "• 成功破局：虽曾遭遇死锁或偏离，但最终成功逃逸达成收敛；\n"
-                "• 陷入泥潭：落入惯性套路，反复打补丁未脱困；\n"
-                "• 持续发散：语义偏离过大且发散，未能达成目标。")
+                "会话最终状态：\n"
+                "• 平稳收敛：改动直接符合目标，返工少；\n"
+                "• 纠偏后收敛：中途卡壳或跑偏，但最后拉回并完成；\n"
+                "• 循环卡壳：反复打补丁或重试，未解决；\n"
+                "• 方向发散：偏离目标过大，未完成。")
 
         self.lyapunov_badge = tk.Label(row_badges, text="", bg=theme.CARD_HEADER_BG,
                                        font=theme.FONT_UI_SMALL, padx=6, pady=1)
@@ -3996,10 +4599,10 @@ class PhasePortraitWidget:
                                     font=theme.FONT_UI_SMALL, padx=6, pady=1)
         self.swarm_badge.pack(side="left", padx=(6, 0))
         Tooltip(self.swarm_badge,
-                "多智能体协同分（2026 Swarm Synergy）：\n"
-                "量化评估派生的并行子代理（探查/执行/审查等分工）究竟是在帮忙推进，\n"
-                "还是带来了额外的离心发散噪音与沟通损耗。")
-        self.cap_lbl = tk.Label(self.head, text="")  # 兼容测试与标量文本读取
+                "多智能体协同分：\n"
+                "评估并行子代理（探查/执行/审查等）是否真的推进了任务，\n"
+                "还是增加了返工和额外开销。")
+        self.cap_lbl = tk.Label(self.head, text="", bg=theme.CARD_HEADER_BG, fg=theme.MUTED)  # 兼容测试与标量文本读取
 
         self.canvas = tk.Canvas(self.container, bg=theme.BG, height=495,
                                 highlightthickness=0, cursor=CLICK_CURSOR)
@@ -4143,14 +4746,14 @@ class PhasePortraitWidget:
         caps = self._data.get("capabilities") or {}
         if isinstance(caps, dict) and caps:
             items = [
-                ("意图降熵", "意图降熵力", caps.get("intent_formalization"),
-                 "衡量首轮需求形式化与边界把控能力。\n高分代表约束严谨清晰，前置消减不确定性；低分代表需求模糊宽泛。"),
-                ("偏离敏锐", "偏离感知敏锐度", caps.get("drift_sensitivity"),
-                 "衡量对代码架构违背与局部死修的嗅觉。\n高分代表敏锐察觉偏离并主动挂起；低分代表盲目打补丁或侵入底层资产。"),
-                ("反馈收敛", "反馈收敛效率", caps.get("feedback_mutual_info"),
-                 "衡量纠偏指令的互信息密度与介入时机。\n高分代表反馈精准向心制导；低分代表盲目试探或止损严重滞后。"),
-                ("认知平衡", "认知负债平衡力", caps.get("epistemic_balance"),
-                 "衡量先探查再动刀、控制先验不确定性的掌控力。\n高分代表充分探查再精准动刀；低分代表盲目在认知盲区切削底层代码。"),
+                ("需求清晰", "需求理解力", caps.get("intent_formalization"),
+                 "首轮需求是否说清目标和约束。\n高分：边界明确；低分：需求模糊宽泛。"),
+                ("跑偏察觉", "跑偏察觉速度", caps.get("drift_sensitivity"),
+                 "发现改偏或原地打转的速度。\n高分：能及时察觉停手；低分：反复打补丁。"),
+                ("纠偏响应", "纠偏响应效率", caps.get("feedback_mutual_info"),
+                 "用户纠偏是否具体、AI 是否按提示调整。\n高分：纠偏有效；低分：反复试探或止损太晚。"),
+                ("先查后改", "先查后改克制力", caps.get("epistemic_balance"),
+                 "是否先读清代码再动手。\n高分：先查后改；低分：没看清上下文就直接大改。"),
             ]
             for short_name, full_name, score, desc in items:
                 if score is None:
@@ -4161,30 +4764,34 @@ class PhasePortraitWidget:
                     s_val = 50
                 if s_val >= 65:
                     col = theme.SUCCESS
-                    tier_desc = "优秀 / 敏锐向心"
+                    tier_desc = "良好"
                 elif s_val < 40:
                     col = theme.ERROR
-                    tier_desc = "严重受困 / 偏离失控"
+                    tier_desc = "偏弱"
                 else:
                     col = theme.WARNING
-                    tier_desc = "迟缓中等 / 震荡游走"
+                    tier_desc = "一般"
 
-                chip = tk.Frame(self.caps_frame, bg=theme.PANEL_2, highlightthickness=1,
-                                highlightbackground=theme.BORDER, padx=6, pady=2)
+                chip = RoundedFrame(self.caps_frame, fill=theme.PANEL_2,
+                                    parent_bg=theme.CARD_HEADER_BG,
+                                    outline=theme.BORDER_SUBTLE, radius=theme.RADIUS_S)
                 chip.pack(side="left", padx=3)
-                l_name = tk.Label(chip, text=f"{short_name} ", bg=theme.PANEL_2, fg=theme.MUTED,
+                chip_in = tk.Frame(chip, bg=theme.PANEL_2, padx=6, pady=2)
+                chip_in.pack(padx=2, pady=1)
+                l_name = tk.Label(chip_in, text=f"{short_name} ", bg=theme.PANEL_2, fg=theme.MUTED,
                                   font=theme.FONT_UI_SMALL)
                 l_name.pack(side="left")
-                l_score = tk.Label(chip, text=str(score), bg=theme.PANEL_2, fg=col,
+                l_score = tk.Label(chip_in, text=str(score), bg=theme.PANEL_2, fg=col,
                                    font=theme.FONT_UI_SMALL_BOLD)
                 l_score.pack(side="left")
 
                 tip_text = (
                     f"{full_name}：{score} 分（{tier_desc}）\n"
                     f"{desc}\n"
-                    "评分参考：≥65 敏锐向心 · 40-64 迟缓游走 · <40 严重受困"
+                    "评分参考：≥65 良好 · 40-64 一般 · <40 偏弱"
                 )
                 tip = Tooltip(chip, tip_text)
+                tip.bind_widget(chip_in)
                 tip.bind_widget(l_name)
                 tip.bind_widget(l_score)
 
@@ -4381,15 +4988,15 @@ class PhasePortraitWidget:
             prev_ds = metrics.ds_of(self._pts[self._selected_node_idx - 1][2])
             dds = ds_val - prev_ds
             delta_ds_str = f" ({'↓' if dds < 0 else '↑'}{abs(dds):.4f})"
-        vec_cn = {"positive": "向心推进", "convergent": "向心收敛", "negative": "离心偏离",
-                  "divergent": "离心发散", "trapped": "泥潭受困", "neutral": "常规平衡"}.get(vec_val, vec_val)
+        vec_cn = {"positive": "接近目标", "convergent": "接近目标", "negative": "偏离目标",
+                  "divergent": "偏离目标", "trapped": "循环卡壳", "neutral": "维持现状"}.get(vec_val, vec_val)
         c.create_text(cx0 + 12, cy0 + 38,
-                      text=f"语义偏离 Ds: {ds_val:.4f}{delta_ds_str} · 矢量: {vec_cn}",
+                      text=f"语义偏离 Ds: {ds_val:.4f}{delta_ds_str} · 方向: {vec_cn}",
                       fill=theme.ACCENT, font=theme.FONT_UI_SMALL, anchor="w")
 
-        # 行 3：阶段与负债势能（平实语）
+        # 行 3：阶段与先查后改情况
         reg_cn = {"gas": "探索期", "liquid": "构建期", "glass": "卡壳期", "crystal": "收尾期"}.get(reg_val, reg_val)
-        debt_desc = "探查充分" if ed_val <= 1.0 else ("没搞清楚就大改" if ed_val >= 4.0 else "常规推演")
+        debt_desc = "探查充分" if ed_val <= 1.0 else ("没查清就大改" if ed_val >= 4.0 else "常规推进")
         c.create_text(cx0 + 12, cy0 + 56,
                       text=f"阶段: {reg_cn} · 认知负债 Ed: {ed_val:.2f} ({debt_desc}) · 势能 V: {pot_val:.3f}",
                       fill=theme.MUTED, font=theme.FONT_UI_SMALL, anchor="w")
@@ -4506,13 +5113,13 @@ class PhasePortraitWidget:
             vec = str(node.get("vector") or "neutral").lower()
             if evt == "breakthrough" or vec in ("positive", "convergent"):
                 flux = "high"
-                note = "强负熵向心制导"
+                note = "有效纠偏"
             elif vec in ("negative", "divergent", "trapped"):
                 flux = "low"
-                note = "低互信息扰动"
+                note = "效果不明显"
             else:
                 flux = "mid"
-                note = "常规意图微调"
+                note = "常规补充"
             impulse = {"flux": flux, "note": note}
 
         return snr, impulse if isinstance(impulse, dict) else None
@@ -4543,17 +5150,17 @@ class PhasePortraitWidget:
         for bx0, bx1, by0, by1, r_turn, r_reg, r_ed in getattr(self, "_regime_boxes", []):
             if bx0 <= event.x <= bx1 and by0 - 4 <= event.y <= by1 + 4:
                 reg_names = {
-                    "gas": ("高熵气态", "源码架构探查阶段", theme.REGIME_GAS),
-                    "liquid": ("凝聚液态", "主干业务构建阶段", theme.REGIME_LIQUID),
-                    "glass": ("自旋玻璃态", "循环修补死锁阶段", theme.REGIME_GLASS),
-                    "crystal": ("晶态终态", "目标精准收敛阶段", theme.REGIME_CRYSTAL),
+                    "gas": ("探索期", "查代码、理清上下文", theme.REGIME_GAS),
+                    "liquid": ("构建期", "编写和修改代码", theme.REGIME_LIQUID),
+                    "glass": ("卡壳期", "反复修补、进展停滞", theme.REGIME_GLASS),
+                    "crystal": ("收尾期", "验证并接近完成", theme.REGIME_CRYSTAL),
                 }
                 r_title, r_desc, r_col = reg_names.get(r_reg, ("常规阶段", "", theme.MUTED))
                 lines = [
                     f"阶段演化 · 回合 T{r_turn}",
                     f"当前阶段: {r_title}",
-                    f"阶段特征: {r_desc}",
-                    f"认知负债: Ed = {r_ed:.2f} · {'探查充分' if r_ed <= 1.0 else ('常规推演' if r_ed < 4.0 else '盲区动刀')}",
+                    f"说明: {r_desc}",
+                    f"先查后改 Ed = {r_ed:.2f} · {'探查充分' if r_ed <= 1.0 else ('常规推进' if r_ed < 4.0 else '没查清就大改')}",
                 ]
                 ed_c = theme.DEBT_GLOW_SAFE if r_ed <= 1.0 else (theme.DEBT_GLOW_DANGER if r_ed >= 4.0 else theme.MUTED)
                 colors = [theme.FG_WHITE, r_col, theme.MUTED, ed_c]
@@ -4640,9 +5247,9 @@ class PhasePortraitWidget:
             lines.append(f"势能高程: V = {pe:+.2f} · {pe_desc}")
             colors.append(pe_col)
 
-            # 认知负债 Ed
+            # 先查后改 Ed
             ed = float(pt.get("epistemic_debt", 1.0))
-            ed_desc = "探查充分" if ed <= 1.0 else ("常规推演" if ed < 4.0 else "没搞清楚就大改")
+            ed_desc = "探查充分" if ed <= 1.0 else ("常规推进" if ed < 4.0 else "没查清就大改")
             ed_col = theme.DEBT_GLOW_SAFE if ed <= 1.0 else (theme.DEBT_GLOW_DANGER if ed >= 4.0 else theme.MUTED)
             lines.append(f"认知负债: Ed = {ed:.2f} · {ed_desc}")
             colors.append(ed_col)
@@ -4750,12 +5357,11 @@ class PhasePortraitWidget:
             text_hit = (tgt_x + 15 <= event.x <= tgt_x + 190) and abs(event.y - tgt_y) <= 18
             if d_circle <= 28 or text_hit:
                 lines = [
-                    "目标点 · 完全契合用户意图",
-                    "状态特征: 契合真实意图 · 语义距离 0.00",
-                    "动力学定义: 业务意图形式化收敛终点",
-                    "工程含义: 逻辑精炼紧凑，无多余冗余生成",
+                    "目标点 · 符合用户需求",
+                    "状态: 语义距离 0.00",
+                    "含义: 改动符合预期，无多余返工",
                 ]
-                colors = [theme.SUCCESS, theme.FG_WHITE, theme.MUTED, theme.MUTED]
+                colors = [theme.SUCCESS, theme.FG_WHITE, theme.MUTED]
                 self._tooltip.show(event.x, event.y, lines, colors)
                 return
 
@@ -4767,12 +5373,10 @@ class PhasePortraitWidget:
             text_hit = abs(event.x - att_x) <= 110 and abs(event.y - ty_mid) <= 18
             if d_circle <= 54 or text_hit:
                 lines = [
-                    "惯性套路区 · 套路化生成",
-                    "状态特征: 套路化生成 · 偏离危险区 · Ds 约 0.86",
-                    "动力学定义: 预训练模型的面条冗余惯性黑洞",
-                    "工程含义: 盲目机械修改、过度封装、局部重试死锁",
+                    "偏离高风险区 · Ds 约 0.86",
+                    "特征: 反复试错、过度改动或局部重试卡死",
                 ]
-                colors = [theme.ERROR, theme.FG_WHITE, theme.MUTED, theme.MUTED]
+                colors = [theme.ERROR, theme.FG_WHITE]
                 self._tooltip.show(event.x, event.y, lines, colors)
                 return
         # 4. 检测连锁反应（水床弧线）微型胶囊与弧线
@@ -4795,14 +5399,13 @@ class PhasePortraitWidget:
             capsule_hit = (bx0 <= event.x <= bx1 and by0 <= event.y <= by1)
             line_hit = (abs(event.x - lx) <= 12 and pt <= event.y <= pt + ph)
             if capsule_hit or line_hit:
-                status_desc = "已成功跨越 · 进入顺畅收敛通道" if is_crossed else "尚未跨越 · 处于核心理解阻碍期"
+                status_desc = "已越过关键卡点" if is_crossed else "尚未越过关键卡点"
                 lines = [
-                    "需求理解分水岭 · 关键转折关口",
-                    "分界线: 语义偏离度 0.55",
-                    f"当前状态: {status_desc}",
-                    "工程意义: 整个会话中最难啃的技术理解卡点，跨过后代码迅速收敛",
+                    "关键转折分界线 · Ds 0.55",
+                    f"状态: {status_desc}",
+                    "含义: 越过后改动通常开始稳定接近目标",
                 ]
-                colors = [theme.PHASE_BARRIER_CREST, theme.FG_WHITE, theme.SUCCESS if is_crossed else theme.WARNING, theme.MUTED]
+                colors = [theme.PHASE_BARRIER_CREST, theme.SUCCESS if is_crossed else theme.WARNING, theme.MUTED]
                 self._tooltip.show(event.x, event.y, lines, colors)
                 return
 
@@ -4815,17 +5418,17 @@ class PhasePortraitWidget:
             if capsule_hit or line_hit:
                 if h_stat == "intercepted":
                     h_col = theme.SUCCESS
-                    h_advice = "用户的关键反馈成功力挽狂澜，避免了全盘推翻"
+                    h_advice = "用户及时纠偏，拉回了方向"
                 elif h_stat == "breached":
                     h_col = theme.ERROR
-                    h_advice = "偏离已无法挽回，继续对话只会产生更多冗余废代码，建议新开会话"
+                    h_advice = "偏离过大，继续对话容易越改越乱，建议重开会话"
                 else:
                     h_col = theme.MUTED
-                    h_advice = "代码演化未越界，处于安全受控区间"
+                    h_advice = "未越过止损线"
                 lines = [
-                    "止损临界红线 · 语义偏离度 0.82",
-                    f"当前态势: {lbl_txt}",
-                    f"工程建议: {h_advice}",
+                    "止损线 · Ds 0.82",
+                    f"状态: {lbl_txt}",
+                    f"建议: {h_advice}",
                 ]
                 colors = [h_col, theme.FG_WHITE, theme.MUTED]
                 self._tooltip.show(event.x, event.y, lines, colors)
@@ -4834,14 +5437,13 @@ class PhasePortraitWidget:
         # 7. 检测人类外部信息注入标签
         for bx0, bx1, by0, by1, u_val, flux, note in getattr(self, "_impulse_boxes", []):
             if bx0 <= event.x <= bx1 and by0 <= event.y <= by1:
-                flux_name = "关键纠偏制导" if flux == "high" else ("常规需求微调" if flux == "mid" else "低效催促指令")
+                flux_name = "关键纠偏" if flux == "high" else ("常规补充" if flux == "mid" else "效果不明显")
                 lines = [
-                    f"用户外部指令 · 消息 U{u_val}",
-                    f"指令性质: {flux_name}",
-                    f"指令内容: {note}",
-                    "向心贡献: 注入关键负熵，引导 AI 脱离歧途",
+                    f"用户消息 U{u_val}",
+                    f"类型: {flux_name}",
+                    f"摘要: {note}",
                 ]
-                colors = [theme.PHASE_IMPULSE if flux == "high" else theme.MUTED, theme.FG_WHITE, theme.MUTED, theme.MUTED]
+                colors = [theme.PHASE_IMPULSE if flux == "high" else theme.MUTED, theme.FG_WHITE, theme.MUTED]
                 self._tooltip.show(event.x, event.y, lines, colors)
                 return
 
@@ -5936,7 +6538,7 @@ class LlmReportsView:
     原生平滑滚动的排版阅读器（段落行距、悬挂缩进、层级标题与 Markdown 标签）。
     """
 
-    _BODY_FONT = (theme.FONT_CJK, 10)
+    _BODY_FONT = theme.FONT_UI
 
     REPORT_KINDS = {
         "session":  {"label": "会话", "color": theme.CHART_PALETTE[2], "desc": "会话过程收敛解读", "icon": "session"},
@@ -6082,7 +6684,7 @@ class LlmReportsView:
         top_row.pack(fill="x", padx=10, pady=(8, 4))
         self._title_lbl = tk.Label(
             top_row, text="", bg=theme.SURFACE_CARD, fg=theme.FG_WHITE,
-            font=(theme.FONT_CJK, 12, "bold"), anchor="w", justify="left")
+            font=theme.FONT_UI_12_BOLD, anchor="w", justify="left")
         self._title_lbl.pack(side="left", fill="x", expand=True)
 
         # 右侧操作区：复制与删除按钮
@@ -6204,19 +6806,19 @@ class LlmReportsView:
 
         # 排版 Tag 配置
         self._body_lbl.tag_configure(
-            "sec_head", font=(theme.FONT_CJK, 12, "bold"),
+            "sec_head", font=theme.FONT_UI_12_BOLD,
             foreground=theme.ACCENT, spacing1=18, spacing3=6)
         self._body_lbl.tag_configure(
-            "md_head", font=(theme.FONT_CJK, 11, "bold"),
+            "md_head", font=theme.FONT_HEADING,
             foreground=theme.FG_WHITE, spacing1=12, spacing3=4)
         self._body_lbl.tag_configure(
-            "md_h1", font=(theme.FONT_CJK, 13, "bold"),
+            "md_h1", font=theme.FONT_UI_LG_BOLD,
             foreground=theme.FG_WHITE, spacing1=16, spacing3=6)
         self._body_lbl.tag_configure(
-            "md_h2", font=(theme.FONT_CJK, 11, "bold"),
+            "md_h2", font=theme.FONT_HEADING,
             foreground=theme.FG_WHITE, spacing1=12, spacing3=4)
         self._body_lbl.tag_configure(
-            "md_h3", font=(theme.FONT_CJK, 10, "bold"),
+            "md_h3", font=theme.FONT_UI_BOLD,
             foreground=theme.CHART_PALETTE[1], spacing1=10, spacing3=3)
         self._body_lbl.tag_configure(
             "body", font=self._BODY_FONT, foreground=theme.FG,
@@ -6231,12 +6833,12 @@ class LlmReportsView:
             "sub2_list_item", font=self._BODY_FONT, foreground=theme.FG,
             lmargin1=56, lmargin2=72, spacing1=2, spacing3=2)
         self._body_lbl.tag_configure(
-            "quote", font=(theme.FONT_CJK, 10, "italic"), foreground=theme.MUTED,
+            "quote", font=theme.FONT_UI_ITALIC, foreground=theme.MUTED,
             lmargin1=24, lmargin2=24, spacing1=4, spacing3=4)
         self._body_lbl.tag_configure(
-            "md_bold", font=(theme.FONT_CJK, 10, "bold"), foreground=theme.FG_WHITE)
+            "md_bold", font=theme.FONT_UI_BOLD, foreground=theme.FG_WHITE)
         self._body_lbl.tag_configure(
-            "md_italic", font=(theme.FONT_CJK, 10, "italic"))
+            "md_italic", font=theme.FONT_UI_ITALIC)
         self._body_lbl.tag_configure(
             "md_mono", font=theme.FONT_MONO,
             foreground=theme.CODE_MINT)
@@ -6460,8 +7062,8 @@ class LlmReportsView:
                 status_text = "双引擎一致"
         elif kind == "weekly":
             loc_val = r.get("net_loc", 0)
-            status_text = f"+{loc_val}行" if loc_val >= 0 else f"{loc_val}行"
-            status_fg = theme.SUCCESS if loc_val > 0 else theme.MUTED
+            status_text = f"+{loc_val:,} 行" if loc_val >= 0 else f"{loc_val:,} 行"
+            status_fg = theme.MUTED
         elif r.get("audit_warnings") == []:
             status_text = "✓ 守约"
             status_fg = theme.SUCCESS
@@ -6547,6 +7149,10 @@ class LlmReportsView:
         self._on_select()
 
     def _refresh_list(self) -> None:
+        with suspend_redraw(self.container):
+            self._refresh_list_inner()
+
+    def _refresh_list_inner(self) -> None:
         # 更新过滤胶囊样式与计数
         counts: dict[str, int] = {"all": len(self._reports), "session": 0,
                                   "dynamics": 0, "crosscheck": 0, "project": 0,
@@ -6564,7 +7170,7 @@ class LlmReportsView:
                 self._pill_frame.set_visible(btn, False)
                 continue
             self._pill_frame.set_visible(btn, True)
-            bg = theme.SEL_ROW_ACTIVE if active else theme.CONTROL_BG
+            bg = theme.ACCENT if active else theme.CONTROL_BG
             fg = theme.FG_WHITE if active else theme.MUTED
             label = {"all": "全部", "session": "会话", "dynamics": "相空间",
                      "crosscheck": "对账", "project": "项目", "compare": "对比",
@@ -7469,6 +8075,10 @@ class TermbaseView:
         self._refresh_list()
 
     def _refresh_list(self) -> None:
+        with suspend_redraw(self._list_container):
+            self._refresh_list_inner()
+
+    def _refresh_list_inner(self) -> None:
         from .widgets import Card
 
         for w in self._list_container.winfo_children():
@@ -7488,7 +8098,7 @@ class TermbaseView:
         for k, btn in self._pill_btns.items():
             cnt = counts.get(k, 0)
             active = k == self._status_filter
-            bg = theme.SEL_ROW_ACTIVE if active else theme.CONTROL_BG
+            bg = theme.ACCENT if active else theme.CONTROL_BG
             fg = theme.FG_WHITE if active else theme.MUTED
             lbl = {"all": "全部", "active": "活跃", "draft": "草稿", "deprecated": "已废弃"}.get(k, k)
             btn.config(text=f"{lbl} {cnt}", bg=bg, fg=fg)
