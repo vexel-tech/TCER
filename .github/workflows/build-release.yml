@@ -141,6 +141,7 @@ jobs:
         with:
           name: ${{ matrix.asset_name }}-${{ github.ref_name }}
           path: ${{ matrix.asset_name }}-${{ github.ref_name }}${{ matrix.ext }}
+          retention-days: 1  # release job 紧接着下载；避免历史 artifact 长期积压
 
   release:
     needs: build
