@@ -712,3 +712,63 @@ def test_2026_12_12_sync_new_and_flipped_prices():
     for k in ("gemini-4-argon", "gemini-4-carbon", "pg-gemini-4-argon", "gemini-pro-orchestrator"):
         assert pricing.resolve(k) == std_g4, k
     assert pricing.resolve("gemini-2.5-pro") == {"input": 0.75, "output": 3.75, "cache_read": 0.075, "cache_write": 0.0}
+
+
+def test_2026_12_14_pricing_audit_and_new_models():
+    """2026-12-14 全表官价复核、高危前缀防撞与新品校验。"""
+    # _meta.model_count 与实际条目数保持一致
+    raw = pricing._load()
+    assert raw["_meta"]["model_count"] == pricing.model_count()
+
+    # GPT-6.3 Astra 及常见变体/命名空间
+    astra = {"input": 8.0, "output": 40.0, "cache_read": 0.4, "cache_write": 10.0}
+    for mid in ("gpt-6.3-astra", "gpt-6.3-astra-2026-12-11",
+                "openai/gpt-6.3-astra", "gpt-6.3-astra-healthcare"):
+        assert pricing.table_key(mid) == "gpt-6.3-astra", mid
+        assert pricing.resolve(mid) == astra, mid
+
+    # MiniMax M4 Highspeed 不得前缀错落到 minimax-m4（差 2 倍）
+    assert pricing.table_key("minimax-m4-highspeed") == "minimax-m4-highspeed"
+    assert pricing.table_key("MiniMax-M4-Highspeed") == "minimax-m4-highspeed"
+    assert pricing.resolve("minimax-m4-highspeed") == {
+        "input": 1.6, "output": 6.2, "cache_read": 0.1, "cache_write": 0.0,
+    }
+
+    # GPT-6 Rosalind 不得前缀错落到 gpt-6（差 2 倍）
+    assert pricing.table_key("gpt-6-rosalind") == "gpt-6-rosalind"
+    assert pricing.resolve("gpt-6-rosalind") == {
+        "input": 10.0, "output": 50.0, "cache_read": 1.0, "cache_write": 12.5,
+    }
+
+    # Mistral Small 4 修正为官方标准价 0.15/0.60/0（含官方带日期 ID）
+    ms4 = {"input": 0.15, "output": 0.6, "cache_read": 0.0, "cache_write": 0.0}
+    assert pricing.resolve("mistral-small-4") == ms4
+    assert pricing.resolve("mistral-small-4-0-26-03") == ms4
+
+    # Gemini 3.5 Flash 已弃用路由至 gemini-3.6-flash（现行介绍价至 2026-12-31）
+    assert pricing.resolve("gemini-3.5-flash") == pricing.resolve("gemini-3.6-flash")
+
+    # Meta Muse 系列（Standard 与 Contributor 档不得互串）
+    assert pricing.resolve("muse-wonder-1.0") == {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 0.0}
+    assert pricing.resolve("muse-wonder") == pricing.resolve("muse-wonder-1.0")
+    assert pricing.resolve("muse-spark-1.3") == {"input": 1.25, "output": 4.25, "cache_read": 0.15, "cache_write": 0.0}
+    assert pricing.resolve("muse-spark-1.3-contributor") == {"input": 0.1, "output": 0.2, "cache_read": 0.002, "cache_write": 0.0}
+    assert pricing.resolve("muse-ember-1.1") == {"input": 0.07, "output": 0.35, "cache_read": 0.002, "cache_write": 0.0}
+    assert pricing.resolve("muse-ember-1.0") == {"input": 0.1, "output": 0.5, "cache_read": 0.004, "cache_write": 0.0}
+
+    # Amazon Ergo 1.0（Bedrock global/us 命名空间剥离 + 短名/连字符变体）
+    ergo = {"input": 1.0, "output": 3.0, "cache_read": 0.03, "cache_write": 1.25}
+    for mid in ("ergo-1.0", "global.amazon.ergo-1.0", "us.amazon.ergo-1.0",
+                "amazon.ergo-1.0", "amazon/ergo-1.0", "amazon-ergo", "amazon-ergo-1-0"):
+        assert pricing.resolve(mid) == ergo, mid
+
+    # Inkling 2 不得前缀错落到旧 inkling（差 6-12 倍）
+    assert pricing.table_key("inkling-2-small") == "inkling-2-small"
+    assert pricing.resolve("inkling-2-small") == {"input": 0.3, "output": 1.0, "cache_read": 0.03, "cache_write": 0.0}
+    assert pricing.table_key("inkling-2-mini") == "inkling-2-mini"
+    assert pricing.table_key("thinkingmachines/Inkling-2-Mini") == "inkling-2-mini"
+    assert pricing.resolve("inkling-2-mini") == {"input": 0.15, "output": 0.5, "cache_read": 0.015, "cache_write": 0.0}
+
+    # SubQ Savant 1.4 & Baidu ERNIE 5.5 Flash Preview
+    assert pricing.resolve("subq-savant-1.4") == {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.0}
+    assert pricing.resolve("ernie-5.5-flash-preview") == {"input": 0.28, "output": 1.13, "cache_read": 0.028, "cache_write": 0.0}

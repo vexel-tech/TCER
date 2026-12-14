@@ -674,3 +674,53 @@ def test_2026_12_12_drift_items_registered(tmp_path: Path):
     assert coverage.T3_REGISTRY["item.type"]["run_interrupt_result"][0] == coverage._I
     assert coverage.T3_REGISTRY["item.type"]["system_notice"][0] == coverage._I
     assert coverage.T3_REGISTRY["item.status"]["idle"][0] == coverage._H
+
+
+def test_2026_12_14_drift_t3_mcp_tool_source_and_omp_19_6(tmp_path: Path):
+    """2026-12-14 漂移复核：T3 外部 MCP toolSource 识别（无 toolSource 仍报未知）与 omp 19.6.0。"""
+    import sqlite3
+    from tcer.core import t3_reader as t3r
+
+    # omp 19.6.0（含 ThinkingLevel.Persistent）
+    omp_rows = _omp_rows() + [
+        {"type": "thinking_level_change", "thinkingLevel": "persistent",
+         "runtime": {"version": "19.6.0"}},
+    ]
+    omp_rep = coverage.omp_coverage([_write(tmp_path / "omp196" / "s.jsonl", omp_rows)])
+    assert omp_rep.ok, coverage.format_report(omp_rep)
+    assert not omp_rep.newer_than_census
+
+    # T3 外部 MCP 工具带 toolSource → PASS；无 toolSource 的未知动态工具 → UNKNOWN
+    db = tmp_path / "statev2.sqlite"
+    con = sqlite3.connect(db)
+    con.execute(f"create table {t3r._T3_THREADS} (thread_id text primary key, title text, created_at text, updated_at text, payload_json text)")
+    con.execute(f"create table {t3r._T3_PTURNS} (provider_turn_id text primary key, thread_id text, ordinal int, status text, started_at text, completed_at text, payload_json text)")
+    con.execute(f"create table {t3r._T3_ITEMS} (turn_item_id text primary key, thread_id text, provider_turn_id text, ordinal int, type text, status text, payload_json text)")
+    con.execute(f"insert into {t3r._T3_THREADS} values (?,?,?,?,?)",
+                ("t1", "test", "2026-12-14T00:00:00Z", "2026-12-14T00:01:00Z",
+                 json.dumps({"providerInstanceId": "antigravity_2", "modelSelection": {"model": "gemini-4-carbon"}})))
+    con.execute(f"insert into {t3r._T3_PTURNS} values (?,?,?,?,?,?,?)",
+                ("pt1", "t1", 0, "completed", "2026-12-14T00:00:01Z", "2026-12-14T00:00:10Z",
+                 json.dumps({"turnTokenUsage": {"usageStatus": "complete", "inputTokens": 100, "outputTokens": 20}})))
+    con.execute(f"insert into {t3r._T3_ITEMS} values (?,?,?,?,?,?,?)",
+                ("i1", "t1", "pt1", 0, "dynamic_tool", "failed", json.dumps({
+                    "toolName": "firecrawl.firecrawl_scrape",
+                    "toolSource": {"key": "mcp:firecrawl", "name": "firecrawl", "kind": "integration"},
+                })))
+    con.commit()
+    con.close()
+
+    rep_ok = coverage.t3_coverage([db])
+    assert rep_ok.ok, coverage.format_report(rep_ok)
+
+    # 插入一个不带 toolSource 的未知点号工具 → 必须报 UNKNOWN
+    con = sqlite3.connect(db)
+    con.execute(f"insert into {t3r._T3_ITEMS} values (?,?,?,?,?,?,?)",
+                ("i2", "t1", "pt1", 1, "dynamic_tool", "completed", json.dumps({
+                    "toolName": "mystery.write_file",
+                })))
+    con.commit()
+    con.close()
+    rep_bad = coverage.t3_coverage([db])
+    assert not rep_bad.ok
+    assert ("tool", "mystery.write_file", coverage.UNKNOWN) in _issue_keys(rep_bad)

@@ -4,8 +4,8 @@
     "source": "farion1231/cc-switch — seed_model_pricing()",
     "source_url": "https://github.com/farion1231/cc-switch/blob/main/src-tauri/src/database/schema.rs",
     "source_raw": "https://raw.githubusercontent.com/farion1231/cc-switch/main/src-tauri/src/database/schema.rs",
-    "fetched_at": "2026-12-12",
-    "ref": "main @ 2026-12-12（现价与新品同步）：新增 gpt-6.3-astra（8/40/0.4/10）、gpt-6-cyber（20/100/2/25，防前缀错落 gpt-6）、glm-5.4（1.4/4.4/0.26）、minimax-m4（0.8/3.1/0.05）、qwen4-35b-a3b（0.06/0.36/0.003/0.075）、step-5（1/2.7/0.1）、longcat-2.5（0.3/1.2/0.006）、hy4/hy4-flash（含 hunyuan- 别名）；到期翻价：gpt-5.6 全系（含 daybreak-blue）恢复标准价 5/30/0.5/6.25，gemini-4-argon/carbon（含 pg-/orchestrator 别名）恢复标准价 4/20/0.2；gemini-2.5-pro 12-01 停用路由至 gemini-3.8-flash 计价（0.75/3.75/0.075）；step-5-preview 对齐官方国际价 1/2.7/0.1；gemini-4-hydrogen 已 GA 并标注 2027-01-12 Gemini 4 缓存写 1.25× 预告",
+    "fetched_at": "2026-12-14",
+    "ref": "main @ 2026-12-14（全表官价复核与新品补齐）：核验 gpt-6.3-astra（8/40/0.4/10）及主流厂商官价；新增 minimax-m4-highspeed（1.6/6.2/0.1，防前缀错落 minimax-m4）、gpt-6-rosalind（10/50/1/12.5，防前缀错落 gpt-6）、mistral-small-4-0-26-03、Meta Muse 全系（muse-wonder-1.0/muse-spark-1.1~1.3 含 contributor 档/muse-ember-1.0~1.1）、Amazon Ergo 1.0（ergo-1.0/amazon-ergo/amazon-ergo-1.0，1/3/0.03/1.25）、Thinking Machines inkling-2-small/mini（0.3/1/0.03 与 0.15/0.5/0.015，防错落旧 inkling）、subq-savant-1.4（0.1/0.5/0.01，12-13 免费结束）、ernie-5.5-flash-preview（0.28/1.13/0.028）；修正 mistral-small-4（0.15/0.6/0）、gemini-3.5-flash（弃用路由至 gemini-3.6-flash，现行介绍价 0.75/3.75/0.075）、inkling 缓存读（0.374，12-14 退役）及 GPT-5.6/6 长上下文注解",
     "unit": "USD per 1,000,000 tokens (厂商官方 list 价；CNY 按官方汇率折算)",
     "pricing_policy": "只录厂商标准价（非限时促销/介绍价，无时间相关性）；峰谷分时录闲时档；促销价/峰时价/Batch/Priority 等多轨一律记入条目 _note（GUI 价表悬浮可见）；价差以厂商官方页裁决。选型跟 cc-switch seed_model_pricing() 热门常用列表走，旗舰 GA 模型 + 标准价已定可破例（Gemini 4 Carbon / Claude Fable 5.2 先例，2026-11-11）。",
     "fields": {
@@ -16,7 +16,7 @@
       "_note": "（可选）模型定位描述与计费特性注解，GUI 悬浮展示",
       "vendor": "模型所属厂商（如 Anthropic、OpenAI、Google、xAI、DeepSeek、Alibaba 等）"
     },
-    "model_count": 387,
+    "model_count": 406,
     "note": "可自由增删 models 条目；未匹配到的模型回退到 default（Anthropic 通用 list 价）。"
   },
   "default": {
@@ -352,6 +352,15 @@
       "_note": "OpenAI 网安专用模型，需 Daybreak Red 审批；1.05M 上下文；缓存写 30min $25、12h $50；分段：>272k 为 40/150/4/50",
       "vendor": "OpenAI"
     },
+    "gpt-6-rosalind": {
+      "display_name": "GPT-6 Rosalind",
+      "input": 10.0,
+      "output": 50.0,
+      "cache_read": 1.0,
+      "cache_write": 12.5,
+      "_note": "OpenAI 生命科学专用模型，需 Rosalind 审批；缓存写 30min $12.50、12h $25.00；分段：>272k 为 20/75/2/25",
+      "vendor": "OpenAI"
+    },
     "gpt-6": {
       "display_name": "GPT-6",
       "input": 5,
@@ -448,7 +457,7 @@
       "output": 1.2,
       "cache_read": 0.02,
       "cache_write": 0.25,
-      "_note": "分段计费：>200k 翻倍（0.4/2.4/0.04）",
+      "_note": "缓存写 30min $0.25、12h $0.50；分段：>272k 为 0.4/1.8/0.04/0.5",
       "vendor": "OpenAI"
     },
     "gpt-5.6-terra": {
@@ -457,7 +466,7 @@
       "output": 12.0,
       "cache_read": 0.2,
       "cache_write": 2.5,
-      "_note": "分段计费：>200k 翻倍（4/24/0.4）",
+      "_note": "缓存写 30min $2.50、12h $5.00；分段：>272k 为 4/18/0.4/5",
       "vendor": "OpenAI"
     },
     "gpt-5.5": {
@@ -934,10 +943,11 @@
     },
     "gemini-3.5-flash": {
       "display_name": "Gemini 3.5 Flash",
-      "input": 1.5,
-      "output": 9,
-      "cache_read": 0.15,
-      "cache_write": 0,
+      "input": 0.75,
+      "output": 3.75,
+      "cache_read": 0.075,
+      "cache_write": 0.0,
+      "_note": "已弃用并自动路由至 gemini-3.6-flash 同价计费；现行介绍价 0.75/3.75/0.075 至 2026-12-31，2027-01-01 起恢复 1.50/7.50/0.15",
       "vendor": "Google"
     },
     "gemini-3.5-flash-lite": {
@@ -1405,6 +1415,15 @@
       "_note": "MiniMax 2026-12 旗舰大模型；官方国际站标准价；无独立缓存写入计价",
       "vendor": "MiniMax"
     },
+    "minimax-m4-highspeed": {
+      "display_name": "MiniMax M4 Highspeed",
+      "input": 1.6,
+      "output": 6.2,
+      "cache_read": 0.1,
+      "cache_write": 0.0,
+      "_note": "MiniMax M4 极速档；官方国际站标准价（基准 2×）；无独立缓存写入计价",
+      "vendor": "MiniMax"
+    },
     "glm-4.7": {
       "display_name": "GLM-4.7",
       "input": 0.6,
@@ -1847,10 +1866,20 @@
     },
     "mistral-small-4": {
       "display_name": "Mistral Small 4",
-      "input": 0.1,
-      "output": 0.3,
-      "cache_read": 0.01,
-      "cache_write": 0,
+      "input": 0.15,
+      "output": 0.6,
+      "cache_read": 0.0,
+      "cache_write": 0.0,
+      "_note": "Mistral 4 代轻量模型，256k 上下文；官方标准价；无缓存读优惠",
+      "vendor": "Mistral AI"
+    },
+    "mistral-small-4-0-26-03": {
+      "display_name": "Mistral Small 4 (26-03)",
+      "input": 0.15,
+      "output": 0.6,
+      "cache_read": 0.0,
+      "cache_write": 0.0,
+      "_note": "别名跟随：Mistral Small 4 官方带日期 API 模型名；同价",
       "vendor": "Mistral AI"
     },
     "devstral-small-2-2512": {
@@ -2054,9 +2083,27 @@
       "display_name": "Inkling (Thinking Machines)",
       "input": 1.87,
       "output": 4.68,
-      "cache_read": 0,
-      "cache_write": 0,
-      "_note": "Thinking Machines 官方基准标价模型；微调版本（PEFT 256k）单价为 3.74/9.36",
+      "cache_read": 0.374,
+      "cache_write": 0.0,
+      "_note": "Thinking Machines 官方基准标价模型（2026-12-14 退役，替代为 inkling-2-small/inkling-2-mini）；微调版本（PEFT 256k）单价为 3.74/9.36",
+      "vendor": "Thinking Machines"
+    },
+    "inkling-2-small": {
+      "display_name": "Inkling 2 Small",
+      "input": 0.3,
+      "output": 1.0,
+      "cache_read": 0.03,
+      "cache_write": 0.0,
+      "_note": "Thinking Machines 2026-11 开放权重模型（Apache 2.0），1M 采样上下文；Tinker 官方标准价；无独立缓存写入计价",
+      "vendor": "Thinking Machines"
+    },
+    "inkling-2-mini": {
+      "display_name": "Inkling 2 Mini",
+      "input": 0.15,
+      "output": 0.5,
+      "cache_read": 0.015,
+      "cache_write": 0.0,
+      "_note": "Thinking Machines 2026-11 轻量开放权重模型（Apache 2.0），1M 采样上下文；Tinker 官方标准价（另有限流免费档 :free）；无独立缓存写入计价",
       "vendor": "Thinking Machines"
     },
     "claude-3-7-sonnet": {
@@ -2749,7 +2796,7 @@
       "output": 10.0,
       "cache_read": 0.2,
       "cache_write": 2.5,
-      "_note": "缓存读 0.1×、缓存写 1.25×；分段：>272k 为 4/20/0.4/5；Batch 半价",
+      "_note": "缓存读 0.1×、缓存写 1.25×；分段：>272k 为 4/15/0.4/5；Batch 半价",
       "vendor": "OpenAI"
     },
     "gpt-6-luna": {
@@ -2758,7 +2805,7 @@
       "output": 0.5,
       "cache_read": 0.01,
       "cache_write": 0.125,
-      "_note": "缓存读 0.1×、缓存写 1.25×；分段：>272k 为 0.2/1.0/0.02/0.25；Batch 半价",
+      "_note": "缓存读 0.1×、缓存写 1.25×；分段：>272k 为 0.2/0.75/0.02/0.25；Batch 半价",
       "vendor": "OpenAI"
     },
     "gpt-6-terra": {
@@ -2992,7 +3039,7 @@
       "output": 10.0,
       "cache_read": 0.1,
       "cache_write": 2.5,
-      "_note": "缓存读 0.05×（$0.10）；分段：>272k 为 4/20/0.2/5；Batch 半价",
+      "_note": "缓存读 0.05×（$0.10）；分段：>272k 为 4/15/0.2/5；Batch 半价",
       "vendor": "OpenAI"
     },
     "gpt-6.2-sol": {
@@ -3354,6 +3401,132 @@
       "cache_write": 0.0375,
       "_note": "通义千问 3.7 轻量版；无阶梯计价",
       "vendor": "Alibaba"
+    },
+    "muse-wonder-1.0": {
+      "display_name": "Muse Wonder 1.0",
+      "input": 4.0,
+      "output": 20.0,
+      "cache_read": 0.2,
+      "cache_write": 0.0,
+      "_note": "Meta Model API 旗舰推理模型（Standard 档）；全上下文统一单价，无长上下文加价",
+      "vendor": "Meta"
+    },
+    "muse-wonder": {
+      "display_name": "Muse Wonder",
+      "input": 4.0,
+      "output": 20.0,
+      "cache_read": 0.2,
+      "cache_write": 0.0,
+      "_note": "别名跟随：Meta Muse Wonder 主条目；同价",
+      "vendor": "Meta"
+    },
+    "muse-spark-1.3": {
+      "display_name": "Muse Spark 1.3",
+      "input": 1.25,
+      "output": 4.25,
+      "cache_read": 0.15,
+      "cache_write": 0.0,
+      "_note": "Meta Model API 推理主力模型（Standard 档）；全上下文统一单价；Contributor 档为 0.10/0.20/0.002",
+      "vendor": "Meta"
+    },
+    "muse-spark-1.3-contributor": {
+      "display_name": "Muse Spark 1.3 Contributor",
+      "input": 0.1,
+      "output": 0.2,
+      "cache_read": 0.002,
+      "cache_write": 0.0,
+      "_note": "Meta Model API Contributor 优惠档（授权用于模型训练）；无长上下文加价",
+      "vendor": "Meta"
+    },
+    "muse-spark-1.2": {
+      "display_name": "Muse Spark 1.2",
+      "input": 1.25,
+      "output": 4.25,
+      "cache_read": 0.15,
+      "cache_write": 0.0,
+      "_note": "Meta Model API 推理主力模型（Standard 档）；价同 muse-spark-1.3",
+      "vendor": "Meta"
+    },
+    "muse-spark-1.2-contributor": {
+      "display_name": "Muse Spark 1.2 Contributor",
+      "input": 0.1,
+      "output": 0.2,
+      "cache_read": 0.002,
+      "cache_write": 0.0,
+      "_note": "Meta Model API Contributor 优惠档（授权用于模型训练）；无长上下文加价",
+      "vendor": "Meta"
+    },
+    "muse-spark-1.1": {
+      "display_name": "Muse Spark 1.1",
+      "input": 1.25,
+      "output": 4.25,
+      "cache_read": 0.15,
+      "cache_write": 0.0,
+      "_note": "Meta Model API 推理主力模型（仅 Standard 档）；价同 muse-spark-1.3",
+      "vendor": "Meta"
+    },
+    "muse-ember-1.1": {
+      "display_name": "Muse Ember 1.1",
+      "input": 0.07,
+      "output": 0.35,
+      "cache_read": 0.002,
+      "cache_write": 0.0,
+      "_note": "Meta Model API 轻量模型，2026-12-08 发布；官方标准价（2026-12-15 23:59 PT 前公测免费）；全上下文统一单价，无长上下文加价",
+      "vendor": "Meta"
+    },
+    "muse-ember-1.0": {
+      "display_name": "Muse Ember 1.0",
+      "input": 0.1,
+      "output": 0.5,
+      "cache_read": 0.004,
+      "cache_write": 0.0,
+      "_note": "Meta Model API 轻量模型；分段：>200k 为 0.30/1.50/0.012",
+      "vendor": "Meta"
+    },
+    "ergo-1.0": {
+      "display_name": "Amazon Ergo 1.0",
+      "input": 1.0,
+      "output": 3.0,
+      "cache_read": 0.03,
+      "cache_write": 1.25,
+      "_note": "Amazon Bedrock 2026-12 开放权重前沿编程模型（1.1T/55B 激活，1M 上下文）；Global 跨区标准价（US 跨区 1.10/3.30/0.033/1.375）；30min 缓存写 $1.25；Standard/Flex/Batch 同价",
+      "vendor": "Amazon"
+    },
+    "amazon-ergo": {
+      "display_name": "Amazon Ergo",
+      "input": 1.0,
+      "output": 3.0,
+      "cache_read": 0.03,
+      "cache_write": 1.25,
+      "_note": "别名跟随：Amazon Ergo 1.0 主条目；同价",
+      "vendor": "Amazon"
+    },
+    "amazon-ergo-1.0": {
+      "display_name": "Amazon Ergo 1.0",
+      "input": 1.0,
+      "output": 3.0,
+      "cache_read": 0.03,
+      "cache_write": 1.25,
+      "_note": "别名跟随：Amazon Ergo 1.0 主条目；同价",
+      "vendor": "Amazon"
+    },
+    "subq-savant-1.4": {
+      "display_name": "SubQ Savant 1.4",
+      "input": 0.1,
+      "output": 0.5,
+      "cache_read": 0.01,
+      "cache_write": 0.0,
+      "_note": "Subquadratic 4M 超长上下文稀疏注意力推理模型，2026-12-02 发布；2026-12-13 免费期结束，现为官方标准价；全上下文统一单价",
+      "vendor": "Subquadratic"
+    },
+    "ernie-5.5-flash-preview": {
+      "display_name": "ERNIE 5.5 Flash Preview",
+      "input": 0.28,
+      "output": 1.13,
+      "cache_read": 0.028,
+      "cache_write": 0.0,
+      "_note": "百度千帆 2026-11 开放权重 MoE（280B/14B 激活，1M 上下文，Apache 2.0）；国际站标准价；思考模式同价",
+      "vendor": "Baidu"
     }
   }
 }

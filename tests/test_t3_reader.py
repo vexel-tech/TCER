@@ -623,3 +623,35 @@ def test_t3_0_1_16_new_items_and_tools(db):
     u = t3r.aggregate_usage(db, "t1")
     assert u.tool_calls == {"Task": 1}
     assert u.tool_errors == 0
+
+
+def test_t3_dynamic_tool_external_mcp_tool_source(db):
+    """T3 外部 MCP 集成工具通过 toolSource=mcp:<srv> 归一为 mcp__<srv>__<tool>；内置 t3-code 保持原映射。"""
+    _project(db, "p1", "c:/repo/a")
+    _thread(db, "t1", model="gemini-4-carbon")
+    _pturn(db, "pt1", "t1", 0, _complete())
+    _item(db, "i1", "t1", "dynamic_tool", {
+        "toolName": "firecrawl.firecrawl_scrape",
+        "toolSource": {"key": "mcp:firecrawl", "name": "firecrawl", "kind": "integration"},
+    }, status="failed")
+    _item(db, "i2", "t1", "dynamic_tool", {
+        "toolName": "create_issue",
+        "toolSource": {"key": "mcp:github", "name": "github", "kind": "integration"},
+    })
+    _item(db, "i3", "t1", "dynamic_tool", {
+        "toolName": "t3-code.tool_search",
+        "toolSource": {"key": "mcp:t3-code", "name": "t3 code", "kind": "integration"},
+    })
+    _item(db, "i4", "t1", "dynamic_tool", {
+        "toolName": "t3-code.delegate_task",
+        "toolSource": {"key": "mcp:t3-code", "name": "t3 code", "kind": "integration"},
+    })
+    u = t3r.aggregate_usage(db, "t1")
+    assert u.tool_calls == {
+        "mcp__firecrawl__firecrawl_scrape": 1,
+        "mcp__github__create_issue": 1,
+        "t3-code.tool_search": 1,
+        "Task": 1,
+    }
+    assert u.tool_errors == 1
+    assert u.tool_errors_by_tool == {"mcp__firecrawl__firecrawl_scrape": 1}

@@ -640,6 +640,17 @@ _T3_ITEM_TOOL = {
 }
 
 
+def _mcp_server_from_source(payload: dict) -> str:
+    """Extract MCP server name from T3 ``toolSource`` (``{"key": "mcp:<srv>"}``)."""
+    ts = payload.get("toolSource")
+    if not isinstance(ts, dict):
+        return ""
+    key = ts.get("key")
+    if isinstance(key, str) and key.lower().startswith("mcp:"):
+        return key[4:].strip()
+    return ""
+
+
 def _canonical_tool(raw: str, item_type: str, payload: dict) -> str:
     """Map a T3 item to a canonical tool name ("" → not a real tool call)."""
     if item_type == "dynamic_tool":
@@ -652,6 +663,17 @@ def _canonical_tool(raw: str, item_type: str, payload: dict) -> str:
         if not name:
             return "Tool"
         lower = str(name).lower().strip()
+        # External MCP integrations declare toolSource={"key": "mcp:<srv>"} and
+        # emit dotted "<srv>.<tool>" names (e.g. firecrawl.firecrawl_scrape);
+        # normalize to mcp__<srv>__<tool> to match Claude/Antigravity (#28).
+        # Built-in t3-code tools stay on the control-plane mapping path below.
+        srv = _mcp_server_from_source(payload)
+        if srv and srv.lower() != "t3-code" and not lower.startswith("mcp__"):
+            raw_s = str(name).strip()
+            pref = srv + "."
+            leaf = raw_s[len(pref):] if raw_s.lower().startswith(pref.lower()) else raw_s
+            if leaf:
+                return f"mcp__{srv}__{leaf}"
         m = re.fullmatch(r"called\s+(.+?)\s+from\s+t3-code", lower)
         if m:
             lower = m.group(1).replace("-", "_")

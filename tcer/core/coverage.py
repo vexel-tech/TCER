@@ -532,8 +532,8 @@ def report_dict(rep: CoverageReport) -> dict:
 # =========================================================================== #
 # 普查已覆盖到的各端版本（language server 版本，取自 ``<root>/log/*.log``）。
 ANTIGRAVITY_CENSUS_VERSIONS: dict[str, str] = {
-    "antigravity-cli": "1.5.29",  # CLI（agy）
-    "antigravity-acp": "1.5.29",  # T3 embedded ACP profile
+    "antigravity-cli": "1.5.30",  # CLI（agy）
+    "antigravity-acp": "1.5.30",  # T3 embedded ACP profile
     "antigravity": "2.40.0",      # 桌面 App 2.0（2.40 起日志迁至 Electron 用户目录）
 }
 
@@ -1173,7 +1173,7 @@ def codex_coverage(files: Iterable[Path] | None = None, *,
 # =========================================================================== #
 # omp / Pi 覆盖审计（2026-11-19 起；同族 JSONL，登记表共用、Pi 字段为超集）
 # =========================================================================== #
-OMP_CENSUS_VERSION = "19.5.1"
+OMP_CENSUS_VERSION = "19.6.0"
 PI_CENSUS_VERSION = ""  # Pi 无已知版本锚点（上游仓库未发版号到本地数据）
 
 OMP_PI_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
@@ -2164,8 +2164,12 @@ def _t3_provider_status(value: str) -> tuple[str, str]:
     return UNKNOWN, "未登记 provider 实例：需判断是否为新 harness/账号形态"
 
 
-def _t3_tool_status(name: str) -> tuple[str, str]:
+def _t3_tool_status(name: str,
+                    mcp_tools: dict[str, str] | None = None) -> tuple[str, str]:
     from tcer.core import t3_reader as t3r
+    if mcp_tools and name in mcp_tools:
+        srv = mcp_tools[name]
+        return _H, f"MCP 集成工具（toolSource=mcp:{srv} → mcp__{srv}__*）"
     lower = name.lower().strip()
     m = re.fullmatch(r"called\s+(.+?)\s+from\s+t3-code", lower)
     if m:
@@ -2214,6 +2218,7 @@ def t3_coverage(db_paths: Iterable[Path] | None = None, *,
 
     usage_bad: list[str] = []
     tool_bad: list[str] = []
+    mcp_tools: dict[str, str] = {}
     n_usage_bad = n_tool_bad = n_import_skipped = 0
 
     for db in db_paths:
@@ -2295,7 +2300,12 @@ def t3_coverage(db_paths: Iterable[Path] | None = None, *,
                     n_tool_items += 1
                     nm = t3r._first_str(o.get("toolName"), o.get("name"))
                     if nm:
-                        tally.add("tool", str(nm), "", f"{db}:{tid}")
+                        nm_s = str(nm)
+                        if itype == "dynamic_tool":
+                            srv = t3r._mcp_server_from_source(o)
+                            if srv and srv.lower() != "t3-code":
+                                mcp_tools[nm_s] = srv
+                        tally.add("tool", nm_s, "", f"{db}:{tid}")
 
                 if not cross_check_reader:
                     continue
@@ -2324,7 +2334,7 @@ def t3_coverage(db_paths: Iterable[Path] | None = None, *,
 
     for (dim, value), cnt in sorted(tally.counts.items(), key=lambda kv: (kv[0][0], -kv[1])):
         if dim == "tool":
-            status, note = _t3_tool_status(value)
+            status, note = _t3_tool_status(value, mcp_tools)
         elif dim == "thread.provider":
             status, note = _t3_provider_status(value)
         else:
