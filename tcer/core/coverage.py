@@ -735,11 +735,11 @@ def antigravity_coverage(roots: Iterable[Path] | None = None, *,
             all_cids.add(db.stem)
             rep.files += 1
             try:
-                conn = ar._connect_ro(db)
+                conn_cm = ar._connect_ro(db)
             except Exception:  # noqa: BLE001
                 rep.bad_json += 1
                 continue
-            try:
+            with conn_cm as conn:  # 出块即关闭：不留着库文件占用
                 for (t,) in conn.execute("select name from sqlite_master where type='table'"):
                     tally.add("db.table", t, "", str(db))
                 servers: set[str] = set()
@@ -827,8 +827,6 @@ def antigravity_coverage(roots: Iterable[Path] | None = None, *,
                     got = sum(ar._aggregate_single(db).tool_calls.values())
                     if got != expect:
                         reader_mismatch.append(f"{db} reader={got} 独立计数={expect}")
-            finally:
-                conn.close()
 
     # ---- 登记表分类 ----
     for (dim, value), cnt in sorted(tally.counts.items(), key=lambda kv: (kv[0][0], -kv[1])):

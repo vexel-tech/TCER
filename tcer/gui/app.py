@@ -757,6 +757,9 @@ class TcerGui:
                 elif kind == "project_delete":
                     _, proj, results, errors = item
                     self._on_project_delete_done(proj, results, errors)
+                elif kind == "session_delete":
+                    _, sid, proj, res, err = item
+                    self._on_session_delete_done(sid, proj, res, err)
                 elif kind == "realproj":
                     _, rows, errors = item
                     self._realproj_scanning = False
@@ -914,12 +917,16 @@ class TcerGui:
         self._save_marks()
 
     def delete_session(self, report) -> None:
-        """删除或隐藏一个会话（按源裁决），随后刷新视图。
+        """删除一个会话（去向由 ``core_delete.deletion_mode`` 裁决），随后刷新视图。
 
-        物理删除源（claude/codex/omp/pi/opencode/antigravity/devin 本地）彻底
-        清除磁盘数据（含子代理/快照/产物残留）；无法安全物理删除的（Devin 云端
-        / T3 事件溯源投影）走 TCER 级隐藏——数据不动，全部视图统计剔除。
+        有官方命令的（Codex、Antigravity CLI 根）由工具自己的官方命令删除；官方
+        没有命令行删除的（Claude 单会话、omp/Pi、OpenCode、Devin 本地）由 TCER
+        直接删除；Devin 云端 / T3 走 TCER 级隐藏——数据不动，全部视图统计剔除；
+        没有官方删除途径的不删（确认框阶段已说明原因，这里再防御一次）。
         删除后项目仍有可见会话则重算，否则刷新项目列表。
+
+        官方命令要起子进程（CLI 卡住时会等满超时），放后台线程跑，结果经 ``_q``
+        回主线程——在界面线程里同步等，窗口会「未响应」。项目删除本就如此。
         """
         from tcer.core import delete as core_delete
 
@@ -927,6 +934,21 @@ class TcerGui:
         sid = meta.session_id or (meta.path.stem if meta.path else "")
         proj = self._selected_project()
         ident = core_delete.identity_from_meta(meta, project=proj.key if proj else "")
+        if core_delete.deletion_mode(ident) == core_delete.UNSUPPORTED:
+            message_dialog(self.root, "无法删除该会话",
+                           core_delete.unsupported_reason(ident), kind="info")
+            return
+        if core_delete.deletion_mode(ident) == core_delete.OFFICIAL:
+            self.filter.set_status("正在通过官方命令删除会话…", transient=True)
+
+            def work() -> None:
+                try:
+                    res = core_delete.delete_session_identity(ident)
+                    self._q.put(("session_delete", sid, proj, res, None))
+                except Exception as e:  # noqa: BLE001 — 回主线程呈现
+                    self._q.put(("session_delete", sid, proj, None, e))
+            threading.Thread(target=work, daemon=True).start()
+            return
         try:
             res = core_delete.delete_session_identity(ident)
         except (OSError, FileNotFoundError) as e:
@@ -935,6 +957,20 @@ class TcerGui:
         except Exception as e:  # noqa: BLE001 — sqlite 锁/损坏等底层错误同样呈现
             show_error(self.root, "删除失败", f"无法删除会话 {sid[:16]}…\n{type(e).__name__}: {e}")
             return
+        self._finish_session_delete(sid, proj, res)
+
+    def _on_session_delete_done(self, sid: str, proj, res, err) -> None:
+        """后台的官方命令删除结束（``_q`` 的 ``session_delete``）：出错呈现，否则刷新。"""
+        if err is not None:
+            # 官方命令失败（RuntimeError）的消息本身已含命令与退出码，不再缀类型名。
+            detail = str(err) if isinstance(err, RuntimeError) else f"{type(err).__name__}: {err}"
+            show_error(self.root, "删除失败", f"无法删除会话 {sid[:16]}…\n{detail}")
+            return
+        self._finish_session_delete(sid, proj, res)
+
+    def _finish_session_delete(self, sid: str, proj, res) -> None:
+        """会话删完后的收尾：清标记、刷新视图、如实反馈结果。"""
+        from tcer.core import delete as core_delete
         self._remove_session_marks(sid)
 
         if self._selected_session_id == sid:
@@ -951,8 +987,10 @@ class TcerGui:
             self._current = None
             self.refresh_projects()
 
-        if res.mode == "hidden":
-            msg = "已隐藏会话 · 数据保留在本地，可在「已隐藏会话管理」恢复"
+        if res.mode == core_delete.HIDDEN:
+            title, msg = "已隐藏会话", "数据保留在本地，可在「已隐藏会话管理」恢复"
+        elif res.mode == core_delete.OFFICIAL:
+            title, msg = "已由官方命令删除会话", res.command
         else:
             parts = []
             if res.removed:
@@ -961,10 +999,33 @@ class TcerGui:
                 parts.append(f"删除 {res.rows} 行库记录")
             if res.children:
                 parts.append(f"含 {res.children} 个子会话")
-            msg = "已删除会话 · " + ("，".join(parts) if parts else "无残留")
-        if res.warnings:
-            msg += f"（{len(res.warnings)} 项残留清理失败）"
-        self.filter.set_status(msg, transient=True)
+            title, msg = "已删除会话", "，".join(parts) if parts else "无残留"
+        self.filter.set_status(f"{title} · {msg}", transient=True)
+        self._notify_deleted(title, msg)
+        self._report_delete_notes(res.reason, res.warnings)
+
+    def _notify_deleted(self, title: str, subtitle: str) -> None:
+        """删除完成的非模态反馈：在会话列页头右侧弹约 6 秒的气泡（不抢焦点）。
+
+        状态栏消息会被紧随其后的项目扫描 / 分析回调覆盖成「发现 N 个项目」，
+        靠它反馈删除结果用户基本看不到——不可恢复、且经由官方命令的操作，
+        结果必须看得见。气泡控件复用上传成功提示（与上传无耦合）。
+        """
+        try:
+            popups.UploadSuccessBubble.show(self.session_col.title_label, title, subtitle)
+        except Exception:  # noqa: BLE001 — 反馈失败不影响已完成的删除
+            pass
+
+    def _report_delete_notes(self, reason: str = "", warnings=()) -> None:
+        """删除后的如实补充：为什么没走官方命令（``reason``）、残留清理失败与
+        「其它数据根仍有副本」等需要用户知道的事项（``warnings``）。"""
+        lines = []
+        if reason:
+            lines.append(reason)
+        lines.extend(str(w) for w in warnings)
+        if lines:
+            message_dialog(self.root, "删除完成，有需要留意的事项",
+                           "\n".join(f"· {x}" for x in lines), kind="warning")
 
     def show_hidden_manager(self) -> None:
         """打开「已隐藏会话管理」弹窗；恢复后刷新视图（隐藏排除即时失效）。"""
@@ -981,8 +1042,9 @@ class TcerGui:
         """项目右键「删除项目全部会话」入口：枚举会话 → 二次确认 → 后台批量删除。
 
         项目是按工作目录分组的虚拟概念——删除只清各数据源的会话记录，
-        工作目录的代码文件完全不动。物理删除与隐藏按源逐会话裁决（devin 项目
-        可能两者混合：本地会话物理删除、云端会话隐藏）。
+        工作目录的代码文件完全不动。去向逐会话裁决（同一个项目里可能混合：
+        官方命令删除 / 直接删除 / 隐藏 / 没有官方途径不删）。全部会话都没有
+        官方删除途径时只弹说明，不进删除流程。
         """
         from tcer.core import delete as core_delete
         from . import popups
@@ -999,6 +1061,14 @@ class TcerGui:
             show_info(self.root, "删除项目", "该项目当前没有可删除的会话数据。")
             return
 
+        if core_delete.effective_modes(idents).count(core_delete.UNSUPPORTED) == len(idents):
+            message_dialog(
+                self.root, "无法删除项目会话",
+                f"项目「{views.project_label(proj)}」的 {len(idents)} 个会话都没有官方删除途径，"
+                f"TCER 不会删除它们的数据，项目照常显示。\n\n"
+                f"{core_delete.unsupported_reason(idents[0])}", kind="info")
+            return
+
         copy = views.project_delete_copy(proj, idents)
         popups.ConfirmDeletePopup(
             self.root,
@@ -1008,48 +1078,67 @@ class TcerGui:
         )
 
     def _run_project_deletion(self, proj, idents) -> None:
-        """后台线程批量删除；结果经 ``_q`` 回主线程刷新。"""
+        """后台线程批量删除；结果经 ``_q`` 回主线程刷新。
+
+        用确认框当时枚举的 ``idents``：确认与执行是同一份清单，期间新增的会话不会被误删。
+        """
         from tcer.core import delete as core_delete
         self.filter.set_status(f"正在删除项目会话… {views.project_label(proj)}")
 
         def work() -> None:
-            results, errors = [], []
-            for ident in idents:
-                try:
-                    results.append(core_delete.delete_session_identity(ident))
-                except Exception as e:  # noqa: BLE001 — 单个失败不阻断其余删除
-                    errors.append((ident, e))
+            results, errors = core_delete.delete_project_sessions(proj, idents)
             self._q.put(("project_delete", proj, results, errors))
 
         threading.Thread(target=work, daemon=True).start()
 
     def _on_project_delete_done(self, proj, results, errors) -> None:
-        n_phys = sum(1 for r in results if r.mode == "physical")
-        n_hide = sum(1 for r in results if r.mode == "hidden")
+        """批量结果如实汇总：四种去向各多少、失败明细、需要留意的事项。"""
+        from tcer.core import delete as core_delete
+        n_off = sum(r.rows for r in results if r.mode == core_delete.OFFICIAL)   # 一条官方命令可对应多个会话
+        n_phys = sum(1 for r in results if r.mode == core_delete.PHYSICAL)
+        n_hide = sum(1 for r in results if r.mode == core_delete.HIDDEN)
+        n_unsup = sum(1 for r in results if r.mode == core_delete.UNSUPPORTED)
         n_files = sum(len(r.removed) for r in results)
-        n_rows = sum(r.rows for r in results)
+        n_rows = sum(r.rows for r in results if r.mode != core_delete.OFFICIAL)
         parts = []
+        if n_off:
+            parts.append(f"官方命令删除 {n_off} 个")
         if n_phys:
             parts.append(f"物理删除 {n_phys} 个")
         if n_hide:
             parts.append(f"隐藏 {n_hide} 个")
         detail = "、".join(parts) or "0 个"
-        msg = f"项目会话清理完成 · {detail}会话"
+        bubble = f"{detail}会话"
         if n_files or n_rows:
-            msg += f"（移除 {n_files} 项磁盘对象 / {n_rows} 行库记录）"
+            bubble += f"（移除 {n_files} 项磁盘对象 / {n_rows} 行库记录）"
+        if n_unsup:
+            bubble += f" · {n_unsup} 个没有官方删除途径，未删除"
         if errors:
-            msg += f" · {len(errors)} 个失败"
+            bubble += f" · {len(errors)} 个失败"
         # 删除后项目可能整体消失（虚拟分组源无会话即无项目）——一律刷新列表。
         self._current = None
         self._selected_session_id = None
         self.refresh_projects()
-        self.filter.set_status(msg)
+        # 状态栏会被扫描完成回调覆盖，结果靠气泡呈现（见 _notify_deleted）。
+        self.filter.set_status(f"项目会话清理完成 · {bubble}")
+        self._notify_deleted("项目会话清理完成", bubble)
+        notes: list[str] = []
+        if n_unsup:
+            notes.append(f"{n_unsup} 个会话没有官方删除途径，未删除，项目里照常显示")
+        for r in results:
+            if r.reason:
+                notes.append(r.reason)
+            notes.extend(str(w) for w in r.warnings)
+        if notes:
+            message_dialog(self.root, "删除完成，有需要留意的事项",
+                           "\n".join(f"· {x}" for x in dict.fromkeys(notes)), kind="warning")
         if errors:
-            lines = [f"以下 {len(errors)} 个会话删除失败：", ""]
-            for ident, e in errors[:20]:
-                lines.append(f"· {ident.key[:24]}… — {type(e).__name__}: {e}")
+            lines = [f"以下 {len(errors)} 项删除失败：", ""]
+            for label, e in errors[:20]:
+                what = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
+                lines.append(f"· {label[:48]} — {what}")
             if len(errors) > 20:
-                lines.append(f"… 其余 {len(errors) - 20} 个从略")
+                lines.append(f"… 其余 {len(errors) - 20} 项从略")
             lines.append("\n应用运行中占用文件/数据库是常见原因——关闭对应应用后重试。")
             message_dialog(self.root, "部分会话删除失败", "\n".join(lines), kind="error", scroll=True)
 

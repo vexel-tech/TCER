@@ -747,20 +747,37 @@ class ConfirmDeletePopup:
     ``on_confirm()``。删除真正的磁盘操作由调用方在回调里完成。
 
     文案按删除模式/数据源定制（``headline``/``extra_lines``/``confirm_label``）：
-    SQLite 源带「建议先关闭应用」警示；隐藏模式（Devin 云端 / T3）说明数据不动、
-    可在隐藏管理中恢复。
+    官方命令模式写明将执行的命令；SQLite 源带「建议先关闭应用」警示；隐藏模式
+    （Devin 云端 / T3）说明数据不动、可在隐藏管理中恢复。
     """
 
     _DANGER = theme.DANGER
     _DANGER_ACTIVE = theme.DANGER_ACTIVE
+    _WRAP_PX = 440            # 正文折行宽度（与 SelectableLabel 的 wraplength 一致）
 
     def __init__(self, parent, *, title: str, session_id: str, on_confirm,
                  window_title: str = "删除会话",
                  headline: str | None = None,
                  extra_lines: tuple[str, ...] | list[str] = (),
                  confirm_label: str = "删除会话") -> None:
-        height = 360 + max(0, len(extra_lines) - 1) * 22
-        height = min(height, 520)
+        disp_title = title if len(title) <= 36 else title[:36] + "…"
+        line1 = headline or f"将永久删除本地会话“{disp_title}”"
+        line1 = line1.replace("{title}", disp_title)
+        lines = list(extra_lines) or ["将一并删除其 subagent 与 tool-results 数据，此操作不可恢复。"]
+
+        # 高度按视觉行数估算：文案里有官方命令、删除范围这类长句，会按 440px 折行，
+        # 只按条数算会把长文案挤出窗口（按钮行 pack 在最后，被裁即不可点）。
+        import math
+        import tkinter.font as tkfont
+        _f = tkfont.Font(font=theme.FONT_UI)
+
+        def _rows(text: str) -> int:
+            return sum(max(1, math.ceil(_f.measure(seg) / (self._WRAP_PX - 20)))
+                       for seg in text.split("\n"))
+        n_rows = _rows(line1) + (1 if session_id else 0) + sum(_rows(x) for x in lines)
+        height = 360 + max(0, n_rows - 3) * 22
+        height = min(height, max(420, parent.winfo_screenheight() - 140))
+
         win = _new_window(parent, window_title, f"520x{height}")
         win.transient(parent)
         win.resizable(False, False)
@@ -777,21 +794,18 @@ class ConfirmDeletePopup:
         card = SurfaceCard(win, bg=theme.SURFACE_CARD, parent_bg=theme.BG, pad_x=16, pad_y=14)
         card.pack(fill="both", expand=True, padx=20, pady=(0, 8))
         body = card.body
-        disp_title = title if len(title) <= 36 else title[:36] + "…"
-        line1 = headline or f"将永久删除本地会话“{disp_title}”"
-        SelectableLabel(body, text=line1.replace("{title}", disp_title),
+        SelectableLabel(body, text=line1,
                         bg=theme.SURFACE_CARD, fg=theme.FG, font=theme.FONT_UI,
-                        justify="left", wraplength=440).pack(fill="x", pady=(2, 0))
+                        justify="left", wraplength=self._WRAP_PX).pack(fill="x", pady=(2, 0))
         if session_id:
             SelectableLabel(body, text=f"Session ID: {session_id}",
                             bg=theme.SURFACE_CARD, fg=theme.MUTED, font=theme.FONT_MONO,
                             justify="left").pack(fill="x", pady=(4, 0))
         card.add_divider(pady=8)
-        lines = list(extra_lines) or ["将一并删除其 subagent 与 tool-results 数据，此操作不可恢复。"]
         for line in lines:
             SelectableLabel(body, text=line,
                             bg=theme.SURFACE_CARD, fg=theme.MUTED, font=theme.FONT_UI,
-                            justify="left", wraplength=440).pack(fill="x", pady=(0, 4))
+                            justify="left", wraplength=self._WRAP_PX).pack(fill="x", pady=(0, 4))
 
         # 按钮行（右对齐）
         btn_bar = tk.Frame(win, bg=theme.BG)
@@ -1466,11 +1480,12 @@ class UploadDialog:
 
 
 class UploadSuccessBubble:
-    """在活动栏上传按钮右侧弹出的主动提示气泡（通知自动上传成功）。
+    """在锚点控件右侧弹出的非模态提示气泡（通知自动上传成功、删除完成等）。
 
     显示约 6 秒后自动关闭，点击立即关闭；深色主题卡片，ACCENT 描边，无抢焦。
     """
     _current = None
+    _WRAP_PX = 520        # 说明文字的折行宽度：长句折行而不是把气泡撑到屏幕外
 
     @classmethod
     def show(cls, anchor_widget, title: str, subtitle: str, timeout_ms: int = 6000):
@@ -1522,8 +1537,10 @@ class UploadSuccessBubble:
         if subtitle:
             row2 = tk.Frame(inner, bg=theme.PANEL_2)
             row2.pack(fill="x", pady=(3, 0))
+            # 说明文字按宽度折行：项目删除的汇总是长句，不折行气泡会宽到超出屏幕。
             tk.Label(row2, text=subtitle, fg=theme.MUTED, bg=theme.PANEL_2,
-                     font=theme.FONT_UI_SMALL).pack(side="left")
+                     font=theme.FONT_UI_SMALL, justify="left",
+                     wraplength=cls._WRAP_PX).pack(side="left")
 
         def _dismiss(_event=None):
             if cls._current is bubble:
@@ -1541,7 +1558,8 @@ class UploadSuccessBubble:
         b_w = bubble.winfo_reqwidth()
         b_h = bubble.winfo_reqheight()
 
-        pos_x = x_root + w_w + 6
+        # 锚点右侧弹出；放不下就左移，整条说明留在屏幕内。
+        pos_x = min(x_root + w_w + 6, anchor_widget.winfo_screenwidth() - b_w - 8)
         pos_y = y_root + (w_h - b_h) // 2
 
         bubble.wm_geometry(f"+{pos_x}+{pos_y}")

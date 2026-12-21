@@ -43,6 +43,7 @@ import sqlite3
 import sys
 import urllib.parse
 from collections import namedtuple
+from contextlib import AbstractContextManager, closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -571,11 +572,19 @@ def _project_display_name(workspace_dir: str) -> str:
     return _basename_of(workspace_dir) or workspace_dir
 
 
-def _connect_ro(path: Path | str) -> sqlite3.Connection:
-    """Open SQLite connection in immutable read-only mode."""
+def _connect_ro(path: Path | str) -> AbstractContextManager[sqlite3.Connection]:
+    """Open SQLite connection in read-only mode; ``with _connect_ro(p) as conn:`` 出块即关闭。
+
+    必须用 :func:`contextlib.closing` 包一层：``sqlite3.Connection`` 自己的 ``with``
+    只管事务、**不关连接**，而连接处在引用循环里（语句缓存 / 游标与连接互相引用），
+    只能等循环垃圾回收顺手清掉——在那之前文件一直被本进程占着。Windows 上的后果
+    （实测 2026-12-21）：TCER 读过一个会话库之后，官方 ``agy conversations clean``
+    删它会报「文件正被另一个进程占用」，时好时坏（取决于垃圾回收跑没跑）。
+    读取全部是 ``mode=ro``，出块即关不改变任何结果。
+    """
     p = Path(path).resolve()
     # Use URI filename for read-only connection
-    return sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True)
+    return closing(sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True))
 
 
 # --------------------------------------------------------------------------- #

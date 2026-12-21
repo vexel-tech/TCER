@@ -53,7 +53,7 @@ from .widgets import (Card, CanvasTooltip, FlatMenu, FlowRow, cached_font, cache
                       MetricCell, ScrollFrame, SelectableLabel, Tooltip, flat_button, WorkbenchTab,
                       RoundedPill, RoundedSearchBox, RoundedKpiChip, RoundedFrame, SurfaceCard,
                       SegmentedControl, StatusBadge, ToggleSwitch, RoundedEntry,
-                      ask_yes_no, ask_yes_no_cancel, show_error, show_info,
+                      ask_yes_no, ask_yes_no_cancel, message_dialog, show_error, show_info,
                       get_rounded_rect_img, draw_rounded_box, draw_canvas_card)
 from .platform import CLICK_CURSOR, bind_mousewheel, dpi_pixels, suspend_redraw
 
@@ -254,13 +254,19 @@ def compact_token_count(n: int) -> str:
 def project_delete_copy(proj, idents) -> dict:
     """项目批量删除的确认弹窗文案。
 
-    明说：①删除的是会话记录不是代码；②物理/隐藏按源混合时的各自去向；
-    ③SQLite 源关闭应用的建议。
+    如实说明四件事：①删的是会话记录，不是代码；②每个会话的去向——官方命令 /
+    直接删除 / TCER 级隐藏 / 没有官方途径因而不删——各多少；③将执行的官方命令
+    及它自己的删除范围；④SQLite 源关闭应用的建议。
     """
+    from tcer.core import delete as core_delete
     source = proj.source or "claude"
     n = len(idents)
-    n_hidden = sum(1 for i in idents if i.source == "t3" or (i.source == "devin" and i.cloud))
-    n_phys = n - n_hidden
+    # 实际会走的路径：本机没有官方命令的算直接删除；Claude 项目能由 purge 处理的算官方命令。
+    modes = core_delete.effective_modes(idents, proj)
+    n_off = modes.count(core_delete.OFFICIAL)
+    n_hidden = modes.count(core_delete.HIDDEN)
+    n_unsup = modes.count(core_delete.UNSUPPORTED)
+    n_phys = modes.count(core_delete.PHYSICAL)
     name = project_label(proj)
 
     extra: list[str] = []
@@ -268,31 +274,65 @@ def project_delete_copy(proj, idents) -> dict:
         extra.append(
             f"其中 {n_phys} 个本地会话将被物理删除（不可恢复），"
             f"{n_hidden} 个云端/投影会话无法物理删除、改为在 TCER 中隐藏（可恢复）。")
-    elif n_hidden:
-        extra.append(
-            "该项目会话无法安全物理删除（云端数据/事件溯源投影），"
-            "将改为在 TCER 中隐藏——数据不动，可随时在「已隐藏会话管理」恢复。")
     else:
-        extra.append("全部会话数据（含子代理/快照/产物残留）将被物理删除，此操作不可恢复。")
+        if n_phys:
+            what = "全部会话数据" if n_phys == n else f"{n_phys} 个会话的数据"
+            extra.append(f"{what}（含子代理/快照/产物残留）将被物理删除，此操作不可恢复。")
+        if n_hidden:
+            what = "该项目会话" if n_hidden == n else f"{n_hidden} 个云端/投影会话"
+            extra.append(
+                f"{what}无法安全物理删除（云端数据/事件溯源投影），"
+                "将改为在 TCER 中隐藏——数据不动，可随时在「已隐藏会话管理」恢复。")
+    if n_off:
+        extra.append(f"{n_off} 个会话将通过工具自己的官方命令删除，此操作不可恢复。")
+    if n_unsup:
+        extra.append(
+            f"{n_unsup} 个会话没有官方删除途径，本次不会删除——它们在 TCER 里照常显示。")
 
-    if source in ("opencode", "antigravity", "devin") and n_phys:
+    # 将执行的官方命令与它自己的删除范围（只做静态判断，不运行命令）。
+    cmds = core_delete.project_official_commands(proj, idents)
+    if cmds:
+        shown = cmds[0] + (f"（共 {len(cmds)} 条，每个工作目录一条）" if len(cmds) > 1 else "")
+        extra.append(f"将执行 Claude Code 的官方命令：{shown}")
+        extra.append(
+            "删除范围由 Claude Code 自己定义：该项目的全部对话记录（含子代理）、自动记忆文件、"
+            "文件变更历史、后台任务与调试日志，以及配置文件里该项目的条目和输入历史里该项目的记录。")
+    elif n_off and source == "codex":
+        extra.append(
+            "将执行 Codex 的官方命令：codex delete --force <线程 id>，"
+            "由 Codex 自己删除线程及其派生子线程并同步会话索引。")
+    elif n_off and source == "antigravity":
+        extra.append(
+            "将执行 Antigravity CLI 的官方命令：agy conversations clean --yes <会话 id…>；"
+            "会话产物（计划、总结等文件）按官方规则保留。")
+
+    if n_phys and source in ("opencode", "antigravity", "devin"):
         appname = {"opencode": "OpenCode", "antigravity": "Antigravity", "devin": "Devin"}[source]
         extra.append(f"建议先关闭 {appname}——应用运行中的写入可能与删除冲突。")
+    elif n_off:
+        extra.append("建议先退出对应工具的交互界面——它运行中的写入可能与删除冲突。")
     extra.append("删除的只是各数据源中的会话记录——工作目录的代码文件完全不受影响。")
 
+    if n_unsup == n:
+        headline = f"项目「{name}」的 {n} 个会话都没有官方删除途径，无法删除"
+    elif n_unsup:
+        headline = f"将删除项目「{name}」的 {n - n_unsup} 个会话（另有 {n_unsup} 个无法删除）"
+    else:
+        headline = f"将删除项目「{name}」的全部 {n} 个会话"
     return {
         "window_title": "删除项目全部会话",
-        "headline": f"将删除项目「{name}」的全部 {n} 个会话",
+        "headline": headline,
         "extra_lines": extra,
-        "confirm_label": "删除全部会话",
+        "confirm_label": "删除全部会话" if not n_unsup else "删除可删除的会话",
     }
 
 
 def _delete_confirm_copy(meta) -> dict:
     """删除确认弹窗文案（按数据源/删除模式定制）。
 
-    物理删除源强调不可恢复 + SQLite 源建议关闭应用；隐藏模式（Devin 云端 /
-    T3 事件溯源）明说数据不动、可恢复、彻底删除的途径。
+    四种模式各有措辞：官方命令（写明将执行的命令与官方删除范围）、直接删除
+    （说明为什么没有走官方命令 + 不可恢复 + 应用占用警示）、隐藏（数据不动、
+    可恢复）、没有官方删除途径（不删，说明原因与可去的入口）。
     返回 ``ConfirmDeletePopup`` 的关键字参数。
     """
     from tcer.core import delete as core_delete
@@ -300,7 +340,14 @@ def _delete_confirm_copy(meta) -> dict:
     mode = core_delete.deletion_mode(ident)
     source = meta.source or "claude"
 
-    if mode == "hidden":
+    if mode == core_delete.UNSUPPORTED:
+        return {
+            "window_title": "无法删除",
+            "headline": "该会话没有官方删除途径，TCER 不会删除它的数据",
+            "extra_lines": core_delete.unsupported_reason(ident).split("\n"),
+        }
+
+    if mode == core_delete.HIDDEN:
         if source == "t3":
             extra = [
                 "T3 的数据是事件溯源投影，本地直接删除会被事件流重建复活，无法安全物理删除。",
@@ -320,21 +367,51 @@ def _delete_confirm_copy(meta) -> dict:
             "confirm_label": "隐藏会话",
         }
 
-    # 物理删除：按源定制残留范围与应用占用警示。
+    # 官方命令：写明将执行什么、由谁删、范围如何。
+    cmd = core_delete.official_command(ident)
+    if cmd:
+        if source == "codex":
+            extra = [
+                f"将执行 Codex 的官方命令：{cmd}",
+                "由 Codex 删除该线程及其派生子线程，并同步它自己的会话索引与状态库。此操作不可恢复。",
+            ]
+        else:  # antigravity CLI 根
+            extra = [
+                f"将执行 Antigravity CLI 的官方命令：{cmd}",
+                "由 Antigravity CLI 删除该会话及其子会话；会话产物（计划、总结等文件）按官方规则保留。"
+                "此操作不可恢复。",
+            ]
+        return {"extra_lines": extra}
+
+    # 直接删除：按源说明为什么没走官方命令、残留范围与应用占用警示。
     if source == "claude":
-        extra = ["将一并删除其子代理数据、文件变更历史与全部磁盘残留，此操作不可恢复。"]
+        extra = [
+            "Claude Code 没有官方的单会话删除命令，将直接删除会话文件及其子代理数据、文件变更历史、"
+            "后台任务与调试日志，此操作不可恢复。",
+            "要按官方方式删除整个项目（含自动记忆文件），请在项目上右键「删除项目全部会话」。",
+        ]
     elif source == "codex":
-        extra = ["将一并删除该线程的全部累积快照（resume 历史）与子代理线程，此操作不可恢复。"]
+        # 没装 codex、版本过旧、线程 id 不是 UUID（官方免确认删除只收 UUID）——原因不同，如实区分。
+        extra = [
+            f"{core_delete.official_unavailable_reason(ident)}，将直接删除该线程的全部累积快照"
+            "（resume 历史）与子代理线程，此操作不可恢复。",
+        ]
     elif source in ("omp", "pi"):
-        extra = ["将一并删除其子代理目录与全部磁盘残留，此操作不可恢复。"]
+        tool = "omp" if source == "omp" else "Pi"
+        extra = [
+            f"{tool} 的删除入口只在它的交互界面里，将按同一范围直接删除会话文件、子代理目录"
+            "及输入历史中的对应记录，此操作不可恢复。",
+        ]
     elif source == "opencode":
         extra = [
-            "会话数据（含后代子会话与事件记录）将从 OpenCode 数据库删除，此操作不可恢复。",
+            "OpenCode 没有命令行的会话删除入口，会话数据（含后代子会话与事件记录）将从它的数据库"
+            "直接删除，此操作不可恢复。",
             "建议先关闭 OpenCode——应用运行中的写入可能与删除冲突。",
         ]
     elif source == "antigravity":
         extra = [
-            "会话数据（含子会话、产物目录与索引，跨 CLI/桌面/IDE 各根副本）将被删除，此操作不可恢复。",
+            f"{core_delete.official_unavailable_reason(ident)}，将直接删除会话数据"
+            "（含子会话、产物目录与索引），此操作不可恢复。",
             "建议先关闭 Antigravity——Language Server 占用文件时删除会失败。",
         ]
     elif source == "devin":
@@ -1520,11 +1597,17 @@ class FilterBar:
             self.source_var.set(self._source_display_names[src])
         # 时间不恢复——启动固定为「今天」预设（until 恒空，无 UI 入口）。
 
-    def set_status(self, text: str, *, fg: str | None = None) -> None:
+    def set_status(self, text: str, *, fg: str | None = None, transient: bool = False) -> None:
+        """状态栏文本。``transient=True`` 原样转交底部状态栏（数秒后恢复常驻状态）。
+
+        此前这里不收 ``transient``，而导出完成 / 打开会话记录 / 复制 / 删除反馈
+        五处调用都带着它——每回都在回调里抛 ``TypeError``（pythonw 下不可见），
+        反馈从未生效。
+        """
         self.status.config(text=text, fg=fg or theme.MUTED)
         # 可见反馈走底部状态栏（self.status 兼容保留，测试直读）
         if hasattr(self.controller, "status_bar") and self.controller.status_bar is not None:
-            self.controller.status_bar.set_status(text, fg=fg)
+            self.controller.status_bar.set_status(text, fg=fg, transient=transient)
 
 class ProjectColumn:
     """Left column: viewport-culled single-Canvas list of selectable project rows (1 HWND)."""
@@ -2916,7 +2999,10 @@ class SessionColumn:
         from tcer.core import delete as core_delete
         ident = core_delete.identity_from_meta(report.meta)
         mode = core_delete.deletion_mode(ident)
-        delete_label = "删除会话…" if mode == "physical" else "隐藏会话…（本地无法删除）"
+        delete_label = {
+            core_delete.HIDDEN: "隐藏会话…（本地无法删除）",
+            core_delete.UNSUPPORTED: "无法删除…（没有官方删除途径）",
+        }.get(mode, "删除会话…")
         menu.add_command(
             label=delete_label,
             command=lambda: self._confirm_delete(report, sid),
@@ -2926,15 +3012,25 @@ class SessionColumn:
         menu.tk_popup(event.x_root, event.y_root)
 
     def _confirm_delete(self, report, sid):
-        """弹出二次确认（文案按源/删除模式定制）；确认后删除或隐藏该会话。"""
+        """没有官方删除途径的会话：弹说明、不删；其余弹二次确认（文案按源/删除模式定制）。
+
+        走哪条路只看 ``deletion_mode``，不看文案——文案改了也不能把不支持的会话
+        送进「高危操作」确认框。
+        """
+        from tcer.core import delete as core_delete
         from . import popups
+        ident = core_delete.identity_from_meta(report.meta)
+        if core_delete.deletion_mode(ident) == core_delete.UNSUPPORTED:
+            message_dialog(
+                self.controller.root, "无法删除该会话",
+                core_delete.unsupported_reason(ident), kind="info")
+            return
         title = report.meta.title or "(无标题)"
-        copy = _delete_confirm_copy(report.meta)
         popups.ConfirmDeletePopup(
             self.controller.root,
             title=title, session_id=sid,
             on_confirm=lambda: self.controller.delete_session(report),
-            **copy,
+            **_delete_confirm_copy(report.meta),
         )
 
     def _copy_text(self, text):

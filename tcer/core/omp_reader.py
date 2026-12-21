@@ -200,13 +200,16 @@ def sessions_for_project(project: str | ProjectRef) -> list[Path]:
     Subagent transcripts (nested under ``<stem>/``) are folded into their parent
     by :func:`aggregate_usage` / :func:`_loc_scan`, so they are excluded here to
     avoid double-counting them as separate sessions (AGENTS.md rule #5).
+
+    ``session_paths`` 是项目扫描当时的快照，已被删掉的会话文件不再返回（口径同
+    Codex / Antigravity）：界面删完会话会拿旧引用重新分析，不能去打开不存在的文件。
     """
     if isinstance(project, ProjectRef):
         paths = list(project.session_paths)
     else:
         ref = resolve_project(project)
         paths = list(ref.session_paths) if ref else []
-    return sorted(p for p in paths if not _is_subagent_file(p))
+    return sorted(p for p in paths if p.is_file() and not _is_subagent_file(p))
 
 
 def read_session_meta(path: Path) -> SessionMeta:

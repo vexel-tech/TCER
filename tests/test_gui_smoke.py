@@ -2450,34 +2450,396 @@ def test_confirm_delete_popup_session_and_project_forms(root):
     assert fired == [2]
 
 
-def test_delete_confirm_copy_per_source(root):
-    """views._delete_confirm_copy：物理/隐藏按源分派，关键警示不缺失。"""
+def test_delete_confirm_copy_per_source(root, monkeypatch, tmp_path):
+    """views._delete_confirm_copy：四种模式按源分派，关键警示不缺失。官方 CLI 全部打桩。"""
     from types import SimpleNamespace
+    from tcer.core import delete as core_delete, paths
     from tcer.gui.views import _delete_confirm_copy
 
-    def meta(source, path_name="x", kind_cloud=False):
-        m = SimpleNamespace(source=source, session_id="s", title="t",
-                            thread_source="cloud" if kind_cloud else None,
-                            entrypoint="devin-cloud" if kind_cloud else "x",
-                            path=SimpleNamespace(stem="s", name=path_name))
-        return m
+    cli_root = tmp_path / "agy-cli"
+    found: set[str] = set()
+    monkeypatch.setattr(core_delete, "_which",
+                        lambda name: f"C:/fake/{name}.exe" if name in found else None)
+    monkeypatch.setattr(core_delete, "_agy_cli_root", lambda: cli_root)
+    monkeypatch.setattr(paths, "antigravity_dir", lambda: cli_root)
+
+    def meta(source, path_name="x", kind_cloud=False, path=None, sid="s"):
+        return SimpleNamespace(
+            source=source, session_id=sid, title="t",
+            thread_source="cloud" if kind_cloud else None,
+            entrypoint="devin-cloud" if kind_cloud else "x",
+            path=Path(path) if path is not None else SimpleNamespace(stem="s", name=path_name))
+
+    def text(c):
+        return "\n".join(c["extra_lines"])
 
     # T3：隐藏模式，明说事件溯源 + 可恢复
     c = _delete_confirm_copy(meta("t3"))
     assert c["window_title"] == "隐藏会话"
     assert any("事件溯源" in x for x in c["extra_lines"])
-    # devin 云端：隐藏；devin 本地 db：物理 + 关闭应用建议
+    # devin 云端：隐藏；devin 本地 db：直接删除 + 关闭应用建议
     c_cloud = _delete_confirm_copy(meta("devin", kind_cloud=True))
     assert c_cloud["window_title"] == "隐藏会话"
     c_db = _delete_confirm_copy(meta("devin", path_name="sessions.db"))
-    # 物理模式只定制 extra_lines，window_title/confirm_label 走弹窗默认「删除会话」。
-    assert "window_title" not in c_db
+    # 直接删除模式只定制 extra_lines，window_title/confirm_label 走弹窗默认「删除会话」。
+    assert "window_title" not in c_db and "confirm_label" not in c_db
     assert any("关闭 Devin" in x for x in c_db["extra_lines"])
-    # opencode / antigravity：物理 + 关闭应用建议
-    for src, hint in (("opencode", "OpenCode"), ("antigravity", "Antigravity")):
-        c = _delete_confirm_copy(meta(src))
-        assert "window_title" not in c
-        assert any(hint in x and "关闭" in x for x in c["extra_lines"]), src
-    # claude：物理，子代理提示
+    # opencode：没有命令行删除入口 + 关闭应用建议
+    c = _delete_confirm_copy(meta("opencode"))
+    assert "window_title" not in c
+    assert any("OpenCode" in x and "关闭" in x for x in c["extra_lines"])
+    # antigravity：本机没有 agy 时回退直接删除（会话在 CLI 根）+ 关闭应用建议
+    cli_db = cli_root / "conversations" / "s.db"
+    c = _delete_confirm_copy(meta("antigravity", path=cli_db))
+    assert "window_title" not in c
+    assert any("Antigravity" in x and "关闭" in x for x in c["extra_lines"])
+    # claude：没有官方的单会话删除命令，直接删除（子代理一并）并指向项目级官方删除
     c = _delete_confirm_copy(meta("claude"))
-    assert any("子代理" in x for x in c["extra_lines"])
+    assert any("子代理" in x and "没有官方的单会话删除命令" in x for x in c["extra_lines"])
+    assert any("删除项目全部会话" in x for x in c["extra_lines"])
+    # codex：没有 codex 时回退直接删除，并说明原因
+    assert "没有可用的 codex delete" in text(_delete_confirm_copy(meta("codex")))
+    for src, tool in (("omp", "omp"), ("pi", "Pi")):
+        c = _delete_confirm_copy(meta(src))
+        assert any(f"{tool} 的删除入口只在它的交互界面里" in x for x in c["extra_lines"]), src
+
+
+def test_delete_confirm_copy_official_and_unsupported(root, monkeypatch, tmp_path):
+    """官方命令模式写明将执行的命令与官方删除范围；没有官方途径的不进删除流程。"""
+    from types import SimpleNamespace
+    from tcer.core import delete as core_delete, paths
+    from tcer.gui.views import _delete_confirm_copy
+
+    cli_root = tmp_path / "agy-cli"
+    found: set[str] = set()
+    monkeypatch.setattr(core_delete, "_which",
+                        lambda name: f"C:/fake/{name}.exe" if name in found else None)
+    monkeypatch.setattr(core_delete, "_agy_cli_root", lambda: cli_root)
+    monkeypatch.setattr(paths, "antigravity_dir", lambda: cli_root)
+
+    def meta(source, path, sid):
+        return SimpleNamespace(source=source, session_id=sid, title="t", path=Path(path))
+
+    def text(c):
+        return "\n".join(c["extra_lines"])
+
+    tid = "11111111-2222-3333-4444-555555555555"
+    cid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    app_db = tmp_path / ".gemini" / "antigravity" / "conversations" / f"{cid}.db"
+    cli_db = cli_root / "conversations" / f"{cid}.db"
+
+    # 一个官方 CLI 都没有：全部如实说明「直接删除」或「无法删除」
+    assert "window_title" not in _delete_confirm_copy(meta("codex", "x.jsonl", tid))
+    c = _delete_confirm_copy(meta("antigravity", cli_db, cid))
+    assert "window_title" not in c and "没有可用的 agy" in text(c)
+
+    # Codex：官方命令
+    found.add("codex")
+    c = _delete_confirm_copy(meta("codex", "x.jsonl", tid))
+    assert "window_title" not in c and "confirm_label" not in c
+    assert f"将执行 Codex 的官方命令：codex delete --force {tid}" in text(c)
+    assert any("不可恢复" in x for x in c["extra_lines"])
+    # 线程 id 不是 UUID：官方 --force 不接受 → 没有官方命令；原因如实说成「不是 UUID」，
+    # 不能说成「本机没有 codex」
+    c = _delete_confirm_copy(meta("codex", "x.jsonl", "thread-1"))
+    assert "将执行 Codex 的官方命令" not in text(c)
+    assert "不是 UUID" in text(c) and "没有可用的 codex delete" not in text(c)
+
+    # Antigravity CLI 根：官方命令，产物按官方规则保留
+    found.add("agy")
+    c = _delete_confirm_copy(meta("antigravity", cli_db, cid))
+    assert f"将执行 Antigravity CLI 的官方命令：agy conversations clean --yes {cid}" in text(c)
+    assert any("产物" in x and "保留" in x for x in c["extra_lines"])
+    # Antigravity 桌面 App 根：没有官方删除途径——不进删除流程
+    c = _delete_confirm_copy(meta("antigravity", app_db, cid))
+    assert c["window_title"] == "无法删除"
+    assert any("桌面应用的会话列表" in x for x in c["extra_lines"])
+
+
+def test_project_delete_copy_reports_each_outcome(root, monkeypatch, tmp_path):
+    """项目确认框：四种去向各多少、将执行的官方命令；无法删除的不算进「将删除」。"""
+    import json
+    from types import SimpleNamespace
+    from tcer.core import delete as core_delete, paths
+    from tcer.core.delete import SessionIdentity
+    from tcer.gui.views import project_delete_copy
+
+    cli_root = tmp_path / "agy-cli"
+    found: set[str] = set()
+    monkeypatch.setattr(core_delete, "_which",
+                        lambda name: f"C:/fake/{name}.exe" if name in found else None)
+    monkeypatch.setattr(core_delete, "_agy_cli_root", lambda: cli_root)
+    monkeypatch.setattr(paths, "antigravity_dir", lambda: cli_root)
+
+    def text(c):
+        return "\n".join(c["extra_lines"])
+
+    def ref(source, name="repo"):
+        return SimpleNamespace(source=source, key=name, display_name=name)
+
+    # Claude 项目：本机没有 claude → 逐会话直接删除，不出现官方命令
+    proj = tmp_path / ".claude" / "projects" / "c--proj"
+    proj.mkdir(parents=True)
+    idents = []
+    for i in range(2):
+        p = proj / f"s{i}.jsonl"
+        p.write_text(json.dumps({"type": "user", "cwd": "c:/proj"}), encoding="utf-8")
+        idents.append(SessionIdentity(source="claude", key=f"s{i}", path=p))
+    c = project_delete_copy(ref("claude"), idents)
+    assert "全部 2 个会话" in c["headline"]
+    assert "claude purge" not in text(c)
+    assert any("物理删除" in x for x in c["extra_lines"])
+    # 有 claude：一条官方 purge，写明官方删除范围（含自动记忆文件）
+    found.add("claude")
+    c = project_delete_copy(ref("claude"), idents)
+    assert "全部 2 个会话" in c["headline"] and c["confirm_label"] == "删除全部会话"
+    assert "将执行 Claude Code 的官方命令：claude purge -y c:/proj" in text(c)
+    assert "物理删除" not in text(c)
+    assert any("自动记忆" in x for x in c["extra_lines"])
+    assert any("代码文件完全不受影响" in x for x in c["extra_lines"])
+
+    # Antigravity：CLI 根 2 个走官方命令，桌面 App 根 1 个无法删除
+    def cid(i):
+        return f"{i:08d}-0000-0000-0000-000000000000"
+    found.add("agy")
+    agy = [SessionIdentity(source="antigravity", key=cid(i),
+                           path=cli_root / "conversations" / f"{cid(i)}.db") for i in (1, 2)]
+    agy.append(SessionIdentity(source="antigravity", key=cid(3),
+                               path=tmp_path / ".gemini" / "antigravity" / "conversations" / "x.db"))
+    c = project_delete_copy(ref("antigravity"), agy)
+    assert "的 2 个会话（另有 1 个无法删除）" in c["headline"]
+    assert c["confirm_label"] == "删除可删除的会话"
+    assert any("2 个会话将通过工具自己的官方命令删除" in x for x in c["extra_lines"])
+    assert any("1 个会话没有官方删除途径，本次不会删除" in x for x in c["extra_lines"])
+    assert any("agy conversations clean --yes" in x for x in c["extra_lines"])
+    # 全部没有官方删除途径
+    c = project_delete_copy(ref("antigravity"), agy[2:])
+    assert "都没有官方删除途径，无法删除" in c["headline"]
+
+    # Codex：没有 codex 时算直接删除；有 codex 时写明官方命令
+    cx = [SessionIdentity(source="codex", key=cid(4), path=None)]
+    assert any("物理删除" in x for x in project_delete_copy(ref("codex"), cx)["extra_lines"])
+    found.add("codex")
+    assert any("codex delete --force" in x for x in project_delete_copy(ref("codex"), cx)["extra_lines"])
+
+
+def test_filter_bar_forwards_transient_status(root, monkeypatch):
+    """FilterBar.set_status 必须把 transient 转交底部状态栏。
+
+    此前它不收这个参数，而导出完成 / 打开会话记录 / 复制 / 删除反馈五处调用都
+    带着它——每回都在 Tk 回调里抛 TypeError（pythonw 下不可见），反馈从未生效。
+    """
+    from tcer.gui.app import TcerGui
+
+    monkeypatch.setattr(TcerGui, "refresh_projects", lambda self: None)
+    monkeypatch.setattr(TcerGui, "check_for_update", lambda self, silent=False: None)
+    app = TcerGui(root)
+    bar = app.status_bar
+    bar.set_status("常驻状态")
+    for text in ("已删除会话 · 移除 3 项磁盘对象", "已导出 → x.csv", '已复制 "C:/x"'):
+        app.filter.set_status(text, transient=True)          # 修复前：TypeError
+        assert bar._status_lbl.cget("text") == text
+    bar._restore_status(bar._status_gen)                     # 模拟 4 秒到点
+    assert bar._status_lbl.cget("text") == "常驻状态"         # 瞬时消息消退、常驻状态回来
+    app.filter.set_status("新的常驻状态")                    # 非 transient 仍覆盖常驻底态
+    assert bar._persist_text == "新的常驻状态"
+
+
+def _toplevels(widget):
+    """全部 Toplevel 后代（成功气泡的父控件是普通控件，不是 root，须递归找）。"""
+    out, stack = [], list(widget.winfo_children())
+    while stack:
+        w = stack.pop()
+        if isinstance(w, tk.Toplevel):
+            out.append(w)
+        else:
+            stack.extend(w.winfo_children())
+    return out
+
+
+def _pop_bubble():
+    from tcer.gui import popups
+    cur = popups.UploadSuccessBubble._current
+    if cur is not None:
+        popups.UploadSuccessBubble._current = None
+        cur.destroy()
+
+
+def test_session_official_delete_runs_off_the_ui_thread(root, monkeypatch):
+    """单会话的官方命令删除在后台线程执行：界面线程不等官方 CLI（CLI 卡住时窗口
+    不冻结），结果经 _q 回主线程收尾；失败同样回主线程呈现。"""
+    import threading
+    import time
+    from types import SimpleNamespace
+    from tcer.core import delete as core_delete
+    from tcer.core.delete import DeleteResult
+    from tcer.gui import app as app_mod
+    from tcer.gui.app import TcerGui
+
+    monkeypatch.setattr(TcerGui, "refresh_projects", lambda self: None)
+    monkeypatch.setattr(TcerGui, "check_for_update", lambda self, silent=False: None)
+    app = TcerGui(root)
+    report = SimpleNamespace(meta=SimpleNamespace(
+        source="codex", session_id="11111111-2222-3333-4444-555555555555", title="t", path=None,
+        thread_source=None, entrypoint="x"))
+    status = lambda: app.status_bar._status_lbl.cget("text")
+
+    def pump(pred):
+        end = time.time() + 5
+        while time.time() < end and not pred():
+            root.update()
+            time.sleep(0.02)
+        return pred()
+
+    # 成功：官方 CLI 在工作线程里「卡」着，delete_session 已经返回
+    started, release = threading.Event(), threading.Event()
+
+    def slow(ident):
+        started.set()
+        release.wait(5)
+        return DeleteResult(source="codex", mode="official", key=ident.key, backend="official",
+                            command="codex delete --force x", rows=1)
+    monkeypatch.setattr(core_delete, "delete_session_identity", slow)
+    try:
+        app.delete_session(report)
+        assert started.wait(5) and not release.is_set()       # CLI 还没返回，界面线程已经往下走
+        assert pump(lambda: "正在通过官方命令删除" in status())
+        release.set()
+        assert pump(lambda: "已由官方命令删除会话" in status()), status()
+    finally:
+        release.set()
+        _pop_bubble()
+
+    # 失败：回主线程弹错；官方命令的消息本身已含命令与退出码，不缀类型名
+    shown = []
+    monkeypatch.setattr(app_mod, "show_error",
+                        lambda parent, title, msg: shown.append((title, msg)))
+
+    def boom(ident):
+        raise RuntimeError("codex delete 失败（退出码 1）：Error: failed to delete session")
+    monkeypatch.setattr(core_delete, "delete_session_identity", boom)
+    app.delete_session(report)
+    assert pump(lambda: bool(shown))
+    assert shown[0][0] == "删除失败" and "failed to delete session" in shown[0][1]
+    assert "RuntimeError" not in shown[0][1]
+    assert "已由官方命令删除" not in status()
+
+
+def test_confirm_delete_routes_by_mode_not_by_caption(root, monkeypatch, tmp_path):
+    """右键删除入口按 deletion_mode 分流：没有官方途径的只弹说明，不开「高危操作」
+    确认框——不能靠比对窗口标题文字来判断（文案一改就会把不支持的会话送进确认框）。"""
+    from types import SimpleNamespace
+    from tcer.gui import views
+    from tcer.gui.app import TcerGui
+
+    monkeypatch.setattr(TcerGui, "refresh_projects", lambda self: None)
+    monkeypatch.setattr(TcerGui, "check_for_update", lambda self, silent=False: None)
+    app = TcerGui(root)
+    shown = []
+    monkeypatch.setattr(views, "message_dialog",
+                        lambda parent, title, msg, **kw: shown.append((title, msg, kw)))
+
+    def meta(**kw):
+        base = dict(session_id="x", title="t", path=None, thread_source=None, entrypoint="x")
+        return SimpleNamespace(meta=SimpleNamespace(**{**base, **kw}))
+
+    app_db = tmp_path / ".gemini" / "antigravity" / "conversations" / "x.db"
+    app.session_col._confirm_delete(meta(source="antigravity", path=app_db), "x")
+    root.update_idletasks()
+    assert len(shown) == 1 and shown[0][0] == "无法删除该会话" and shown[0][2].get("kind") == "info"
+    assert "桌面应用" in shown[0][1]
+    assert not [w for w in _toplevels(root) if w.title() == "删除会话"]      # 没开高危确认框
+
+    # 即便文案函数把「不支持」的标题改掉，分流也不受影响
+    monkeypatch.setattr(views, "_delete_confirm_copy",
+                        lambda m: {"window_title": "随便什么标题", "extra_lines": ["…"]})
+    shown.clear()
+    app.session_col._confirm_delete(meta(source="antigravity", path=app_db), "x")
+    assert len(shown) == 1 and not [w for w in _toplevels(root) if w.title() == "随便什么标题"]
+
+    # 有官方途径 / 直接删除的会话照常弹二次确认
+    app.session_col._confirm_delete(
+        meta(source="codex", session_id="11111111-2222-3333-4444-555555555555"),
+        "11111111-2222-3333-4444-555555555555")
+    root.update_idletasks()
+    pops = [w for w in _toplevels(root) if w.title() == "随便什么标题"]
+    assert len(pops) == 1 and len(shown) == 1
+    pops[0].destroy()
+
+
+def test_success_bubble_wraps_and_stays_on_screen(root):
+    """结果气泡的说明文字折行（项目删除汇总是长句），贴着屏幕右缘也整条留在屏幕内。"""
+    from tcer.gui import popups
+
+    long_text = ("官方命令删除 200 个、隐藏 3 个会话（移除 12 项磁盘对象 / 45 行库记录）"
+                 " · 5 个没有官方删除途径，未删除 · 2 个失败") * 3
+    anchor = tk.Frame(root, width=40, height=20, bg="black")
+    screen_w = root.winfo_screenwidth()
+    anchor.place(x=screen_w - 60, y=40, width=40, height=20)      # 紧贴屏幕右缘
+    root.update_idletasks()
+    try:
+        b = popups.UploadSuccessBubble.show(anchor, "项目会话清理完成", long_text)
+        root.update_idletasks()
+        assert b.winfo_reqwidth() <= popups.UploadSuccessBubble._WRAP_PX + 80
+        assert b.winfo_x() >= 0 and b.winfo_x() + b.winfo_reqwidth() <= screen_w
+    finally:
+        _pop_bubble()
+        anchor.destroy()
+
+
+def test_reanalyze_after_session_delete_skips_deleted_files(root, monkeypatch, tmp_path):
+    """项目视图里删掉一个会话、项目里还有别的会话：删除后的重新分析拿的是界面手里的旧项目
+    引用（``session_paths`` 还是扫描当时的快照），不能去打开已经删掉的文件。
+
+    2026-12-21 端到端验收抓到：Codex 官方命令删除成功后紧跟着弹「TCER 分析出错：
+    FileNotFoundError」，视图里被删的会话也没消失。
+    """
+    import json
+    import time
+    from tcer.core import codex_reader, delete as core_delete
+    from tcer.gui import app as app_mod
+    from tcer.gui.app import TcerGui
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setattr(core_delete, "_which", lambda name: None)   # 不调真实官方 CLI：codex 走回退的直接删除
+    keep, gone = "11111111-2222-3333-4444-555555555555", "66666666-7777-8888-9999-000000000000"
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    sess = tmp_path / "codex" / "sessions" / time.strftime("%Y/%m/%d", time.gmtime())
+    for tid in (keep, gone):
+        p = sess / f"rollout-{tid}.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"timestamp": now, "type": "session_meta",
+                                 "payload": {"session_id": tid, "cwd": str(tmp_path / "repo")}}) + "\n",
+                      encoding="utf-8")
+    ref = codex_reader.list_project_refs()[0]
+    assert set(ref.session_paths) == set(sess.glob("*.jsonl")) and len(ref.session_paths) == 2
+
+    monkeypatch.setattr(TcerGui, "refresh_projects", lambda self: None)
+    monkeypatch.setattr(TcerGui, "check_for_update", lambda self, silent=False: None)
+    dialogs = []
+    monkeypatch.setattr(app_mod, "message_dialog",
+                        lambda parent, title, msg, **kw: dialogs.append((title, msg)))
+    app = TcerGui(root)
+    app.filter.since_var.set("")                     # 不限时间：合成快照只有一行元数据
+    app._projects, app._selected_project_idx = [ref], 0
+    status = lambda: app.status_bar._status_lbl.cget("text")
+
+    def pump(pred, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end and not pred():
+            root.update()
+            time.sleep(0.02)
+        return pred()
+
+    app.reanalyze()
+    assert pump(lambda: app._current is not None or bool(dialogs)), status()
+    first = app._current
+    assert first is not None and first.n_sessions == 2, dialogs
+    target = next(r for r in first.reports if r.meta.session_id == gone)
+
+    app.delete_session(target)
+    assert pump(lambda: (app._current is not first) or bool(dialogs)), status()
+    assert not [d for d in dialogs if d[0] == "TCER 分析出错"], dialogs
+    assert app._current is not first and app._current.n_sessions == 1, status()
+    assert [r.meta.session_id for r in app._current.reports] == [keep]
+    _pop_bubble()

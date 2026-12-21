@@ -288,6 +288,31 @@ def test_codex_resume_same_session_id_collapses_to_latest(tmp_path, monkeypatch)
     assert result.n_sessions == 2               # not 4
 
 
+def test_stale_ref_skips_rollouts_deleted_after_scan(tmp_path, monkeypatch):
+    """项目引用里的 ``session_paths`` 是扫描当时的快照：之后被删掉的快照不再返回。
+
+    界面删完一个会话、项目里还有别的会话时，会拿手里的旧引用重新分析——不过滤的话
+    它会去打开已经不存在的文件，弹「分析出错」（2026-12-21 端到端验收抓到）。
+    """
+    import time
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    sess_dir = tmp_path / "sessions" / "2026" / "12" / "21"
+    sess_dir.mkdir(parents=True)
+    cwd = str(tmp_path / "repo")
+    base = (int(time.time()) - 10_000) * 1_000_000_000
+    p_keep = _rollout_with_session_id(sess_dir, "rollout-keep.jsonl", "KEEP", cwd, base)
+    p_gone = _rollout_with_session_id(sess_dir, "rollout-gone.jsonl", "GONE", cwd, base + 1_000_000_000)
+
+    ref = codex_reader.list_project_refs()[0]
+    assert set(ref.session_paths) == {p_keep, p_gone}
+    p_gone.unlink()                         # 官方 codex delete / TCER 自己删 / 用户在 Codex 里删
+
+    assert codex_reader.sessions_for_project(ref) == [p_keep]
+    result = analyze.analyze_project(ref.key, source="codex", project_ref=ref)
+    assert [r.meta.path for r in result.reports] == [p_keep]
+    assert result.n_sessions == 1
+
+
 def test_project_refs_group_by_cwd_and_index_title(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     _write_jsonl(tmp_path / "session_index.jsonl", [

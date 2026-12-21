@@ -550,6 +550,16 @@ def test_list_project_refs_excludes_subagents(tmp_path, monkeypatch):
     assert omp_reader.sessions_for_project(ref) == list(ref.session_paths)
 
 
+def test_stale_ref_skips_sessions_deleted_after_scan(tmp_path, monkeypatch):
+    """``session_paths`` 是扫描当时的快照：之后被删掉的会话文件不再返回（口径同
+    Codex / Antigravity）——界面删完会话会拿旧引用重新分析。"""
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))
+    main = _seed_omp_project(tmp_path / "agent")
+    ref = omp_reader.list_project_refs()[0]
+    main.unlink()
+    assert omp_reader.sessions_for_project(ref) == []
+
+
 @pytest.mark.parametrize("cwds, expected_cwd", [
     pytest.param((r"C:\repo\app",), r"C:\repo\app", id="windows"),
     pytest.param((r"C:\repo\app", r"c:\repo\app"), r"C:\repo\app", id="drive-case"),

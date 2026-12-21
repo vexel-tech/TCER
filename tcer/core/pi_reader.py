@@ -111,13 +111,17 @@ def resolve_project(project: str) -> ProjectRef | None:
 
 
 def sessions_for_project(project: str | ProjectRef) -> list[Path]:
-    """Return the Pi *main* session files for a project ref or key."""
+    """Return the Pi *main* session files for a project ref or key.
+
+    ``session_paths`` 是项目扫描当时的快照，已被删掉的会话文件不再返回（口径同
+    Codex / omp / Antigravity）。
+    """
     if isinstance(project, ProjectRef):
         paths = list(project.session_paths)
     else:
         ref = resolve_project(project)
         paths = list(ref.session_paths) if ref else []
-    return sorted(p for p in paths if not omp_reader._is_subagent_file(p))
+    return sorted(p for p in paths if p.is_file() and not omp_reader._is_subagent_file(p))
 
 
 def read_session_meta(path: Path) -> SessionMeta:

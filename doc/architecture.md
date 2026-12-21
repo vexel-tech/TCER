@@ -26,7 +26,7 @@
 | `tcer/core/export.py` | JSON/CSV/Markdown 序列化 + 综合效率分排名数据 + 文本条形图（`_CSV_FIELDS`/`_CSV_EXCLUDED` 有漂移护栏测试） |
 | `tcer/core/audit.py` | 闭环审计：`analyze` 结果对照原始会话文件重算（`python -m tcer.audit`） |
 | `tcer/core/artifacts.py` | 全局产物索引：各源会话侧产物文件枚举（Antigravity `brain/<cid>`/`scratch/teamwork`、Claude `plans`/`file-history`），分类标注、子代理归根会话；纯展示不进指标 |
-| `tcer/core/delete.py` | 会话/项目删除统一入口：物理删除（文件族/SQLite 行族+级联+产物残留）与 TCER 级隐藏按源裁决，子会话递归、复活防护（详见「会话删除」节） |
+| `tcer/core/delete.py` | 会话/项目删除统一入口：官方命令优先（`claude purge` / `codex delete` / `agy conversations clean`），没有官方命令的才由 TCER 直接删除，没有官方途径的不删不隐藏、如实说明；仅 T3 / Devin 云端走 TCER 级隐藏（详见「会话删除」节） |
 | `tcer/core/hidden_store.py` | TCER 级隐藏存储（prefs 目录落盘）：隐藏键集合/恢复/枚举，供 analyze 排除与全隐藏项目过滤 |
 | `tcer/core/upload_client.py` / `upload_prefs.py` | 显式 opt-in 的上传（纯离线原则的例外之一，另有负责人） |
 | `tcer/core/llm_client.py` / `llm_prefs.py` / `llm_prompts.py` | 显式 opt-in 的 LLM 语义解读（纯 urllib 调 OpenAI-compatible 端点；数据出境范围多选 metrics/dialog/tools；结果仅展示不参与指标计算；未配置零联网零入口） |
@@ -36,21 +36,55 @@
 
 Codex / OpenCode / omp / Pi / Antigravity 共享 `analyze._analyze_source_project` 一条「逐会话 → 聚合」流水线；源差异收敛为 `_SourceAdapter` 的六个钩子：`resolve`（项目解析）、`sessions`（会话句柄枚举——Codex/omp/Pi 等为文件 Path，OpenCode 为 session id）、`read_meta`、`usage_of`、`loc_of`、`session_key`（可选 `subagents_of` 统计折叠子代理数，omp 用之）。file_cache 的失效 key 在钩子内构造（如 Codex / omp 必须并入子代理文件签名，否则子代理追写后折叠结果不失效）。**新增数据源 = 实现一个 adapter**。Claude 因子代理折叠与 cwd-keyed 扫描保持独立路径，但复用 `_mk_report` / `_MetricCtx` / LOC 聚合等共享件。
 
-### 会话删除与隐藏（`core/delete.py`，2026-11）
+<a id="delete"></a>
+### 会话删除（`core/delete.py`，2026-11；2026-12-21 改为官方命令优先）
 
-**设计裁决：尽量物理删除；删了会复活或无权删的才走 TCER 级隐藏兜底。** 「项目」只是按工作目录分组的虚拟概念——删除项目 = 清空该项目全部会话记录，工作目录的代码文件绝不动。逐源语义：
+**设计裁决（2026-12-21，取代 2026-11 的「尽量物理删除」）：官方命令优先；没有官方命令的才由 TCER 直接删除；删不了的如实说明——不隐藏、不过滤。** 各工具自己维护索引与镜像，绕过它直接删文件会留下不一致（实测：Antigravity 桌面 App 启动时用 proto 镜像重建会话目录库，删掉的行复活成孤儿行；`~/.claude.json` 的项目条目残留；Codex 的 state 库线程行悬空）。「项目」只是按工作目录分组的虚拟概念——删除项目 = 清空该项目全部会话记录，工作目录的代码文件绝不动。
 
-| 源 | 模式 | 删除范围要点 |
-|----|------|--------------|
-| claude / omp / pi | 物理 | 主 `<stem>.jsonl` + 同名 `<stem>/` 子代理目录（含 meta/快照杂件）；claude 另清 `file-history/<sid>/`；掏空的项目目录用 `os.rmdir` 收尾（非空即留，天然防误删） |
-| codex | 物理 | 按**线程 id** 删全部 rollout 文件（resume 累积快照同 id 多文件，含 `.jsonl.zst`）+ `_folded_children` 记录的子代理线程文件 |
-| opencode | 物理 | 单库行族：`session` 按 parent 链递归后代，`message`/`part`/`event`（`aggregate_id`）/`session_message`/`session_input`/`todo`/`session_share`/`session_context_epoch` 随 session_id 级联 |
-| antigravity | 物理 | 跨各根（cli/app/ide/cc-switch）的 `conversations/<cid>.db`（+-wal/-shm）+ summaries 库行族（summaries/parents/FTS）+ `brain/<cid>/` + `annotations/<cid>.pbtxt` + `implicit/<cid>.pb` + `presence/<cid>.lock`；子代理由 `_parent_index_full` 一并级联。**有意不清**：`history.jsonl`/`cache/*.json` 是应用级共享全局文件（运行中改写有损坏风险，且不影响 TCER 计数——发现只走 summaries+conversations），残留引用无害 |
-| devin 本地 | 物理 | `sessions.db` 行族（sessions/message_nodes/tool_call_state/subagent_heads/live_row_times 等）+ **镜像转录副本必须联动删除**（`User/acp-messages/<hash>.db` + state.vscdb 索引键）——否则转录层去重失效，会话复活成「转录」卡 |
-| devin 云端 | 隐藏 | 数据在服务器，本地只是缓存（删了重新同步复活） |
-| t3 | 隐藏 | 事件溯源投影，物理删除会被事件流重建复活；`import:*` 副本本就不枚举 |
+| 源 | 模式 | 命令 / 范围 |
+|----|------|-------------|
+| claude 项目级 | `official` | `claude purge -y <工作目录>`（2.1.126 起；按会话记录里的 cwd 定位，每个工作目录一条）。**实测 2.1.353** 删：`projects/<hash>/` 整个目录（对话记录 + 自动记忆 `memory/` + 子会话目录）、`tasks/<sid>/`、`debug/<sid>.txt`、`file-history/<sid>/`、配置文件里的项目条目、`history.jsonl` 中该项目的输入行；**不动** `session-env/<sid>/`、`shell-snapshots/`、`backups/`；另写入 `state/deleted-transcripts/` 墓碑 |
+| claude 单会话 | `physical` | 没有官方的单会话删除命令（`claude rm` 只移出后台列表）；官方文档允许直接删 application-data 路径。范围 = 官方 purge 对单个会话的部分：主 `<sid>.jsonl` + `<sid>/` 子会话目录 + `file-history/<sid>/` + `tasks/<sid>/` + `debug/<sid>.txt`；`memory/` 属于项目而非某个会话，不动 |
+| codex | `official` | `codex delete <线程 uuid> --force`（0.140 起）：Codex 自己连带删 side chat / 派生子线程，并同步 state 库线程行、`session_index.jsonl` 与归档目录 |
+| antigravity CLI 根 | `official` | `agy conversations clean --yes <id…>`（CLI 1.5.19 起；同一批量合并成一条命令）。该命令只管 `%USERPROFILE%\.gemini\antigravity-cli`——TCER 用 `ANTIGRAVITY_DIR` 等环境变量把根改到别处时，会话不算它管得到的。按官方规则**保留会话产物**（`brain/<id>/` 下的计划、总结）；其它数据根下的同名副本不代删，结果里如实提示 |
+| antigravity 其余根 | `unsupported` | 桌面 App / IDE / T3 托管 / cc-switch 隔离根：没有官方删除途径（`language_server` 的 `DeleteConversation` 只能由 App 界面触发；T3 删线程不清理 provider 原生会话），直接删又会被应用重建目录库。**不删、不隐藏**：返回原因与可去的入口，会话照常显示 |
+| omp / pi | `physical` | 官方删除入口只在 TUI（`omp -r` 选择器 / `/session delete`）；按同一范围直接删：主文件 + `<stem>/` 子代理目录 + `history.db` 的 `history` / `session_titles` / `session_recaps` 行（`history_fts` 由触发器同步） |
+| opencode | `physical` | 没有命令行删除入口（`opencode uninstall` 明说不动会话数据）。单库行族：`session` 按 parent 链递归后代，`message`/`part`/`event`（`aggregate_id`）/`event_sequence`/`session_message`/`session_input`/`todo`/`session_share`/`session_context_epoch` 随 session_id 级联 |
+| devin 本地 | `physical` | `sessions.db` 行族（sessions/message_nodes/tool_call_state/subagent_heads/live_row_times 等）+ **镜像转录副本联动删除**（`User/acp-messages/<hash>.db` + state.vscdb 索引键）——否则转录层去重失效，会话复活成「转录」卡 |
+| devin 云端 | `hidden` | 数据在服务器，本地只是缓存（删了重新同步复活） |
+| t3 | `hidden` | 事件溯源投影，物理删除会被事件流重建复活；`import:*` 副本本就不枚举 |
 
-**复活防护是删除正确性的核心**：只删主存储而漏掉派生副本/事件表，会话会以另一形态重新出现。SQLite 删除统一走 `_connect_rw`（busy_timeout=10s 容忍应用占用）；应用占用导致的失败进 `warnings` 呈现而非静默。隐藏侧：`hidden_store` 落盘 prefs 目录，analyze 各路径经 `exclude_keys` 参数剔除隐藏会话（聚合/跨源对照/项目总览/上传全接线）；项目全部会话被隐藏时项目卡整卡隐藏（`_fully_hidden_projects`）；「已隐藏会话管理」弹窗可逐个恢复。枚举口径与读取侧一致（`session_identities` 复用各 reader 的 `sessions_for_project`/`discover_sessions`：子代理/快照不独立成条，随主会话级联）。
+**官方命令的调用约定**（`_run_official`）：`subprocess.run` + 空 stdin + `CREATE_NO_WINDOW`（GUI 是 pythonw 进程，否则闪黑窗），输出按 UTF-8 解码、失败替换。可执行文件是 npm 的 `.cmd` / `.bat` 垫片时，命令行还会被 cmd.exe 再解析一遍（`& | < > ^ ( )` 是元字符，而 `subprocess` 只在参数含空格时加引号）：参数含元字符就改走 `_cmd_shim_command_line`（`cmd /d /s /c` + 逐参数加引号——实测路径里的 `&` 会把 `claude purge` 的项目路径截断，变成删另一个不存在的项目）；参数含 `%` / 引号 / 换行时引号也挡不住，**不执行**官方命令、回退直接删除并写明原因（`_official_unpassable`）。四种结局：
+
+- **不存在**（未安装，或版本过旧没有该子命令——输出匹配 `_UNKNOWN_SUBCOMMAND`）→ 回退到 TCER 直接删除，结果 `backend="manual"`、`reason` 写明原因；Codex 线程 id 不是 UUID（`--force` 只接受 UUID）同样算没有可用的官方命令，措辞与「本机没装」分开（`official_unavailable_reason`）；
+- **未命中**（agy 报 `conversation "…" not found`）→ 该身份回退直接删除；批量里只要有一个未找到 agy 就拒绝整条命令，所以剔除后对剩余身份重试一轮；
+- **执行失败** → **不回退**（可能已部分删除，状态以官方输出为准），原样抛 `RuntimeError`；
+- **命令本身抛异常**（起不来 / 卡到超时 / 命令行没法安全传给垫片）→ 同样不回退，如实记为失败。
+
+**批量不丢结果**（Antigravity，`_delete_antigravity_official`）：按 `_AGY_BATCH`（200）分批，每批的结局（结果 / 回退 / 失败）分别带回——后一批失败只标那一批，前面已经删成功的不会从汇报里消失；同一个身份陪别人「未找到」重排最多 `_AGY_RETRIES`（3）次；官方命令起不来或超时，则把这一批和没跑到的一并记为失败并停下（同一个可执行文件，后面的批不会有别的结局）。失败标签超过 3 个时压缩成「前三个…等 N 个」。
+
+**Codex 的失败分不开**（实测 0.179.0）：线程不在它的索引里、快照首行不是它认得的 `session_meta`、别的失败，回的都是同一句 `Error: failed to delete session`（退出码 1，什么都没删）。所以执行失败一律不回退，报错里写明「如果这个线程在 Codex 自己的会话列表里已经不存在，官方命令处理不了它；TCER 不会绕过 Codex 直接删它的文件」。
+
+**`claude purge` 的三个坑**（都是端到端验收抓到的，单元测试发现不了）：
+
+1. 它按「会话记录的 cwd → 编码成目录名」定位记录。目录名与 cwd 对不上时只删配置条目和输入历史，对话记录原样保留——所以 TCER 传的是会话 jsonl 里的 `cwd`，而不是从 hash 目录名反推。「没有该项目数据」的判定看输出（`_CLAUDE_PURGE_MISS`），不看退出码；未命中不算「已删除」，这组会话改为直接删除并写明原因。
+2. **规范根不能设 `CLAUDE_CONFIG_DIR`**。设了之后 Claude Code 把配置文件当成 `<根>/.claude.json`：真正的 `~/.claude.json` 项目条目删不掉，还凭空多出一份配置。只有会话在自定义配置根（`.claude-proxy` 等）时才设——那正是该根下 Claude Code 自己的启动方式。
+3. **「规范根」不能拿 `paths._claude_dir()` 判定**（2026-12-21 code review 抓到）：它跟着 TCER 自己的环境走——TCER 从 cc-switch 隔离终端启动（或变量是用户级的）时它是别的目录，`~/.claude` 被当成「自定义根」而被设上变量，正好踩坑 2。`_claude_purge_env` 改为与 `~/.claude` 比较：默认根的子进程**去掉**这个变量，自定义根**指向该根**，TCER 自己的变量正好指向该根时原样继承。
+
+**两处读取层的配套约束**（都是端到端验收抓到的，细节见 [data-format.md](data-format.md)）：① Antigravity 只读连接出块即关——否则 TCER 自己占着会话库，官方 `agy conversations clean` 时好时坏地失败；② Codex / omp / Pi 的 `sessions_for_project` 过滤扫描后已被删掉的文件——否则界面删完会话、拿旧项目引用重新分析时弹「分析出错」。
+
+**确认框与结果**：`deletion_mode` 给名义模式；`effective_modes`（项目批量时传 ref）给**实际会走**的路径——名义 `official` 但本机没有可用命令的算 `physical`，Claude 项目里能由 purge 处理的算 `official`。确认框里的数量必须与实际执行一致，并写明将执行的命令（`official_command` / `project_official_commands`：只做静态判断，不运行命令）。结果经非模态气泡呈现（`TcerGui._notify_deleted`）：状态栏消息会被紧随其后的项目扫描 / 分析回调覆盖成「发现 N 个项目」，靠它反馈删除结果用户看不到。`unsupported` 不进删除流程——单会话右键弹说明，项目的会话全部没有官方途径时同样只弹说明。
+
+**复活防护仍是直接删除的正确性核心**：只删主存储而漏掉派生副本 / 事件表，会话会以另一形态重新出现。SQLite 删除统一走 `_connect_rw`（busy_timeout=10s 容忍应用占用）；残留清理失败进 `warnings` 呈现而非静默。隐藏侧（仅 T3 / Devin 云端）：`hidden_store` 落盘 prefs 目录，analyze 各路径经 `exclude_keys` 剔除隐藏会话（聚合 / 跨源对照 / 项目总览 / 上传全接线）；项目全部会话被隐藏时项目卡整卡隐藏（`_fully_hidden_projects`）；「已隐藏会话管理」可逐个恢复。枚举口径与读取侧一致（`session_identities` 复用各 reader 的 `sessions_for_project` / `discover_sessions`：子代理 / 快照不独立成条，随主会话级联）；项目批量删除把确认框当时枚举的身份原样交给执行，期间新增的会话不会被误删。
+
+**验收口径**：`tests/test_delete.py` 的官方 CLI 全部打桩（`_which` 默认返回 `None`，任何用例都不会真的调用本机的 claude / codex / agy）。改动删除路径后，还要用完整 `TcerGui` + 隔离数据目录（改 `USERPROFILE` / `APPDATA`）+ **真实官方命令**做一次端到端验收，并前后比对真实数据指纹。验收脚本的要点（2026-12-21，每一条都踩过）：
+
+- **每条官方命令执行前断言目标在隔离目录内**（purge 的项目路径、`CODEX_HOME`、agy 根、子进程的 `USERPROFILE`）。只改 `USERPROFILE` 不够——漏设 `CODEX_HOME` 时 `codex delete` 会直接打到真实的 `~/.codex` 上。
+- 隔离目录别放系统 Temp（Codex 拒绝），`CODEX_HOME` 目录要**预先存在**（否则报 `failed to find Codex home`，看起来像「删除失败」）。
+- Codex 的成功分支要用它认得的快照：首行是完整的 `session_meta`（字段形态照真实快照造）。线程 id / 路径 / 标题全部换成合成值——真实 id 即使在隔离库里也不该出现在命令行上。
+- 本机 `claude` 是原生程序时，用一个把 `%*` 原样转发给它的自制 `.cmd` 垫片代替，才能覆盖「垫片 + 路径含 `&`（空格、括号）」；并做一个机制对照：同一项目用修复前的调用方式经垫片执行应当失败。
+- 界面的启动扫描和删除后的重新分析都会读会话库，验收要在这之后删——连接占用和「旧项目引用」两个缺陷都是这样才暴露的。
+- 对话框全部替换成记录（否则模态框把脚本挂住），看门狗线程要设 daemon 并在退出前取消。
 
 
 ## omp 支持
@@ -117,7 +151,7 @@ OpenCode 当前本地数据目录按官方文档位于 `~/.local/share/opencode/
 
 OpenCode 会话**优先按 `session.directory` 分组**（`project.worktree` 常为 `/` 的 global 项目会误合并无关目录）；展示路径取有效 cwd。Token 使用 `session.tokens_*` 汇总：OpenCode 把 `tokens_reasoning` 存在输出之外，reader **折入 `output_tokens`**（仍单独记 `reasoning_output_tokens`），使成本按输出价计推理、且 `reasoning_output_ratio` ∈ [0,1]。峰值输入来自 `part` 的 `step-finish.tokens`（input+cache），禁止用会话累计当峰值。模型使用 `session.model` 与 assistant message 中的 provider/model；用户消息正文从 user text part 按需读取。工具行为来自 `part`（live 嵌套 `state.input` + camelCase `filePath`/`oldString`/`newString`），映射到 TCER 通用工具名。
 
-OpenCode LOC：有 `summary_additions/deletions/files` 时用 summary；**live 数据 summary 常为 0** 时回放 edit/write tool part（与 Claude Edit 同构）。仅无 summary 且无编辑工具的会话将 TCER / CPE / 综合效率分 显示为 `-`。OpenCode 与 Codex 一样只读分析，不删除会话。
+OpenCode LOC：有 `summary_additions/deletions/files` 时用 summary；**live 数据 summary 常为 0** 时回放 edit/write tool part（与 Claude Edit 同构）。仅无 summary 且无编辑工具的会话将 TCER / CPE / 综合效率分 显示为 `-`。会话删除见[「会话删除」](#delete)节：OpenCode 没有命令行删除入口，由 TCER 直接删库行族；Codex 走官方 `codex delete`。
 
 ## 关键设计决策
 

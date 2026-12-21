@@ -95,6 +95,20 @@
 - **与 cc-switch 的差异**：无虚拟列表（单 Text + 折叠 + 分批，实测 1500 轮 / 4 万行可用）；气泡与头像不用逐源品牌色（气泡统一中性灰 `BUBBLE_BG`=`CONTROL_BG`，来源只用 `source_icon`）；气泡无圆角 / 悬停复制按钮（右键菜单代替）；步骤详情的「参数」不折叠（只对 MCP / 其他 / 子代理 / 失败无结果的步骤显示）；Markdown 为自写轻量版（标题 / 列表 / 引用 / 围栏 / 表格 / 行内码 / 粗斜体 / 链接，表格按像素 tab stop 对齐、> 64KB 退化纯文本）；不做图片预览、不做「在终端中恢复」/ 删除会话。
 - **验收**：`tests/test_transcript_view.py`（Markdown 纯函数 + 完整 `TcerGui` 入口级：右键菜单回调链 → worker → 轮询 → 分批渲染，覆盖目录条数 / 查找 / 切视图 / 导出 / 「显示全部」/ 跳轮 / 取消与复用窗口 / 加载失败）。
 
+### 会话 / 项目删除入口（#47，官方命令优先，2026-12-21）
+
+- **入口**：会话卡片右键 → `SessionColumn._confirm_delete`；项目右键「删除项目全部会话」→ `TcerGui.confirm_delete_project` → 后台 `core_delete.delete_project_sessions` → 队列 `project_delete` → `_on_project_delete_done`。右键菜单标签四态：`删除会话…` / `隐藏会话…（本地无法删除）` / `无法删除…（没有官方删除途径）`。
+- **确认框（`ConfirmDeletePopup`）写明将执行的官方命令**：文案由 `views.project_delete_copy` / `_delete_confirm_copy` 按**实际会走的路径**（`core_delete.effective_modes`，不是名义模式）统计——Claude 项目 `claude purge -y <工作目录>`、Codex `codex delete --force <uuid>`、Antigravity CLI 根 `agy conversations clean --yes <id…>`；没有官方命令的说明原因（「Claude Code 没有官方的单会话删除命令」「本机没有可用的 codex delete 命令」）；项目的会话全部没有官方途径时只弹说明，不进高危确认。
+- **高度按视觉行数估算**：正文是 `SelectableLabel`（`tk.Text`，折行由实际像素宽决定，`wraplength` 形同虚设），只按条数算高度会把长文案和按钮挤出窗口；`ConfirmDeletePopup` 用 `tkfont.measure` 逐行估算，上限取屏幕高度。
+- **`unsupported` 走信息框不走高危确认框**：`message_dialog(kind="info")`，说明原因与可去的入口（Antigravity 桌面 App → App 的会话列表；T3 托管根 → 没有官方途径、会话照常显示）。
+- **结果反馈用非模态气泡（`_notify_deleted`，复用 `UploadSuccessBubble`）**：状态栏消息会被紧随其后的项目扫描 / 分析回调覆盖成「发现 N 个项目」，靠它反馈删除结果用户看不到。需要留意的事项（回退原因、其它数据根仍有副本、残留清理失败）另弹 `message_dialog(kind="warning")`；官方命令失败（`RuntimeError`）只显示消息本身（已含命令与退出码）。气泡的说明文字按 `_WRAP_PX`（520px）折行、贴屏幕右缘时整体左移——项目删除的汇总是长句，不折行会宽到超出屏幕。
+- **单会话的官方命令删除走后台线程**：`delete_session` 对 `official` 模式只置状态栏「正在通过官方命令删除会话…」就返回，子进程在 daemon 线程里跑（CLI 卡住时会等满超时，在界面线程里同步等窗口会「未响应」），结果经 `_q` 的 `session_delete` 回主线程（`_on_session_delete_done`）：出错弹框，否则进同一个收尾 `_finish_session_delete`。直接删除 / 隐藏仍在界面线程同步做（纯本地文件操作，毫秒级）。回归测试 `test_session_official_delete_runs_off_the_ui_thread`。
+- **分流看模式不看文案**：`SessionColumn._confirm_delete` 按 `core_delete.deletion_mode` 判断，`unsupported` 弹信息框、其余进二次确认。此前比对确认框的窗口标题字符串——文案一改，不支持的会话就会被送进「高危操作」确认框。回归测试 `test_confirm_delete_routes_by_mode_not_by_caption`。
+- **「没有可用的官方命令」要写明是哪种**（`official_unavailable_reason`）：Codex 线程 id 不是 UUID 时确认框写「该线程的 id 不是 UUID，Codex 的免确认删除只接受 UUID」，不再笼统说「本机没有 codex delete 命令」——对按 `CODEX_HOME` 隔离安装的用户那是误导。
+- **删完会话后的重新分析**：项目里还有可见会话时 `_finish_session_delete` 调 `reanalyze()`，用的是界面手里的旧 `ProjectRef`（`session_paths` 是项目扫描当时的快照）。Codex / omp / Pi 的 `sessions_for_project` 现在过滤已删文件；不过滤时删除成功后紧跟「TCER 分析出错：FileNotFoundError」，被删的会话也留在视图里（2026-12-21 端到端验收抓到）。回归测试 `test_reanalyze_after_session_delete_skips_deleted_files`。
+- **`FilterBar.set_status` 必须转发 `transient`**：它此前不收这个参数，而导出完成 / 打开会话记录 / 复制 / 删除反馈五处调用都带着它——每回都在 Tk 回调里抛 `TypeError`（pythonw 下不可见），反馈从未生效。回归测试 `test_filter_bar_forwards_transient_status`。
+- **验收**：`tests/test_delete.py`（官方 CLI 全部打桩）+ `tests/test_gui_smoke.py` 的确认框文案 / 后台线程 / 分流 / 气泡 / 删除后重分析用例；此外须按 [architecture.md#delete](architecture.md#delete) 的口径做一次完整 `TcerGui` + 隔离数据目录 + 真实官方命令的端到端验收（脚本要点也记在那里）——`claude purge` 的坑、连接占用、旧项目引用、`transient` 都是它抓到的。
+
 ## 相图 PhasePortraitWidget（原 #39 ③）
 
 <a id="phase-portrait"></a>

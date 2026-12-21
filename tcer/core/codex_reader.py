@@ -443,11 +443,14 @@ def resolve_project(project: str) -> ProjectRef | None:
 
 
 def sessions_for_project(project: str | ProjectRef) -> list[Path]:
-    """Return the Codex session files for a project ref or key."""
-    if isinstance(project, ProjectRef):
-        return list(project.session_paths)
-    ref = resolve_project(project)
-    return list(ref.session_paths) if ref else []
+    """Return the Codex session files for a project ref or key.
+
+    ``ProjectRef.session_paths`` 是项目扫描当时的快照。之后被删掉的快照（官方
+    ``codex delete``、用户在 Codex 里删、或 TCER 自己删）不再返回：界面删完一个
+    会话会拿手里的旧引用重新分析，不过滤的话它会去打开已经不存在的文件。
+    """
+    ref = project if isinstance(project, ProjectRef) else resolve_project(project)
+    return [p for p in ref.session_paths if p.is_file()] if ref else []
 
 
 def read_session_meta(path: Path) -> SessionMeta:
