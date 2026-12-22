@@ -79,6 +79,7 @@ TCER/
 3. **纯离线**：GUI 不暴露需要 git 或网络的功能。**例外两处，均为用户显式 opt-in、未配置时零联网零入口**：①上传（`upload_client`/`upload_prefs`）；②LLM 语义解读（`llm_client`/`llm_prefs`，见 #38）。
 4. **库层不动**：`TCER/core/` 有完整测试覆盖，改动需谨慎；改完跑 audit。
 5. **运行方式**：`python -m TCER`（绿色免安装，不装包不改 PATH）。
+6. **单一 `main` 分支**（2026-12-22 裁决）：仓库只保留 `main`，不建功能分支；改动直接提交到 `main`，发版即「发版说明 + 版本串 bump」提交后打 tag 推送。[release-ops.md](doc/release-ops.md)
 
 ## 关键不变量
 

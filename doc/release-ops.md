@@ -20,4 +20,5 @@
 - **配置不再放 `~/.claude/`**：那是 Claude Code 的目录；发布版配置放 exe 同目录（便携），不可写回退 `~/.tcer/`；旧位置首次启动自动迁移。
 - **opt-in 联网只查公开 Release、不发用户数据**，与上传（#3 例外）严格区分；启动检查默认值随运行形态。
 - **自更新调用后必须立即 `SystemExit`**；Windows 用 `updater.bat` 绕过运行中 exe 锁，`mbcs` 编码兼容中文路径。
-- **`launch.bat` 文件为 GBK 编码**以保 cmd 中文注释，编辑时别转成 UTF-8。
+- **只保留 `main` 一条分支**（2026-12-22 用户裁决）：不开发功能分支，改动直接提交到 `main`；发版即「发版说明 + 版本串 bump」提交到 `main` 后打 tag 推送（当时的 `feat/official-delete` 已快进并入 `main` 并删除，本地与远端都只剩 `main`）。
+- **改工作流文件需要 `workflow` 权限**（2026-12-22 实测）：git 凭据管理器与 `gh` 的 OAuth 令牌默认都只有 `repo` 等范围，推送含 `.github/workflows/` 改动的提交会被拒（`refusing to allow an OAuth App to create or update workflow … without workflow scope`）。先给 `gh` 补权限（`gh auth refresh -h github.com -s workflow`，需本人交互授权），再用 `gh` 的凭据推送：`git -c credential.helper= -c "credential.helper=!gh auth git-credential" push origin main`。
