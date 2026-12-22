@@ -31,9 +31,9 @@ jobs:
       run:
         shell: bash                      # Windows runner 也走 Git Bash,统一 mv / sep
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           # Python 3.14 官方 Windows / macOS 构建内置最新 Tcl/Tk 9.0.4 与标准库 compression.zstd
           python-version: '3.14'
@@ -137,7 +137,7 @@ jobs:
             mv "dist/TCER${{ matrix.ext }}" "${{ matrix.asset_name }}-${{ github.ref_name }}${{ matrix.ext }}"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset_name }}-${{ github.ref_name }}
           path: ${{ matrix.asset_name }}-${{ github.ref_name }}${{ matrix.ext }}
@@ -148,13 +148,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')   # 仅 tag 触发才发 Release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4        # 取 doc/RELEASE_NOTES.md 作为手写发布说明
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7        # 取 doc/RELEASE_NOTES.md 作为手写发布说明
+      - uses: actions/download-artifact@v8
         with:
           path: assets
           merge-multiple: true
       - name: Create release & upload assets
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: assets/*
           body_path: doc/RELEASE_NOTES.md  # 手写发布说明（替代自动生成的提交记录）
