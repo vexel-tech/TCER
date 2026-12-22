@@ -14,7 +14,7 @@
 
 ```bash
 python -m TCER            # 启动 GUI
-python -m pytest tests/        # 运行测试
+python -m pytest tests/        # 运行测试（Windows 上自动在不可见桌面上跑：不弹窗、不抢焦点、不碰剪贴板）
 python -m tcer.audit           # 闭环审计：真实本地会话 vs 原始 JSONL 重算
 ```
 
@@ -128,7 +128,7 @@ TCER/
 14. **mtime 缓存**：`file_cache` 按 `(normcase(abspath), mtime_ns, size, variant)` LRU（上限 4096；不用 `Path.resolve`——Windows 每次开句柄）；key 必须含旁路/子代理文件签名；可取消分析同样走缓存；返回共享引用勿改。**不做项目级结果缓存**（键需覆盖全部参数+配置版本，漏项即错数）。[architecture.md#file-cache](doc/architecture.md#file-cache)。
 44. **性能改动的验收口径**：改读取/聚合层前先生成全项目黄金快照（每个 SessionReport + TokenUsage 全字段，浮点按 repr），改后逐字段 diff 必须完全一致（正在写入的活跃会话所在项目除外）；`parse_timestamp_ms` 等热路径改动须重跑 `tests/test_perf_equivalence.py` 对拍。[architecture.md#perf-acceptance](doc/architecture.md#perf-acceptance)。
 21. **SourceAdapter**：非 Claude 各源共用 `analyze._analyze_source_project` + `_SourceAdapter` 钩子；新增数据源 = 写一个 adapter。[architecture.md#source-adapter](doc/architecture.md#source-adapter)。
-22. **护栏测试**：`TokenUsage.merge` 反射断言、GUI 无头冒烟、`report_row_dict` ↔ CSV 字段归类；新增字段必改 merge。[architecture.md#guard-tests](doc/architecture.md#guard-tests)。
+22. **护栏测试**：`TokenUsage.merge` 反射断言、GUI 无头冒烟、`report_row_dict` ↔ CSV 字段归类；新增字段必改 merge。GUI 冒烟在 Windows 上跑在不可见桌面上（`tests/conftest.py`：不弹窗、不抢焦点、不碰剪贴板，`TCER_TESTS_VISIBLE=1` 关闭），**须以 `python -m pytest` 启动**（嵌在别的程序里跑进不了隐藏桌面，`tests/test_harness.py` 会报错；降优先级用 `TCER_TEST_PRIORITY=below`），该用例同时盯住这两条不回退。写 GUI 测试**禁**让主线程与后台线程同时进会抢同一把锁的代码（Tk 对象在后台线程被垃圾回收会与主线程互等）。[architecture.md#guard-tests](doc/architecture.md#guard-tests)。
 
 ### GUI
 

@@ -14,8 +14,8 @@ def tk_root():
     try:
         r = tk.Tk()
         r.withdraw()
-    except tk.TclError:
-        pytest.skip("No Tk display available")
+    except tk.TclError as e:
+        pytest.skip(f"No Tk display available: {e!r}")
     yield r
     try:
         r.destroy()

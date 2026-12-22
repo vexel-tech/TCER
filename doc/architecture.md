@@ -242,6 +242,18 @@ TokenUsage.per_model 按 message.model 分桶，merge 自动合并。cost_usd �
 
 - `tests/test_models_merge.py` 反射断言 `TokenUsage.merge` 覆盖全部字段（新增字段忘改 merge 会当场失败，容器/极值字段进 `_SPECIAL` 表）；`tests/test_gui_smoke.py` 无头构建全部图表模式与弹窗（无显示环境自动 skip）；`tests/test_export.py` 断言 `report_row_dict` 每个键必须归入 `_CSV_FIELDS` 或 `_CSV_EXCLUDED`。
 
+<a id="test-harness"></a>
+**GUI 冒烟的无头运行（`tests/conftest.py`，2026-12-21）**
+
+冒烟测试要拿真实的窗口尺寸和映射状态，窗口必须真的映射；而映射出来的窗口会一个接一个弹到开发者屏幕上并抢走焦点，复制类用例还会覆盖系统剪贴板。「无头」在 Windows 上需要专门做：
+
+- **不可见桌面**。不能靠 `withdraw` 藏窗口——Tk 撤回的窗口拿不到布局（首次布局按窗口当时的 1×1 把子控件全裁成 1 像素，之后也不重排）。做法是 pytest 作为主程序启动时（`pytest_configure`）把自己再起一份到一张不可见的桌面上（`CreateDesktopW` + `CreateProcessW(lpDesktop=…)`，Xvfb 在 Windows 上的等价物），继承标准句柄、转发退出码。窗口照常创建、布局、映射，Tk 看到的和真屏幕一样，但这张桌面上没有前台窗口（抢不到焦点），任务栏上也不显示。
+- **三条踩坑**：①必须先挂起 pytest 的全局输出捕获再取标准句柄——pytest 是先启动捕获、再加载 conftest 的，否则子进程的输出全写进父进程的临时捕获文件而没人吐出来（退出码对、屏幕上空空如也）；②桌面句柄必须持到子进程退出，`CreateProcess` 之后立刻关闭的话子进程一启动就在加载 DLL 时报「初始化例程失败」；③子进程要放进「随父进程销毁」的 Job，父进程被强杀时不会留下没人管的测试继续占 CPU。
+- **开关**：IDE / 调试器在进程内驱动 pytest 时保持原样（它们靠进程内插件回报结果）；`TCER_TESTS_VISIBLE=1` 主动关闭；`TCER_TEST_PRIORITY=below|idle` 让测试以低优先级运行（后台跑长测试时不抢手头工作的 CPU）。pytest **嵌在别的程序里**运行时（脚本调 `pytest.main()`，或 `python -c` 里转调 `runpy.run_module('pytest')`）换不了进程，机制不生效——这种形态下 `sys.modules['__main__']` 是外层程序，conftest 认不出 pytest 是主程序；要降优先级就用 `TCER_TEST_PRIORITY`，别再包一层启动。
+- **剪贴板隔离**：`clipboard_clear / append / get` 换成进程内实现，语义不变（未写入时 `clipboard_get` 同样抛 `TclError`）。
+- **Tk 对象只在主线程析构**：`Variable` / `Image`（含 PIL 的 ImageTk）的 `__del__` 要调用 Tcl，只能在主线程做。它们成了循环垃圾后由**碰巧触发垃圾回收的那个线程**析构——GUI 的后台线程触发时就得跨线程等主线程，轻则留下「main thread is not in main loop」的不可回收异常告警，重则与主线程互等（后台线程持着 `typesafe_client` 的锁等主线程处理 Tcl 事件，主线程等着那把锁）。测试期间给它们保留强引用到会话结束。写测试时也别让主线程和后台线程同时进同一段会抢锁的代码（`test_llm_timeline_button_and_interpret` 曾因此互等约 3 分钟，整套测试时而 36 秒、时而 3 分半）。
+- **护栏**：`tests/test_harness.py` 断言「进程确实在隐藏桌面上」「剪贴板确实是进程内实现」——这两条的失败方式都是悄悄退回旧行为（窗口重新弹出来、剪贴板又被覆盖），跑测试的人从结果里看不出来。守卫用例只在「有意关闭」时跳过（非 Windows / `TCER_TESTS_VISIBLE=1` / IDE 驱动）；pytest 嵌在别的程序里运行时窗口一定显示在桌面上，**直接报错**并提示改用 `python -m pytest`。（教训：2026-12-21 用 `python -c` 转调 runpy 跑全量，守卫用例当时是静默跳过，三次全量的窗口都弹在了用户桌面上，事后才从 skip 原因里看出来。）
+
 ## metric_defs SSOT 详述（原 CLAUDE.md「指标唯一真理源」节）
 
 <a id="metric-defs-ssot"></a>

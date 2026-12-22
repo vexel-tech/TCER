@@ -643,9 +643,9 @@ def test_termbase_view_headless(tmp_path, monkeypatch):
     try:
         root = tk.Tk()
         root.withdraw()
-    except Exception:
+    except Exception as e:  # noqa: BLE001 —— 跳过原因带上真实异常（Windows 上 Tk 不依赖 display）
         import pytest
-        pytest.skip("No Tk display available")
+        pytest.skip(f"No Tk display available: {e!r}")
 
     try:
         frame = tk.Frame(root)
@@ -719,9 +719,9 @@ def test_termbase_view_dirty_checking_headless(tmp_path, monkeypatch):
     try:
         root = tk.Tk()
         root.withdraw()
-    except Exception:
+    except Exception as e:  # noqa: BLE001 —— 跳过原因带上真实异常（Windows 上 Tk 不依赖 display）
         import pytest
-        pytest.skip("No Tk display available")
+        pytest.skip(f"No Tk display available: {e!r}")
 
     tb_path = tmp_path / "termbase.json"
     tb = Termbase(terms=[
@@ -768,9 +768,9 @@ def test_term_import_load_from_archaeology_report_headless(tmp_path, monkeypatch
     try:
         root = tk.Tk()
         root.withdraw()
-    except Exception:
+    except Exception as e:  # noqa: BLE001 —— 跳过原因带上真实异常（Windows 上 Tk 不依赖 display）
         import pytest
-        pytest.skip("No Tk display available")
+        pytest.skip(f"No Tk display available: {e!r}")
 
     tb_path = tmp_path / "termbase.json"
     save_termbase(Termbase(terms=[]), tb_path)

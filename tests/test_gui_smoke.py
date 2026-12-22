@@ -1367,6 +1367,11 @@ def test_llm_timeline_button_and_interpret(root, reports, monkeypatch, tmp_path)
     monkeypatch.setattr(_pa, "ask_yes_no", lambda *a, **k: True)
     p2._on_llm_interpret()   # 占位提示已 pack、busy 置位（也起了真 daemon 线程）
     assert p2._llm_busy is True
+    # 先等后台线程收尾，再在主线程同步跑一遍。不能两边同时进 _llm_work：它们都会进
+    # typesafe_client.evaluate 抢同一把锁，后台线程持锁期间一旦触发垃圾回收，回收到
+    # Tk 变量时要跨线程等主线程处理 Tcl 事件，而主线程正等着它手里的锁——实测互等约
+    # 3 分钟（垃圾回收时机决定中不中，整套测试因此时而 36 秒、时而 3 分半）。
+    wait_done(p2)
     # 同步 worker 与后台 worker 都会进 called，故下方断言用 any。
     p2._llm_work("dialog", p2._llm_derived())
     wait_done(p2)

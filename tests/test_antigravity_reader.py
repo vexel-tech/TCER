@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sqlite3
 
@@ -1260,6 +1261,15 @@ def _set_blob(db: Path, blob: bytes) -> None:
     conn.close()
 
 
+def _bump_mtime(p: Path) -> None:
+    """把文件 mtime 拨后 2 秒。summaries 缓存签名是 (mtime_ns, size)：测试里连续两次写库
+    可能落在同一文件时间戳刻度且文件大小不变（新行写进既有页），签名不变缓存就不失效，
+    偶发失败（2026-12-21 实测单独重跑 10 次 2 败）。生产中 TCER 的读与上一次写之间
+    隔着人机交互间隔，不会同刻度；这里显式拨后以模拟时间流逝。"""
+    st = p.stat()
+    os.utime(p, ns=(st.st_atime_ns + 2_000_000_000, st.st_mtime_ns + 2_000_000_000))
+
+
 def _child_blob(uri: str, parent: str, root_cid: str, name: str) -> bytes:
     """实测子会话 blob 形态：1.1 工作区、4.1 worker 名、5 父 id、6 根 id。"""
     return (_make_proto_field(1, 2, _make_proto_field(1, 2, uri))
@@ -1284,6 +1294,7 @@ def test_new_worker_folds_without_restart(tmp_path: Path, monkeypatch):
     conn.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?)", ("w1", json.dumps([uri]), 3, "p1"))
     conn.commit()
     conn.close()
+    _bump_mtime(tmp_path / "conversation_summaries.db")
 
     ref = antigravity_reader.resolve_project("live")
     assert [x.stem for x in antigravity_reader.discover_sessions(ref)] == ["p1"]
