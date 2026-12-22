@@ -17,7 +17,7 @@
 | `tcer/core/paths.py` | 定位 `~/.claude`（含 `.zclaude` 等自定义 `CLAUDE_CONFIG_DIR` 兄弟目录自动识别）/ `~/.codex` / `~/.local/share/opencode` / `~/.omp` / `~/.pi` / `~/.gemini/antigravity-cli` + `antigravity` + `antigravity-ide` 根、项目哈希编解码、统一项目引用 |
 | `tcer/core/loc.py` | git-free 代码量统计：session_loc（会话内工具调用回放，含 originalFile F1 修正；不读磁盘） |
 | `tcer/core/metrics.py` | 全部公式：TCER/CHR/CPE/CAF/TTAF/NTCER/churn + 综合效率分 v2（`score_axes`/`efficiency_score`）+ 评级 + 逐模型成本 |
-| `tcer/core/pricing.py` | 逐模型计价：从 `tcer/config/model_pricing.json`（≈350 模型，当前 347 条）解析 $/MTok |
+| `tcer/core/pricing.py` | 逐模型计价：从 `tcer/config/model_pricing.json`（当前 414 条，以文件 `_meta.model_count` 为准）解析 $/MTok |
 | `tcer/core/models.py` | 数据类：TokenUsage / ModelUsage / TurnStat / ToolOp / SessionMeta / SessionReport |
 | `tcer/core/analyze.py` | 编排层：Claude 独立路径（子代理折叠）+ 非 Claude 各源共享骨架 `_analyze_source_project` + `_SourceAdapter` 钩子（见下） |
 | `tcer/core/parse_util.py` | 跨 reader 共享解析小工具（as_int / first_str） |

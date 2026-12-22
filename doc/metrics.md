@@ -17,7 +17,7 @@
 
 ## 成本估算（按模型计价）
 
-成本按模型分别计价再求和：每个模型的 token 用各自 `$/MTok` 价表算钱。价表 `TCER/config/model_pricing.json`（当前 347 个模型条目；数量以文件为准），
+成本按模型分别计价再求和：每个模型的 token 用各自 `$/MTok` 价表算钱。价表 `TCER/config/model_pricing.json`（当前 414 个模型条目；数量以文件 `_meta.model_count` 为准），
 `pricing.resolve(model)` 按「精确 → 归一化精确 → 前缀 → 反向前缀 → default」四级匹配（详见 [#pricing](#pricing)）。未知模型回退 default（Anthropic 标价 input $3 / output $15 / cache-write $3.75 / cache-read $0.30 每百万 Token）。
 
 ```python
@@ -139,11 +139,13 @@ Claude 缓存写按 TTL 分档：1h 档单价 = 5m 档 × 1.6（`CACHE_1H_PREMIU
 <a id="pricing"></a>
 ### 原 #3 逐模型计价
 
-- TokenUsage.per_model 按 message.model 分桶，混用多模型会话也精确。价表 `tcer/config/model_pricing.json`（≈350 模型）。
+- TokenUsage.per_model 按 message.model 分桶，混用多模型会话也精确。价表 `tcer/config/model_pricing.json`（414 条；每轮同步的改动清单与不采信项记在文件 `_meta.ref`）。
   - **定价口径**：
   - ①录厂商**当前实际生效价**（2026-11-13 裁决：促销/介绍价生效期间即为主价，到期须翻改）；
-  - ②峰谷分时录**闲时档**；
+  - ②峰谷分时录**高峰档**（2026-11-13 先例即 DeepSeek 高峰档，闲时档记入 `_note`）；
   - ③促销价/峰时价/Batch/Priority 等多轨与同模型分段计费记入条目 `_note`（`pricing.note_for()` 读取，`views._model_price_tip` 悬浮展示，让四个单价始终说明自己取的是哪一轨）。同步数据源：cc-switch `schema.rs` 为 SSOT + models.dev `api.json`（https://models.dev/api.json，更新最快、cc-switch 自身也用它审计，但双方都各有过错误记录，**价差必须厂商官方页裁决**）。
+  - ④同一厂商兼有隐式/显式缓存时（如阿里云百炼）：缓存读取**隐式命中价**（无隐式价取显式读价），缓存写取**显式创建价**。2026-12-21 本机实测：经网关调用的非 Anthropic 模型日志里缓存写 token 恒为 0、只报命中，此时写价不参与计算，读价必须按隐式命中取才对（只录显式读价会低估——Qwen 3.7 系隐式命中价是显式读价的 2 倍）。
+  - ⑤没有第一方 API 价的模型不录（如 Meta Muse Glimmer 系为开放权重、Meta Model API 不提供，只有第三方托管报价），走 default 并提示。
   - **四级匹配**（`pricing._match_id`，按优先级）：
   - ①精确 ②归一化精确（小写、去 `-`/`_`、`5p2`→`5.2` 且 `5-6`→`5.6`，先于前缀以防 `glm-5p2` 误中 `glm-5`、`gpt-5-6-sol` 误中 `gpt-5`）③前缀（`claude-opus-4-8[1m]`→`claude-opus-4-8`）④反向前缀（短名 `claude-opus-4-5`→带日期 key）。每条先试原 id 再试末段 path（剥 `z-ai/`、`accounts/fireworks/models/` 等供应商前缀）。`pricing.normalize()` 把 per_model key 归一化到价表规范 key；`pricing.table_key()` 返回 None 即走 default 回退（GUI 价表浮窗据此标"默认配置价"）。匹配候选含 path 尾段与 **mode 后缀剥离**（`-thinking`/`-reasoner`，如 `claude-opus-4-5-thinking`→`claude-opus-4-5-20251101`；不剥 `-high`/`-reasoning` 以免误绑）。`pricing.unmatched_models` / `metrics.unmatched_pricing_models` 列出回退模型；状态栏与模型/成本弹窗提示。
 

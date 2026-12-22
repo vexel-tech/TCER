@@ -570,7 +570,7 @@ def test_upstream_synced_models_2026_10():
     # gpt-daybreak-blue-latest 跟随 GPT-5.6 Sol：2026-11 促销结束后恢复标准价 5/30/0.5/6.25
     assert pricing.resolve("gpt-daybreak-blue-latest") == {"input": 5.0, "output": 30.0, "cache_read": 0.5, "cache_write": 6.25}
     assert pricing.resolve("gpt-daybreak-red-latest") == {"input": 12.5, "output": 75.0, "cache_read": 1.25, "cache_write": 15.625}
-    assert pricing.resolve("longcat-2.0") == {"input": 0.75, "output": 2.95, "cache_read": 0.015, "cache_write": 0.0}
+    assert pricing.resolve("longcat-2.0") == {"input": 0.3, "output": 1.2, "cache_read": 0.006, "cache_write": 0.0}
     assert pricing.vendor("longcat-2.0") == "Meituan"
     assert pricing.resolve("qwen3.8-omni-flash") == {"input": 0.15, "output": 0.47, "cache_read": 0.016, "cache_write": 0.0}
 
@@ -706,7 +706,8 @@ def test_2026_12_12_sync_new_and_flipped_prices():
     assert pricing.resolve("longcat-2.5") == {"input": 0.3, "output": 1.2, "cache_read": 0.006, "cache_write": 0.0}
     assert pricing.resolve("hy4-flash") == {"input": 0.07, "output": 0.281, "cache_read": 0.003, "cache_write": 0.0}
     assert pricing.resolve("hunyuan-hy4-flash") == pricing.resolve("hy4-flash")
-    assert pricing.resolve("hy4") == {"input": 0.834, "output": 2.501, "cache_read": 0.042, "cache_write": 0.0}
+    # 2026-12-21：主价改录现行 5 折价（2027-01-01 恢复 0.834/2.501/0.042），见 test_2026_12_21_sync
+    assert pricing.resolve("hy4") == {"input": 0.417, "output": 1.2505, "cache_read": 0.021, "cache_write": 0.0}
     # 到期翻价 & 停用路由
     std_g4 = {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 0.0}
     for k in ("gemini-4-argon", "gemini-4-carbon", "pg-gemini-4-argon", "gemini-pro-orchestrator"):
@@ -772,3 +773,94 @@ def test_2026_12_14_pricing_audit_and_new_models():
     # SubQ Savant 1.4 & Baidu ERNIE 5.5 Flash Preview
     assert pricing.resolve("subq-savant-1.4") == {"input": 0.1, "output": 0.5, "cache_read": 0.01, "cache_write": 0.0}
     assert pricing.resolve("ernie-5.5-flash-preview") == {"input": 0.28, "output": 1.13, "cache_read": 0.028, "cache_write": 0.0}
+
+
+def test_2026_12_21_sync_new_models_and_official_page_corrections():
+    """2026-12-21 新品补齐与官方页裁决校验（cc-switch 比对后逐家到厂商官方页核对）。"""
+    raw = pricing._load()
+    assert raw["_meta"]["model_count"] == pricing.model_count()
+
+    # Gemini Helium（2026-12-18 发布）：官方 ID 与 Antigravity 带代次号写法各成一键；
+    # 推理档后缀（T3 的 gemini-helium-low）按前缀落到主条目，不得回退 default
+    helium = {"input": 1.5, "output": 7.5, "cache_read": 0.075, "cache_write": 0.0}
+    for mid in ("gemini-helium", "google/gemini-helium", "gemini-helium-low",
+                "gemini-4-helium", "gemini-4-helium-low"):
+        assert pricing.table_key(mid) in ("gemini-helium", "gemini-4-helium"), mid
+        assert pricing.resolve(mid) == helium, mid
+    assert pricing.vendor("gemini-helium") == "Google"
+    assert helium == pricing.resolve("gemini-4-hydrogen")
+
+    # Mistral：Small 4 的 API 模型名 mistral-small-2603；Mistral 5 Flash / Nano 官方价
+    ms4 = {"input": 0.15, "output": 0.6, "cache_read": 0.0, "cache_write": 0.0}
+    assert pricing.table_key("mistral-small-2603") == "mistral-small-2603"
+    assert pricing.resolve("mistral-small-2603") == ms4
+    assert pricing.resolve("mistral-5-flash") == {"input": 0.21, "output": 0.6, "cache_read": 0.025, "cache_write": 0.0}
+    assert pricing.resolve("mistral-5-nano") == {"input": 0.105, "output": 0.3, "cache_read": 0.0125, "cache_write": 0.0}
+
+    # Doubao Seed 2.2 Turbo：带版本号的 ID 按前缀落到自己的条目
+    assert pricing.table_key("doubao-seed-2-2-turbo-261215") == "doubao-seed-2-2-turbo"
+    assert pricing.resolve("doubao-seed-2-2-turbo") == {"input": 0.42, "output": 2.1, "cache_read": 0.02, "cache_write": 0.0}
+
+    # 阶跃国际站美元价（原按人民币折算的 0.19/1.13）
+    assert pricing.resolve("step-3.7-flash") == {"input": 0.2, "output": 1.15, "cache_read": 0.04, "cache_write": 0.0}
+
+    # Hy4 主价录现行 5 折价，别名跟随；Hy4 Flash 不受影响
+    hy4 = {"input": 0.417, "output": 1.2505, "cache_read": 0.021, "cache_write": 0.0}
+    assert pricing.resolve("hy4") == hy4
+    assert pricing.resolve("hunyuan-hy4") == hy4
+    assert pricing.resolve("hy4-flash") == {"input": 0.07, "output": 0.281, "cache_read": 0.003, "cache_write": 0.0}
+
+    # Qwen 3.5–3.7：由 OpenRouter 折扣价改为国际站挂牌价；缓存读取隐式命中价（无隐式价取显式读）、
+    # 缓存写取显式创建价
+    expected = {
+        "qwen3.7-max": (2.5, 7.5, 0.5, 3.125),
+        "qwen3.7-plus": (0.4, 1.6, 0.08, 0.5),
+        "qwen3.6-flash": (0.25, 1.5, 0.025, 0.3125),
+        "qwen3.6-plus": (0.5, 3.0, 0.05, 0.625),
+        "qwen3.5-plus": (0.4, 2.4, 0.04, 0.5),
+        "qwen3-coder-flash": (0.3, 1.5, 0.06, 0.375),
+    }
+    for mid, (i, o, cr, cw) in expected.items():
+        assert pricing.resolve(mid) == {"input": i, "output": o, "cache_read": cr, "cache_write": cw}, mid
+
+    # DeepSeek：带快照号的 ID 仍按前缀落到 V4.1 Flash（高峰档价）
+    for mid in ("deepseek-v4.1-flash-1017", "deepseek-v4.1-flash-1214"):
+        assert pricing.table_key(mid) == "deepseek-v4.1-flash", mid
+
+    # Meta Contributor 档已下线：条目保留供历史会话计价，价格不变
+    assert pricing.resolve("muse-spark-1.2-contributor") == {"input": 0.1, "output": 0.2, "cache_read": 0.002, "cache_write": 0.0}
+
+    # Muse Glimmer 为开放权重模型，Meta Model API 不提供 → 无官方 API 价，不录（回退 default）
+    assert pricing.table_key("muse-glimmer-1.5") is None
+
+
+def test_2026_12_22_claude_opus_sonnet_5_6_and_time_limited_prices_hold():
+    """2026-12-22 复核：补 12-21 发布的 Claude Opus 5.6 / Sonnet 5.6；带时效条目当日均未翻价。"""
+    raw = pricing._load()
+    assert raw["_meta"]["model_count"] == pricing.model_count()
+    assert raw["_meta"]["fetched_at"] == "2026-12-22"
+
+    # 官方 ID（platform.claude.com 模型总览）：无日期 ID 自身即快照，不需要带日期别名；
+    # 官方价与上一代相同，缓存读 0.05×
+    opus = {"input": 4.0, "output": 20.0, "cache_read": 0.2, "cache_write": 5.0}
+    for mid in ("claude-opus-5-6", "claude-opus-5-6-20261221", "claude-opus-5-6[1m]"):
+        assert pricing.table_key(mid) == "claude-opus-5-6", mid
+        assert pricing.resolve(mid) == opus, mid
+    sonnet = {"input": 2.0, "output": 10.0, "cache_read": 0.1, "cache_write": 2.5}
+    for mid in ("claude-sonnet-5-6", "claude-sonnet-5-6-20261221", "claude-sonnet-5-6-low"):
+        assert pricing.table_key(mid) == "claude-sonnet-5-6", mid
+        assert pricing.resolve(mid) == sonnet, mid
+    assert pricing.vendor("claude-opus-5-6") == "Anthropic"
+
+    # 新键不得抢走相邻型号：Opus 5 / Sonnet 5 仍是各自的价
+    assert pricing.resolve("claude-opus-5") == {"input": 5.0, "output": 25.0, "cache_read": 0.5, "cache_write": 6.25}
+    assert pricing.resolve("claude-sonnet-5") == {"input": 2.0, "output": 10.0, "cache_read": 0.2, "cache_write": 2.5}
+
+    # 当日按官方页复核：限时价仍在有效期内，主价不变
+    longcat = {"input": 0.3, "output": 1.2, "cache_read": 0.006, "cache_write": 0.0}
+    assert pricing.resolve("longcat-2.0") == longcat
+    assert pricing.resolve("longcat-2.5") == longcat
+    flash_intro = {"input": 0.75, "output": 3.75, "cache_read": 0.075, "cache_write": 0.0}
+    for mid in ("gemini-3.8-flash", "gemini-3.8-flash-high", "gemini-3.7-flash",
+                "gemini-3.6-flash", "gemini-flash-latest"):
+        assert pricing.resolve(mid) == flash_intro, mid
