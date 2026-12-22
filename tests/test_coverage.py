@@ -724,3 +724,71 @@ def test_2026_12_14_drift_t3_mcp_tool_source_and_omp_19_6(tmp_path: Path):
     rep_bad = coverage.t3_coverage([db])
     assert not rep_bad.ok
     assert ("tool", "mystery.write_file", coverage.UNKNOWN) in _issue_keys(rep_bad)
+
+
+def test_2026_12_21_drift_claude_call_started_t3_tables_and_migration(tmp_path: Path):
+    """2026-12-21 漂移复核：Claude 2.1.353 的 call-started、T3 七张非计量表与迁移号锚点。"""
+    import sqlite3
+    from tcer.core import t3_reader as t3r
+
+    # Claude 2.1.353：call-started 是扁平标记行（无 message / usage），toolUseId/name/input
+    # 与随后 assistant 的 tool_use 相同 → 已知忽略，工具调用仍以 assistant 消息为唯一来源
+    c_rows = _clean_rows() + [
+        {"type": "call-started", "sessionId": "s1", "timestamp": "2026-12-20T10:00:00.000Z",
+         "toolUseId": "t1", "name": "Bash", "input": {"command": "ls"},
+         "promptUuid": "u0", "lastRowUuid": "u0"},
+    ]
+    rep = _run([_write(tmp_path / "cl" / "s.jsonl", c_rows)])
+    assert rep.ok, coverage.format_report(rep)
+    assert _check(rep, "reader_tool_calls_match").ok
+    assert coverage.CLAUDE_REGISTRY["type"]["call-started"][0] == coverage._I
+    assert coverage._vkey(coverage.CLAUDE_CENSUS_VERSION) >= (2, 1, 353)
+    assert coverage._vkey(coverage.OMP_CENSUS_VERSION) >= (19, 7, 0)
+
+    # Antigravity：App 2.42.0 / CLI 1.6.1 在普查内
+    agy = coverage.antigravity_coverage([_agy_root(tmp_path, _agy_clean_steps(), version="2.42.0")])
+    assert agy.ok and _check(agy, "version_within_census").ok, coverage.format_report(agy)
+    agy_cli = coverage.antigravity_coverage(
+        [_agy_root(tmp_path, _agy_clean_steps(), version="1.6.1", name="antigravity-cli")])
+    assert _check(agy_cli, "version_within_census").ok, coverage.format_report(agy_cli)
+
+    # T3：七张非计量表（migration 148 / 163 / 168）
+    for t in ("home_widgets", "orchestration_v2_message_cjk_search",
+              "orchestration_v2_message_cjk_search_config", "orchestration_v2_message_cjk_search_data",
+              "orchestration_v2_message_cjk_search_docsize", "orchestration_v2_message_cjk_search_idx",
+              "orchestration_v2_projection_turn_item_ordinal_buckets"):
+        assert coverage.T3_REGISTRY["db.table"][t][0] == coverage._I, t
+
+    def _t3_db(path: Path, migrations: list[int] | None) -> Path:
+        con = sqlite3.connect(path)
+        con.execute(f"create table {t3r._T3_THREADS} (thread_id text primary key, title text, "
+                    "created_at text, updated_at text, payload_json text)")
+        con.execute(f"create table {t3r._T3_PTURNS} (provider_turn_id text primary key, thread_id text, "
+                    "ordinal int, status text, started_at text, completed_at text, payload_json text)")
+        con.execute(f"create table {t3r._T3_ITEMS} (turn_item_id text primary key, thread_id text, "
+                    "provider_turn_id text, ordinal int, type text, status text, payload_json text)")
+        con.execute(f"insert into {t3r._T3_THREADS} values (?,?,?,?,?)",
+                    ("t1", "test", "2026-12-20T00:00:00Z", "2026-12-20T00:01:00Z",
+                     json.dumps({"providerInstanceId": "antigravity"})))
+        con.execute("create table home_widgets (widget_id text primary key)")
+        con.execute("create table effect_sql_migrations "
+                    "(migration_id integer primary key, created_at text, name text)")
+        if migrations is not None:
+            con.executemany("insert into effect_sql_migrations values (?,?,?)",
+                            [(i, "2026-12-20", f"m{i}") for i in migrations])
+        con.commit()
+        con.close()
+        return path
+
+    # 迁移号 == 普查 → 通过；超过普查 → info 级提示（不判 FAIL）；无迁移表 → 如实说明
+    t3_ok = coverage.t3_coverage([_t3_db(tmp_path / "a.sqlite", [1, 148, 163, 168])])
+    assert t3_ok.ok, coverage.format_report(t3_ok)
+    assert t3_ok.max_version == "168" == t3_ok.census_version
+    assert _check(t3_ok, "version_within_census").ok
+    t3_new = coverage.t3_coverage([_t3_db(tmp_path / "b.sqlite", [1, 168, 169])])
+    assert t3_new.newer_than_census and t3_new.ok            # info：提醒重做结构对比
+    assert not _check(t3_new, "version_within_census").ok
+    t3_none = coverage.t3_coverage([_t3_db(tmp_path / "c.sqlite", None)])
+    chk = _check(t3_none, "version_within_census")
+    assert chk.ok and "无版本列" in chk.detail
+    assert t3_none.max_version == "" and not t3_none.newer_than_census

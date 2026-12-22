@@ -30,8 +30,8 @@ IGNORED = "ignored"
 UNKNOWN = "unknown"
 UNEXPECTED = "unexpected"
 
-# 普查已覆盖到的最高版本：登记表按此版本及以下的真实数据整理（2026-12-12 复核）。
-CLAUDE_CENSUS_VERSION = "2.1.341"
+# 普查已覆盖到的最高版本：登记表按此版本及以下的真实数据整理（2026-12-21 复核）。
+CLAUDE_CENSUS_VERSION = "2.1.353"
 
 # --------------------------------------------------------------------------- #
 # Claude 登记表：维度 → {值: (状态, 说明)}
@@ -52,6 +52,9 @@ CLAUDE_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "api-request": (_I, "请求参数存档（2.1.300+），无用量；只用于请求↔回复守恒"),
         "api-request-shape": (_I, "请求结构哈希存档，无用量"),
         "api-request-route": (_I, "API 路由元数据（provider/credential，2.1.337+），无用量"),
+        "call-started": (_I, "工具调用开始标记（2.1.353+）：扁平行 toolUseId/name/input，与随后 "
+                               "assistant 消息里的 tool_use 块逐字段相同、不带 message 与 usage；"
+                               "工具调用以 assistant 消息为唯一来源"),
         "last-prompt": (_I, "上次输入缓存，非提问事件"),
         "atis-latch": (_I, "客户端内部标记"),
         "ai-title": (_I, "自动标题文本；生成它的 LLM 调用用量不落盘"),
@@ -532,9 +535,9 @@ def report_dict(rep: CoverageReport) -> dict:
 # =========================================================================== #
 # 普查已覆盖到的各端版本（language server 版本，取自 ``<root>/log/*.log``）。
 ANTIGRAVITY_CENSUS_VERSIONS: dict[str, str] = {
-    "antigravity-cli": "1.5.30",  # CLI（agy）
-    "antigravity-acp": "1.5.30",  # T3 embedded ACP profile
-    "antigravity": "2.40.0",      # 桌面 App 2.0（2.40 起日志迁至 Electron 用户目录）
+    "antigravity-cli": "1.6.1",   # CLI（agy）
+    "antigravity-acp": "1.6.1",   # T3 embedded ACP profile
+    "antigravity": "2.42.0",      # 桌面 App 2.0（2.40 起日志迁至 Electron 用户目录）
 }
 
 _NONUSE = "无用量，不影响指标"
@@ -1171,7 +1174,7 @@ def codex_coverage(files: Iterable[Path] | None = None, *,
 # =========================================================================== #
 # omp / Pi 覆盖审计（2026-11-19 起；同族 JSONL，登记表共用、Pi 字段为超集）
 # =========================================================================== #
-OMP_CENSUS_VERSION = "19.6.0"
+OMP_CENSUS_VERSION = "19.7.0"
 PI_CENSUS_VERSION = ""  # Pi 无已知版本锚点（上游仓库未发版号到本地数据）
 
 OMP_PI_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
@@ -2049,6 +2052,9 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "orchestration_v2_projection_thread_item_counts": (_I, "计数缓存"),
         "orchestration_v2_projection_turn_item_counts": (_I, "计数缓存"),
         "orchestration_v2_turn_item_positions": (_I, "项排序缓存"),
+        "orchestration_v2_projection_turn_item_ordinal_buckets": (
+            _I, "回合项按 bucket 的条目计数缓存（migration 168，触发器维护，两个层级各计一遍），"
+                "非会话计量"),
         "orchestration_v2_thread_launch_workflows": (_I, "启动工作流"),
         "orchestration_v2_events": (_I, "事件溯源原始事件（投影由它派生，计量走投影表）"),
         "orchestration_v2_command_receipts": (_I, "命令回执"),
@@ -2059,6 +2065,13 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "orchestration_v2_message_search_data": (_I, "全文搜索索引"),
         "orchestration_v2_message_search_docsize": (_I, "全文搜索索引"),
         "orchestration_v2_message_search_idx": (_I, "全文搜索索引"),
+        # CJK 二元分词全文索引（migration 163）：FTS5 虚表 + 4 张影子表，由 messages /
+        # threads 上的触发器维护，不含计量数据
+        "orchestration_v2_message_cjk_search": (_I, "消息 CJK 全文搜索索引（FTS5）"),
+        "orchestration_v2_message_cjk_search_config": (_I, "CJK 全文搜索索引"),
+        "orchestration_v2_message_cjk_search_data": (_I, "CJK 全文搜索索引"),
+        "orchestration_v2_message_cjk_search_docsize": (_I, "CJK 全文搜索索引"),
+        "orchestration_v2_message_cjk_search_idx": (_I, "CJK 全文搜索索引"),
         "orchestration_events": (_I, "旧版事件表"),
         "orchestration_command_receipts": (_I, "旧版命令回执"),
         "effect_sql_migrations": (_I, "schema 迁移"),
@@ -2094,6 +2107,7 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
         "workflow_triggers": (_I, "工作流触发器，非会话计量"),
         "workflow_waits": (_I, "工作流等待状态，非会话计量"),
         "layout_command_approvals": (_I, "界面命令批准状态，非会话计量"),
+        "home_widgets": (_I, "首页小组件配置（migration 148），非会话计量"),
         "workflow_opened_run_receipts": (_I, "工作流已打开回执，非会话计量"),
         "workflow_pool_places": (_I, "工作流池位置元数据，非会话计量"),
         "pending_settle_scripts": (_I, "worktree 结算脚本队列（migration 129），非会话计量"),
@@ -2145,7 +2159,11 @@ T3_REGISTRY: dict[str, dict[str, tuple[str, str]]] = {
     },
 }
 
-_T3_CENSUS_VERSION = ""  # statev2 无版本列（desktop-last-started-version 是应用版本）
+# 普查已覆盖到的 schema 迁移号（``effect_sql_migrations`` 最大 migration_id，2026-12-21）。
+# statev2 没有版本列；``desktop-last-started-version`` 只在桌面端启动时改写（实测停在
+# 12-12，而迁移号已随 CLI/ACP 使用推进到 168），不能当锚点。登记表只盯表名与少数取值
+# 维度，新增的列 / JSON 键不会报未知——迁移号超过这里就提示重新做结构对比。
+_T3_CENSUS_MIGRATION = 168
 
 
 def _t3_provider_status(value: str) -> tuple[str, str]:
@@ -2211,8 +2229,9 @@ def t3_coverage(db_paths: Iterable[Path] | None = None, *,
     if db_paths is None:
         db = t3r.t3_state_db()
         db_paths = [db] if db is not None else []
-    rep = CoverageReport(source="t3", census_version=_T3_CENSUS_VERSION)
+    rep = CoverageReport(source="t3", census_version=str(_T3_CENSUS_MIGRATION))
     tally = _Tally()
+    saw_migrations = False
 
     usage_bad: list[str] = []
     tool_bad: list[str] = []
@@ -2234,6 +2253,13 @@ def t3_coverage(db_paths: Iterable[Path] | None = None, *,
                 if t.endswith("_fts") or t.startswith("sqlite_"):
                     continue
                 tally.add("db.table", t, "", str(db))
+            if "effect_sql_migrations" in tables:
+                mid = con.execute(
+                    "select max(migration_id) from effect_sql_migrations").fetchone()[0]
+                if isinstance(mid, int):
+                    saw_migrations = True
+                    if _vkey(str(mid)) > _vkey(rep.max_version):
+                        rep.max_version = str(mid)
             if t3r._T3_THREADS not in tables:
                 continue
             threads = con.execute(
@@ -2351,7 +2377,12 @@ def t3_coverage(db_paths: Iterable[Path] | None = None, *,
                       tool_bad),
         CoverageCheck("import_threads_skipped", True, "info",
                       f"import:* 导入副本跳过 {n_import_skipped} 个（防双计）"),
-        CoverageCheck("version_within_census", True, "info",
-                      "statev2 无版本列（应用版本锚点见 desktop-last-started-version）"),
+        CoverageCheck(
+            "version_within_census", not rep.newer_than_census, "info",
+            "statev2 无版本列，schema 以迁移号为准（effect_sql_migrations 最大 migration_id）"
+            if not saw_migrations else
+            (f"statev2 schema 迁移号：数据 migration {rep.max_version}，普查 {_T3_CENSUS_MIGRATION}"
+             + ("：迁移号已超过普查，可能有新表 / 新列 / 新 JSON 键未登记，需重新做结构对比"
+                if rep.newer_than_census else ""))),
     ]
     return rep
