@@ -51,15 +51,14 @@ jobs:
             libssl-dev \
             patchelf
 
-      - name: Setup Node.js & pnpm
-        uses: actions/setup-node@v6
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
-
-      - name: Enable pnpm via Corepack
-        run: |
-          corepack enable
-          pnpm --version
+          cache: 'pnpm'
 
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
