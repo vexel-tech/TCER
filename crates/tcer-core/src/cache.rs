@@ -1,0 +1,336 @@
+//! Thread-safe two-tier (in-memory LRU + atomic disk) scan cache.
+//!
+//! Ported from `tcer/core/file_cache.py`. Entries invalidate automatically when
+//! a file's `(mtime_ns, size)` (or extra subagent/WAL signature) changes, or
+//! when the TCER crate version / pricing & baseline config fingerprint changes.
+
+use once_cell::sync::Lazy;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+const DISK_FORMAT_VERSION: u32 = 1;
+const DISK_MAX_BYTES: u64 = 1_500_000_000;
+const MAX_ENTRIES: usize = 4096;
+
+static DISK_ENABLED: AtomicBool = AtomicBool::new(true);
+static WRITES_SINCE_PRUNE: AtomicUsize = AtomicUsize::new(0);
+
+static CODE_FINGERPRINT: Lazy<String> = Lazy::new(|| {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tcer-core-rust-v3:");
+    hasher.update(crate::VERSION.as_bytes());
+    hasher.update(include_bytes!("../config/model_pricing.json"));
+    hasher.update(include_bytes!("../config/composite_baselines.json"));
+    hex_encode(&hasher.finalize())
+});
+
+struct MemCache {
+    map: HashMap<String, Arc<dyn Any + Send + Sync>>,
+    order: VecDeque<String>,
+}
+
+impl MemCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<dyn Any + Send + Sync>> {
+        let val = self.map.get(key)?.clone();
+        if self.order.back().map(|s| s.as_str()) != Some(key) {
+            if let Some(pos) = self.order.iter().position(|k| k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key.to_string());
+        }
+        Some(val)
+    }
+
+    fn insert(&mut self, key: String, val: Arc<dyn Any + Send + Sync>) {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        } else if self.map.len() >= MAX_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
+static MEM_CACHE: Lazy<Mutex<MemCache>> = Lazy::new(|| Mutex::new(MemCache::new()));
+
+#[derive(Serialize, Deserialize)]
+struct DiskEnvelope<T> {
+    version: u32,
+    value: T,
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Enable or bypass the persistent disk cache tier (audit / differential tests).
+pub fn set_disk_enabled(enabled: bool) {
+    DISK_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_disk_enabled() -> bool {
+    DISK_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Drop all in-memory cached scan results.
+pub fn clear() {
+    if let Ok(mut guard) = MEM_CACHE.lock() {
+        guard.clear();
+    }
+}
+
+/// Return `(entries, max_entries)` for diagnostics and tests.
+pub fn stats() -> (usize, usize) {
+    let len = MEM_CACHE.lock().map(|g| g.map.len()).unwrap_or(0);
+    (len, MAX_ENTRIES)
+}
+
+/// File `(mtime_ns, size)` signature, or `None` if unreadable / missing.
+pub fn stat_signature(path: &Path) -> Option<(i128, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
+/// Track writes SQLite has committed to `-wal` before checkpointing.
+pub fn sqlite_wal_signature(path: &Path) -> Option<(i128, u64)> {
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    stat_signature(&PathBuf::from(wal_os))
+}
+
+/// Combined SQLite `(db_sig, wal_sig)` signature for invalidation checks.
+pub fn sqlite_db_signature(path: &Path) -> (Option<(i128, u64)>, Option<(i128, u64)>) {
+    (stat_signature(path), sqlite_wal_signature(path))
+}
+
+fn normalized_abs_key(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let s = abs.to_string_lossy();
+    crate::parse_util::normcase_path(&s)
+}
+
+fn disk_dir() -> Option<PathBuf> {
+    let d = if let Ok(env) = std::env::var("TCER_CACHE_DIR") {
+        if !env.is_empty() {
+            PathBuf::from(env)
+        } else {
+            default_disk_dir()
+        }
+    } else {
+        default_disk_dir()
+    };
+    fs::create_dir_all(&d).ok()?;
+    Some(d)
+}
+
+fn default_disk_dir() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.is_empty() {
+            return PathBuf::from(appdata).join("tcer").join("scan-cache-rs");
+        }
+    }
+    crate::paths::home_dir()
+        .join(".cache")
+        .join("tcer")
+        .join("scan-cache-rs")
+}
+
+fn disk_key(mem_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(DISK_FORMAT_VERSION.to_le_bytes());
+    hasher.update(CODE_FINGERPRINT.as_bytes());
+    hasher.update(b":");
+    hasher.update(mem_key.as_bytes());
+    hex_encode(&hasher.finalize())
+}
+
+fn disk_read<T: DeserializeOwned>(dir: &Path, dkey: &str) -> Option<T> {
+    let file = dir.join(format!("{dkey}.json"));
+    let bytes = fs::read(&file).ok()?;
+    match serde_json::from_slice::<DiskEnvelope<T>>(&bytes) {
+        Ok(env) if env.version == DISK_FORMAT_VERSION => Some(env.value),
+        _ => {
+            let _ = fs::remove_file(&file);
+            None
+        }
+    }
+}
+
+fn disk_write<T: Serialize>(dir: &Path, dkey: &str, value: &T) {
+    let env = DiskEnvelope {
+        version: DISK_FORMAT_VERSION,
+        value,
+    };
+    let Ok(bytes) = serde_json::to_vec(&env) else {
+        return;
+    };
+    let target = dir.join(format!("{dkey}.json"));
+    let pid = std::process::id();
+    let tid = format!("{:?}", std::thread::current().id());
+    let tmp = dir.join(format!("{dkey}.{pid}.{}.tmp", tid.replace(['(', ')'], "")));
+    let wrote = (|| -> std::io::Result<()> {
+        let mut fh = fs::File::create(&tmp)?;
+        fh.write_all(&bytes)?;
+        fh.sync_data()?;
+        drop(fh);
+        fs::rename(&tmp, &target)?;
+        Ok(())
+    })();
+    if wrote.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    let count = WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
+    if count >= 256 {
+        WRITES_SINCE_PRUNE.store(0, Ordering::Relaxed);
+        prune_disk(dir);
+    }
+}
+
+fn prune_disk(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<(i128, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i128)
+            .unwrap_or(0);
+        let size = meta.len();
+        total += size;
+        entries.push((mtime, size, path));
+    }
+    if total <= DISK_MAX_BYTES {
+        return;
+    }
+    entries.sort_by_key(|e| e.0);
+    let target = (DISK_MAX_BYTES as f64 * 0.8) as u64;
+    for (_mt, size, path) in entries {
+        if total <= target {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+/// Return cached value for `(path signature, extra)` or compute via `factory` and store.
+///
+/// If `factory` returns `Err(e)` (e.g. cooperative cancellation or IO error), the partial
+/// result is never cached. If `path` cannot be stat'd, `factory` runs uncached.
+pub fn get_or_try_compute<T, E, F>(path: &Path, extra: &str, factory: F) -> Result<T, E>
+where
+    T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    F: FnOnce() -> Result<T, E>,
+{
+    let Some((mtime_ns, size)) = stat_signature(path) else {
+        return factory();
+    };
+    let resolved = normalized_abs_key(path);
+    let mem_key = format!(
+        "{}|{}|{}|{}|{}",
+        std::any::type_name::<T>(),
+        resolved,
+        mtime_ns,
+        size,
+        extra
+    );
+
+    if let Ok(mut guard) = MEM_CACHE.lock() {
+        if let Some(any_arc) = guard.get(&mem_key) {
+            if let Ok(typed) = any_arc.downcast::<T>() {
+                return Ok((*typed).clone());
+            }
+        }
+    }
+
+    let mut disk_ctx: Option<(PathBuf, String)> = None;
+    if is_disk_enabled() {
+        if let Some(dir) = disk_dir() {
+            let dkey = disk_key(&mem_key);
+            if let Some(val) = disk_read::<T>(&dir, &dkey) {
+                if let Ok(mut guard) = MEM_CACHE.lock() {
+                    guard.insert(mem_key, Arc::new(val.clone()));
+                }
+                return Ok(val);
+            }
+            disk_ctx = Some((dir, dkey));
+        }
+    }
+
+    let value = factory()?;
+    if let Ok(mut guard) = MEM_CACHE.lock() {
+        guard.insert(mem_key, Arc::new(value.clone()));
+    }
+    if let Some((dir, dkey)) = disk_ctx {
+        disk_write(&dir, &dkey, &value);
+    }
+    Ok(value)
+}
+
+/// Infallible convenience wrapper around [`get_or_try_compute`].
+pub fn get_or_compute<T, F>(path: &Path, extra: &str, factory: F) -> T
+where
+    T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    F: FnOnce() -> T,
+{
+    match get_or_try_compute::<T, (), _>(path, extra, || Ok(factory())) {
+        Ok(v) => v,
+        Err(()) => unreachable!(),
+    }
+}

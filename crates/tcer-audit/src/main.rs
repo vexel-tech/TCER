@@ -2,13 +2,17 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tcer_core::cache;
 use tcer_core::loc::{self, LocAccumulator};
 use tcer_core::metric_defs;
 use tcer_core::metrics::{self, ComputeOptions};
 use tcer_core::models::{SessionMeta, TokenUsage, ToolOp, TurnStat};
+use tcer_core::paths;
 use tcer_core::pricing;
+use tcer_core::readers::{antigravity, claude, codex, omp, opencode, pi};
 use tcer_core::user_input;
 
 #[derive(Parser, Debug)]
@@ -36,7 +40,10 @@ fn main() -> Result<()> {
     match cli.command {
         Some(Commands::DiffPython { repo_root }) => run_diff_python(&repo_root),
         None => {
-            println!("tcer-audit v{} (use `diff-python` to run differential parity verification)", tcer_core::VERSION);
+            println!(
+                "tcer-audit v{} (use `diff-python` to run differential parity verification)",
+                tcer_core::VERSION
+            );
             Ok(())
         }
     }
@@ -404,12 +411,10 @@ fn build_rust_snapshot(repo_root: &Path) -> Result<Value> {
         ];
 
         if idx % 2 == 0 {
-            // Solo model session
             u.models.insert("claude-opus-4-8".into());
             u.bucket("claude-opus-4-8")
                 .add(45_000, 120_000, 2_400_000, 85_000, 20_000);
         } else {
-            // Mixed model session (glm-5.2 appears ONLY in mixed sessions -> mixed_only=True!)
             u.models.insert("claude-opus-4-8".into());
             u.models.insert("glm-5.2".into());
             u.bucket("claude-opus-4-8")
@@ -439,8 +444,6 @@ fn build_rust_snapshot(repo_root: &Path) -> Result<Value> {
         report.first_pass_file_ratio = Some(0.5);
 
         let disp_map = metric_defs::report_values(&report);
-        // Exclude local-timezone HH:MM keys (`started`, `last_time`) only if TZ differs?
-        // Actually both processes run in the same VM with identical TZ! So even `started` & `last_time` match byte-for-byte!
         let raw_map: BTreeMap<String, Option<f64>> = metric_defs::ALL_KEYS
             .iter()
             .map(|k| (k.clone(), metric_defs::raw_value(&report, k)))
@@ -460,7 +463,6 @@ fn build_rust_snapshot(repo_root: &Path) -> Result<Value> {
         reports_for_compare.push(report);
     }
 
-    // Unmetered session probe (`assistant_msgs == 0 && empty_usage_skipped > 0`)
     let unmetered_meta = SessionMeta {
         source: "t3".into(),
         ..Default::default()
@@ -478,7 +480,6 @@ fn build_rust_snapshot(repo_root: &Path) -> Result<Value> {
     );
     let unmetered_disp = metric_defs::report_values(&unmetered_rep);
 
-    // Model comparison & model_display / model_raw
     let compared = metrics::compare_models(&reports_for_compare);
     let model_keys: Vec<String> = metric_defs::MODEL_GROUPS
         .iter()
@@ -908,6 +909,745 @@ out = {
 print(json.dumps(out, ensure_ascii=False))
 "#;
 
+const PYTHON_READERS_ORACLE_SCRIPT: &str = r####"
+import dataclasses, json, os, sqlite3, sys
+from pathlib import Path
+
+sandbox = Path(sys.argv[1]).resolve()
+os.environ["HOME"] = str(sandbox)
+os.environ["USERPROFILE"] = str(sandbox)
+for k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "OPENCODE_DATA_DIR", "OPENCODE_DATA_HOME",
+          "XDG_DATA_HOME", "PI_CONFIG_DIR", "OMP_HOME", "PI_CODING_AGENT_DIR",
+          "ANTIGRAVITY_DIR", "ANTIGRAVITY_CLI_DIR", "GEMINI_CLI_DIR", "T3_STATE_DB"):
+    os.environ.pop(k, None)
+
+from tcer.core import (
+    antigravity_reader,
+    codex_reader,
+    file_cache,
+    loc,
+    models,
+    omp_reader,
+    opencode_reader,
+    paths,
+    pi_reader,
+    reader,
+    user_input,
+)
+
+file_cache.set_disk_enabled(False)
+file_cache.clear()
+paths.reset_claude_roots_cache()
+antigravity_reader.reset_summaries_cache()
+
+ws_dir = sandbox / "work" / "TCER"
+ws_dir.mkdir(parents=True, exist_ok=True)
+ws_str = str(ws_dir)
+
+# 1. Claude fixture (.claude + .zclaude custom root + .workbuddy decoy)
+c_proj = sandbox / ".claude" / "projects" / "-work-TCER"
+c_proj.mkdir(parents=True, exist_ok=True)
+z_proj = sandbox / ".zclaude" / "projects" / "-work-Other"
+z_proj.mkdir(parents=True, exist_ok=True)
+wb_proj = sandbox / ".workbuddy" / "projects" / "-work-Decoy"
+wb_proj.mkdir(parents=True, exist_ok=True)
+(wb_proj / "decoy.jsonl").write_text('{"type":"user","message":{"role":"user","content":"ignore"}}\n', encoding="utf-8")
+(z_proj / "z1.jsonl").write_text(
+    json.dumps({"type":"user","sessionId":"z1","cwd":str(sandbox / "work" / "Other"),"timestamp":"2026-12-20T10:00:00Z","message":{"role":"user","content":"zclaude prompt"}}) + "\n"
+    + json.dumps({"type":"assistant","sessionId":"z1","timestamp":"2026-12-20T10:00:05Z","message":{"id":"mz1","role":"assistant","model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":50},"content":[{"type":"text","text":"done"}]}}) + "\n",
+    encoding="utf-8"
+)
+
+c_main = c_proj / "c-sess-1.jsonl"
+c_sub_dir = c_proj / "c-sess-1" / "subagents"
+c_sub_dir.mkdir(parents=True, exist_ok=True)
+(c_sub_dir / "journal.jsonl").write_text('{"type":"workflow"}\n', encoding="utf-8")
+
+c_lines = [
+    {"type": "ai-title", "aiTitle": "Stale Head Title"},
+    {"type": "api-request-blob", "message": {"role": "user", "content": "archived duplicate question"}},
+    {"type": "user", "uuid": "u1", "sessionId": "c-sess-1", "cwd": ws_str, "entrypoint": "cli", "version": "2.1.353", "gitBranch": "main", "effort": "high", "permissionMode": "default", "timestamp": "2026-12-20T12:00:00Z", "message": {"role": "user", "content": "<system-reminder>sys</system-reminder>\n请重构核心模块"}},
+    {"type": "user", "uuid": "u1-meta", "parentUuid": "u1", "isMeta": True, "timestamp": "2026-12-20T12:00:01Z", "message": {"role": "user", "content": "meta link"}},
+    # Zero-usage stub releasing mid1 lock, then real response + streaming growth
+    {"type": "assistant", "uuid": "a1-stub", "parentUuid": "u1-meta", "timestamp": "2026-12-20T12:00:02Z", "message": {"id": "mid1", "role": "assistant", "model": "claude-opus-4-8", "usage": {"input_tokens": 0, "output_tokens": 0}, "content": [{"type": "thinking", "thinking": "hmm"}]}},
+    {"type": "assistant", "uuid": "a1-first", "parentUuid": "u1-meta", "apiBlockIndex": 0, "timestamp": "2026-12-20T12:00:03Z", "message": {"id": "mid1", "role": "assistant", "model": "claude-opus-4-8", "usage": {"input_tokens": 500, "cache_creation_input_tokens": 200, "cache_creation": {"ephemeral_1h_input_tokens": 100}, "cache_read_input_tokens": 1000, "output_tokens": 40, "output_tokens_details": {"thinking_tokens": 15}, "server_tool_use": {"web_search_requests": 1}}, "content": [{"type": "text", "text": "开始处理"}]}},
+    {"type": "assistant", "uuid": "a1-cont", "parentUuid": "a1-first", "apiBlockIndex": 1, "timestamp": "2026-12-20T12:00:06Z", "message": {"id": "mid1", "role": "assistant", "model": "claude-opus-4-8", "stop_reason": "tool_use", "usage": {"input_tokens": 500, "cache_creation_input_tokens": 200, "cache_creation": {"ephemeral_1h_input_tokens": 100}, "cache_read_input_tokens": 1000, "output_tokens": 260, "output_tokens_details": {"thinking_tokens": 50}}, "content": [
+        {"type": "tool_use", "id": "tu_w1", "name": "Write", "input": {"file_path": "src/core.rs", "content": "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n"}},
+        {"type": "tool_use", "id": "tu_e_fail", "name": "Edit", "input": {"file_path": "src/core.rs", "old_string": "missing", "new_string": "x\ny\nz\n"}},
+        {"type": "tool_use", "id": "tu_skill", "name": "Skill", "input": {"skill": "rust-refactor"}},
+        {"type": "mcp_tool_use", "id": "mcp_1", "server_name": "github", "name": "get_pr", "input": {}},
+    ]}},
+    # Synthetic zero-usage stub
+    {"type": "assistant", "timestamp": "2026-12-20T12:00:07Z", "message": {"id": "syn1", "role": "assistant", "model": "<synthetic>", "usage": {"input_tokens": 0, "output_tokens": 0}, "content": []}},
+    # Tool result with F1 originalFile (2 lines pre-existing) + failed edit + attributionMcpServer
+    {"type": "user", "attributionMcpServer": "github", "attributionMcpTool": "get_pr", "toolUseResult": {"filePath": "src/core.rs", "originalFile": "old1\nold2\n", "userModified": True, "structuredPatch": [{"lines": ["+fn a() {}", "-old1"]}]}, "timestamp": "2026-12-20T12:00:08Z", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "tu_w1", "content": "written"},
+        {"type": "tool_result", "tool_use_id": "tu_e_fail", "is_error": True, "content": "Error: string not found"},
+    ]}},
+    {"type": "system", "subtype": "turn_duration", "durationMs": 6200},
+    {"type": "system", "subtype": "stop_hook_summary", "hookCount": 2, "hookErrors": ["e1"], "hookInfos": [{"durationMs": 120}]},
+    {"type": "system", "subtype": "compact_boundary", "compactMetadata": {"preTokens": 120000, "postTokens": 30000, "cumulativeDroppedTokens": 90000, "durationMs": 1500, "trigger": "auto"}},
+    {"type": "user", "uuid": "u2", "timestamp": "2026-12-20T12:01:00Z", "message": {"role": "user", "content": "不对，撤销最后一行"}},
+    {"type": "assistant", "uuid": "a2", "parentUuid": "u2", "timestamp": "2026-12-20T12:01:04Z", "message": {"id": "mid2", "role": "assistant", "model": "claude-opus-4-8", "stop_reason": "end_turn", "usage": {"input_tokens": 300, "cache_read_input_tokens": 800, "output_tokens": 90}, "content": [
+        {"type": "tool_use", "id": "tu_e_ok", "name": "Edit", "input": {"file_path": "src/core.rs", "old_string": "fn c() {}\nfn d() {}", "new_string": "fn c_fixed() {}"}},
+    ]}},
+    {"type": "user", "timestamp": "2026-12-20T12:01:05Z", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "tu_e_ok", "content": "ok"},
+    ]}},
+    {"type": "cost-state", "totalCostUSD": 1.23, "hasUnknownModelCost": False},
+    {"type": "ai-title", "aiTitle": "Final Tail Title"},
+]
+c_main.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in c_lines) + "\n", encoding="utf-8")
+
+c_sub = c_sub_dir / "agent-1.jsonl"
+c_sub_lines = [
+    {"type": "user", "timestamp": "2026-12-20T12:00:10Z", "message": {"role": "user", "content": "Subagent task dispatch prompt"}},
+    {"type": "assistant", "timestamp": "2026-12-20T12:00:15Z", "message": {"id": "sub_m1", "role": "assistant", "model": "claude-haiku-4-5", "stop_reason": "end_turn", "usage": {"input_tokens": 200, "output_tokens": 80}, "content": [
+        {"type": "tool_use", "id": "sub_w1", "name": "Write", "input": {"file_path": "tests/test_core.rs", "content": "#[test]\nfn t() {}\n"}},
+    ]}},
+    {"type": "user", "timestamp": "2026-12-20T12:00:16Z", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "sub_w1", "content": "ok"},
+    ]}},
+]
+c_sub.write_text("\n".join(json.dumps(x) for x in c_sub_lines) + "\n", encoding="utf-8")
+
+# 2. Codex fixture (resume dedup + subagent thread + exec JS harness + apply_patch + RequestTimer)
+cx_day = sandbox / ".codex" / "sessions" / "2026" / "12" / "20"
+cx_day.mkdir(parents=True, exist_ok=True)
+(sandbox / ".codex" / "session_index.jsonl").write_text(
+    json.dumps({"id": "cx-main-uuid", "thread_name": "Codex Indexed Title"}) + "\n",
+    encoding="utf-8"
+)
+cx_old = cx_day / "rollout-2026-12-20T10-00-00-cx-main-uuid_old.jsonl"
+cx_old.write_text(json.dumps({"type": "session_meta", "payload": {"id": "cx-main-uuid", "cwd": ws_str}}) + "\n", encoding="utf-8")
+
+patch_1 = "*** Begin Patch\n*** Add File: src/codex_mod.rs\n+pub fn one() {}\n+pub fn two() {}\n+pub fn three() {}\n*** End Patch"
+patch_2 = "*** Begin Patch\n*** Update File: src/codex_mod.rs\n@@\n-pub fn two() {}\n+pub fn two_v2() {}\n*** End Patch"
+cx_new = cx_day / "rollout-2026-12-20T11-00-00-cx-main-uuid_new.jsonl"
+cx_events = [
+    {"timestamp": "2026-12-20T11:00:00.000Z", "type": "session_meta", "payload": {"id": "cx-main-uuid", "cwd": ws_str, "originator": "codex_cli_rs", "cli_version": "0.174.0", "model_provider": "openai", "git": {"branch": "rust-rewrite"}}},
+    {"timestamp": "2026-12-20T11:00:00.100Z", "type": "turn_context", "payload": {"model": "gpt-5.2-codex", "model_context_window": 272000, "approval_policy": "never", "sandbox_policy": {"mode": "workspace-write"}, "effort": "high"}},
+    {"timestamp": "2026-12-20T11:00:01.000Z", "type": "event_msg", "payload": {"type": "task_started", "started_at": "2026-12-20T11:00:01.000Z"}},
+    {"timestamp": "2026-12-20T11:00:01.050Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "实现 codex 模块"}]}},
+    {"timestamp": "2026-12-20T11:00:01.055Z", "type": "event_msg", "payload": {"type": "user_message", "message": "实现 codex 模块"}},
+    {"timestamp": "2026-12-20T11:00:02.000Z", "type": "response_item", "payload": {"type": "reasoning", "summary": [{"text": "先搜索再修改"}]}},
+    {"timestamp": "2026-12-20T11:00:02.500Z", "type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c_exec", "name": "exec", "input": 'const r = await tools.shell_command({command: "rg -n foo src"});'}},
+    {"timestamp": "2026-12-20T11:00:02.800Z", "type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c_exec", "output": "Exit code: 1\nno matches"}},
+    {"timestamp": "2026-12-20T11:00:03.200Z", "type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c_p1", "name": "apply_patch", "input": patch_1}},
+    {"timestamp": "2026-12-20T11:00:03.400Z", "type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c_p1", "output": "Exit code: 0\nSuccess"}},
+    {"timestamp": "2026-12-20T11:00:04.000Z", "type": "response_item", "payload": {"type": "function_call", "call_id": "c_p2", "name": "apply_patch", "arguments": json.dumps({"patch": patch_2})}},
+    {"timestamp": "2026-12-20T11:00:04.200Z", "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c_p2", "output": "Process exited with code 0"}},
+    {"timestamp": "2026-12-20T11:00:05.500Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已完成 codex 模块"}]}},
+    {"timestamp": "2026-12-20T11:00:05.600Z", "type": "event_msg", "payload": {"type": "token_count", "rate_limits": {"limit_name": "codex-5h", "primary": {"used_percent": 42.5}}, "info": {"total_token_usage": {"input_tokens": 2000, "cached_input_tokens": 1200, "cache_write_input_tokens": 200, "output_tokens": 350, "reasoning_output_tokens": 100}, "last_token_usage": {"input_tokens": 2000, "cached_input_tokens": 1200, "cache_write_input_tokens": 200, "output_tokens": 350, "reasoning_output_tokens": 100}}}},
+    {"timestamp": "2026-12-20T11:00:05.800Z", "type": "event_msg", "payload": {"type": "task_complete", "completed_at": "2026-12-20T11:00:05.800Z", "duration_ms": 4800, "time_to_first_token_ms": 650}},
+]
+cx_new.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in cx_events) + "\n", encoding="utf-8")
+os.utime(cx_old, (1700000000, 1700000000))
+os.utime(cx_new, (1700000100, 1700000100))
+
+cx_sub = cx_day / "rollout-2026-12-20T11-01-00-cx-sub-uuid.jsonl"
+cx_sub.write_text("\n".join(json.dumps(x) for x in [
+    {"timestamp": "2026-12-20T11:01:00Z", "type": "session_meta", "payload": {"id": "cx-sub-uuid", "session_id": "cx-main-uuid", "cwd": ws_str, "source": {"subagent": {"thread_spawn": {"parent_thread_id": "cx-main-uuid"}}}}},
+    {"timestamp": "2026-12-20T11:01:00.100Z", "type": "turn_context", "payload": {"model": "gpt-5.2-codex"}},
+    {"timestamp": "2026-12-20T11:01:01Z", "type": "event_msg", "payload": {"type": "user_message", "message": "subagent dispatch"}},
+    {"timestamp": "2026-12-20T11:01:03Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 500, "cached_input_tokens": 100, "cache_write_input_tokens": 0, "output_tokens": 90, "reasoning_output_tokens": 20}}}},
+]) + "\n", encoding="utf-8")
+
+# 3. omp fixture (main + subagent + advisor synthetic + snapshotsPruned diff)
+omp_proj = sandbox / ".omp" / "agent" / "sessions" / "work-tcer"
+omp_proj.mkdir(parents=True, exist_ok=True)
+(omp_proj / "changes.jsonl").write_text('{"ignore":true}\n', encoding="utf-8")
+omp_main = omp_proj / "100_omp-1.jsonl"
+omp_main.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [
+    {"type": "session", "id": "omp-1", "cwd": ws_str, "version": 2, "timestamp": "2026-12-20T13:00:00Z"},
+    {"type": "title_change", "title": "OMP Feature Session", "timestamp": "2026-12-20T13:00:01Z"},
+    {"type": "model_change", "model": "anthropic/claude-sonnet-4-6", "timestamp": "2026-12-20T13:00:01Z"},
+    {"type": "thinking_level_change", "thinkingLevel": "medium"},
+    {"type": "mode_change", "mode": "plan"},
+    {"type": "message", "timestamp": "2026-12-20T13:00:02Z", "message": {"role": "user", "content": "添加 omp 解析支持"}},
+    {"type": "message", "timestamp": "2026-12-20T13:00:06Z", "message": {
+        "role": "assistant", "provider": "anthropic", "model": "claude-sonnet-4-6",
+        "duration": 2500, "ttft": 420, "contextSnapshot": {"promptTokens": 4500},
+        "usage": {"input": 1500, "cacheRead": 2500, "cacheWrite": 500, "output": 300, "reasoningTokens": 80, "cost": {"total": 0.015}},
+        "content": [
+            {"type": "thinking", "thinking": "plan"},
+            {"type": "toolCall", "id": "oc1", "name": "write", "arguments": {"path": "src/omp.rs", "content": "line1\nline2\nline3\n"}},
+            {"type": "toolCall", "id": "oc2", "name": "edit", "arguments": {"path": "src/omp.rs"}},
+        ]
+    }},
+    {"type": "message", "timestamp": "2026-12-20T13:00:07Z", "message": {"role": "toolResult", "toolCallId": "oc1", "isError": False, "details": {"resolvedPath": "src/omp.rs"}, "content": "ok"}},
+    {"type": "message", "timestamp": "2026-12-20T13:00:08Z", "message": {"role": "toolResult", "toolCallId": "oc2", "isError": False, "details": {"path": "src/omp.rs", "diff": "-2|line2\n+2|line2_new\n+3|line2_extra"}, "content": "edited"}},
+]) + "\n", encoding="utf-8")
+omp_sub_dir = omp_proj / "100_omp-1"
+omp_sub_dir.mkdir(parents=True, exist_ok=True)
+(omp_sub_dir / "__advisor.jsonl").write_text("\n".join(json.dumps(x) for x in [
+    {"type": "session", "id": "adv-1", "cwd": ws_str},
+    {"type": "message", "timestamp": "2026-12-20T13:00:09Z", "message": {"role": "user", "synthetic": True, "attribution": "agent", "content": "advisor internal review"}},
+    {"type": "message", "timestamp": "2026-12-20T13:00:10Z", "message": {"role": "assistant", "model": "claude-haiku-4-5", "usage": {"input": 300, "output": 60}, "content": [{"type": "text", "text": "looks good"}]}},
+]) + "\n", encoding="utf-8")
+
+# 4. Pi fixture
+pi_proj = sandbox / ".pi" / "agent" / "sessions" / "work-tcer"
+pi_proj.mkdir(parents=True, exist_ok=True)
+pi_main = pi_proj / "200_pi-1.jsonl"
+pi_main.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [
+    {"type": "session", "id": "pi-1", "cwd": ws_str, "timestamp": "2026-12-20T14:00:00Z"},
+    {"type": "model_change", "provider": "anthropic", "modelId": "claude-opus-4-8"},
+    {"type": "message", "timestamp": "2026-12-20T14:00:01Z", "message": {"role": "user", "content": [{"type": "text", "text": "测试 Pi 1h 缓存"}]}},
+    {"type": "message", "timestamp": "2026-12-20T14:00:05Z", "message": {
+        "role": "assistant", "durationMs": 3200,
+        "usage": {"input": 800, "cacheRead": 1200, "cacheWrite": 400, "cacheWrite1h": 200, "output": 250, "reasoning": 90},
+        "content": [
+            {"type": "toolCall", "id": "pc1", "name": "edit", "arguments": {"path": "src/pi.rs", "edits": [{"oldText": "old_a", "newText": "new_a\nnew_b"}]}},
+        ]
+    }},
+    {"type": "message", "timestamp": "2026-12-20T14:00:06Z", "message": {"role": "toolResult", "toolCallId": "pc1", "isError": False, "details": {"path": "src/pi.rs"}, "content": "ok"}},
+]) + "\n", encoding="utf-8")
+
+# 5. OpenCode SQLite fixture
+oc_dir = sandbox / ".local" / "share" / "opencode"
+oc_dir.mkdir(parents=True, exist_ok=True)
+oc_db = oc_dir / "opencode.db"
+with sqlite3.connect(oc_db) as con:
+    con.executescript("""
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, name TEXT);
+        CREATE TABLE session (
+            id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT,
+            version TEXT, model TEXT, permission TEXT, time_created INTEGER, time_updated INTEGER,
+            tokens_input INTEGER, tokens_output INTEGER, tokens_cache_read INTEGER,
+            tokens_cache_write INTEGER, tokens_reasoning INTEGER,
+            summary_additions INTEGER, summary_deletions INTEGER, summary_files INTEGER, summary_diffs TEXT,
+            revert TEXT, cost REAL
+        );
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+        CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, time_created INTEGER, data TEXT);
+    """)
+    con.execute("INSERT INTO project VALUES ('global', '/', 'global')")
+    con.execute(
+        "INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("oc-main", "global", None, ws_str, "OC Main", "1.19.4",
+         json.dumps({"providerID": "anthropic", "modelID": "claude-sonnet-4-6"}),
+         json.dumps({"mode": "auto"}), 1735000000000, 1735000060000,
+         1000, 400, 2000, 300, 100, 0, 0, 0, None, '{"step":1}', 0.025)
+    )
+    con.execute(
+        "INSERT INTO session VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("oc-child", "global", "oc-main", ws_str, "OC Subagent", "1.19.4",
+         json.dumps({"providerID": "anthropic", "modelID": "claude-haiku-4-5"}),
+         None, 1735000010000, 1735000020000,
+         200, 80, 0, 0, 20, 0, 0, 0, None, None, 0.0)
+    )
+    con.execute("INSERT INTO message VALUES ('m1', 'oc-main', 1735000001000, ?)", (json.dumps({"role": "user"}),))
+    con.execute("INSERT INTO part VALUES ('p1', 'oc-main', 'm1', 1735000001000, ?)", (json.dumps({"type": "text", "text": "OpenCode 提问"}),))
+    con.execute("INSERT INTO part VALUES ('p1_syn', 'oc-main', 'm1', 1735000001100, ?)", (json.dumps({"type": "text", "synthetic": True, "text": "injected file"}),))
+    con.execute("INSERT INTO message VALUES ('m2', 'oc-main', 1735000005000, ?)", (json.dumps({
+        "role": "assistant", "providerID": "anthropic", "modelID": "claude-sonnet-4-6",
+        "tokens": {"input": 1000, "output": 400, "reasoning": 100, "cache": {"read": 2000, "write": 300}},
+        "time": {"created": 1735000002000, "streamed": 1735000005000, "completed": 1735000005500}
+    }),))
+    con.execute("INSERT INTO part VALUES ('p2', 'oc-main', 'm2', 1735000003000, ?)", (json.dumps({
+        "type": "tool", "tool": "apply_patch", "callID": "oc_call_1",
+        "state": {"status": "completed", "metadata": {"files": [
+            {"filePath": "src/oc.rs", "type": "add", "additions": 6, "deletions": 0}
+        ]}}
+    }),))
+    con.execute("INSERT INTO part VALUES ('p3', 'oc-main', 'm2', 1735000005000, ?)", (json.dumps({
+        "type": "step-finish", "tokens": {"input": 1000, "output": 400, "reasoning": 100, "cache": {"read": 2000, "write": 300}}
+    }),))
+
+# 6. Antigravity SQLite + Protobuf fixture (multi-root + killed Swarm worker + research field-6 subagent + step 23 compaction + step 132 status-5 recovery)
+def enc_varint(val: int) -> bytes:
+    out = bytearray()
+    while val > 0x7F:
+        out.append((val & 0x7F) | 0x80)
+        val >>= 7
+    out.append(val & 0x7F)
+    return bytes(out)
+
+def pf(fnum: int, wt: int, val) -> bytes:
+    out = bytearray(enc_varint((fnum << 3) | wt))
+    if wt == 0:
+        out.extend(enc_varint(int(val)))
+    elif wt == 2:
+        b = val.encode("utf-8") if isinstance(val, str) else val
+        out.extend(enc_varint(len(b)))
+        out.extend(b)
+    return bytes(out)
+
+def ts_meta(sec: int) -> bytes:
+    return pf(1, 2, pf(1, 0, sec) + pf(2, 0, 0))
+
+def gen_blob(model: str, u_in: int, t_out: int, c_in: int, reas: int, rid: str, extra: bytes = b"") -> bytes:
+    u = pf(2, 0, u_in) + pf(3, 0, t_out) + pf(5, 0, c_in) + pf(7, 2, rid) + pf(9, 0, reas)
+    return pf(1, 2, pf(4, 2, u) + pf(19, 2, model)) + extra
+
+agy_root = sandbox / ".gemini" / "antigravity-cli"
+(agy_root / "conversations").mkdir(parents=True, exist_ok=True)
+# Backup dir must NEVER be scanned
+agy_bak = sandbox / ".gemini" / "antigravity-backup" / "conversations"
+agy_bak.mkdir(parents=True, exist_ok=True)
+
+with sqlite3.connect(agy_root / "conversation_summaries.db") as con:
+    con.executescript("""
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            workspace_uris TEXT,
+            last_modified_time INTEGER,
+            parent_conversation_id TEXT,
+            agent_name TEXT,
+            killed INTEGER,
+            title TEXT,
+            nesting_depth INTEGER
+        );
+    """)
+    ws_uri_app = "file:///c%3A/work/TCER"
+    ws_uri_cli = "file:///C:/work/TCER"
+    con.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)",
+                ("agy-root", json.dumps([ws_uri_app]), 1735000100, None, None, 0, "AGY Swarm Root", 0))
+    con.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)",
+                ("agy-worker-1", json.dumps([ws_uri_cli]), 1735000090, "agy-root", "verifier", 1, "Killed Worker", 1))
+    # Research subagent drift shape: par is NULL, but nesting_depth=1 and db blob field 6 points to agy-root
+    con.execute("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)",
+                ("agy-research-1", json.dumps([ws_uri_cli]), 1735000095, None, "self", 0, "", 1))
+
+def init_agy_conv(db_path: Path, blob_data: bytes, gens: list[bytes], steps: list[tuple[int, int, int, bytes, bytes]]):
+    with sqlite3.connect(db_path) as con:
+        con.executescript("""
+            CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+            CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+            CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);
+        """)
+        con.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (blob_data,))
+        for i, g in enumerate(gens):
+            con.execute("INSERT INTO gen_metadata VALUES (?, ?)", (i, g))
+        for idx, stype, status, meta, pl in steps:
+            con.execute("INSERT INTO steps VALUES (?, ?, ?, ?, ?)", (idx, stype, status, meta, pl))
+
+call_w = pf(1, 2, "cid_w") + pf(2, 2, "write_to_file") + pf(3, 2, json.dumps({"TargetFile": "src/agy.rs", "CodeContent": "pub fn agy() {}\npub fn two() {}\n"}))
+call_swarm = pf(1, 2, "cid_sw") + pf(2, 2, "swarm") + pf(3, 2, json.dumps({"action": "add"}))
+call_mcp = pf(1, 2, "cid_mcp") + pf(2, 2, "mcp_chrome_devtools_click") + pf(3, 2, json.dumps({"Path": "ui"}))
+# Pruned call echoed only in step 132 field 5.4
+call_pruned_edit = pf(1, 2, "cid_pe") + pf(2, 2, "replace_file_content") + pf(3, 2, json.dumps({"TargetFile": "src/agy.rs", "TargetContent": "pub fn two() {}", "ReplacementContent": "pub fn two_ok() {}\npub fn three() {}"}))
+call_failed_edit = pf(1, 2, "cid_fe") + pf(2, 2, "replace_file_content") + pf(3, 2, json.dumps({"TargetFile": "src/agy.rs", "TargetContent": "nope", "ReplacementContent": "bad\nbad\nbad"}))
+
+comp_usage = pf(5, 2, pf(28, 2, pf(2, 2, pf(2, 0, 300) + pf(3, 0, 80) + pf(5, 0, 600) + pf(7, 2, "rid_comp") + pf(9, 0, 20))))
+
+init_agy_conv(
+    agy_root / "conversations" / "agy-root.db",
+    pf(1, 2, "file:///C:/work/TCER"),
+    [
+        gen_blob("gemini-3.1-pro", 0, 0, 0, 0, "rid_zero"), # zero-usage stub skipped
+        gen_blob("gemini-3.1-pro", 1200, 320, 4000, 110, "rid_1", b"perm mcp(chrome_devtools/click)"),
+        gen_blob("gemini-3.1-pro", 900, 180, 4500, 40, "rid_2"),
+    ],
+    [
+        (0, 14, 3, ts_meta(1735000000), pf(19, 2, pf(2, 2, "<t3_code_instructions>machine</t3_code_instructions>"))),
+        (1, 14, 3, ts_meta(1735000001), pf(19, 2, pf(2, 2, "构建 Antigravity 解析器"))),
+        (2, 15, 3, ts_meta(1735000005), pf(20, 2, pf(7, 2, call_w) + pf(7, 2, call_swarm) + pf(7, 2, call_mcp))),
+        (3, 132, 3, ts_meta(1735000006), pf(5, 2, pf(4, 2, call_w)) + pf(140, 2, pf(2, 2, pf(1, 2, "written")))),
+        (4, 132, 6, ts_meta(1735000007), pf(5, 2, pf(4, 2, call_mcp)) + pf(140, 2, pf(2, 2, pf(1, 2, "background")))),
+        (5, 23, 3, ts_meta(1735000010), comp_usage),
+        (6, 15, 5, ts_meta(1735000015), b""), # status 5 pruned step 15!
+        (7, 132, 5, ts_meta(1735000016), pf(5, 2, pf(4, 2, call_pruned_edit))),
+        (8, 132, 7, ts_meta(1735000017), pf(5, 2, pf(4, 2, call_failed_edit))), # status 7 failed edit!
+    ]
+)
+init_agy_conv(
+    agy_root / "conversations" / "agy-worker-1.db",
+    pf(5, 2, "agy-root"),
+    [gen_blob("gemini-3.1-flash-lite-preview", 400, 100, 200, 0, "rid_w1")],
+    [(0, 15, 3, ts_meta(1735000020), b"")]
+)
+init_agy_conv(
+    agy_root / "conversations" / "agy-research-1.db",
+    pf(6, 2, "agy-root"),
+    [gen_blob("gemini-3.1-flash-lite-preview", 250, 70, 100, 10, "rid_r1")],
+    [(0, 15, 3, ts_meta(1735000022), b"")]
+)
+# Copy in backup dir that must NOT be scanned
+init_agy_conv(
+    agy_bak / "agy-backup-only.db",
+    pf(1, 2, "file:///C:/work/TCER"),
+    [gen_blob("gemini-3.1-pro", 9999, 9999, 0, 0, "rid_bak")],
+    [(0, 15, 3, ts_meta(1735000030), b"")]
+)
+
+def ser_usage(u):
+    d = dataclasses.asdict(u)
+    d["models"] = sorted(d["models"])
+    d["rate_limit_names"] = sorted(d["rate_limit_names"])
+    d["per_model"] = {k: dataclasses.asdict(v) for k, v in sorted(u.per_model.items())}
+    d["tool_calls"] = dict(sorted(d["tool_calls"].items()))
+    d["tool_variants"] = dict(sorted(d["tool_variants"].items()))
+    d["tool_errors_by_tool"] = dict(sorted(d["tool_errors_by_tool"].items()))
+    d["compaction_triggers"] = dict(sorted(d["compaction_triggers"].items()))
+    d["abort_reasons"] = dict(sorted(d["abort_reasons"].items()))
+    d["mcp_calls_by_attr"] = dict(sorted(d["mcp_calls_by_attr"].items()))
+    d["turn_net_locs"] = [list(x) for x in d["turn_net_locs"]]
+    return d
+
+def ser_sloc(sl):
+    d = dataclasses.asdict(sl)
+    d["file_edit_counts"] = dict(sorted(d["file_edit_counts"].items()))
+    return d
+
+def ser_meta(m):
+    d = dataclasses.asdict(m)
+    d["path"] = str(d["path"])
+    return d
+
+def ser_ref(r):
+    return {
+        "source": r.source,
+        "key": r.key,
+        "display_name": r.display_name,
+        "cwd": r.cwd,
+        "path": str(r.path) if r.path is not None else None,
+        "session_paths": [str(p) for p in r.session_paths],
+        "config_root": str(r.config_root) if r.config_root is not None else None,
+        "has_sessions": paths.project_has_sessions(r),
+        "latest_activity_ms": paths.project_latest_activity_ms(r),
+    }
+
+all_refs = [r for r in paths.list_project_refs("all") if r.source not in ("devin", "t3")]
+
+# Claude folded check (main + subagent)
+cu_main, cl_main = reader.scan_session(c_main, with_loc=True, include_user_texts=True, use_cache=False)
+cu_sub, cl_sub = reader.scan_session(c_sub, with_loc=True, include_user_texts=True, use_cache=False)
+cu_folded = models.TokenUsage.merge_many([cu_main, cu_sub])
+cl_folded = loc.merge_session_locs([cl_main, cl_sub])
+
+# Antigravity scan_usage_loc vs independent aggregate_usage + session_loc_full
+agy_db = agy_root / "conversations" / "agy-root.db"
+agy_u_ind = antigravity_reader.aggregate_usage(agy_db)
+agy_l_ind, agy_sig_ind = antigravity_reader.session_loc_full(agy_db)
+
+out = {
+    "project_refs": [ser_ref(r) for r in all_refs],
+    "claude": {
+        "meta": ser_meta(reader.read_session_meta(c_main)),
+        "main_usage": ser_usage(cu_main),
+        "main_loc": ser_sloc(cl_main),
+        "indep_loc": ser_sloc(loc.session_loc_full(c_main)),
+        "folded_usage": ser_usage(cu_folded),
+        "folded_loc": ser_sloc(cl_folded),
+        "user_msgs": [[t, ts] for t, ts in user_input.read_user_messages_timed("claude", c_main)],
+        "convo": reader.read_conversation(c_main),
+        "dialogue_rich": reader.read_dialogue(c_main, "rich"),
+    },
+    "codex": {
+        "sessions": [str(p) for p in codex_reader.sessions_for_project(paths.encode_hash(ws_str))],
+        "meta": ser_meta(codex_reader.read_session_meta(cx_new)),
+        "usage": ser_usage(codex_reader.aggregate_usage(cx_new)),
+        "loc": ser_sloc(codex_reader.session_loc_full(cx_new)),
+        "has_loc": codex_reader.has_loc_signal(cx_new),
+        "user_msgs": [[t, ts] for t, ts in user_input.read_user_messages_timed("codex", cx_new)],
+        "convo": codex_reader.read_conversation(cx_new),
+    },
+    "omp": {
+        "meta": ser_meta(omp_reader.read_session_meta(omp_main)),
+        "usage": ser_usage(omp_reader.aggregate_usage(omp_main)),
+        "loc": ser_sloc(omp_reader.session_loc_full(omp_main)),
+        "has_loc": omp_reader.has_loc_signal(omp_main),
+        "user_msgs": [[t, ts] for t, ts in user_input.read_user_messages_timed("omp", omp_main)],
+        "convo": omp_reader.read_conversation(omp_main),
+    },
+    "pi": {
+        "meta": ser_meta(pi_reader.read_session_meta(pi_main)),
+        "usage": ser_usage(pi_reader.aggregate_usage(pi_main)),
+        "loc": ser_sloc(pi_reader.session_loc_full(pi_main)),
+        "has_loc": pi_reader.has_loc_signal(pi_main),
+        "user_msgs": [[t, ts] for t, ts in user_input.read_user_messages_timed("pi", pi_main)],
+        "convo": pi_reader.read_conversation(pi_main),
+    },
+    "opencode": {
+        "sessions": opencode_reader.sessions_for_project(ws_str),
+        "meta": ser_meta(opencode_reader.read_session_meta(oc_db, "oc-main")),
+        "usage": ser_usage(opencode_reader.aggregate_usage(oc_db, "oc-main")),
+        "loc": ser_sloc(opencode_reader.session_loc_full(oc_db, "oc-main")),
+        "has_loc": opencode_reader.has_loc_signal(oc_db, "oc-main"),
+        "user_msgs": [[t, ts] for t, ts in user_input.read_user_messages_timed("opencode", oc_db, "oc-main")],
+        "convo": opencode_reader.read_conversation(oc_db, "oc-main"),
+    },
+    "antigravity": {
+        "meta": ser_meta(antigravity_reader.read_session_meta(agy_db)),
+        "usage": ser_usage(agy_u_ind),
+        "loc": ser_sloc(agy_l_ind),
+        "has_loc": agy_sig_ind,
+        "killed_count": antigravity_reader.killed_subagent_count(agy_db),
+        "subagent_names": list(antigravity_reader.subagent_names(agy_db)),
+        "write_events": {k: list(v) for k, v in antigravity_reader.successful_write_events(agy_db).items()},
+        "user_msgs": [[t, ts] for t, ts in user_input.read_user_messages_timed("antigravity", agy_db)],
+        "convo": antigravity_reader.read_conversation(agy_db),
+    },
+}
+print(json.dumps(out, ensure_ascii=False))
+"####;
+
+struct TempSandboxGuard(PathBuf);
+impl Drop for TempSandboxGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_rust_readers_snapshot(sandbox: &Path) -> Result<Value> {
+    cache::set_disk_enabled(false);
+    cache::clear();
+    paths::reset_claude_roots_cache();
+    antigravity::reset_summaries_cache();
+
+    let ws_dir = sandbox.join("work").join("TCER");
+    let ws_str = ws_dir.to_string_lossy().into_owned();
+
+    let c_proj = sandbox.join(".claude").join("projects").join("-work-TCER");
+    let c_main = c_proj.join("c-sess-1.jsonl");
+    let c_sub = c_proj.join("c-sess-1").join("subagents").join("agent-1.jsonl");
+    let cx_new = sandbox
+        .join(".codex")
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("20")
+        .join("rollout-2026-12-20T11-00-00-cx-main-uuid_new.jsonl");
+    let omp_main = sandbox
+        .join(".omp")
+        .join("agent")
+        .join("sessions")
+        .join("work-tcer")
+        .join("100_omp-1.jsonl");
+    let pi_main = sandbox
+        .join(".pi")
+        .join("agent")
+        .join("sessions")
+        .join("work-tcer")
+        .join("200_pi-1.jsonl");
+    let oc_db = sandbox
+        .join(".local")
+        .join("share")
+        .join("opencode")
+        .join("opencode.db");
+    let agy_db = sandbox
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversations")
+        .join("agy-root.db");
+
+    let all_refs: Vec<Value> = paths::list_project_refs("native")
+        .into_iter()
+        .map(|r| {
+            let has = paths::project_has_sessions(&r);
+            let act = paths::project_latest_activity_ms(&r);
+            json!({
+                "source": r.source,
+                "key": r.key,
+                "display_name": r.display_name,
+                "cwd": r.cwd,
+                "path": r.path.map(|p| p.to_string_lossy().into_owned()),
+                "session_paths": r.session_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                "config_root": r.config_root.map(|p| p.to_string_lossy().into_owned()),
+                "has_sessions": has,
+                "latest_activity_ms": act,
+            })
+        })
+        .collect();
+
+    let (cu_main, cl_main_opt) = claude::scan_session(&c_main, true, true, false, None);
+    let cl_main = cl_main_opt.unwrap_or_default();
+    let (cu_sub, cl_sub_opt) = claude::scan_session(&c_sub, true, true, false, None);
+    let cl_sub = cl_sub_opt.unwrap_or_default();
+    let cu_folded = TokenUsage::merge_many([&cu_main, &cu_sub]);
+    let cl_folded = loc::merge_session_locs(&[cl_main.clone(), cl_sub]);
+
+    let (agy_u_fast, (agy_l_fast, agy_sig_fast), _) = antigravity::scan_usage_loc(&agy_db, None);
+    let agy_u_ind = antigravity::aggregate_usage(&agy_db, None);
+    let (agy_l_ind, agy_sig_ind) = antigravity::session_loc_full(&agy_db, None);
+    assert_eq!(
+        serde_json::to_value(&agy_u_fast)?,
+        serde_json::to_value(&agy_u_ind)?,
+        "Antigravity fast single-pass usage must equal independent aggregate_usage"
+    );
+    assert_eq!(
+        (agy_l_fast, agy_sig_fast),
+        (agy_l_ind.clone(), agy_sig_ind),
+        "Antigravity fast single-pass LOC must equal independent session_loc_full"
+    );
+
+    // Also verify `.jsonl.zst` cold-rollout transparent decompression in Rust!
+    let raw_cx_bytes = fs::read(&cx_new)?;
+    let zst_bytes = zstd::encode_all(raw_cx_bytes.as_slice(), 1)?;
+    let zst_tmp = sandbox.join("cold_rollout_check.jsonl.zst");
+    fs::write(&zst_tmp, zst_bytes)?;
+    assert_eq!(
+        serde_json::to_value(codex::aggregate_single(&zst_tmp))?,
+        serde_json::to_value(codex::aggregate_single(&cx_new))?,
+        "Codex .jsonl.zst usage must match plain .jsonl byte-for-byte"
+    );
+    assert_eq!(
+        codex::loc_scan_single(&zst_tmp),
+        codex::loc_scan_single(&cx_new),
+        "Codex .jsonl.zst LOC must match plain .jsonl byte-for-byte"
+    );
+
+    let write_events: BTreeMap<String, Value> = antigravity::successful_write_events(&agy_db)
+        .into_iter()
+        .map(|(k, (p, a, d))| (k, json!([p, a, d])))
+        .collect();
+
+    Ok(json!({
+        "project_refs": all_refs,
+        "claude": {
+            "meta": claude::read_session_meta(&c_main),
+            "main_usage": cu_main,
+            "main_loc": cl_main,
+            "indep_loc": loc::session_loc_full(&c_main),
+            "folded_usage": cu_folded,
+            "folded_loc": cl_folded,
+            "user_msgs": user_input::read_user_messages_timed("claude", Some(&c_main), None),
+            "convo": claude::read_conversation(&c_main),
+            "dialogue_rich": claude::read_dialogue(&c_main, "rich"),
+        },
+        "codex": {
+            "sessions": codex::sessions_for_project(&paths::encode_hash(&ws_str))
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            "meta": codex::read_session_meta(&cx_new),
+            "usage": codex::aggregate_usage(&cx_new),
+            "loc": codex::session_loc_full(&cx_new),
+            "has_loc": codex::has_loc_signal(&cx_new),
+            "user_msgs": user_input::read_user_messages_timed("codex", Some(&cx_new), None),
+            "convo": codex::read_conversation(&cx_new),
+        },
+        "omp": {
+            "meta": omp::read_session_meta(&omp_main),
+            "usage": omp::aggregate_usage(&omp_main),
+            "loc": omp::session_loc_full(&omp_main),
+            "has_loc": omp::has_loc_signal(&omp_main),
+            "user_msgs": user_input::read_user_messages_timed("omp", Some(&omp_main), None),
+            "convo": omp::read_conversation(&omp_main),
+        },
+        "pi": {
+            "meta": pi::read_session_meta(&pi_main),
+            "usage": pi::aggregate_usage(&pi_main),
+            "loc": pi::session_loc_full(&pi_main),
+            "has_loc": pi::has_loc_signal(&pi_main),
+            "user_msgs": user_input::read_user_messages_timed("pi", Some(&pi_main), None),
+            "convo": pi::read_conversation(&pi_main),
+        },
+        "opencode": {
+            "sessions": opencode::sessions_for_project(&ws_str),
+            "meta": opencode::read_session_meta(&oc_db, "oc-main"),
+            "usage": opencode::aggregate_usage(&oc_db, "oc-main"),
+            "loc": opencode::session_loc_full(&oc_db, "oc-main"),
+            "has_loc": opencode::has_loc_signal(&oc_db, "oc-main"),
+            "user_msgs": user_input::read_user_messages_timed("opencode", Some(&oc_db), Some("oc-main")),
+            "convo": opencode::read_conversation(&oc_db, "oc-main"),
+        },
+        "antigravity": {
+            "meta": antigravity::read_session_meta(&agy_db),
+            "usage": agy_u_ind,
+            "loc": agy_l_ind,
+            "has_loc": agy_sig_ind,
+            "killed_count": antigravity::killed_subagent_count(&agy_db),
+            "subagent_names": antigravity::subagent_names(&agy_db),
+            "write_events": write_events,
+            "user_msgs": user_input::read_user_messages_timed("antigravity", Some(&agy_db), None),
+            "convo": antigravity::read_conversation(&agy_db),
+        },
+    }))
+}
+
+fn run_native_readers_diff_python(repo_root: &Path) -> Result<()> {
+    let sandbox = std::env::temp_dir().join(format!(
+        "tcer_readers_oracle_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&sandbox)?;
+    let _guard = TempSandboxGuard(sandbox.clone());
+
+    let py_out = Command::new("python3")
+        .arg("-c")
+        .arg(PYTHON_READERS_ORACLE_SCRIPT)
+        .arg(&sandbox)
+        .current_dir(repo_root)
+        .output()
+        .context("failed to spawn python3 native readers oracle")?;
+
+    if !py_out.status.success() {
+        bail!(
+            "python3 native readers oracle exited with {}: {}",
+            py_out.status,
+            String::from_utf8_lossy(&py_out.stderr)
+        );
+    }
+
+    let py_snap: Value = serde_json::from_slice(&py_out.stdout)
+        .context("failed to decode python3 native readers JSON")?;
+
+    // Scope HOME/USERPROFILE to sandbox for Rust readers discovery
+    let prev_home = std::env::var_os("HOME");
+    let prev_up = std::env::var_os("USERPROFILE");
+    // SAFETY: Single-threaded oracle execution inside tcer-audit CLI / test
+    unsafe {
+        std::env::set_var("HOME", &sandbox);
+        std::env::set_var("USERPROFILE", &sandbox);
+        for k in [
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "OPENCODE_DATA_DIR",
+            "OPENCODE_DATA_HOME",
+            "XDG_DATA_HOME",
+            "PI_CONFIG_DIR",
+            "OMP_HOME",
+            "PI_CODING_AGENT_DIR",
+            "ANTIGRAVITY_DIR",
+            "ANTIGRAVITY_CLI_DIR",
+            "GEMINI_CLI_DIR",
+            "T3_STATE_DB",
+        ] {
+            std::env::remove_var(k);
+        }
+    }
+
+    let rust_res = build_rust_readers_snapshot(&sandbox);
+
+    unsafe {
+        if let Some(h) = prev_home {
+            std::env::set_var("HOME", h);
+        }
+        if let Some(u) = prev_up {
+            std::env::set_var("USERPROFILE", u);
+        }
+    }
+    paths::reset_claude_roots_cache();
+    antigravity::reset_summaries_cache();
+    cache::clear();
+
+    let rust_snap = rust_res?;
+    let mut diffs = Vec::new();
+    compare_json("readers", &rust_snap, &py_snap, &mut diffs);
+
+    if !diffs.is_empty() {
+        eprintln!(
+            "❌ Native Readers differential parity check found {} discrepancies:",
+            diffs.len()
+        );
+        for d in diffs.iter().take(40) {
+            eprintln!("  - {d}");
+        }
+        bail!(
+            "Python <-> Rust 6-source native readers parity FAILED ({} diffs)",
+            diffs.len()
+        );
+    }
+    Ok(())
+}
+
 fn run_diff_python(repo_root: &Path) -> Result<()> {
     let rust_snap = build_rust_snapshot(repo_root)?;
 
@@ -934,14 +1674,25 @@ fn run_diff_python(repo_root: &Path) -> Result<()> {
     compare_json("root", &rust_snap, &py_snap, &mut diffs);
 
     if !diffs.is_empty() {
-        eprintln!("❌ Differential parity check found {} discrepancies:", diffs.len());
+        eprintln!(
+            "❌ Differential parity check found {} discrepancies:",
+            diffs.len()
+        );
         for d in diffs.iter().take(40) {
             eprintln!("  - {d}");
         }
-        bail!("Python <-> Rust differential parity check FAILED ({} diffs)", diffs.len());
+        bail!(
+            "Python <-> Rust differential parity check FAILED ({} diffs)",
+            diffs.len()
+        );
     }
 
-    let n_models = rust_snap["pricing_rows"].as_array().map(|a| a.len()).unwrap_or(0);
+    run_native_readers_diff_python(repo_root)?;
+
+    let n_models = rust_snap["pricing_rows"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
     let n_metrics = rust_snap["schema"]["groups"]
         .as_array()
         .map(|gs| {
@@ -951,7 +1702,7 @@ fn run_diff_python(repo_root: &Path) -> Result<()> {
         })
         .unwrap_or(0);
     println!(
-        "✅ Python <-> Rust differential parity PASS (0 diffs across {} metric SSOT definitions, {} pricing probes, 17 user_input probes, 21 LOC path rules + JSONL replays, 8-source SessionReports + unmetered guard, model comparison, and 5 phase-space dynamics models)",
+        "✅ Python <-> Rust differential parity PASS (0 diffs across {} metric SSOT definitions, {} pricing probes, 17 user_input probes, 21 LOC path rules, 7-source SessionReports, and ALL 6 Native Readers + subagent folding + SQLite/Protobuf/.zst)",
         n_metrics, n_models
     );
     Ok(())

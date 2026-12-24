@@ -1,0 +1,684 @@
+//! Cross-platform discovery of AI coding agent data directories and project hashes.
+//!
+//! Ported from `tcer/core/paths.py` across the 6 Native Execution Harnesses
+//! (`claude`, `codex`, `opencode`, `omp`, `pi`, `antigravity`) and the
+//! Orchestration Flow plane (`t3`), with `devin` removed.
+
+use crate::models::ProjectRef;
+use chrono::{Local, NaiveDate, TimeZone};
+use once_cell::sync::Lazy;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::UNIX_EPOCH;
+
+const HASH_REPLACE: &[char] = &['\\', '/', '.', ':'];
+
+/// Cross-platform user home directory matching Python `Path.home()` (respects `HOME`/`USERPROFILE` overrides in tests).
+pub fn home_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(up) = std::env::var_os("USERPROFILE") {
+            if !up.is_empty() {
+                return PathBuf::from(up);
+            }
+        }
+        if let Some(h) = std::env::var_os("HOME") {
+            if !h.is_empty() {
+                return PathBuf::from(h);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(h) = std::env::var_os("HOME") {
+            if !h.is_empty() {
+                return PathBuf::from(h);
+            }
+        }
+        if let Some(up) = std::env::var_os("USERPROFILE") {
+            if !up.is_empty() {
+                return PathBuf::from(up);
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
+/// Identity key for collapsing Claude project-hash folder names (casefolded on Windows).
+pub fn project_hash_key(name: &str) -> String {
+    if cfg!(windows) {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Canonical `~/.claude` independent of `CLAUDE_CONFIG_DIR` (used by `#47` `claude purge` rule).
+pub fn canonical_claude_dir() -> PathBuf {
+    home_dir().join(".claude")
+}
+
+/// Active Claude config directory (`$CLAUDE_CONFIG_DIR` or `~/.claude`).
+pub fn claude_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("CLAUDE_CONFIG_DIR") {
+        if !override_dir.is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
+    canonical_claude_dir()
+}
+
+/// Return `<claude_dir>/projects`.
+pub fn projects_dir() -> PathBuf {
+    claude_dir().join("projects")
+}
+
+/// True if `project_path` (`<root>/projects/<hash>`) lives under a non-canonical Claude config root.
+pub fn is_custom_claude_root(project_path: &Path) -> bool {
+    let Some(root_name) = project_path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+    else {
+        return false;
+    };
+    Some(root_name) != claude_dir().file_name()
+}
+
+/// Config root owning a Claude `ProjectRef`.
+pub fn ref_root(r: &ProjectRef) -> Option<PathBuf> {
+    if let Some(root) = &r.config_root {
+        return Some(root.clone());
+    }
+    r.path
+        .as_ref()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+}
+
+fn has_any_nested_jsonl(projs: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(projs) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if let Ok(sub) = fs::read_dir(&p) {
+            for f in sub.flatten() {
+                let fp = f.path();
+                if fp.extension().and_then(|e| e.to_str()) == Some("jsonl") && fp.is_file() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn looks_like_claude_config(d: &Path) -> bool {
+    let name_low = d
+        .file_name()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if name_low.contains("workbuddy") || name_low.contains("codebuddy") {
+        return false;
+    }
+    let projs = d.join("projects");
+    if !projs.is_dir() {
+        return false;
+    }
+    has_any_nested_jsonl(&projs)
+}
+
+static CLAUDE_ROOTS_CACHE: Lazy<Mutex<HashMap<(String, String), Vec<PathBuf>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Clear cached Claude sibling config-root scan (used in tests).
+pub fn reset_claude_roots_cache() {
+    if let Ok(mut guard) = CLAUDE_ROOTS_CACHE.lock() {
+        guard.clear();
+    }
+}
+
+/// All Claude config roots visible to TCER: canonical dir plus sibling dirs matching `projects/<hash>/*.jsonl`.
+pub fn claude_config_dirs() -> Vec<PathBuf> {
+    let key = (
+        home_dir().to_string_lossy().into_owned(),
+        std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default(),
+    );
+    if let Ok(guard) = CLAUDE_ROOTS_CACHE.lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+    }
+
+    let canonical = claude_dir();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = canonical.parent() {
+        if let Ok(rd) = fs::read_dir(parent) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+    if !candidates.contains(&canonical) {
+        candidates.push(canonical);
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for cand in candidates {
+        if !cand.is_dir() {
+            continue;
+        }
+        let rp = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+        if seen.contains(&rp) {
+            continue;
+        }
+        if looks_like_claude_config(&cand) {
+            seen.insert(rp);
+            roots.push(cand);
+        }
+    }
+    roots.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    if let Ok(mut guard) = CLAUDE_ROOTS_CACHE.lock() {
+        guard.insert(key, roots.clone());
+    }
+    roots
+}
+
+/// Codex config root (`$CODEX_HOME` or `~/.codex`).
+pub fn codex_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("CODEX_HOME") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    home_dir().join(".codex")
+}
+
+pub fn codex_sessions_dir() -> PathBuf {
+    codex_dir().join("sessions")
+}
+
+/// OpenCode data directory (`$OPENCODE_DATA_DIR` / `$OPENCODE_DATA_HOME` / `$XDG_DATA_HOME/opencode` / `~/.local/share/opencode`).
+pub fn opencode_dir() -> PathBuf {
+    for env in ["OPENCODE_DATA_DIR", "OPENCODE_DATA_HOME"] {
+        if let Ok(v) = std::env::var(env) {
+            if !v.is_empty() {
+                return PathBuf::from(v);
+            }
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("opencode");
+        }
+    }
+    home_dir().join(".local").join("share").join("opencode")
+}
+
+/// Oh My Pi (`omp`) config root (`$HOME/$PI_CONFIG_DIR` or `$OMP_HOME` or `~/.omp`).
+pub fn omp_dir() -> PathBuf {
+    if let Ok(cfg) = std::env::var("PI_CONFIG_DIR") {
+        if !cfg.is_empty() {
+            return home_dir().join(cfg);
+        }
+    }
+    if let Ok(v) = std::env::var("OMP_HOME") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    home_dir().join(".omp")
+}
+
+pub fn omp_agent_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("PI_CODING_AGENT_DIR") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    omp_dir().join("agent")
+}
+
+pub fn omp_sessions_dir() -> PathBuf {
+    omp_agent_dir().join("sessions")
+}
+
+/// Pi (`earendil-works/pi`) config root (`~/.pi`).
+pub fn pi_dir() -> PathBuf {
+    home_dir().join(".pi")
+}
+
+pub fn pi_agent_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("PI_CODING_AGENT_DIR") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    pi_dir().join("agent")
+}
+
+pub fn pi_sessions_dir() -> PathBuf {
+    pi_agent_dir().join("sessions")
+}
+
+/// Antigravity CLI root (`$ANTIGRAVITY_DIR` / `$ANTIGRAVITY_CLI_DIR` / `$GEMINI_CLI_DIR` / `~/.gemini/antigravity-cli`).
+pub fn antigravity_dir() -> PathBuf {
+    for env in ["ANTIGRAVITY_DIR", "ANTIGRAVITY_CLI_DIR", "GEMINI_CLI_DIR"] {
+        if let Ok(v) = std::env::var(env) {
+            if !v.is_empty() {
+                return PathBuf::from(v);
+            }
+        }
+    }
+    home_dir().join(".gemini").join("antigravity-cli")
+}
+
+pub fn antigravity_conversations_dir() -> PathBuf {
+    antigravity_dir().join("conversations")
+}
+
+fn antigravity_env_override() -> bool {
+    ["ANTIGRAVITY_DIR", "ANTIGRAVITY_CLI_DIR", "GEMINI_CLI_DIR"]
+        .iter()
+        .any(|e| std::env::var(e).map(|v| !v.is_empty()).unwrap_or(false))
+}
+
+/// All Antigravity data roots (CLI + App + IDE + `~/.config/antigravity` + cc-switch + T3 embedded ACP; excludes `antigravity-backup`).
+pub fn antigravity_roots() -> Vec<PathBuf> {
+    let mut roots = vec![antigravity_dir()];
+    if antigravity_env_override() {
+        return roots;
+    }
+    let home = home_dir();
+    for cand in [
+        home.join(".gemini").join("antigravity"),
+        home.join(".gemini").join("antigravity-ide"),
+        home.join(".config").join("antigravity"),
+    ] {
+        if !roots.contains(&cand) {
+            roots.push(cand);
+        }
+    }
+    if let Ok(rd) = fs::read_dir(home.join(".cc-switch").join("agy")) {
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        for p in dirs {
+            let cand = p.join("antigravity-cli");
+            if cand.is_dir() && !roots.contains(&cand) {
+                roots.push(cand);
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(
+        home.join(".t3")
+            .join("userdata")
+            .join("providers")
+            .join("antigravity"),
+    ) {
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        for p in dirs {
+            let cand = p.join("antigravity-acp");
+            if cand.is_dir() && !roots.contains(&cand) {
+                roots.push(cand);
+            }
+        }
+    }
+    roots
+}
+
+/// T3 Code statev2 SQLite path (`$T3_STATE_DB` or `~/.t3/userdata/statev2.sqlite`) if present on disk.
+pub fn t3_state_db() -> Option<PathBuf> {
+    if let Ok(env) = std::env::var("T3_STATE_DB") {
+        if !env.is_empty() {
+            let p = PathBuf::from(env);
+            return if p.is_file() { Some(p) } else { None };
+        }
+    }
+    let cand = home_dir().join(".t3").join("userdata").join("statev2.sqlite");
+    if cand.is_file() {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+/// Encode a working directory path into Claude's project-hash folder name (`\`, `/`, `.`, `:` -> `-`).
+pub fn encode_hash(cwd: &str) -> String {
+    let mut out = String::with_capacity(cwd.len());
+    for ch in cwd.chars() {
+        if HASH_REPLACE.contains(&ch) {
+            out.push('-');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn count_jsonl_recursive(dir: &Path) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Return every project-hash directory across all Claude config roots, sorted by `(root_name, hash_name)`.
+pub fn list_projects() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in claude_config_dirs() {
+        let base = root.join("projects");
+        if !base.is_dir() {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&base) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        children.sort_by_key(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        });
+
+        let mut best: BTreeMap<String, (PathBuf, usize)> = BTreeMap::new();
+        for d in children {
+            let d_name = d
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let key = project_hash_key(&d_name);
+            let n = count_jsonl_recursive(&d);
+            match best.get(&key) {
+                None => {
+                    best.insert(key, (d, n));
+                }
+                Some((prev, best_n)) => {
+                    let prev_low = prev
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    let cur_low = d_name.to_lowercase();
+                    if n > *best_n || (n == *best_n && cur_low < prev_low) {
+                        best.insert(key, (d, n));
+                    }
+                }
+            }
+        }
+        out.extend(best.into_values().map(|(p, _)| p));
+    }
+    out.sort_by_key(|p| {
+        let root_low = p
+            .parent()
+            .and_then(|x| x.parent())
+            .and_then(|x| x.file_name())
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let name_low = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        (root_low, name_low)
+    });
+    out
+}
+
+/// Convert `YYYY-MM-DD` to epoch ms at local 00:00:00.
+pub fn since_date_to_ms(date_str: Option<&str>) -> Option<i64> {
+    let s = date_str?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let date = NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
+    let naive_dt = date.and_hms_opt(0, 0, 0)?;
+    let local_dt = Local
+        .from_local_datetime(&naive_dt)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive_dt).latest())?;
+    Some(local_dt.timestamp_millis())
+}
+
+pub fn max_mtime_ms<'a, I>(paths: I) -> Option<i64>
+where
+    I: IntoIterator<Item = &'a PathBuf>,
+{
+    let mut latest: Option<i64> = None;
+    for p in paths {
+        let Ok(meta) = fs::metadata(p) else {
+            continue;
+        };
+        let Ok(mod_time) = meta.modified() else {
+            continue;
+        };
+        let Ok(dur) = mod_time.duration_since(UNIX_EPOCH) else {
+            continue;
+        };
+        let ms = (dur.as_nanos() / 1_000_000) as i64;
+        latest = Some(latest.map_or(ms, |prev| prev.max(ms)));
+    }
+    latest
+}
+
+/// True if `r` currently has at least one session the analyzer can open.
+pub fn project_has_sessions(r: &ProjectRef) -> bool {
+    match r.source.as_str() {
+        "claude" => {
+            let roots = ref_root(r).map(|rt| vec![rt]);
+            !crate::readers::claude::discover_jsonl(Some(&r.key), roots.as_deref()).is_empty()
+        }
+        "codex" | "omp" | "pi" => !r.session_paths.is_empty(),
+        "opencode" => !crate::readers::opencode::sessions_for_ref(r).is_empty(),
+        "antigravity" => !crate::readers::antigravity::discover_sessions_for_ref(r).is_empty(),
+        "t3" => crate::readers::t3_has_sessions(r),
+        _ => false,
+    }
+}
+
+/// Epoch ms of `r`'s most-recent session activity (excluding Claude `journal.jsonl`).
+pub fn project_latest_activity_ms(r: &ProjectRef) -> Option<i64> {
+    match r.source.as_str() {
+        "claude" => {
+            let roots = ref_root(r).map(|rt| vec![rt]);
+            let files: Vec<PathBuf> =
+                crate::readers::claude::discover_jsonl(Some(&r.key), roots.as_deref())
+                    .into_iter()
+                    .filter(|f| f.file_name().and_then(|n| n.to_str()) != Some("journal.jsonl"))
+                    .collect();
+            max_mtime_ms(&files)
+        }
+        "codex" | "omp" | "pi" => max_mtime_ms(&r.session_paths),
+        "antigravity" => {
+            let sessions = crate::readers::antigravity::discover_sessions_for_ref(r);
+            max_mtime_ms(&sessions)
+        }
+        "opencode" => crate::readers::opencode::latest_activity_ms_for_ref(r),
+        "t3" => crate::readers::t3_latest_activity_ms(r),
+        _ => None,
+    }
+}
+
+/// Single-pass computation of `(empty_indices, latest_activity_ms_map)` across `refs`.
+pub fn scan_projects_status(refs: &[ProjectRef]) -> (BTreeSet<usize>, BTreeMap<usize, Option<i64>>) {
+    let mut empty = BTreeSet::new();
+    let mut activity = BTreeMap::new();
+    let mut agy_groups: Option<HashMap<String, Vec<PathBuf>>> = None;
+
+    for (i, r) in refs.iter().enumerate() {
+        match r.source.as_str() {
+            "claude" => {
+                let roots = ref_root(r).map(|rt| vec![rt]);
+                let files = crate::readers::claude::discover_jsonl(Some(&r.key), roots.as_deref());
+                if files.is_empty() {
+                    empty.insert(i);
+                    activity.insert(i, None);
+                } else {
+                    let valid: Vec<PathBuf> = files
+                        .into_iter()
+                        .filter(|f| f.file_name().and_then(|n| n.to_str()) != Some("journal.jsonl"))
+                        .collect();
+                    activity.insert(i, max_mtime_ms(&valid));
+                }
+            }
+            "codex" | "omp" | "pi" => {
+                if r.session_paths.is_empty() {
+                    empty.insert(i);
+                    activity.insert(i, None);
+                } else {
+                    activity.insert(i, max_mtime_ms(&r.session_paths));
+                }
+            }
+            "antigravity" => {
+                let sessions: Vec<PathBuf> = if !r.session_paths.is_empty() {
+                    r.session_paths
+                        .iter()
+                        .filter(|p| p.is_file())
+                        .cloned()
+                        .collect()
+                } else {
+                    let groups = agy_groups
+                        .get_or_insert_with(crate::readers::antigravity::workspace_sessions);
+                    groups
+                        .get(r.cwd.as_deref().unwrap_or(""))
+                        .map(|ps| ps.iter().filter(|p| p.is_file()).cloned().collect())
+                        .unwrap_or_default()
+                };
+                if sessions.is_empty() {
+                    empty.insert(i);
+                    activity.insert(i, None);
+                } else {
+                    activity.insert(i, max_mtime_ms(&sessions));
+                }
+            }
+            _ => {
+                if !project_has_sessions(r) {
+                    empty.insert(i);
+                    activity.insert(i, None);
+                } else {
+                    activity.insert(i, project_latest_activity_ms(r));
+                }
+            }
+        }
+    }
+    (empty, activity)
+}
+
+/// Enumerate source-aware `ProjectRef`s (`source` in `"all"`, `"native"`, `"orchestration"`, or a specific source ID).
+pub fn list_project_refs(source: &str) -> Vec<ProjectRef> {
+    let mut refs: Vec<ProjectRef> = Vec::new();
+    let include_native = matches!(source, "all" | "native");
+    let include_orch = matches!(source, "all" | "orchestration");
+
+    if include_native || source == "claude" {
+        for d in list_projects() {
+            let name = d
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let config_root = d.parent().and_then(|p| p.parent()).map(Path::to_path_buf);
+            refs.push(ProjectRef {
+                source: "claude".to_string(),
+                key: name.clone(),
+                display_name: name,
+                cwd: None,
+                path: Some(d),
+                session_paths: Vec::new(),
+                config_root,
+            });
+        }
+    }
+    if include_native || source == "codex" {
+        refs.extend(crate::readers::codex::list_project_refs());
+    }
+    if include_native || source == "opencode" {
+        refs.extend(crate::readers::opencode::list_project_refs());
+    }
+    if include_native || source == "omp" {
+        refs.extend(crate::readers::omp::list_project_refs());
+    }
+    if include_native || source == "pi" {
+        refs.extend(crate::readers::pi::list_project_refs());
+    }
+    if include_native || source == "antigravity" {
+        refs.extend(crate::readers::antigravity::list_project_refs());
+    }
+    if include_orch || source == "t3" {
+        refs.extend(crate::readers::t3_list_project_refs());
+    }
+
+    refs.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
+    refs
+}
+
+/// Resolve a user-supplied Claude project name/hash to its directory.
+pub fn resolve_project(project: &str) -> Option<PathBuf> {
+    let dirs = list_projects();
+    for d in &dirs {
+        if d.file_name().and_then(|n| n.to_str()) == Some(project) {
+            return Some(d.clone());
+        }
+    }
+    let want = project_hash_key(project);
+    for d in &dirs {
+        let name = d
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if project_hash_key(&name) == want {
+            return Some(d.clone());
+        }
+    }
+    let needle = project.to_lowercase();
+    let matches: Vec<&PathBuf> = dirs
+        .iter()
+        .filter(|d| {
+            d.file_name()
+                .map(|n| n.to_string_lossy().to_lowercase().contains(&needle))
+                .unwrap_or(false)
+        })
+        .collect();
+    if matches.len() == 1 {
+        return Some(matches[0].clone());
+    }
+    if matches.len() > 1 {
+        let suffix = format!("-{needle}");
+        let tail_matches: Vec<&&PathBuf> = matches
+            .iter()
+            .filter(|d| {
+                d.file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase().ends_with(&suffix))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if tail_matches.len() == 1 {
+            return Some((*tail_matches[0]).clone());
+        }
+    }
+    None
+}

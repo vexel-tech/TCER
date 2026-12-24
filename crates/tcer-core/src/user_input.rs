@@ -296,6 +296,54 @@ pub fn clip(text: &str, n: usize) -> String {
     }
 }
 
+/// Unified cross-source SSOT for reading main-session human prompts with timestamps (`AGENTS.md` #15).
+pub fn read_user_messages_timed(
+    source: &str,
+    path: Option<&std::path::Path>,
+    session_id: Option<&str>,
+) -> Vec<(String, Option<i64>)> {
+    let Some(p) = path else {
+        return Vec::new();
+    };
+    match source {
+        "claude" => {
+            let main_p = if crate::readers::claude::is_subagent(p) {
+                let (_, main, _) = crate::readers::claude::session_artifacts(p);
+                main
+            } else {
+                p.to_path_buf()
+            };
+            if main_p.is_file() {
+                crate::readers::claude::read_user_messages_timed(&main_p)
+            } else {
+                Vec::new()
+            }
+        }
+        "codex" => crate::readers::codex::read_user_messages_timed(p),
+        "omp" => crate::readers::omp::read_user_messages_timed(p),
+        "pi" => crate::readers::pi::read_user_messages_timed(p),
+        "opencode" => match session_id {
+            Some(sid) if !sid.is_empty() => {
+                crate::readers::opencode::read_user_messages_timed(p, sid)
+            }
+            _ => Vec::new(),
+        },
+        "antigravity" => crate::readers::antigravity::read_user_messages_timed(p),
+        _ => Vec::new(),
+    }
+}
+
+pub fn read_user_messages(
+    source: &str,
+    path: Option<&std::path::Path>,
+    session_id: Option<&str>,
+) -> Vec<String> {
+    read_user_messages_timed(source, path, session_id)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

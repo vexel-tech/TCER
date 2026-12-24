@@ -9,8 +9,6 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 const CODE_SUFFIXES: &[&str] = &[
@@ -461,29 +459,17 @@ fn apply_edit(
 
 /// Standalone uncached Claude JSONL LOC replay (kept independent for closed-loop audit cross-check).
 pub fn session_loc_full(path: &Path) -> SessionLoc {
-    let Ok(file) = File::open(path) else {
-        return SessionLoc::default();
-    };
-    let reader = BufReader::new(file);
     let mut acc = LocAccumulator::new();
     // Preserve insertion order for pending edits flushed at EOF
     let mut pending_edits: Vec<(String, String, Value)> = Vec::new();
     let mut seen_tool_uses: HashSet<String> = HashSet::new();
     let mut orig_pending: Option<(Option<String>, Option<String>)> = None;
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            continue;
-        };
-        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if !obj.is_object() {
-            continue;
-        }
-
-        if let Some((Some(fp), Some(txt))) = orig_pending.take() {
-            acc.note_write_original(&fp, &txt);
+    crate::readers::claude::iter_messages(path, false, |obj| {
+        if let Some((fp_opt, txt_opt)) = orig_pending.take() {
+            if let (Some(fp), Some(txt)) = (fp_opt, txt_opt) {
+                acc.note_write_original(&fp, &txt);
+            }
         }
 
         if let Some(tur) = obj.get("toolUseResult").and_then(|v| v.as_object()) {
@@ -505,7 +491,7 @@ pub fn session_loc_full(path: &Path) -> SessionLoc {
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_array())
         else {
-            continue;
+            return true;
         };
 
         for item in content {
@@ -532,7 +518,6 @@ pub fn session_loc_full(path: &Path) -> SessionLoc {
                     };
                     if is_edit_tool(name) {
                         if let Some(cid) = tuid {
-                            // Overwrite if same cid appeared before
                             if let Some(pos) =
                                 pending_edits.iter().position(|(id, _, _)| id == cid)
                             {
@@ -561,7 +546,8 @@ pub fn session_loc_full(path: &Path) -> SessionLoc {
                 _ => {}
             }
         }
-    }
+        true
+    });
 
     if let Some((Some(fp), Some(txt))) = orig_pending.take() {
         acc.note_write_original(&fp, &txt);
