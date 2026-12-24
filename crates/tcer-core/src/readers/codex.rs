@@ -51,7 +51,7 @@ pub fn zstd_supported() -> bool {
     true
 }
 
-fn open_reader(path: &Path) -> Option<Box<dyn BufRead>> {
+pub fn open_reader(path: &Path) -> Option<Box<dyn BufRead>> {
     let file = File::open(path).ok()?;
     let is_zst = path
         .file_name()
@@ -459,6 +459,10 @@ fn parent_thread_id(pl: Option<&Value>) -> Option<String> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+pub fn parent_thread_id_of(payload: Option<&Value>) -> Option<String> {
+    parent_thread_id(payload)
 }
 
 fn sessions_dir_signature(base: &Path) -> Vec<(String, i128)> {
@@ -1121,7 +1125,12 @@ fn add_token_usage_counts(
         u.empty_usage_skipped += 1;
         return;
     }
-    let before = (u.input_tokens, u.cache_read_input_tokens, u.output_tokens);
+    let before = (
+        u.input_tokens,
+        u.cache_read_input_tokens,
+        u.cache_creation_input_tokens,
+        u.output_tokens,
+    );
     u.assistant_msgs += 1;
     u.input_tokens += i;
     u.cache_read_input_tokens += cr;
@@ -1130,15 +1139,20 @@ fn add_token_usage_counts(
     u.reasoning_output_tokens += reasoning;
     u.peak_input_tokens = u.peak_input_tokens.max(i + cr + cw);
     u.bucket(model).add(i, cw, cr, o, 0);
-    let after = (u.input_tokens, u.cache_read_input_tokens, u.output_tokens);
+    let after = (
+        u.input_tokens,
+        u.cache_read_input_tokens,
+        u.cache_creation_input_tokens,
+        u.output_tokens,
+    );
     if after != before {
         u.turn_stats.push(TurnStat {
             turn,
             ts,
             input_tokens: after.0 - before.0,
-            cache_write: 0,
+            cache_write: after.2 - before.2,
             cache_read: after.1 - before.1,
-            output_tokens: after.2 - before.2,
+            output_tokens: after.3 - before.3,
             duration_ms: None,
             tool_calls: 0,
             errors: 0,
@@ -2103,4 +2117,70 @@ pub fn output_is_error(output: &str) -> bool {
     ]
     .iter()
     .any(|p| head.starts_with(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_codex_turn_stat_cache_write_conservation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tcer_codex_cw_test_{}.jsonl",
+            std::process::id()
+        ));
+        let lines = [
+            json!({
+                "timestamp": "2026-12-20T11:00:00Z",
+                "type": "session_meta",
+                "payload": {"id": "cw-test-1", "cwd": "/work/TCER"}
+            }),
+            json!({
+                "timestamp": "2026-12-20T11:00:01Z",
+                "type": "turn_context",
+                "payload": {"model": "gpt-5.2-codex"}
+            }),
+            json!({
+                "timestamp": "2026-12-20T11:00:02Z",
+                "type": "event_msg",
+                "payload": {"type": "task_started", "started_at": "2026-12-20T11:00:02Z"}
+            }),
+            json!({
+                "timestamp": "2026-12-20T11:00:03Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 2000,
+                            "cached_input_tokens": 1200,
+                            "cache_write_input_tokens": 200,
+                            "output_tokens": 350,
+                            "reasoning_output_tokens": 100
+                        }
+                    }
+                }
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&tmp, body).unwrap();
+        let u = aggregate_single(&tmp);
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(u.input_tokens, 600);
+        assert_eq!(u.cache_read_input_tokens, 1200);
+        assert_eq!(u.cache_creation_input_tokens, 200);
+        assert_eq!(u.output_tokens, 350);
+        assert_eq!(u.turn_stats.len(), 1);
+        let ts = &u.turn_stats[0];
+        assert_eq!(ts.cache_write, 200);
+        let ts_total = ts.input_tokens + ts.cache_write + ts.cache_read + ts.output_tokens;
+        assert_eq!(ts_total, u.total());
+    }
 }

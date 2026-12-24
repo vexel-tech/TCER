@@ -6,12 +6,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tcer_core::analyze::{self, AnalyzeOptions};
+use tcer_core::audit::{self, AuditManyOptions};
 use tcer_core::cache;
+use tcer_core::coverage;
 use tcer_core::cross_source;
 use tcer_core::loc::{self, LocAccumulator};
 use tcer_core::metric_defs;
 use tcer_core::metrics::{self, ComputeOptions};
-use tcer_core::models::{NativeExecutionRef, SessionMeta, SourcePlane, TokenUsage, ToolOp, TurnStat};
+use tcer_core::models::{
+    ALL_SOURCES, NativeExecutionRef, SessionMeta, SourcePlane, TokenUsage, ToolOp, TurnStat,
+};
 use tcer_core::paths;
 use tcer_core::pricing;
 use tcer_core::readers::{antigravity, claude, codex, omp, opencode, pi, t3};
@@ -20,11 +24,75 @@ use tcer_core::user_input;
 #[derive(Parser, Debug)]
 #[command(
     name = "tcer-audit",
-    about = "TCER closed-loop audit, coverage census, and Python differential oracle"
+    about = "TCER closed-loop audit, 7-source coverage census, and Python differential oracle"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
+
+    /// Data source (`all`, `native`, `orchestration`, `claude`, `codex`, `opencode`, `omp`, `pi`, `antigravity`, `t3`)
+    #[arg(long, default_value = "all")]
+    source: String,
+
+    /// Project key or substring (e.g. `TCER`, `c--GitHub-TCER`)
+    #[arg(long)]
+    project: Option<String>,
+
+    /// Per project, audit only the top-N sessions by tokens (`0` = all)
+    #[arg(long, default_value_t = 3)]
+    top: usize,
+
+    /// When no `--project`, audit at most N projects
+    #[arg(long, default_value_t = 3)]
+    limit_projects: usize,
+
+    /// Audit every discovered project (ignores `--limit-projects`)
+    #[arg(long)]
+    all_projects: bool,
+
+    /// Skip projects with zero sessions
+    #[arg(long)]
+    skip_empty: bool,
+
+    /// Task type passed to analyze
+    #[arg(long, default_value = "auto")]
+    task_type: String,
+
+    /// Skip LOC checks
+    #[arg(long)]
+    no_loc: bool,
+
+    /// List discovered projects and exit
+    #[arg(long)]
+    list: bool,
+
+    /// Write full JSON report (+summary) to PATH (`-` for stdout)
+    #[arg(long)]
+    json: Option<String>,
+
+    /// Write compact CI summary JSON only (`-` for stdout)
+    #[arg(long)]
+    summary_json: Option<String>,
+
+    /// Show passing checks too
+    #[arg(short, long)]
+    verbose: bool,
+
+    /// One-line CI-friendly output
+    #[arg(short, long)]
+    quiet: bool,
+
+    /// Fail if any model falls back to default list price
+    #[arg(long)]
+    strict_pricing: bool,
+
+    /// CI preset: `--all-projects --skip-empty --top 1 --no-loc -q`
+    #[arg(long)]
+    ci: bool,
+
+    /// Raw-data coverage & conservation census (7 sources: `claude`, `codex`, `opencode`, `omp`, `pi`, `antigravity`, `t3`, or `all`)
+    #[arg(long)]
+    coverage: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -37,18 +105,170 @@ enum Commands {
     },
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.command {
-        Some(Commands::DiffPython { repo_root }) => run_diff_python(&repo_root),
-        None => {
-            println!(
-                "tcer-audit v{} (use `diff-python` to run differential parity verification)",
-                tcer_core::VERSION
-            );
-            Ok(())
+fn write_json_target(target: &str, payload: &Value, quiet: bool) -> Result<()> {
+    let blob = serde_json::to_string_pretty(payload)?;
+    if target == "-" {
+        println!("{blob}");
+    } else {
+        fs::write(target, blob)?;
+        if !quiet {
+            eprintln!("JSON written to {target}");
         }
     }
+    Ok(())
+}
+
+fn run_coverage_cli(cli: &Cli) -> Result<i32> {
+    let sources: Vec<&str> = match cli.source.as_str() {
+        "all" => ALL_SOURCES.to_vec(),
+        "native" => tcer_core::models::NATIVE_SOURCES.to_vec(),
+        "orchestration" => tcer_core::models::ORCHESTRATION_SOURCES.to_vec(),
+        s if ALL_SOURCES.contains(&s) => vec![s],
+        other => {
+            eprintln!(
+                "--coverage 支持 {} / all（收到 --source {other}）",
+                ALL_SOURCES.join(" / ")
+            );
+            return Ok(2);
+        }
+    };
+
+    let mut reports = Vec::with_capacity(sources.len());
+    for src in sources {
+        let Some(rep) = coverage::run_source_coverage(src) else {
+            continue;
+        };
+        if cli.quiet {
+            let max_v = if rep.max_version.is_empty() {
+                "-"
+            } else {
+                &rep.max_version
+            };
+            println!(
+                "coverage [{src}] {} · 未知/异常 {} · 失败检查 {} · 最高版本 {max_v}",
+                if rep.ok() { "PASS" } else { "FAIL" },
+                rep.issues().len(),
+                rep.failed_checks().len(),
+            );
+        } else {
+            println!("{}", coverage::format_report(&rep, cli.verbose));
+        }
+        reports.push(rep);
+    }
+
+    if let Some(jpath) = &cli.json {
+        let data: Vec<Value> = reports.iter().map(coverage::CoverageReport::to_json).collect();
+        let payload = if data.len() == 1 {
+            data.into_iter().next().unwrap()
+        } else {
+            Value::Array(data)
+        };
+        write_json_target(jpath, &payload, cli.quiet)?;
+    }
+
+    let all_ok = reports.iter().all(coverage::CoverageReport::ok);
+    Ok(if all_ok { 0 } else { 1 })
+}
+
+fn run_audit_cli(mut cli: Cli) -> Result<i32> {
+    if cli.coverage {
+        return run_coverage_cli(&cli);
+    }
+    if cli.ci {
+        cli.all_projects = true;
+        cli.skip_empty = true;
+        if cli.top == 3 {
+            cli.top = 1;
+        }
+        cli.no_loc = true;
+        cli.quiet = true;
+    }
+    if cli.list {
+        let refs = paths::list_project_refs(&cli.source);
+        let multi_root = paths::claude_config_dirs().len() > 1;
+        for r in &refs {
+            let empty = if paths::project_has_sessions(r) {
+                ""
+            } else {
+                " [empty]"
+            };
+            let mut n_str = String::new();
+            let mut key_disp = r.key.clone();
+            if r.source == "claude" {
+                let root = paths::ref_root(r);
+                let roots = root.clone().map(|rt| vec![rt]);
+                let cnt = claude::discover_jsonl(Some(&r.key), roots.as_deref()).len();
+                n_str = format!(" sessions≈{cnt}");
+                if multi_root {
+                    if let Some(rt) = root.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())) {
+                        key_disp = format!("{}@{rt}", r.key);
+                    }
+                }
+            } else if !r.session_paths.is_empty() {
+                n_str = format!(" sessions={}", r.session_paths.len());
+            }
+            println!(
+                "{:<12} {:<40} {}{}{}",
+                r.source, key_disp, r.display_name, n_str, empty
+            );
+        }
+        return Ok(0);
+    }
+
+    cache::clear();
+    cache::set_disk_enabled(false);
+
+    let top = if cli.top == 0 { None } else { Some(cli.top) };
+    let limit_projects = if cli.project.is_some() || cli.all_projects {
+        None
+    } else {
+        Some(cli.limit_projects)
+    };
+    let mut results = audit::audit_many(&AuditManyOptions {
+        source: &cli.source,
+        project: cli.project.as_deref(),
+        top,
+        task_type: &cli.task_type,
+        no_loc: cli.no_loc,
+        limit_projects,
+        skip_empty: cli.skip_empty,
+    });
+
+    if cli.strict_pricing {
+        for pa in &mut results {
+            pa.apply_strict_pricing();
+        }
+    }
+
+    let summary = audit::summarize(&results);
+    println!("{}", audit::format_report(&results, cli.verbose, cli.quiet));
+
+    if let Some(sp) = &cli.summary_json {
+        write_json_target(sp, &summary, cli.quiet)?;
+    }
+    if let Some(jp) = &cli.json {
+        let payload = json!({
+            "ok": summary["ok"],
+            "summary": summary,
+            "projects": results.iter().map(audit::ProjectAudit::to_json).collect::<Vec<_>>(),
+        });
+        write_json_target(jp, &payload, cli.quiet)?;
+    }
+
+    let ok = summary["ok"].as_bool().unwrap_or(false);
+    Ok(if ok { 0 } else { 1 })
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if let Some(Commands::DiffPython { repo_root }) = cli.command {
+        return run_diff_python(&repo_root);
+    }
+    let code = run_audit_cli(cli)?;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 fn compare_json(path: &str, rust_val: &Value, py_val: &Value, diffs: &mut Vec<String>) {
@@ -967,7 +1187,7 @@ wb_proj.mkdir(parents=True, exist_ok=True)
 c_main = c_proj / "c-sess-1.jsonl"
 c_sub_dir = c_proj / "c-sess-1" / "subagents"
 c_sub_dir.mkdir(parents=True, exist_ok=True)
-(c_sub_dir / "journal.jsonl").write_text('{"type":"workflow"}\n', encoding="utf-8")
+(c_sub_dir / "journal.jsonl").write_text('{"type":"started"}\n', encoding="utf-8")
 
 c_lines = [
     {"type": "ai-title", "aiTitle": "Stale Head Title"},
@@ -1044,7 +1264,7 @@ cx_events = [
     {"timestamp": "2026-12-20T11:00:04.000Z", "type": "response_item", "payload": {"type": "function_call", "call_id": "c_p2", "name": "apply_patch", "arguments": json.dumps({"patch": patch_2})}},
     {"timestamp": "2026-12-20T11:00:04.200Z", "type": "response_item", "payload": {"type": "function_call_output", "call_id": "c_p2", "output": "Process exited with code 0"}},
     {"timestamp": "2026-12-20T11:00:05.500Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已完成 codex 模块"}]}},
-    {"timestamp": "2026-12-20T11:00:05.600Z", "type": "event_msg", "payload": {"type": "token_count", "rate_limits": {"limit_name": "codex-5h", "primary": {"used_percent": 42.5}}, "info": {"total_token_usage": {"input_tokens": 2000, "cached_input_tokens": 1200, "cache_write_input_tokens": 200, "output_tokens": 350, "reasoning_output_tokens": 100}, "last_token_usage": {"input_tokens": 2000, "cached_input_tokens": 1200, "cache_write_input_tokens": 200, "output_tokens": 350, "reasoning_output_tokens": 100}}}},
+    {"timestamp": "2026-12-20T11:00:05.600Z", "type": "event_msg", "payload": {"type": "token_count", "rate_limits": {"limit_name": "codex-5h", "primary": {"used_percent": 42.5}}, "info": {"total_token_usage": {"input_tokens": 2000, "cached_input_tokens": 1200, "cache_write_input_tokens": 0, "output_tokens": 350, "reasoning_output_tokens": 100}, "last_token_usage": {"input_tokens": 2000, "cached_input_tokens": 1200, "cache_write_input_tokens": 0, "output_tokens": 350, "reasoning_output_tokens": 100}}}},
     {"timestamp": "2026-12-20T11:00:05.800Z", "type": "event_msg", "payload": {"type": "task_complete", "completed_at": "2026-12-20T11:00:05.800Z", "duration_ms": 4800, "time_to_first_token_ms": 650}},
 ]
 cx_new.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in cx_events) + "\n", encoding="utf-8")
@@ -1153,9 +1373,13 @@ with sqlite3.connect(oc_db) as con:
     }),))
     con.execute("INSERT INTO part VALUES ('p2', 'oc-main', 'm2', 1735000003000, ?)", (json.dumps({
         "type": "tool", "tool": "apply_patch", "callID": "oc_call_1",
-        "state": {"status": "completed", "metadata": {"files": [
-            {"filePath": "src/oc.rs", "type": "add", "additions": 6, "deletions": 0}
-        ]}}
+        "state": {
+            "status": "completed",
+            "input": {"filePath": "src/oc.rs", "patchText": "*** Begin Patch\n*** Add File: src/oc.rs\n+pub fn oc() {}\n*** End Patch"},
+            "metadata": {"files": [
+                {"filePath": "src/oc.rs", "type": "add", "additions": 6, "deletions": 0}
+            ]}
+        }
     }),))
     con.execute("INSERT INTO part VALUES ('p3', 'oc-main', 'm2', 1735000005000, ?)", (json.dumps({
         "type": "step-finish", "tokens": {"input": 1000, "output": 400, "reasoning": 100, "cache": {"read": 2000, "write": 300}}
@@ -1905,6 +2129,42 @@ fn build_rust_readers_snapshot(sandbox: &Path) -> Result<Value> {
         codex_link.exists && codex_link.path.as_deref() == Some(cx_new.as_path()),
         "Cross-source index must resolve strong Codex nativeThreadRef to winning resume rollout"
     );
+
+    // Closed-loop audit across ALL 7 sandbox projects (`claude`, `codex`, `omp`, `pi`, `opencode`, `antigravity`, `t3`)!
+    let audit_results = audit::audit_many(&AuditManyOptions {
+        source: "all",
+        project: None,
+        top: None,
+        task_type: "auto",
+        no_loc: false,
+        limit_projects: None,
+        skip_empty: true,
+    });
+    assert!(
+        audit_results.len() >= 7,
+        "Closed-loop audit must cover all 7 sources in sandbox, got {}",
+        audit_results.len()
+    );
+    for pa in &audit_results {
+        assert!(
+            pa.ok(),
+            "Closed-loop audit failed for {}:{} -> {}",
+            pa.source,
+            pa.project_key,
+            audit::format_report(std::slice::from_ref(pa), true, false)
+        );
+    }
+
+    // 7-source raw-data coverage & conservation census across ALL 7 sandbox stores!
+    for &src in ALL_SOURCES {
+        let cov = coverage::run_source_coverage(src)
+            .unwrap_or_else(|| panic!("missing coverage runner for {src}"));
+        assert!(
+            cov.ok(),
+            "Coverage census failed for {src}:\n{}",
+            coverage::format_report(&cov, true)
+        );
+    }
 
     let (cu_main, cl_main_opt) = claude::scan_session(&c_main, true, true, false, None);
     let cl_main = cl_main_opt.unwrap_or_default();

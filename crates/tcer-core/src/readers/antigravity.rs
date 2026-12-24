@@ -1457,6 +1457,14 @@ pub fn aggregate_usage(path: &Path, cancel_check: Option<&dyn Fn() -> bool>) -> 
     u
 }
 
+pub fn summaries_parents(root: &Path) -> HashMap<String, String> {
+    summaries_info(root).0.parents
+}
+
+pub fn aggregate_single(path: &Path) -> TokenUsage {
+    aggregate_single_impl(path, false, None, None, None)
+}
+
 fn aggregate_single_impl(
     path: &Path,
     is_sub: bool,

@@ -5,7 +5,9 @@
 //! (`tcer-server`).
 
 pub mod analyze;
+pub mod audit;
 pub mod cache;
+pub mod coverage;
 pub mod cross_source;
 pub mod format;
 pub mod loc;
