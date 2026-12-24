@@ -1,5 +1,5 @@
 /**
- * Strongly-typed data contracts mirrored 1:1 with Rust `tcer-core` (`models.rs`, `metrics.rs`, `metric_defs.rs`).
+ * Strongly-typed data contracts mirrored 1:1 with Rust `tcer-core` & `tcer-desktop`.
  *
  * Two-Plane Architecture:
  * - `NativeSource` (6 direct execution harnesses: Claude Code, Codex, OpenCode, Oh My Pi, Pi, Antigravity)
@@ -17,17 +17,24 @@ export type NativeSource =
 
 export type OrchestrationSource = "t3";
 
-export type DataSource = NativeSource | OrchestrationSource;
+export type DataSource = NativeSource | OrchestrationSource | string;
 
 export type SourcePlane = "native_harness" | "orchestration_flow";
+
+export interface SourceDescriptorDto {
+  id: string;
+  label: string;
+  plane: SourcePlane;
+  subtitle: string;
+}
 
 export interface MetricDef {
   key: string;
   name: string;
   unit: string;
   tip: string;
-  level: "basic" | "compound";
-  sentiment: "" | "up" | "down";
+  level: "basic" | "compound" | string;
+  sentiment: "" | "up" | "down" | string;
   fmt: string;
   additive: boolean;
 }
@@ -47,7 +54,7 @@ export interface MetricGroup {
 export interface ConceptNote {
   name: string;
   explanation: string;
-  level: "basic" | "compound";
+  level: "basic" | "compound" | string;
 }
 
 export interface MetricSchemaBundle {
@@ -57,9 +64,27 @@ export interface MetricSchemaBundle {
   featured_keys: string[];
   approx_keys: string[];
   source_labels: Record<string, string>;
-  native_sources: NativeSource[];
-  orchestration_sources: OrchestrationSource[];
+  native_sources: string[];
+  orchestration_sources: string[];
   unsupported_label: string;
+}
+
+export interface ProjectRef {
+  source: string;
+  key: string;
+  display_name: string;
+  cwd: string | null;
+  path: string | null;
+  session_paths: string[];
+  config_root: string | null;
+}
+
+export interface ProjectEntryDto {
+  project_ref: ProjectRef;
+  has_sessions: boolean;
+  latest_activity_ms: number | null;
+  plane: SourcePlane;
+  source_label: string;
 }
 
 export interface ModelUsage {
@@ -88,6 +113,55 @@ export interface TurnStat {
   errors: number;
   model: string;
   user_turn: number | null;
+}
+
+export interface TokenUsage {
+  input_tokens: number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens: number;
+  output_tokens: number;
+  cache_write_1h_tokens: number;
+  models: string[];
+  per_model: Record<string, ModelUsage>;
+  assistant_msgs: number;
+  empty_usage_skipped: number;
+  partial_usage_turns: number;
+  unattributed_input_tokens: number;
+  unattributed_output_tokens: number;
+  started_at: number | null;
+  ended_at: number | null;
+  tool_calls: Record<string, number>;
+  tool_variants: Record<string, number>;
+  session_duration_ms: number | null;
+  user_msgs: number;
+  tool_errors: number;
+  tool_errors_by_tool: Record<string, number>;
+  thinking_count: number;
+  tool_ops: ToolOp[];
+  turn_stats: TurnStat[];
+  user_message_texts: string[];
+  reasoning_output_tokens: number;
+  model_context_window: number | null;
+  peak_input_tokens: number;
+  time_to_first_token_ms: number | null;
+  task_count: number;
+  completed_task_count: number;
+  aborted_task_count: number;
+  compaction_count: number;
+  compaction_event_count: number;
+  compaction_discarded_tokens: number;
+  compaction_pre_tokens_max: number;
+  compaction_duration_ms_total: number;
+  compaction_triggers: Record<string, number>;
+  compaction_turns: number[];
+  turn_net_locs: [number, number, number][];
+  slash_command_count: number;
+  correction_msg_count: number;
+  first_prompt_chars: number;
+  mcp_calls_by_attr: Record<string, number>;
+  reported_cost_usd: number | null;
+  est_gen_output_tokens: number;
+  est_gen_duration_ms: number;
 }
 
 export interface NativeExecutionRef {
@@ -139,7 +213,7 @@ export interface ExecutionReconciliation {
     | "native_covering"
     | "divergent"
     | "native_missing"
-    | "unavailable"
+    | "native_authoritative"
     | string;
   note: string;
   t3_tokens: number;
@@ -150,7 +224,7 @@ export interface ExecutionReconciliation {
   t3_loc_deleted: number;
   native_loc_added: number;
   native_loc_deleted: number;
-  loc_status: "consistent" | "divergent" | "unknown";
+  loc_status: "consistent" | "divergent" | "unknown" | string;
   loc_overlap_added: number;
   loc_overlap_deleted: number;
   loc_matched_events: number;
@@ -158,6 +232,15 @@ export interface ExecutionReconciliation {
   native_user_msgs: number;
   user_msg_overlap: number;
   native_path: string | null;
+}
+
+export interface ReconciliationLedger {
+  t3_only: number;
+  native_only: number;
+  duplicate_t3: number;
+  conflict: number;
+  loc_duplicate: number;
+  user_msg_duplicate: number;
 }
 
 export interface SessionMeta {
@@ -179,6 +262,61 @@ export interface SessionMeta {
   permission_profile: string | null;
   collaboration_mode: string | null;
   reasoning_effort: string | null;
+}
+
+export interface SessionReport {
+  meta: SessionMeta;
+  usage: TokenUsage;
+  chr: number | null;
+  io_ratio: number | null;
+  cost: number;
+  cost_per_mt: number | null;
+  net_loc: number | null;
+  tcer: number | null;
+  cpe: number | null;
+  code_added: number | null;
+  code_deleted: number | null;
+  code_reworked: number | null;
+  subagent_count: number;
+  killed_subagent_count: number;
+  subagent_names: string[];
+  orchestration: OrchestrationInfo | null;
+  reconciliation: ExecutionReconciliation[];
+  churn_ratio: number | null;
+  unseen_writes: number;
+  session_duration_minutes: number | null;
+  active_duration_minutes: number | null;
+  read_write_ratio: number | null;
+  edit_ratio: number | null;
+  exploration_ratio: number | null;
+  subagent_density: number | null;
+  cache_efficiency: number | null;
+  high_churn_file_count: number;
+  high_churn_details: Record<string, number> | null;
+  first_pass_file_ratio: number | null;
+  test_loc_ratio: number | null;
+  doc_loc_ratio: number | null;
+  tool_error_rate: number | null;
+  files_touched: number;
+  files_touched_details: Record<string, number> | null;
+  thinking_count: number;
+  search_edit_ratio: number | null;
+  read_before_write: number | null;
+  edit_verify_ratio: number | null;
+  first_edit_turn: number | null;
+  bash_ratio: number | null;
+  retry_loop_count: number;
+  retry_loop_max_len: number;
+  turn_cost_max_share: number | null;
+  turn_cost_spike_turn: number | null;
+  cache_invalidation_events: number;
+  ai_active_ratio: number | null;
+  user_gap_median_min: number | null;
+  efficiency_decay_ratio: number | null;
+  time_to_first_token_sec: number | null;
+  context_window_used_ratio: number | null;
+  est_output_tps: number | null;
+  output_tps: number | null;
 }
 
 export interface ModelComparison {
@@ -206,4 +344,410 @@ export interface ModelComparison {
   files_per_session: number | null;
   solo_session_count: number;
   mixed_only: boolean;
+}
+
+export interface Insight {
+  kind: "good" | "drag" | "cost" | "tip" | string;
+  title: string;
+  evidence: string;
+  action: string;
+  metric: string;
+}
+
+export interface ClaudeMdSuggestion {
+  rule: string;
+  evidence: string;
+  metric: string;
+}
+
+export interface Recommendation {
+  title: string;
+  why: string;
+  prompt: string;
+}
+
+export interface ActivityOverview {
+  n_sessions: number;
+  task_type_dist: [string, number][];
+  top_tools: [string, number][];
+  peak_hours?: [number, number][];
+}
+
+export interface FileHotspot {
+  path: string;
+  sessions: number;
+  ops: number;
+  churn_sessions: number;
+  last_touched: number | null;
+}
+
+export interface ModelSwitchStats {
+  multi_model_sessions: number;
+  total_sessions: number;
+  total_switches: number;
+  top_pairs: [[string, string], number][];
+}
+
+export interface ToolProfile {
+  total_calls: number;
+  total_errors: number;
+  by_category: Record<string, number>;
+  top_tools: [string, number, number][];
+}
+
+export interface MeteringBadgeDto {
+  kind: "exact" | "lower_bound" | "unmetered" | string;
+  label: string;
+  detail: string;
+}
+
+export interface ReportEnvelopeDto {
+  report: SessionReport;
+  display_values: Record<string, string>;
+  raw_values: Record<string, number | null>;
+  insights: Insight[];
+  metering_badge: MeteringBadgeDto;
+}
+
+export interface ModelRowDto {
+  comparison: ModelComparison;
+  display_values: Record<string, string>;
+  raw_values: Record<string, number | null>;
+}
+
+export interface AnalyzedProjectDto {
+  project_hash: string;
+  source: string;
+  source_label: string;
+  plane: SourcePlane;
+  project_ref: ProjectRef | null;
+  code_dir: string | null;
+  n_sessions: number;
+  n_subagents: number;
+  n_killed_subagents: number;
+  aggregate: ReportEnvelopeDto;
+  sessions: ReportEnvelopeDto[];
+  models: ModelRowDto[];
+  cross_source_models: unknown[];
+  file_hotspots: FileHotspot[];
+  model_switch_stats: ModelSwitchStats;
+  tool_profile: ToolProfile;
+  project_insights: Insight[];
+  activity_overview: ActivityOverview;
+  claude_md_suggestions: ClaudeMdSuggestion[];
+  feature_suggestions: Recommendation[];
+  horizon_suggestions: Recommendation[];
+  reconciliation_ledger: ReconciliationLedger | null;
+}
+
+/* Two-Plane RealProjects Rollup */
+export interface PlaneAggregateMetrics {
+  n: number;
+  requests: number;
+  user_msgs: number;
+  tokens: number;
+  cost: number;
+  net: number;
+  tcer: number | null;
+  cpe: number | null;
+  chr: number | null;
+}
+
+export interface OrchestrationPlaneSummary {
+  t3_tasks: number;
+  raw_tokens: number;
+  raw_cost: number;
+  raw_net: number;
+  residual_tokens: number;
+  residual_cost: number;
+  residual_net: number;
+  dedupe_tokens: number;
+  dedupe_cost: number;
+  dedupe_loc: number;
+  dedupe_user_msgs: number;
+  linked_visible_executions: number;
+  t3_only_executions: number;
+  conflict_tokens: number;
+}
+
+export interface RealProjectTotals {
+  n: number;
+  tasks: number;
+  executions: number;
+  t3_tasks: number;
+  native_tasks: number;
+  visible_executions: number;
+  linked_visible_executions: number;
+  t3_only_executions: number;
+  tokens: number;
+  cost: number;
+  net: number;
+  requests: number;
+  user_msgs: number;
+  tcer: number | null;
+  cpe: number | null;
+  chr: number | null;
+  dedupe_tokens: number;
+  dedupe_cost: number;
+  dedupe_linked: number;
+  dedupe_loc: number;
+  dedupe_loc_linked: number;
+  dedupe_user_msgs: number;
+}
+
+export interface RealProjectRefRow {
+  source: string;
+  plane: SourcePlane;
+  label: string;
+  sub: string;
+  n: number;
+  requests: number;
+  user_msgs: number;
+  tokens: number;
+  cost: number;
+  net: number;
+  tcer: number | null;
+  cpe: number | null;
+  chr: number | null;
+}
+
+export interface RealProjectSummaryRow {
+  key: string;
+  display: string;
+  refs: RealProjectRefRow[];
+  native_totals: PlaneAggregateMetrics;
+  orchestration: OrchestrationPlaneSummary;
+  totals: RealProjectTotals;
+}
+
+/* Transcript & Diff Types */
+export type ContentRef = Record<string, unknown>;
+
+export interface DiffLine {
+  kind: "hunk" | "add" | "del" | "ctx" | "meta" | string;
+  old_lineno: number | null;
+  new_lineno: number | null;
+  text: string;
+}
+
+export interface ToolCallBlock {
+  id: string;
+  raw_name: string;
+  kind: string;
+  title: string;
+  detail: string | null;
+  server: string | null;
+  input_preview: string;
+  input_total_len: number;
+  input_full: ContentRef | null;
+  diff: {
+    files: { path: string; op: string; added: number; removed: number }[];
+    added: number;
+    removed: number;
+    full: ContentRef | null;
+  } | null;
+  by_user: boolean;
+}
+
+export interface ToolResultBlock {
+  call_id: string;
+  status: string;
+  preview: string;
+  total_len: number;
+  line_count: number;
+  truncated: boolean;
+  full: ContentRef | null;
+  exit_code: number | null;
+  duration_ms: number | null;
+  saved_path: string | null;
+}
+
+export interface ToolStep {
+  id: string;
+  message_index: number;
+  call: ToolCallBlock;
+  result: ToolResultBlock | null;
+  status: string;
+  cost: { tokens: number | null; cost_usd: number | null } | null;
+}
+
+export type TranscriptStep =
+  | ({ kind: "tool" } & ToolStep)
+  | {
+      kind: "thinking";
+      id: string;
+      summary: string | null;
+      text: string;
+      redacted: boolean;
+      duration_ms: number | null;
+      full: ContentRef | null;
+    }
+  | { kind: "note"; id: string; text: string }
+  | {
+      kind: "merged";
+      id: string;
+      merge_kind: string;
+      children: ToolStep[];
+      server: string | null;
+      status: string;
+    }
+  | {
+      kind: "event";
+      id: string;
+      block: { kind: string; text: string | null; url: string | null; full: ContentRef | null };
+      body: string | null;
+    }
+  | { kind: "image"; id: string; media_type: string; path: string | null };
+
+export interface TurnSummary {
+  tool_count: number;
+  failure_count: number;
+  added_lines: number;
+  removed_lines: number;
+  duration_ms: number | null;
+  tokens: number | null;
+  cost_usd: number | null;
+  headline?: string;
+}
+
+export interface Turn {
+  key: string;
+  index: number;
+  question: { message_index: number; text: string; ts: number | null } | null;
+  steps: TranscriptStep[];
+  final_reply: {
+    message_index: number;
+    text: string;
+    ts: number | null;
+    model: string | null;
+  } | null;
+  aborted: boolean;
+  ts: number | null;
+  end_ts: number | null;
+  summary: TurnSummary | null;
+}
+
+export type TranscriptRow =
+  | { kind: "question"; key: string; turn: number; message_index: number; force_expanded: boolean }
+  | {
+      kind: "timeline";
+      key: string;
+      turn: number;
+      summary: TurnSummary;
+      expanded: boolean;
+      hidden_failures: number;
+      no_final: boolean;
+      aborted: boolean;
+      text: string;
+    }
+  | {
+      kind: "step";
+      key: string;
+      turn: number;
+      step: TranscriptStep;
+      depth: number;
+      expanded: boolean;
+      preview_lines: number;
+      pinned: boolean;
+    }
+  | { kind: "final"; key: string; turn: number; message_index: number; force_expanded: boolean }
+  | {
+      kind: "event";
+      key: string;
+      turn: number;
+      event_id: string;
+      block: { kind: string; text: string | null; url: string | null };
+      body: string | null;
+    }
+  | { kind: "injected"; key: string; turn: number; message_index: number }
+  | { kind: "turn_divider"; key: string; turn: number };
+
+export interface TurnIndexEntry {
+  index: number;
+  key: string;
+  preview: string;
+  ts: number | null;
+  has_failure: boolean;
+  has_change: boolean;
+  aborted: boolean;
+}
+
+export interface TurnTelemetry {
+  turn_index: number;
+  tokens: number;
+  cost_usd: number;
+  added_lines: number;
+  removed_lines: number;
+  duration_ms: number | null;
+  failures: number;
+  model: string | null;
+}
+
+export interface FileChangeEntry {
+  path: string;
+  ops: string[];
+  added: number;
+  removed: number;
+  turns: number[];
+}
+
+export interface Transcript {
+  source: string;
+  session_id: string | null;
+  title: string | null;
+  cwd: string | null;
+  path: string;
+  messages: {
+    role: string;
+    ts: number | null;
+    injected: boolean;
+    blocks: Record<string, unknown>[];
+  }[];
+  turns: Turn[];
+}
+
+/* Artifacts, Termbase & Weekly */
+export interface Artifact {
+  source: string;
+  session_id: string;
+  session_title: string;
+  project: string;
+  kind: string;
+  name: string;
+  path: string;
+  size: number;
+  mtime_ms: number;
+}
+
+export interface Misconception {
+  wrong: string;
+  why_wrong: string;
+}
+
+export interface TermEntry {
+  slug: string;
+  canonical: string;
+  aliases: string[];
+  status: "active" | "draft" | "deprecated" | string;
+  mda_layer: "mechanics" | "dynamics" | "aesthetics" | "cross" | string;
+  definition: string;
+  renderings: Record<string, string>;
+  misconceptions: Misconception[];
+  related: string[];
+  owner: string;
+  updated_at: string;
+}
+
+export interface Termbase {
+  schema_version: number;
+  project: string;
+  terms: TermEntry[];
+}
+
+export interface TermHit {
+  term: TermEntry;
+  matched_surface: string;
+  start: number;
+  end: number;
+  is_alias: boolean;
 }

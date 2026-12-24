@@ -55,5 +55,6 @@ crates/*/target/
 # Web / Node / Tauri build outputs
 node_modules/
 web/**/dist/
+crates/tcer-desktop/gen/
 *.tsbuildinfo
 

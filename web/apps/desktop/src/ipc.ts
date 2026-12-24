@@ -1,0 +1,508 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  AnalyzedProjectDto,
+  Artifact,
+  ContentRef,
+  DiffLine,
+  FileChangeEntry,
+  MetricSchemaBundle,
+  ProjectEntryDto,
+  ProjectRef,
+  RealProjectSummaryRow,
+  SourceDescriptorDto,
+  TermEntry,
+  TermHit,
+  Termbase,
+  ToolCallBlock,
+  Transcript,
+  TranscriptRow,
+  TurnIndexEntry,
+  TurnTelemetry,
+} from "@tcer/ui";
+
+export interface StoredUploadConfig {
+  url: string;
+  auth_token: string;
+  detail: boolean;
+  auto_upload: boolean;
+  semantic_consent: boolean;
+  last_upload_ts: number | null;
+  default_url: string;
+}
+
+export interface UploadPrefs {
+  last_projects: string[];
+  hidden_dirs: string[];
+}
+
+export interface LlmPrefs {
+  base_url: string;
+  api_key: string;
+  model: string;
+  scopes: string[];
+  scope: string;
+  dialog_detail: string;
+  typesafe_key: string;
+  typesafe_base_url: string;
+  typesafe_model: string;
+}
+
+export interface TypesafeUsageStats {
+  total_requests: number;
+  total_questions: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cached_tokens: number;
+}
+
+export interface HiddenEntry {
+  source: string;
+  key: string;
+  project: string;
+  title: string;
+  hidden_at: number;
+}
+
+export interface BootstrapBundleDto {
+  version: string;
+  native_sources: SourceDescriptorDto[];
+  orchestration_sources: SourceDescriptorDto[];
+  schema: MetricSchemaBundle;
+  ui_prefs: Record<string, unknown>;
+  upload_config: StoredUploadConfig;
+  upload_prefs: UploadPrefs;
+  llm_prefs: LlmPrefs;
+  typesafe_usage: TypesafeUsageStats;
+  typesafe_cost_usd: number;
+  hidden_entries: HiddenEntry[];
+  saved_reports_count: number;
+}
+
+export interface TranscriptBundleDto {
+  transcript: Transcript;
+  turn_index: TurnIndexEntry[];
+  telemetries: TurnTelemetry[];
+  file_changes: FileChangeEntry[];
+  rows: TranscriptRow[];
+  search_hits: {
+    total_matches: number;
+    matches: { turn: number; kind: string; step_id?: string | null }[];
+  } | null;
+  resume_cli: string | null;
+  cd_resume_bash: string | null;
+  cd_resume_powershell: string | null;
+}
+
+export interface TranscriptSliceDto {
+  rows: TranscriptRow[];
+  search_hits: {
+    total_matches: number;
+    matches: { turn: number; kind: string; step_id?: string | null }[];
+  } | null;
+}
+
+export interface ToolDiffDto {
+  raw_diff: string;
+  lines: DiffLine[];
+  new_code: string;
+}
+
+export interface NativeSessionTargetDto {
+  found: boolean;
+  source: string;
+  source_label: string;
+  project_ref: ProjectRef | null;
+  session_id: string;
+  session_path: string | null;
+  note: string;
+}
+
+export interface WeeklyAggregate {
+  since: string;
+  until: string;
+  title_label: string;
+  total_sessions: number;
+  total_user_msgs: number;
+  total_tokens: number;
+  total_cost: number;
+  total_net_loc: number;
+  project_summaries: {
+    name: string;
+    source: string;
+    cwd: string | null;
+    sources: string[];
+    session_count: number;
+    user_msgs: number;
+    tokens: number;
+    cost: number;
+    net_loc: number;
+  }[];
+}
+
+export interface WeeklyBundleDto {
+  aggregate: WeeklyAggregate;
+  offline_markdown: string;
+  session_details: string[];
+}
+
+export interface ExportResultDto {
+  filename: string;
+  mime_type: string;
+  content: string;
+  saved_path: string | null;
+}
+
+export interface SessionIdentity {
+  source: string;
+  key: string;
+  path: string | null;
+  title: string;
+  project: string;
+  config_root: string | null;
+}
+
+export interface DeletePreviewItemDto {
+  identity: SessionIdentity;
+  effective_mode: "official" | "physical" | "hidden" | "unsupported" | string;
+  official_command: string;
+  unavailable_reason: string;
+  unsupported_reason: string;
+}
+
+export interface DeletePreviewDto {
+  whole_project: boolean;
+  items: DeletePreviewItemDto[];
+  project_commands: string[];
+  mode_counts: Record<string, number>;
+}
+
+export interface DeleteOutcomeDto {
+  results: {
+    source: string;
+    mode: string;
+    key: string;
+    command: string;
+    reason: string;
+    warnings: string[];
+  }[];
+  errors: { key: string; message: string }[];
+  hidden_entries: HiddenEntry[];
+}
+
+export interface TermbaseBundleDto {
+  path: string;
+  termbase: Termbase;
+  alias_index: Record<string, string[]>;
+}
+
+export interface PreparedOutboundRequestDto {
+  task: string;
+  engine: "llm" | "typesafe" | string;
+  endpoint_url: string;
+  model: string;
+  scopes: string[];
+  scope_summary: string;
+  dialog_detail: string;
+  estimated_tokens: number;
+  system_prompt: string;
+  user_payload: string;
+  warnings: string[];
+}
+
+export interface ExecutedOutboundResultDto {
+  task: string;
+  markdown: string;
+  structured: Record<string, unknown> | null;
+  audit_warnings: string[];
+  saved_report_id: string | null;
+  typesafe_usage: TypesafeUsageStats;
+  typesafe_cost_usd: number;
+}
+
+export interface UploadPreviewDto {
+  server_url: string;
+  has_auth_token: boolean;
+  detail: boolean;
+  semantic_consent: boolean;
+  user_label: string;
+  project_name: string;
+  session_count: number;
+  payload_bytes: number;
+  payload_preview: string;
+}
+
+export interface UpdateCheckDto {
+  current_version: string;
+  has_update: boolean;
+  release: {
+    tag: string;
+    url: string;
+    notes: string;
+    assets: { name: string; download_url: string }[];
+  } | null;
+  rendered_notes: string;
+  platform_asset_name: string | null;
+  platform_asset_size: number | null;
+}
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new Error(`当前不在 Tauri 桌面宿主环境中（命令 ${cmd} 不可用）`);
+  }
+  return invoke<T>(cmd, args);
+}
+
+export const desktopApi = {
+  getBootstrap: () => call<BootstrapBundleDto>("get_bootstrap_bundle"),
+  listProjects: (source: string) =>
+    call<ProjectEntryDto[]>("list_projects_cmd", { source }),
+  analyzeProject: (
+    projectRef: ProjectRef,
+    since?: string,
+    until?: string,
+  ) =>
+    call<AnalyzedProjectDto>("analyze_project_cmd", {
+      projectRef,
+      since: since || null,
+      until: until || null,
+    }),
+  cancelAnalysis: () => call<boolean>("cancel_analysis_cmd"),
+  scanRealProjects: (since?: string, until?: string) =>
+    call<RealProjectSummaryRow[]>("scan_real_projects_cmd", {
+      since: since || null,
+      until: until || null,
+    }),
+  resolveNativeSession: (
+    source: string,
+    nativeId: string,
+    nativePath?: string | null,
+  ) =>
+    call<NativeSessionTargetDto>("resolve_native_session_cmd", {
+      source,
+      nativeId,
+      nativePath: nativePath || null,
+    }),
+  loadTranscript: (params: {
+    source: string;
+    path: string;
+    sessionId?: string | null;
+    view?: string;
+    expandAll?: boolean;
+    showInjected?: boolean;
+  }) =>
+    call<TranscriptBundleDto>("load_session_transcript_cmd", {
+      source: params.source,
+      path: params.path,
+      sessionId: params.sessionId || null,
+      view: params.view || "all",
+      expandAll: Boolean(params.expandAll),
+      showInjected: Boolean(params.showInjected),
+    }),
+  updateTranscriptView: (params: {
+    view: string;
+    expandAll: boolean;
+    turnOverrides: Record<string, boolean>;
+    stepOverrides: Record<string, boolean>;
+    query?: string;
+    showInjected: boolean;
+  }) =>
+    call<TranscriptSliceDto>("update_transcript_view_cmd", {
+      view: params.view,
+      expandAll: params.expandAll,
+      turnOverrides: params.turnOverrides,
+      stepOverrides: params.stepOverrides,
+      query: params.query || null,
+      showInjected: params.showInjected,
+    }),
+  readTranscriptContent: (contentRef: ContentRef, limit?: number) =>
+    call<string>("read_transcript_content_cmd", {
+      contentRef,
+      limit: limit ?? null,
+    }),
+  parseToolDiff: (callBlock: ToolCallBlock, loadFull = true) =>
+    call<ToolDiffDto | null>("parse_tool_diff_cmd", {
+      call: callBlock,
+      loadFull,
+    }),
+  exportTranscriptMarkdown: (
+    turnIndex?: number | null,
+    includeTools = true,
+    targetPath?: string | null,
+  ) =>
+    call<ExportResultDto>("export_transcript_markdown_cmd", {
+      turnIndex: turnIndex ?? null,
+      includeTools,
+      targetPath: targetPath ?? null,
+    }),
+  collectArtifacts: () => call<Artifact[]>("collect_artifacts_cmd"),
+  readArtifactPreview: (path: string, maxBytes?: number) =>
+    call<string>("read_artifact_preview_cmd", {
+      path,
+      maxBytes: maxBytes ?? null,
+    }),
+  collectWeekly: (params: {
+    preset: string;
+    workdayOnly: boolean;
+    customSince?: string;
+    customUntil?: string;
+    source: string;
+  }) =>
+    call<WeeklyBundleDto>("collect_weekly_cmd", {
+      preset: params.preset,
+      workdayOnly: params.workdayOnly,
+      customSince: params.customSince || null,
+      customUntil: params.customUntil || null,
+      source: params.source,
+    }),
+  exportReport: (params: {
+    kind: "project" | "session" | "overview";
+    format: "html" | "csv" | "json" | "md";
+    sessionIndex?: number | null;
+    overviewRows?: Record<string, unknown>[] | null;
+    targetPath?: string | null;
+  }) =>
+    call<ExportResultDto>("export_report_cmd", {
+      kind: params.kind,
+      format: params.format,
+      sessionIndex: params.sessionIndex ?? null,
+      overviewRows: params.overviewRows ?? null,
+      targetPath: params.targetPath ?? null,
+    }),
+  previewDelete: (
+    projectRef: ProjectRef | null,
+    identities: SessionIdentity[],
+    wholeProject: boolean,
+  ) =>
+    call<DeletePreviewDto>("preview_delete_cmd", {
+      projectRef,
+      identities,
+      wholeProject,
+    }),
+  executeDelete: (
+    projectRef: ProjectRef | null,
+    identities: SessionIdentity[],
+    wholeProject: boolean,
+  ) =>
+    call<DeleteOutcomeDto>("execute_delete_cmd", {
+      projectRef,
+      identities,
+      wholeProject,
+    }),
+  unhideSession: (source: string, key: string) =>
+    call<HiddenEntry[]>("unhide_session_cmd", { source, key }),
+  loadTermbase: () => call<TermbaseBundleDto>("load_termbase_cmd"),
+  saveTermbaseEntry: (entry: TermEntry, originalSlug?: string | null) =>
+    call<TermbaseBundleDto>("save_termbase_entry_cmd", {
+      entry,
+      originalSlug: originalSlug ?? null,
+    }),
+  deleteTermbaseEntry: (slug: string) =>
+    call<TermbaseBundleDto>("delete_termbase_entry_cmd", { slug }),
+  setTermbasePath: (path: string | null) =>
+    call<TermbaseBundleDto>("set_termbase_path_cmd", { path }),
+  exportTermbaseMarkdown: (targetPath?: string | null) =>
+    call<ExportResultDto>("export_termbase_markdown_cmd", {
+      targetPath: targetPath ?? null,
+    }),
+  scanTextTerms: (text: string, includeDeprecated = false) =>
+    call<TermHit[]>("scan_text_terms_cmd", { text, includeDeprecated }),
+  saveLlmConfig: (cfg: LlmPrefs) =>
+    call<LlmPrefs>("save_llm_config_cmd", { cfg }),
+  testLlmConnection: (baseUrl: string, apiKey: string, model: string) =>
+    call<string>("test_llm_connection_cmd", { baseUrl, apiKey, model }),
+  prepareLlmRequest: (params: {
+    task: string;
+    sessionIndex?: number | null;
+    scopesOverride?: string[] | null;
+    dialogDetailOverride?: string | null;
+    inputText?: string | null;
+  }) =>
+    call<PreparedOutboundRequestDto>("prepare_llm_request_cmd", {
+      task: params.task,
+      sessionIndex: params.sessionIndex ?? null,
+      scopesOverride: params.scopesOverride ?? null,
+      dialogDetailOverride: params.dialogDetailOverride ?? null,
+      inputText: params.inputText ?? null,
+    }),
+  executeConfirmedLlm: (params: {
+    confirmed: boolean;
+    task: string;
+    sessionIndex?: number | null;
+    scopesOverride?: string[] | null;
+    dialogDetailOverride?: string | null;
+    inputText?: string | null;
+  }) =>
+    call<ExecutedOutboundResultDto>("execute_confirmed_llm_cmd", {
+      confirmed: params.confirmed,
+      task: params.task,
+      sessionIndex: params.sessionIndex ?? null,
+      scopesOverride: params.scopesOverride ?? null,
+      dialogDetailOverride: params.dialogDetailOverride ?? null,
+      inputText: params.inputText ?? null,
+    }),
+  listSavedLlmReports: () =>
+    call<Record<string, unknown>[]>("list_saved_llm_reports_cmd"),
+  deleteSavedLlmReport: (reportId: string) =>
+    call<Record<string, unknown>[]>("delete_saved_llm_report_cmd", { reportId }),
+  clearTypesafeCache: () => call<boolean>("clear_typesafe_cache_cmd"),
+  saveUploadConfig: (params: {
+    url: string;
+    authToken: string;
+    detail: boolean;
+    autoUpload: boolean;
+    semanticConsent: boolean;
+  }) =>
+    call<StoredUploadConfig>("save_upload_config_cmd", {
+      url: params.url,
+      authToken: params.authToken,
+      detail: params.detail,
+      autoUpload: params.autoUpload,
+      semanticConsent: params.semanticConsent,
+    }),
+  loginUploadServer: (serverUrl: string, username: string, password: string) =>
+    call<string>("login_upload_server_cmd", { serverUrl, username, password }),
+  previewUploadPayload: (detail?: boolean, semanticConsent?: boolean) =>
+    call<UploadPreviewDto>("preview_upload_payload_cmd", {
+      detail: detail ?? null,
+      semanticConsent: semanticConsent ?? null,
+    }),
+  executeUpload: (params?: {
+    serverUrl?: string;
+    token?: string;
+    detail?: boolean;
+    semanticConsent?: boolean;
+  }) =>
+    call<number>("execute_upload_cmd", {
+      serverUrl: params?.serverUrl ?? null,
+      token: params?.token ?? null,
+      detail: params?.detail ?? null,
+      semanticConsent: params?.semanticConsent ?? null,
+    }),
+  checkUpdate: () => call<UpdateCheckDto>("check_update_cmd"),
+  applyUpdate: () => call<string>("apply_update_cmd"),
+  saveUiPrefs: (patch: Record<string, unknown>) =>
+    call<Record<string, unknown>>("save_ui_prefs_cmd", { patch }),
+};
+
+export function triggerBrowserDownload(
+  filename: string,
+  mimeType: string,
+  content: string,
+): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

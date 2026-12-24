@@ -1,3 +1,9 @@
 packages:
   - "web/packages/*"
   - "web/apps/*"
+
+allowBuilds:
+  esbuild: true
+
+onlyBuiltDependencies:
+  - esbuild

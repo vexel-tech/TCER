@@ -1,3 +1,6 @@
+// Prevents an additional console window on Windows in release builds (portable .exe).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 fn main() {
-    println!("TCER Desktop Workbench v{}", tcer_desktop_lib::app_version());
+    tcer_desktop_lib::run();
 }

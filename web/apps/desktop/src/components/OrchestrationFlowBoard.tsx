@@ -1,0 +1,499 @@
+import React, { useState } from "react";
+import {
+  Badge,
+  Drawer,
+  EmptyState,
+  KpiCard,
+  MeteringBadge,
+  SourceBadge,
+  type AnalyzedProjectDto,
+  type ExecutionReconciliation,
+  type OrchestrationUnit,
+  type ReportEnvelopeDto,
+} from "@tcer/ui";
+import { desktopApi, type NativeSessionTargetDto } from "../ipc";
+
+function statusLabel(status: string): {
+  text: string;
+  tone: "success" | "native" | "warn" | "danger" | "neutral";
+} {
+  switch (status) {
+    case "consistent":
+      return { text: "完全一致 (已对账去重)", tone: "success" };
+    case "native_detailed":
+      return { text: "原生更详尽 (采用原生分档)", tone: "native" };
+    case "native_covering":
+      return { text: "原生超集覆盖 (扣除重叠)", tone: "native" };
+    case "native_authoritative":
+      return { text: "原生权威计量", tone: "native" };
+    case "divergent":
+      return { text: "计量分歧 (保留双方绝不盲扣)", tone: "danger" };
+    case "native_missing":
+      return { text: "仅 T3 记录 (本地原生缺失)", tone: "warn" };
+    default:
+      return { text: status, tone: "neutral" };
+  }
+}
+
+function fmtTok(n: number): string {
+  if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(n) >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+export function OrchestrationFlowBoard({
+  project,
+  activeEnvelope,
+  onJumpToNative,
+}: {
+  project: AnalyzedProjectDto;
+  activeEnvelope: ReportEnvelopeDto;
+  onJumpToNative: (target: NativeSessionTargetDto) => void;
+}) {
+  const [selectedRecon, setSelectedRecon] =
+    useState<ExecutionReconciliation | null>(null);
+  const [resolvingKey, setResolvingKey] = useState<string | null>(null);
+  const [resolveNote, setResolveNote] = useState<string | null>(null);
+
+  const rep = activeEnvelope.report;
+  const orch = rep.orchestration;
+  const units: OrchestrationUnit[] = orch?.units ?? [];
+  const recons: ExecutionReconciliation[] =
+    rep.reconciliation.length > 0
+      ? rep.reconciliation
+      : project.sessions.flatMap((s) => s.report.reconciliation);
+
+  const unattributedTokens =
+    rep.usage.unattributed_input_tokens + rep.usage.unattributed_output_tokens;
+  const ledger = project.reconciliation_ledger;
+
+  const handleJump = async (r: ExecutionReconciliation) => {
+    setResolvingKey(r.key);
+    setResolveNote(null);
+    try {
+      const target = await desktopApi.resolveNativeSession(
+        r.source,
+        r.native_id,
+        r.native_path,
+      );
+      if (target.found && target.project_ref) {
+        setSelectedRecon(null);
+        onJumpToNative(target);
+      } else {
+        setResolveNote(target.note);
+      }
+    } catch (err) {
+      setResolveNote(String(err));
+    } finally {
+      setResolvingKey(null);
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Orchestration Control-Plane Header Card */}
+      <div
+        className="card"
+        style={{
+          background:
+            "linear-gradient(135deg, rgba(139, 92, 246, 0.14) 0%, rgba(21, 25, 35, 0.96) 65%)",
+          borderColor: "rgba(139, 92, 246, 0.35)",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <Badge tone="orch">编排流 · 控制平面</Badge>
+              <MeteringBadge badge={activeEnvelope.metering_badge} />
+              {orch && orch.provider_chain.length > 0 && (
+                <span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+                  调度链路：
+                  <strong style={{ color: "#e9d5ff", marginLeft: 4 }}>
+                    {orch.provider_chain.join(" → ")}
+                  </strong>
+                </span>
+              )}
+            </div>
+            <div
+              style={{
+                marginTop: 6,
+                fontSize: 12,
+                color: "var(--fg-secondary)",
+              }}
+            >
+              {activeEnvelope.metering_badge.detail}
+            </div>
+          </div>
+
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <Badge tone="neutral">
+              委派执行体 {units.length} 个
+            </Badge>
+            <Badge tone="neutral">
+              原生强引用对账 {recons.length} 条
+            </Badge>
+            {unattributedTokens > 0 && (
+              <Badge
+                tone="warn"
+                title="otherUsage 单列未归因 Token，绝不混入 per_model 精确单价"
+              >
+                未归因 Token {fmtTok(unattributedTokens)}
+              </Badge>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Ledger Summary Strip */}
+      <div className="kpi-grid">
+        <KpiCard
+          label="编排流已归因成本"
+          value={activeEnvelope.display_values.cost ?? `$${rep.cost.toFixed(2)}`}
+          sub={
+            rep.usage.partial_usage_turns > 0
+              ? `含 ${rep.usage.partial_usage_turns} 个 partial 回合（成本下限）`
+              : "模型单价精确匹配"
+          }
+        />
+        <KpiCard
+          label="未归因 Token (otherUsage)"
+          value={fmtTok(unattributedTokens)}
+          sub={`输入 ${fmtTok(rep.usage.unattributed_input_tokens)} · 输出 ${fmtTok(
+            rep.usage.unattributed_output_tokens,
+          )}`}
+          tip="T3 otherUsage 未指明具体模型的 Token 单列展示，绝不强套默认模型价格"
+        />
+        <KpiCard
+          label="跨源重叠去重 Token"
+          value={ledger ? fmtTok(ledger.duplicate_t3) : "0"}
+          sub={
+            ledger
+              ? `重叠净增代码 ${ledger.loc_duplicate} 行 · 提问重叠 ${ledger.user_msg_duplicate}`
+              : "无跨源重叠"
+          }
+        />
+        <KpiCard
+          label="计量分歧保留 Token"
+          value={ledger ? fmtTok(ledger.conflict) : "0"}
+          sub="divergent 状态绝不自动盲扣"
+        />
+      </div>
+
+      {/* Multi-Provider Delegation Swimlane / Tree */}
+      <div className="card">
+        <div className="card-header">
+          <h3 className="card-title">
+            多执行器委派任务树（Multi-Provider Handoff DAG）
+          </h3>
+          <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+            递归折叠 delegate_task 与 provider-native 子线程，每个后代仅计一次
+          </span>
+        </div>
+
+        {units.length === 0 ? (
+          <EmptyState
+            title="请在左侧选择一条具体编排流查看其多执行器委派拓扑"
+            description="项目级汇总视图已合并全部根工作流指标；点击左侧单条 T3 工作流可展开完整委派节点树。"
+          />
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+            {units.map((u) => {
+              const tot =
+                u.input_tokens +
+                u.cache_creation_input_tokens +
+                u.cache_read_input_tokens +
+                u.output_tokens;
+              const unattr =
+                u.unattributed_input_tokens + u.unattributed_output_tokens;
+              const durSec =
+                u.started_at && u.completed_at && u.completed_at >= u.started_at
+                  ? ((u.completed_at - u.started_at) / 1000).toFixed(1)
+                  : null;
+              return (
+                <div
+                  key={u.unit_id}
+                  style={{
+                    marginLeft: Math.min(u.depth, 6) * 22,
+                    padding: "10px 13px",
+                    borderRadius: 8,
+                    background: "rgba(11, 13, 18, 0.58)",
+                    border: "1px solid var(--border-default)",
+                    borderLeft: `3px solid ${
+                      u.depth === 0 ? "#8b5cf6" : "#3b82f6"
+                    }`,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <Badge tone={u.depth === 0 ? "orch" : "native"}>
+                        {u.depth === 0 ? "根编排线程" : `L${u.depth} 委派子代理`}
+                      </Badge>
+                      <SourceBadge source={u.driver || u.provider_key || "t3"} />
+                      <strong style={{ fontSize: 13 }}>
+                        {u.title || u.unit_id}
+                      </strong>
+                      {u.model && (
+                        <span
+                          className="tcer-mono"
+                          style={{ fontSize: 11.5, color: "var(--fg-secondary)" }}
+                        >
+                          {u.model}
+                        </span>
+                      )}
+                      <Badge
+                        tone={
+                          u.status === "completed"
+                            ? "success"
+                            : u.status === "failed" || u.status === "error"
+                              ? "danger"
+                              : "neutral"
+                        }
+                      >
+                        {u.status || "recorded"}
+                      </Badge>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+                      单元 ID: <span className="tcer-mono">{u.unit_id}</span>
+                      {u.native_ref && (
+                        <>
+                          {" · "}原生引用:{" "}
+                          <span className="tcer-mono">
+                            {u.native_ref.driver}:{u.native_ref.native_id} (
+                            {u.native_ref.strength})
+                          </span>
+                        </>
+                      )}
+                      {durSec && ` · 耗时 ${durSec}s`}
+                    </div>
+                  </div>
+
+                  <div
+                    className="tcer-num"
+                    style={{ textAlign: "right", fontSize: 12 }}
+                  >
+                    <div style={{ fontWeight: 600 }}>
+                      {u.cost_usd !== null ? `$${u.cost_usd.toFixed(3)}` : "-"}{" "}
+                      · {fmtTok(tot)} tok
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
+                      {u.assistant_turns} 回合
+                      {u.partial_usage_turns > 0
+                        ? ` (${u.partial_usage_turns} partial)`
+                        : ""}
+                      {unattr > 0 ? ` · 未归因 ${fmtTok(unattr)}` : ""}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Bidirectional Cross-Source Reconciliation Table */}
+      <div className="data-table-wrap">
+        <div
+          style={{
+            padding: "11px 14px",
+            background: "var(--bg-2)",
+            borderBottom: "1px solid var(--border-subtle)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+          }}
+        >
+          <div style={{ fontWeight: 600 }}>
+            跨平面原生执行对账账本（Orchestration ↔ Native Harness Reconciliation）
+          </div>
+          {resolveNote && (
+            <span style={{ fontSize: 12, color: "#fcd34d" }}>{resolveNote}</span>
+          )}
+        </div>
+        {recons.length === 0 ? (
+          <div style={{ padding: 20, color: "var(--fg-secondary)" }}>
+            当前工作流没有关联外部原生执行器强引用（或全部在编排器内部完成）。
+          </div>
+        ) : (
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>原生执行器</th>
+                <th>原生线程 ID</th>
+                <th>对账裁决状态</th>
+                <th className="num">T3 侧 Token</th>
+                <th className="num">原生侧 Token</th>
+                <th className="num">T3 侧净增行</th>
+                <th className="num">原生侧净增行</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {recons.map((r) => {
+                const st = statusLabel(r.status);
+                return (
+                  <tr key={`${r.key}-${r.native_id}`}>
+                    <td>
+                      <SourceBadge source={r.source} />
+                    </td>
+                    <td className="tcer-mono" style={{ fontSize: 11.5 }}>
+                      {r.native_id}
+                    </td>
+                    <td>
+                      <Badge tone={st.tone} title={r.note}>
+                        {st.text}
+                      </Badge>
+                    </td>
+                    <td className="num">{fmtTok(r.t3_tokens)}</td>
+                    <td className="num">{fmtTok(r.native_tokens)}</td>
+                    <td className="num">
+                      +{r.t3_loc_added} / -{r.t3_loc_deleted}
+                    </td>
+                    <td className="num">
+                      +{r.native_loc_added} / -{r.native_loc_deleted}
+                    </td>
+                    <td>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setSelectedRecon(r)}
+                        >
+                          对账明细
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={resolvingKey === r.key}
+                          onClick={() => handleJump(r)}
+                        >
+                          {resolvingKey === r.key ? "定位中…" : "跳转原生会话"}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      {/* Reconciliation Detail Drawer */}
+      <Drawer
+        open={selectedRecon !== null}
+        title="跨源执行对账取证抽屉"
+        onClose={() => setSelectedRecon(null)}
+      >
+        {selectedRecon && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="card">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                <SourceBadge source={selectedRecon.source} />
+                <Badge tone={statusLabel(selectedRecon.status).tone}>
+                  {statusLabel(selectedRecon.status).text}
+                </Badge>
+              </div>
+              <div className="tcer-mono" style={{ fontSize: 12, marginBottom: 6 }}>
+                Native Thread ID: {selectedRecon.native_id}
+              </div>
+              {selectedRecon.native_path && (
+                <div
+                  className="tcer-mono"
+                  style={{ fontSize: 11.5, color: "var(--fg-secondary)", wordBreak: "break-all" }}
+                >
+                  本地文件：{selectedRecon.native_path}
+                </div>
+              )}
+              {selectedRecon.note && (
+                <div style={{ marginTop: 8, fontSize: 12.5, color: "var(--fg-secondary)" }}>
+                  对账说明：{selectedRecon.note}
+                </div>
+              )}
+            </div>
+
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>维度</th>
+                    <th className="num">T3 编排流投影</th>
+                    <th className="num">本地原生执行器实测</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>总 Token</td>
+                    <td className="num">{selectedRecon.t3_tokens.toLocaleString()}</td>
+                    <td className="num">{selectedRecon.native_tokens.toLocaleString()}</td>
+                  </tr>
+                  <tr>
+                    <td>计费成本 (USD)</td>
+                    <td className="num">
+                      {selectedRecon.t3_cost_usd !== null
+                        ? `$${selectedRecon.t3_cost_usd.toFixed(4)}`
+                        : "-"}
+                    </td>
+                    <td className="num">
+                      {selectedRecon.native_cost_usd !== null
+                        ? `$${selectedRecon.native_cost_usd.toFixed(4)}`
+                        : "-"}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>代码新增 / 删除</td>
+                    <td className="num">
+                      +{selectedRecon.t3_loc_added} / -{selectedRecon.t3_loc_deleted}
+                    </td>
+                    <td className="num">
+                      +{selectedRecon.native_loc_added} / -{selectedRecon.native_loc_deleted}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>LOC 对账状态 / 重叠行数</td>
+                    <td className="num">{selectedRecon.loc_status}</td>
+                    <td className="num">
+                      +{selectedRecon.loc_overlap_added} / -
+                      {selectedRecon.loc_overlap_deleted} (匹配事件{" "}
+                      {selectedRecon.loc_matched_events})
+                    </td>
+                  </tr>
+                  <tr>
+                    <td>用户提问数 / 重叠数</td>
+                    <td className="num">{selectedRecon.t3_user_msgs}</td>
+                    <td className="num">
+                      {selectedRecon.native_user_msgs} (重叠{" "}
+                      {selectedRecon.user_msg_overlap})
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => handleJump(selectedRecon)}
+              >
+                在原生执行平面打开该会话与转录
+              </button>
+            </div>
+          </div>
+        )}
+      </Drawer>
+    </div>
+  );
+}

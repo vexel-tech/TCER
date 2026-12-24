@@ -1,0 +1,382 @@
+import React, { useState } from "react";
+import type { MeteringBadgeDto, SourcePlane } from "./types";
+
+export interface BadgeProps {
+  tone?: "neutral" | "native" | "orch" | "success" | "warn" | "danger";
+  title?: string;
+  children: React.ReactNode;
+}
+
+export function Badge({ tone = "neutral", title, children }: BadgeProps) {
+  return (
+    <span className={`badge badge-${tone}`} title={title}>
+      {children}
+    </span>
+  );
+}
+
+export function PlaneBadge({ plane }: { plane: SourcePlane }) {
+  if (plane === "orchestration_flow") {
+    return (
+      <Badge tone="orch" title="控制平面编排流（跨原生执行器调度与任务树对账）">
+        编排流
+      </Badge>
+    );
+  }
+  return (
+    <Badge tone="native" title="直接执行平面（原生编程 Agent 精确计量）">
+      原生执行
+    </Badge>
+  );
+}
+
+export function MeteringBadge({ badge }: { badge: MeteringBadgeDto }) {
+  const tone =
+    badge.kind === "exact"
+      ? "success"
+      : badge.kind === "lower_bound"
+        ? "warn"
+        : "neutral";
+  return (
+    <Badge tone={tone} title={badge.detail}>
+      {badge.label}
+    </Badge>
+  );
+}
+
+export function SourceBadge({
+  source,
+  label,
+}: {
+  source: string;
+  label?: string;
+}) {
+  const isOrch = source === "t3";
+  const text =
+    label ||
+    (source === "claude"
+      ? "Claude Code"
+      : source === "codex"
+        ? "Codex"
+        : source === "opencode"
+          ? "OpenCode"
+          : source === "omp"
+            ? "Oh My Pi"
+            : source === "pi"
+              ? "Pi"
+              : source === "antigravity"
+                ? "Antigravity"
+                : source === "t3"
+                  ? "T3 Code"
+                  : source);
+  return <Badge tone={isOrch ? "orch" : "native"}>{text}</Badge>;
+}
+
+export function CopyButton({
+  text,
+  label = "复制",
+  copiedLabel = "已复制",
+  className = "btn btn-sm",
+}: {
+  text: string;
+  label?: string;
+  copiedLabel?: string;
+  className?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Fallback textarea copy
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    }
+  };
+  return (
+    <button type="button" className={className} onClick={handleCopy}>
+      {copied ? copiedLabel : label}
+    </button>
+  );
+}
+
+export function KpiCard({
+  label,
+  value,
+  sub,
+  compound = false,
+  badge,
+  tip,
+}: {
+  label: string;
+  value: string;
+  sub?: string;
+  compound?: boolean;
+  badge?: React.ReactNode;
+  tip?: string;
+}) {
+  const isNa = value === "不适用";
+  return (
+    <div className="kpi-card" title={tip}>
+      <div className="kpi-label">
+        <span>{label}</span>
+        {badge}
+      </div>
+      <div
+        className={`kpi-value ${
+          isNa ? "" : compound ? "metric-val-compound" : "metric-val-basic"
+        }`}
+      >
+        {isNa ? <span className="metric-val-na">不适用</span> : value}
+      </div>
+      {sub && <div className="kpi-sub">{sub}</div>}
+    </div>
+  );
+}
+
+export function SegmentedTabs<T extends string>({
+  tabs,
+  active,
+  onChange,
+}: {
+  tabs: { id: T; label: string; badge?: string | number }[];
+  active: T;
+  onChange: (id: T) => void;
+}) {
+  return (
+    <div className="seg-tabs" role="tablist">
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          type="button"
+          role="tab"
+          aria-selected={active === t.id}
+          className={`seg-tab ${active === t.id ? "active" : ""}`}
+          onClick={() => onChange(t.id)}
+        >
+          <span>{t.label}</span>
+          {t.badge !== undefined && (
+            <span
+              style={{
+                fontSize: 10.5,
+                padding: "0 5px",
+                borderRadius: 999,
+                background: "rgba(255,255,255,0.09)",
+              }}
+            >
+              {t.badge}
+            </span>
+          )}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+export function EmptyState({
+  title,
+  description,
+  action,
+}: {
+  title: string;
+  description?: string;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div
+      style={{
+        padding: "44px 24px",
+        textAlign: "center",
+        color: "var(--fg-secondary)",
+        border: "1px dashed var(--border-default)",
+        borderRadius: "var(--radius-md)",
+        background: "rgba(21, 25, 35, 0.45)",
+      }}
+    >
+      <div
+        style={{
+          fontSize: 14.5,
+          fontWeight: 600,
+          color: "var(--fg-primary)",
+          marginBottom: 6,
+        }}
+      >
+        {title}
+      </div>
+      {description && (
+        <div style={{ fontSize: 12.5, maxWidth: 480, margin: "0 auto 14px" }}>
+          {description}
+        </div>
+      )}
+      {action}
+    </div>
+  );
+}
+
+export function Modal({
+  open,
+  title,
+  large = false,
+  onClose,
+  footer,
+  children,
+}: {
+  open: boolean;
+  title: React.ReactNode;
+  large?: boolean;
+  onClose: () => void;
+  footer?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  if (!open) return null;
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className={`modal-panel ${large ? "modal-panel-lg" : ""}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-header">
+          <div style={{ fontWeight: 650, fontSize: 14 }}>{title}</div>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={onClose}>
+            关闭
+          </button>
+        </div>
+        <div className="modal-body">{children}</div>
+        {footer && <div className="modal-footer">{footer}</div>}
+      </div>
+    </div>
+  );
+}
+
+export function Drawer({
+  open,
+  title,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  title: React.ReactNode;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  if (!open) return null;
+  return (
+    <div className="drawer-backdrop" onClick={onClose}>
+      <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div style={{ fontWeight: 650, fontSize: 14 }}>{title}</div>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={onClose}>
+            收起
+          </button>
+        </div>
+        <div className="modal-body">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Pure-React zero-XSS Markdown renderer supporting headings, fenced code blocks
+ * (with non-selectable line numbers & copy button), bullet/numbered lists,
+ * blockquotes, bold text, and inline code spans.
+ */
+export function MarkdownBlock({ text }: { text: string }) {
+  if (!text) return null;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const elements: React.ReactNode[] = [];
+  let i = 0;
+
+  const renderInline = (line: string): React.ReactNode[] => {
+    const parts = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+    return parts.map((part, idx) => {
+      if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+        return <code key={idx}>{part.slice(1, -1)}</code>;
+      }
+      if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
+        return <strong key={idx}>{part.slice(2, -2)}</strong>;
+      }
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    });
+  };
+
+  while (i < lines.length) {
+    const ln = lines[i];
+    if (ln.trimStart().startsWith("```")) {
+      const lang = ln.trim().slice(3).trim();
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trimStart().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      i++; // skip closing fence
+      const rawCode = codeLines.join("\n");
+      elements.push(
+        <div key={`code-${i}`} className="diff-box" style={{ margin: "10px 0" }}>
+          <div className="diff-toolbar">
+            <span>{lang || "代码片段"}</span>
+            <CopyButton text={rawCode} label="复制代码" className="btn btn-sm" />
+          </div>
+          <div className="diff-scroll" style={{ padding: "8px 0" }}>
+            {codeLines.map((cl, ci) => (
+              <div key={ci} className="diff-row">
+                <span className="tcer-gutter">{ci + 1}</span>
+                <span className="diff-code">{cl}</span>
+              </div>
+            ))}
+          </div>
+        </div>,
+      );
+      continue;
+    }
+
+    const hMatch = /^(#{1,4})\s+(.*)$/.exec(ln);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      const content = renderInline(hMatch[2]);
+      if (level === 1) elements.push(<h1 key={i}>{content}</h1>);
+      else if (level === 2) elements.push(<h2 key={i}>{content}</h2>);
+      else if (level === 3) elements.push(<h3 key={i}>{content}</h3>);
+      else elements.push(<h4 key={i}>{content}</h4>);
+      i++;
+      continue;
+    }
+
+    if (ln.trimStart().startsWith("> ")) {
+      elements.push(
+        <blockquote key={i}>{renderInline(ln.trimStart().slice(2))}</blockquote>,
+      );
+      i++;
+      continue;
+    }
+
+    if (/^\s*[-*+]\s+/.test(ln)) {
+      const items: React.ReactNode[] = [];
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const cleaned = lines[i].replace(/^\s*[-*+]\s+/, "");
+        items.push(<li key={i}>{renderInline(cleaned)}</li>);
+        i++;
+      }
+      elements.push(<ul key={`ul-${i}`}>{items}</ul>);
+      continue;
+    }
+
+    if (ln.trim() === "") {
+      i++;
+      continue;
+    }
+
+    elements.push(<p key={i}>{renderInline(ln)}</p>);
+    i++;
+  }
+
+  return <div className="md-prose">{elements}</div>;
+}
