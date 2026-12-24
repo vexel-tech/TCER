@@ -206,6 +206,7 @@ pub fn run() {
             commands::check_update_cmd,
             commands::apply_update_cmd,
             commands::save_ui_prefs_cmd,
+            commands::save_exported_file_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running TCER desktop workbench");

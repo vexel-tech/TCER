@@ -917,34 +917,61 @@ async fn h_fallback(
     serve_static_file(&st.cfg.frontend_dir, path)
 }
 
-fn serve_static_file(frontend_dir: &Path, route: &str) -> Response {
-    if frontend_dir.as_os_str().is_empty() {
-        return json_resp(404, json!({ "error": "not found" }));
+mod embedded_frontend {
+    include!(concat!(env!("OUT_DIR"), "/embedded_frontend.rs"));
+}
+
+fn serve_embedded_static(route: &str) -> Option<Response> {
+    let rel = route.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    if let Some(bytes) = embedded_frontend::get_embedded_asset(rel) {
+        let mime = content_type_for(Path::new(rel));
+        return Some((StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response());
     }
-    let Ok(base) = fs::canonicalize(frontend_dir) else {
-        return json_resp(404, json!({ "error": "not found" }));
-    };
+    if let Some(index_bytes) = embedded_frontend::get_embedded_asset("index.html") {
+        return Some(
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                index_bytes,
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+fn serve_static_file(frontend_dir: &Path, route: &str) -> Response {
     let rel = route.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
 
-    let candidate = base.join(rel);
-    let target = match fs::canonicalize(&candidate) {
-        Ok(p) if p.starts_with(&base) && p.is_file() => p,
-        _ => {
-            let fallback = base.join("index.html");
-            if fallback.is_file() {
-                fallback
-            } else {
-                return json_resp(404, json!({ "error": "not found" }));
+    if !frontend_dir.as_os_str().is_empty() {
+        if let Ok(base) = fs::canonicalize(frontend_dir) {
+            let candidate = base.join(rel);
+            let target_opt = match fs::canonicalize(&candidate) {
+                Ok(p) if p.starts_with(&base) && p.is_file() => Some(p),
+                _ => {
+                    let fallback = base.join("index.html");
+                    if fallback.is_file() {
+                        Some(fallback)
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(target) = target_opt {
+                if let Ok(bytes) = fs::read(&target) {
+                    let mime = content_type_for(&target);
+                    return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+                }
             }
         }
-    };
+    }
 
-    let Ok(bytes) = fs::read(&target) else {
-        return json_resp(404, json!({ "error": "not found" }));
-    };
-    let mime = content_type_for(&target);
-    (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response()
+    if let Some(resp) = serve_embedded_static(route) {
+        return resp;
+    }
+    json_resp(404, json!({ "error": "not found" }))
 }
 
 fn content_type_for(path: &Path) -> &'static str {

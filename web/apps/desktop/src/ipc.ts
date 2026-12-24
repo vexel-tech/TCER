@@ -505,11 +505,49 @@ export const desktopApi = {
     call<Record<string, unknown>>("save_ui_prefs_cmd", { patch }),
 };
 
+function showExportToast(message: string, isError = false): void {
+  if (typeof document === "undefined") return;
+  const el = document.createElement("div");
+  el.textContent = message;
+  Object.assign(el.style, {
+    position: "fixed",
+    right: "20px",
+    bottom: "38px",
+    zIndex: "9999",
+    padding: "10px 14px",
+    borderRadius: "8px",
+    fontSize: "12.5px",
+    fontFamily: "var(--font-sans, system-ui, sans-serif)",
+    color: "#f3f4f6",
+    background: isError ? "rgba(127, 29, 29, 0.94)" : "rgba(15, 23, 34, 0.95)",
+    border: isError ? "1px solid rgba(248, 113, 113, 0.6)" : "1px solid rgba(34, 211, 238, 0.55)",
+    boxShadow: "0 10px 28px rgba(0, 0, 0, 0.45)",
+    maxWidth: "520px",
+    wordBreak: "break-all",
+    transition: "opacity 0.25s ease",
+  });
+  document.body.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    setTimeout(() => el.remove(), 260);
+  }, 3600);
+}
+
 export function triggerBrowserDownload(
   filename: string,
   mimeType: string,
   content: string,
 ): void {
+  if (isTauriRuntime()) {
+    invoke<string>("save_exported_file_cmd", { filename, content })
+      .then((savedPath) => {
+        showExportToast(`✓ 已导出至 ${savedPath}`);
+      })
+      .catch((err) => {
+        showExportToast(`导出失败：${String(err)}`, true);
+      });
+    return;
+  }
   const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");

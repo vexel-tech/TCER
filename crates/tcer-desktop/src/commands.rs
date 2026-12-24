@@ -2481,6 +2481,53 @@ pub async fn save_ui_prefs_cmd(patch: Map<String, Value>) -> Result<Map<String, 
     .map_err(|e| e.to_string())
 }
 
+fn save_exported_file_inner(filename: &str, content: &str) -> Result<String, String> {
+    let raw_base = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tcer-export.txt");
+    let sanitized: String = raw_base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let safe_name = if sanitized.trim().is_empty() {
+        "tcer-export.txt".to_string()
+    } else {
+        sanitized
+    };
+
+    let home_downloads = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join("Downloads"))
+        .filter(|d| d.is_dir());
+
+    let export_dir = match home_downloads {
+        Some(d) => d,
+        None => {
+            let fallback = tcer_core::app_dirs::prefs_dir().join("exports");
+            fs::create_dir_all(&fallback)
+                .map_err(|e| format!("无法创建导出目录 {}: {e}", fallback.display()))?;
+            fallback
+        }
+    };
+
+    let dest = export_dir.join(&safe_name);
+    fs::write(&dest, content.as_bytes())
+        .map_err(|e| format!("导出文件写入失败 ({}): {e}", dest.display()))?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub async fn save_exported_file_cmd(filename: String, content: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || save_exported_file_inner(&filename, &content))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 // ---------------------------------------------------------------------------
 // Optional Loopback Dev/Preview Bridge (`--web-bridge 127.0.0.1:1421`)
 // ---------------------------------------------------------------------------
@@ -3139,6 +3186,11 @@ pub fn dispatch_web_bridge_rpc(
             }
             prefs::ui::save(&cur);
             to_val(cur)
+        }
+        "save_exported_file_cmd" => {
+            let filename: String = arg_req(args, "filename", "filename")?;
+            let content: String = arg_req(args, "content", "content")?;
+            to_val(save_exported_file_inner(&filename, &content)?)
         }
         other => Err(format!("未知的桌面 IPC 命令：{other}")),
     }

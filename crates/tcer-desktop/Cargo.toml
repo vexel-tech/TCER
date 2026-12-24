@@ -25,3 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.2", features = [] }
 tokio.workspace = true
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
