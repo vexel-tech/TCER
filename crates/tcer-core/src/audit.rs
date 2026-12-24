@@ -1033,13 +1033,39 @@ pub fn audit_ref(
         ));
     }
 
-    // SSOT report_values + JSON serialization smoke check
+    // SSOT report_values + JSON / CSV / Markdown / HTML export smoke check
     let rv = metric_defs::report_values(&result.aggregate);
-    let ser_ok = !rv.is_empty() && serde_json::to_string(&result).is_ok();
+    let proj_label = if pref.display_name.is_empty() {
+        &pref.key
+    } else {
+        &pref.display_name
+    };
+    let json_out = crate::export::to_json(&result.reports, &result.aggregate, result.n_sessions);
+    let csv_out = crate::export::to_csv(&result.reports);
+    let md_out = crate::export::to_markdown(
+        &result.reports,
+        &result.aggregate,
+        result.n_sessions,
+        proj_label,
+    );
+    let html_out = crate::html_report::render_project_html(
+        &result.reports,
+        &result.aggregate,
+        proj_label,
+        &pref.source,
+        Some(result.n_sessions),
+        result.n_subagents,
+        None,
+    );
+    let ser_ok = !rv.is_empty()
+        && !json_out.is_empty()
+        && (result.reports.is_empty() || !csv_out.is_empty())
+        && !md_out.is_empty()
+        && html_out.contains("<!DOCTYPE html>");
     pa.checks.push(Check::truth(
         "export_smoke_ok",
         ser_ok,
-        "ssot_report_values/json",
+        "json/csv/md/html",
         "error",
     ));
 

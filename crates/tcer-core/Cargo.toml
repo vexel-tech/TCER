@@ -15,3 +15,4 @@ rusqlite.workspace = true
 zstd.workspace = true
 sha2.workspace = true
 rayon.workspace = true
+reqwest.workspace = true

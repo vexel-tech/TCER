@@ -1635,6 +1635,10 @@ pub fn efficiency_score(
     Some(round_py(100.0 * blended, 2))
 }
 
+pub fn score_tier_bands() -> Vec<(String, f64)> {
+    COMPOSITE_STATE.read().unwrap().score_tier_bands.clone()
+}
+
 pub fn tier(score: Option<f64>) -> Option<String> {
     let s = score?;
     let st = COMPOSITE_STATE.read().unwrap();
