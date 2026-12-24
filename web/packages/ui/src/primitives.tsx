@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { SourceIcon, sourceDisplayName } from "./BrandIcons";
 import type { MeteringBadgeDto, SourcePlane } from "./types";
 
 export interface BadgeProps {
@@ -30,7 +31,21 @@ export function PlaneBadge({ plane }: { plane: SourcePlane }) {
   );
 }
 
-export function MeteringBadge({ badge }: { badge: MeteringBadgeDto }) {
+export function MeteringBadge({
+  badge,
+  compact = false,
+}: {
+  badge: MeteringBadgeDto;
+  compact?: boolean;
+}) {
+  if (compact && badge.kind === "exact") {
+    return (
+      <span
+        className="status-dot status-dot-ok"
+        title={`${badge.label}：${badge.detail}`}
+      />
+    );
+  }
   const tone =
     badge.kind === "exact"
       ? "success"
@@ -46,30 +61,30 @@ export function MeteringBadge({ badge }: { badge: MeteringBadgeDto }) {
 
 export function SourceBadge({
   source,
+  iconKey,
   label,
+  iconOnly = false,
 }: {
   source: string;
+  iconKey?: string;
   label?: string;
+  iconOnly?: boolean;
 }) {
+  const text = label || sourceDisplayName(source, iconKey);
+  if (iconOnly) {
+    return (
+      <span className="source-icon-chip" title={text}>
+        <SourceIcon source={source} iconKey={iconKey} size={15} title={text} />
+      </span>
+    );
+  }
   const isOrch = source === "t3";
-  const text =
-    label ||
-    (source === "claude"
-      ? "Claude Code"
-      : source === "codex"
-        ? "Codex"
-        : source === "opencode"
-          ? "OpenCode"
-          : source === "omp"
-            ? "Oh My Pi"
-            : source === "pi"
-              ? "Pi"
-              : source === "antigravity"
-                ? "Antigravity"
-                : source === "t3"
-                  ? "T3 Code"
-                  : source);
-  return <Badge tone={isOrch ? "orch" : "native"}>{text}</Badge>;
+  return (
+    <Badge tone={isOrch ? "orch" : "native"} title={text}>
+      <SourceIcon source={source} iconKey={iconKey} size={13} title={text} />
+      <span>{text}</span>
+    </Badge>
+  );
 }
 
 export function CopyButton({

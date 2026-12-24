@@ -7,13 +7,19 @@ import {
   CloudUpload,
   Command as CommandIcon,
   Download,
+  Eye,
+  EyeOff,
   Flag,
   Folder,
   GitBranch,
+  GitFork,
+  HelpCircle,
+  Keyboard,
   Layers,
   MessageSquare,
   Pin,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Terminal,
   Trash2,
@@ -21,22 +27,23 @@ import {
 import {
   Badge,
   CommandPalette,
-  ConceptNotesPanel,
   CorrelationMatrixChart,
   EmptyState,
   ErrorBoundary,
-  FeaturedKpiStrip,
   MeteringBadge,
-  MetricGrid,
   ModelComparisonGrid,
-  PlaneBadge,
+  ObservatoryOverview,
   SegmentedTabs,
   SessionTrendChart,
   SourceBadge,
+  SourceIcon,
   TurnTimelineChart,
+  VendorIcon,
+  dominantModelId,
+  shortenModelId,
+  sourceDisplayName,
   type AnalyzedProjectDto,
   type CommandItem,
-  type ModelUsage,
   type ProjectEntryDto,
   type ProjectRef,
   type ReportEnvelopeDto,
@@ -93,25 +100,17 @@ function isoDateDaysAgo(daysAgo: number): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
-function routeStatusLabel(
-  route: ActivityRoute,
-  sourceLabel?: string,
-  fallbackSource?: string,
-): string {
-  switch (route) {
-    case "native":
-      return `原生执行 (${sourceLabel || fallbackSource || "Claude Code"})`;
-    case "orchestration":
-      return "编排流 (T3 Code)";
-    case "rollup":
-      return "项目聚合总览";
-    case "termbase":
-      return "术语库管理";
-    case "artifacts":
-      return "会话产物浏览";
-    case "weekly":
-      return "工作周报汇总";
-  }
+function projectRefUid(r: ProjectRef | null | undefined): string {
+  if (!r) return "";
+  return `${r.source}:${r.config_root ?? ""}:${r.key}`;
+}
+
+function sameProjectRef(
+  a: ProjectRef | null | undefined,
+  b: ProjectRef | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return projectRefUid(a) === projectRefUid(b);
 }
 
 function identityFromMeta(meta: SessionMeta, project: string): SessionIdentity {
@@ -161,55 +160,12 @@ function fmtCompactDuration(
   return `${(totalMin / 60).toFixed(1)}h`;
 }
 
-function shortenModelName(raw: string): string {
-  if (!raw) return "";
-  const clean = raw.replace(/^models\//, "").trim();
-  const mClaude = /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)/i.exec(clean);
-  if (mClaude) {
-    const tier =
-      mClaude[1].charAt(0).toUpperCase() + mClaude[1].slice(1).toLowerCase();
-    return `${tier} ${mClaude[2]}.${mClaude[3]}`;
-  }
-  const mClaudeAlt = /^claude-(\d+)-(\d+)-(opus|sonnet|haiku)/i.exec(clean);
-  if (mClaudeAlt) {
-    const tier =
-      mClaudeAlt[3].charAt(0).toUpperCase() +
-      mClaudeAlt[3].slice(1).toLowerCase();
-    return `${tier} ${mClaudeAlt[1]}.${mClaudeAlt[2]}`;
-  }
-  return clean.length > 20 ? `${clean.slice(0, 19)}…` : clean;
-}
-
-function dominantModelLabel(
-  models: string[],
-  perModel: Record<string, ModelUsage>,
-): string {
-  const entries = Object.entries(perModel || {});
-  if (entries.length > 0) {
-    let best = entries[0][0];
-    let bestTok = -1;
-    for (const [k, u] of entries) {
-      const tok =
-        (u.input_tokens || 0) +
-        (u.cache_creation_input_tokens || 0) +
-        (u.cache_read_input_tokens || 0) +
-        (u.output_tokens || 0);
-      if (tok > bestTok) {
-        bestTok = tok;
-        best = k;
-      }
-    }
-    return shortenModelName(best);
-  }
-  return models && models.length > 0 ? shortenModelName(models[0]) : "";
-}
-
 function sessionCostText(sEnv: ReportEnvelopeDto): {
   text: string;
   muted: boolean;
 } {
   if (sEnv.metering_badge.kind === "unmetered") {
-    return { text: "未计量", muted: true };
+    return { text: "-", muted: true };
   }
   if (sEnv.metering_badge.kind === "lower_bound") {
     return {
@@ -228,7 +184,8 @@ export function App() {
   const [bootError, setBootError] = useState<string | null>(null);
 
   const [route, setRoute] = useState<ActivityRoute>("native");
-  const [nativeSource, setNativeSource] = useState<string>("claude");
+  // Default to "native" (全部原生来源) so projects across all tools appear together with brand icons!
+  const [nativeSource, setNativeSource] = useState<string>("native");
   const [orchSource] = useState<string>("t3");
 
   const [quickRange, setQuickRange] = useState<QuickRange>("all");
@@ -305,9 +262,13 @@ export function App() {
       .then((b) => {
         setBootstrap(b);
         setHiddenEntries(b.hidden_entries);
-        const savedSrc = String(b.ui_prefs.last_source ?? "claude");
-        if (b.native_sources.some((s) => s.id === savedSrc)) {
-          setNativeSource(savedSrc);
+        const savedSrc = String(b.ui_prefs.last_source ?? "native");
+        if (
+          savedSrc === "native" ||
+          savedSrc === "all" ||
+          b.native_sources.some((s) => s.id === savedSrc)
+        ) {
+          setNativeSource(savedSrc === "all" ? "native" : savedSrc);
         }
         if (typeof b.ui_prefs.last_project === "string") {
           savedLastProjectRef.current = b.ui_prefs.last_project;
@@ -323,7 +284,11 @@ export function App() {
           );
         }
         const savedRatio = Number(b.ui_prefs.sidebar_split_ratio);
-        if (Number.isFinite(savedRatio) && savedRatio >= 0.2 && savedRatio <= 0.75) {
+        if (
+          Number.isFinite(savedRatio) &&
+          savedRatio >= 0.2 &&
+          savedRatio <= 0.75
+        ) {
           setProjectPaneRatio(savedRatio);
         }
       })
@@ -334,7 +299,7 @@ export function App() {
   useEffect(() => {
     if (!resizingSidebar) return;
     const onMove = (e: MouseEvent) => {
-      const next = Math.max(240, Math.min(450, e.clientX - 58));
+      const next = Math.max(248, Math.min(450, e.clientX - 58));
       setSidebarWidth(next);
     };
     const onUp = () => setResizingSidebar(false);
@@ -372,7 +337,10 @@ export function App() {
   }, [resizingSplit]);
 
   // 2. Load project cards whenever active source changes in Plane 1 / Plane 2
-  const refreshProjects = (srcOverride?: string, keepRef?: ProjectRef | null) => {
+  const refreshProjects = (
+    srcOverride?: string,
+    keepRef?: ProjectRef | null,
+  ) => {
     const src = srcOverride ?? activeSource;
     setLoadingProjects(true);
     desktopApi
@@ -380,10 +348,8 @@ export function App() {
       .then((list) => {
         setProjects(list);
         if (keepRef) {
-          const matched = list.find(
-            (p) =>
-              p.project_ref.key === keepRef.key &&
-              p.project_ref.source === keepRef.source,
+          const matched = list.find((p) =>
+            sameProjectRef(p.project_ref, keepRef),
           );
           setSelectedRef(matched ? matched.project_ref : keepRef);
           return;
@@ -393,7 +359,8 @@ export function App() {
           const restored = list.find(
             (p) =>
               p.has_sessions &&
-              (`${p.project_ref.source}:${p.project_ref.key}` === savedUid ||
+              (projectRefUid(p.project_ref) === savedUid ||
+                `${p.project_ref.source}:${p.project_ref.key}` === savedUid ||
                 p.project_ref.key === savedUid),
           );
           if (restored) {
@@ -413,7 +380,11 @@ export function App() {
     if (!bootstrap) return;
     if (route === "native" || route === "orchestration") {
       const pending = pendingJumpRef.current;
-      if (pending && pending.source === activeSource && route === "native") {
+      if (
+        pending &&
+        route === "native" &&
+        (activeSource === "native" || pending.source === activeSource)
+      ) {
         refreshProjects(activeSource, pending.projectRef);
       } else {
         refreshProjects(activeSource);
@@ -479,12 +450,13 @@ export function App() {
       projectRef: target.project_ref,
       sessionId: target.session_id,
     };
-    const sameRouteAndSource =
-      route === "native" && nativeSource === target.source;
-    setNativeSource(target.source);
+    const canKeepAll = nativeSource === "native";
+    const nextSrc = canKeepAll ? "native" : target.source;
+    const sameRouteAndSource = route === "native" && nativeSource === nextSrc;
+    setNativeSource(nextSrc);
     setRoute("native");
     if (sameRouteAndSource) {
-      refreshProjects(target.source, target.project_ref);
+      refreshProjects(nextSrc, target.project_ref);
     }
   };
 
@@ -544,6 +516,7 @@ export function App() {
       return (
         p.project_ref.display_name.toLowerCase().includes(q) ||
         p.project_ref.key.toLowerCase().includes(q) ||
+        p.source_label.toLowerCase().includes(q) ||
         (p.project_ref.cwd ?? "").toLowerCase().includes(q)
       );
     });
@@ -581,7 +554,6 @@ export function App() {
         }
         return false;
       });
-    // Stable sort: pinned sessions first, preserving chronological analysis order within each group
     return items.sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }, [analysis, sessionQuery, flagOnly, pinnedSet, flaggedSet]);
 
@@ -595,7 +567,8 @@ export function App() {
       }
       if (
         showExplorer &&
-        (e.key === "F5" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r"))
+        (e.key === "F5" ||
+          ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r"))
       ) {
         e.preventDefault();
         refreshProjects(activeSource, selectedRef);
@@ -667,11 +640,14 @@ export function App() {
   const commands: CommandItem[] = useMemo(() => {
     const list: CommandItem[] = [
       {
-        id: "nav-native",
-        group: "导航",
-        label: "切换至「原生执行」",
-        shortcut: "1",
-        onRun: () => setRoute("native"),
+        id: "src-native-all",
+        group: "数据源",
+        label: "切换数据源：全部原生来源",
+        onRun: () => {
+          setRoute("native");
+          setNativeSource("native");
+          desktopApi.saveUiPrefs({ last_source: "native" }).catch(() => {});
+        },
       },
       {
         id: "nav-orch",
@@ -686,7 +662,7 @@ export function App() {
       {
         id: "nav-rollup",
         group: "导航",
-        label: "打开「项目汇总」",
+        label: "打开「项目聚合」",
         shortcut: "3",
         onRun: () => setRoute("rollup"),
       },
@@ -736,6 +712,7 @@ export function App() {
         onRun: () => {
           setRoute("native");
           setNativeSource(s.id);
+          desktopApi.saveUiPrefs({ last_source: s.id }).catch(() => {});
         },
       });
     }
@@ -745,10 +722,7 @@ export function App() {
   if (bootError) {
     return (
       <div style={{ padding: 40 }}>
-        <EmptyState
-          title="TCER 启动提示"
-          description={bootError}
-        />
+        <EmptyState title="TCER 启动提示" description={bootError} />
       </div>
     );
   }
@@ -764,39 +738,37 @@ export function App() {
           color: "var(--fg-secondary)",
         }}
       >
-        正在加载本地配置…
+        正在加载…
       </div>
     );
   }
 
-  const activeSourceLabel =
-    bootstrap.native_sources.find((s) => s.id === activeSource)?.label ??
-    (activeSource === "t3" ? "T3 Code" : activeSource);
+  const isOrchView =
+    route === "orchestration" || analysis?.plane === "orchestration_flow";
 
-  const stageTabs =
-    route === "orchestration"
-      ? ([
-          { id: "orchestration_dag", label: "调用树与核对" },
-          { id: "overview", label: "指标详情" },
-          { id: "models", label: "模型对比", badge: analysis?.models.length },
-          { id: "timeline", label: "时序分析" },
-          { id: "transcript", label: "对话记录" },
-          { id: "insights", label: "诊断建议" },
-          { id: "semantics", label: "收敛分析" },
-        ] as { id: StageTab; label: string; badge?: number }[])
-      : ([
-          { id: "overview", label: "指标详情" },
-          { id: "models", label: "模型对比", badge: analysis?.models.length },
-          { id: "timeline", label: "时序分析" },
-          { id: "transcript", label: "对话记录" },
-          { id: "insights", label: "诊断建议" },
-          { id: "semantics", label: "收敛分析" },
-        ] as { id: StageTab; label: string; badge?: number }[]);
+  const stageTabs = isOrchView
+    ? ([
+        { id: "orchestration_dag", label: "编排树" },
+        { id: "overview", label: "概览" },
+        { id: "models", label: "模型", badge: analysis?.models.length },
+        { id: "timeline", label: "趋势" },
+        { id: "transcript", label: "对话" },
+        { id: "insights", label: "诊断" },
+        { id: "semantics", label: "收敛" },
+      ] as { id: StageTab; label: string; badge?: number }[])
+    : ([
+        { id: "overview", label: "概览" },
+        { id: "models", label: "模型", badge: analysis?.models.length },
+        { id: "timeline", label: "趋势" },
+        { id: "transcript", label: "对话" },
+        { id: "insights", label: "诊断" },
+        { id: "semantics", label: "收敛" },
+      ] as { id: StageTab; label: string; badge?: number }[]);
 
   return (
     <div className="wb-shell">
       <div className="wb-body">
-        {/* Zone 1: Left Activity Bar (Two-Plane First-Class Navigation) */}
+        {/* Zone 1: Left Activity Bar */}
         <aside className="wb-activity-bar">
           <div className="wb-activity-logo" title={`TCER v${bootstrap.version}`}>
             <img src="/assets/tcer_logo_64.png" alt="TCER" />
@@ -805,11 +777,11 @@ export function App() {
           <button
             type="button"
             className={`wb-activity-btn ${route === "native" ? "active" : ""}`}
-            title="原生执行器（Claude Code / Codex / OpenCode / Oh My Pi / Pi / Antigravity）"
+            title="原生执行（Claude Code / Codex / OpenCode / Oh My Pi / Pi / Antigravity）"
             onClick={() => setRoute("native")}
           >
             <Terminal size={18} />
-            <span>原生执行</span>
+            <span>工作台</span>
           </button>
 
           <button
@@ -834,7 +806,7 @@ export function App() {
             onClick={() => setRoute("rollup")}
           >
             <Layers size={18} />
-            <span>项目聚合</span>
+            <span>聚合</span>
           </button>
 
           <div className="wb-activity-divider" />
@@ -842,17 +814,17 @@ export function App() {
           <button
             type="button"
             className={`wb-activity-btn ${route === "termbase" ? "active" : ""}`}
-            title="术语库管理"
+            title="术语库"
             onClick={() => setRoute("termbase")}
           >
             <BookOpen size={18} />
-            <span>术语库</span>
+            <span>术语</span>
           </button>
 
           <button
             type="button"
             className={`wb-activity-btn ${route === "artifacts" ? "active" : ""}`}
-            title="会话产物浏览"
+            title="会话产物"
             onClick={() => setRoute("artifacts")}
           >
             <Archive size={18} />
@@ -862,7 +834,7 @@ export function App() {
           <button
             type="button"
             className={`wb-activity-btn ${route === "weekly" ? "active" : ""}`}
-            title="工作周报汇总"
+            title="工作周报"
             onClick={() => setRoute("weekly")}
           >
             <Calendar size={18} />
@@ -892,108 +864,131 @@ export function App() {
           </button>
         </aside>
 
-        {/* Zone 2: Context Explorer Sidebar (Native Harnesses vs Orchestration Flows) */}
+        {/* Zone 2: Context Explorer Sidebar */}
         {showExplorer && (
           <>
-            <aside
-              className="wb-sidebar"
-              style={{ width: sidebarWidth }}
-            >
+            <aside className="wb-sidebar" style={{ width: sidebarWidth }}>
               <div className="wb-sidebar-header">
+                {/* Row 1: All-Source Brand Icon Strip (or T3 Brand Bar) */}
+                {route === "native" ? (
+                  <div className="source-brand-strip" role="tablist">
+                    <button
+                      type="button"
+                      className={`source-brand-btn ${
+                        nativeSource === "native" ? "active" : ""
+                      }`}
+                      title="全部原生来源（Claude Code / Codex / OpenCode / Oh My Pi / Pi / Antigravity）"
+                      onClick={() => {
+                        setNativeSource("native");
+                        desktopApi
+                          .saveUiPrefs({ last_source: "native" })
+                          .catch(() => {});
+                      }}
+                    >
+                      全部
+                    </button>
+                    {bootstrap.native_sources.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        className={`source-brand-btn ${
+                          nativeSource === s.id ? "active" : ""
+                        }`}
+                        title={`${s.label} (${s.subtitle})`}
+                        onClick={() => {
+                          setNativeSource(s.id);
+                          desktopApi
+                            .saveUiPrefs({ last_source: s.id })
+                            .catch(() => {});
+                        }}
+                      >
+                        <SourceIcon
+                          source={s.id}
+                          size={15}
+                          title={`${s.label} (${s.subtitle})`}
+                        />
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      padding: "5px 10px",
+                      borderRadius: 7,
+                      background: "var(--accent-orch-soft)",
+                      border: "1px solid rgba(6, 182, 212, 0.28)",
+                      fontSize: 12,
+                      color: "#67e8f9",
+                      fontWeight: 600,
+                    }}
+                    title="~/.t3/userdata/statev2.sqlite"
+                  >
+                    <SourceIcon source="t3" size={15} title="T3 Code" />
+                    <span>T3 Code</span>
+                  </div>
+                )}
+
+                {/* Row 2: Quick Date Pills + Icon-Only Filter/Refresh Controls */}
                 <div
                   style={{
                     display: "flex",
                     alignItems: "center",
-                    justifyContent: "space-between",
+                    gap: 5,
                   }}
                 >
-                  <PlaneBadge
-                    plane={
-                      route === "orchestration"
-                        ? "orchestration_flow"
-                        : "native_harness"
-                    }
-                  />
+                  <div
+                    className="pill-strip"
+                    style={{ flex: 1 }}
+                    title="按会话时间范围过滤"
+                  >
+                    {(
+                      [
+                        ["all", "全部"],
+                        ["today", "今天"],
+                        ["7d", "7天"],
+                        ["30d", "30天"],
+                      ] as [QuickRange, string][]
+                    ).map(([id, lbl]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`pill-btn ${quickRange === id ? "active" : ""}`}
+                        onClick={() => applyQuickRange(id)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+
                   <button
                     type="button"
-                    className="btn btn-sm btn-ghost"
-                    title="刷新本地目录"
+                    className={`icon-btn ${hideEmptyProjects ? "active" : ""}`}
+                    title={
+                      hideEmptyProjects
+                        ? `已隐藏无会话空项目（当前显示 ${nonEmptyCount} / 共 ${projects.length}），点击显示全部`
+                        : `显示全部项目（共 ${projects.length}），点击隐藏无会话空项目`
+                    }
+                    onClick={() => setHideEmptyProjects((v) => !v)}
+                  >
+                    {hideEmptyProjects ? (
+                      <EyeOff size={13} />
+                    ) : (
+                      <Eye size={13} />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="刷新本地目录 (F5)"
                     onClick={() => refreshProjects(activeSource, selectedRef)}
                   >
                     <RefreshCw size={13} />
                   </button>
                 </div>
-
-                {route === "native" ? (
-                  <select
-                    className="select"
-                    value={nativeSource}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setNativeSource(next);
-                      desktopApi.saveUiPrefs({ last_source: next }).catch(() => {});
-                    }}
-                  >
-                    {bootstrap.native_sources.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.label}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <div
-                    style={{
-                      padding: "6px 10px",
-                      borderRadius: 6,
-                      background: "var(--accent-orch-soft)",
-                      border: "1px solid rgba(6, 182, 212, 0.3)",
-                      fontSize: 12,
-                      color: "#67e8f9",
-                      fontWeight: 600,
-                    }}
-                  >
-                    T3 Code
-                  </div>
-                )}
-
-                {/* Clean Quick Date Filter Strip */}
-                <div className="pill-strip" title="按会话时间范围过滤">
-                  {(
-                    [
-                      ["all", "全部"],
-                      ["today", "今天"],
-                      ["7d", "近 7 天"],
-                      ["30d", "近 30 天"],
-                    ] as [QuickRange, string][]
-                  ).map(([id, lbl]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      className={`pill-btn ${quickRange === id ? "active" : ""}`}
-                      onClick={() => applyQuickRange(id)}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-
-                <label
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontSize: 11.5,
-                    color: "var(--fg-secondary)",
-                    cursor: "pointer",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={hideEmptyProjects}
-                    onChange={(e) => setHideEmptyProjects(e.target.checked)}
-                  />
-                  隐藏无会话空项目 ({nonEmptyCount}/{projects.length})
-                </label>
               </div>
 
               {/* Separated Two-Pane Split: Upper = Projects, Lower = Sessions */}
@@ -1009,9 +1004,15 @@ export function App() {
                 >
                   <div className="wb-pane-header">
                     <div className="wb-pane-title">
-                      <Folder size={13} style={{ color: "var(--fg-secondary)" }} />
+                      <Folder
+                        size={13}
+                        style={{ color: "var(--fg-secondary)" }}
+                      />
                       <span>项目</span>
-                      <span className="wb-pane-count tcer-num">
+                      <span
+                        className="wb-pane-count tcer-num"
+                        title={`当前显示 ${filteredProjects.length} / 共 ${projects.length}`}
+                      >
                         {filteredProjects.length}
                       </span>
                     </div>
@@ -1021,7 +1022,7 @@ export function App() {
                         type="search"
                         className="wb-pane-search"
                         placeholder="搜项目…"
-                        title="按项目名或路径过滤（Esc 清空）"
+                        title="按项目名、来源或路径过滤（Esc 清空）"
                         value={projectQuery}
                         onChange={(e) => setProjectQuery(e.target.value)}
                         onKeyDown={(e) => {
@@ -1043,7 +1044,7 @@ export function App() {
                           color: "var(--fg-muted)",
                         }}
                       >
-                        正在扫描本地会话目录…
+                        正在扫描目录…
                       </div>
                     ) : filteredProjects.length === 0 ? (
                       <div
@@ -1053,30 +1054,41 @@ export function App() {
                           color: "var(--fg-muted)",
                         }}
                       >
-                        当前筛选条件下暂无非空项目。
+                        暂无匹配的非空项目
                       </div>
                     ) : (
                       filteredProjects.map((entry) => {
-                        const isSelectedProj =
-                          selectedRef?.key === entry.project_ref.key &&
-                          selectedRef?.source === entry.project_ref.source;
+                        const isSelectedProj = sameProjectRef(
+                          selectedRef,
+                          entry.project_ref,
+                        );
+                        const srcTip = sourceDisplayName(
+                          entry.project_ref.source,
+                          entry.icon_key,
+                        );
+                        const fullTip = [
+                          `${entry.project_ref.display_name} [${srcTip}]`,
+                          entry.project_ref.cwd || entry.project_ref.key,
+                          entry.project_ref.config_root &&
+                          entry.icon_key === "ccswitch"
+                            ? `配置根：${entry.project_ref.config_root}`
+                            : "",
+                        ]
+                          .filter(Boolean)
+                          .join("\n");
+
                         return (
                           <button
-                            key={`${entry.project_ref.source}:${entry.project_ref.key}`}
+                            key={projectRefUid(entry.project_ref)}
                             type="button"
                             className={`tree-item ${
                               isSelectedProj ? "active" : ""
                             } ${route === "orchestration" ? "orch" : ""} ${
                               !entry.has_sessions ? "empty" : ""
                             }`}
-                            title={
-                              entry.project_ref.cwd
-                                ? `${entry.project_ref.display_name}\n${entry.project_ref.cwd}`
-                                : entry.project_ref.key
-                            }
+                            title={fullTip}
                             onClick={() => {
                               if (isSelectedProj) {
-                                // Smart return: if in session view, clicking current project clears session selection without re-scanning
                                 if (selectedSessionIdx !== null) {
                                   setSelectedSessionIdx(null);
                                 } else {
@@ -1084,7 +1096,7 @@ export function App() {
                                 }
                               } else {
                                 setSelectedRef(entry.project_ref);
-                                const uid = `${entry.project_ref.source}:${entry.project_ref.key}`;
+                                const uid = projectRefUid(entry.project_ref);
                                 savedLastProjectRef.current = uid;
                                 desktopApi
                                   .saveUiPrefs({ last_project: uid })
@@ -1094,13 +1106,29 @@ export function App() {
                           >
                             <div
                               style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 8,
+                                minWidth: 0,
                                 overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                                fontWeight: isSelectedProj ? 650 : 500,
                               }}
                             >
-                              {entry.project_ref.display_name}
+                              <SourceIcon
+                                source={entry.project_ref.source}
+                                iconKey={entry.icon_key}
+                                size={15}
+                                title={srcTip}
+                              />
+                              <span
+                                style={{
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  fontWeight: isSelectedProj ? 650 : 500,
+                                }}
+                              >
+                                {entry.project_ref.display_name}
+                              </span>
                             </div>
                             {entry.latest_activity_ms && (
                               <span
@@ -1154,9 +1182,7 @@ export function App() {
                           style={{ color: "var(--fg-secondary)" }}
                         />
                       )}
-                      <span>
-                        {route === "orchestration" ? "编排任务" : "会话"}
-                      </span>
+                      <span>{route === "orchestration" ? "任务" : "会话"}</span>
                       <span
                         className="wb-pane-count tcer-num"
                         title={
@@ -1173,11 +1199,11 @@ export function App() {
                       {selectedSessionIdx !== null && (
                         <button
                           type="button"
-                          className="btn btn-xs"
-                          title="取消选中单会话，返回项目全量汇总视角"
+                          className="wb-pane-icon-btn"
+                          title="返回项目全量汇总视角"
                           onClick={() => setSelectedSessionIdx(null)}
                         >
-                          回汇总
+                          <RotateCcw size={12} />
                         </button>
                       )}
                       <button
@@ -1192,7 +1218,7 @@ export function App() {
                         ref={sessionSearchInputRef}
                         type="search"
                         className="wb-pane-search"
-                        placeholder="搜会话… (Ctrl+F)"
+                        placeholder="搜会话…"
                         title="按标题、会话 ID 或模型过滤（Ctrl+F 聚焦，Esc 清空）"
                         value={sessionQuery}
                         onChange={(e) => setSessionQuery(e.target.value)}
@@ -1215,7 +1241,7 @@ export function App() {
                           color: "var(--fg-muted)",
                         }}
                       >
-                        正在加载项目会话…
+                        正在加载会话…
                       </div>
                     ) : !analysis ? (
                       <div
@@ -1225,7 +1251,7 @@ export function App() {
                           color: "var(--fg-muted)",
                         }}
                       >
-                        请在上方选择一个项目。
+                        请选择上方项目
                       </div>
                     ) : visibleSessions.length === 0 ? (
                       <div
@@ -1236,8 +1262,8 @@ export function App() {
                         }}
                       >
                         {analysis.n_sessions === 0
-                          ? "当前项目在所选时间范围内暂无会话。"
-                          : "没有匹配当前过滤条件的会话。"}
+                          ? "所选范围内无会话"
+                          : "无匹配会话"}
                       </div>
                     ) : (
                       visibleSessions.map((item) => {
@@ -1253,10 +1279,11 @@ export function App() {
                         const timeLabel = fmtShortSessionTime(
                           u.ended_at ?? u.started_at,
                         );
-                        const modelShort = dominantModelLabel(
+                        const domRawModel = dominantModelId(
                           u.models,
                           u.per_model,
                         );
+                        const modelShort = shortenModelId(domRawModel);
                         const durShort = fmtCompactDuration(
                           u.session_duration_ms,
                           u.started_at,
@@ -1271,7 +1298,7 @@ export function App() {
                             ? `模型: ${u.models.join(", ")}`
                             : "",
                           `轮次: ${u.assistant_msgs}  提问: ${u.user_msgs}  净增: ${netLoc >= 0 ? `+${netLoc}` : netLoc} 行`,
-                          "单击选中（再次单击返回项目汇总），双击直接打开对话记录",
+                          "单击查看指标（再次单击返回项目汇总），双击阅读对话",
                         ]
                           .filter(Boolean)
                           .join("\n");
@@ -1340,12 +1367,15 @@ export function App() {
                                 style={{
                                   display: "inline-flex",
                                   alignItems: "center",
-                                  gap: 7,
+                                  gap: 6,
                                   overflow: "hidden",
                                   textOverflow: "ellipsis",
                                   whiteSpace: "nowrap",
                                 }}
                               >
+                                {domRawModel && (
+                                  <VendorIcon model={domRawModel} size={13} />
+                                )}
                                 {modelShort && <span>{modelShort}</span>}
                                 {durShort && (
                                   <span
@@ -1391,35 +1421,43 @@ export function App() {
         <main className="wb-main">
           {showExplorer ? (
             <>
-              {/* Stage Topbar */}
+              {/* Compact Icon-First Stage Topbar */}
               <header className="wb-topbar">
                 <div
                   style={{
                     display: "flex",
                     alignItems: "center",
-                    gap: 10,
-                    flexWrap: "wrap",
+                    gap: 9,
+                    minWidth: 0,
+                    overflow: "hidden",
                   }}
                 >
                   {analysis && activeEnvelope ? (
                     <>
                       <SourceBadge
                         source={analysis.source}
-                        label={analysis.source_label}
+                        iconKey={analysis.icon_key}
+                        label={
+                          analysis.code_dir
+                            ? `${sourceDisplayName(analysis.source, analysis.icon_key)}\n${analysis.code_dir}`
+                            : sourceDisplayName(analysis.source, analysis.icon_key)
+                        }
+                        iconOnly
                       />
                       {selectedSessionIdx !== null ? (
                         <button
                           type="button"
                           className="btn-ghost"
-                          title="点击返回项目汇总视角"
+                          title="点击返回项目全量汇总"
                           style={{
                             border: "none",
                             padding: "2px 6px",
                             borderRadius: 5,
                             fontSize: 14,
-                            fontWeight: 700,
+                            fontWeight: 650,
                             color: "var(--fg-primary)",
                             cursor: "pointer",
+                            flexShrink: 0,
                           }}
                           onClick={() => setSelectedSessionIdx(null)}
                         >
@@ -1427,50 +1465,111 @@ export function App() {
                             analysis.project_hash}
                         </button>
                       ) : (
-                        <strong style={{ fontSize: 14 }}>
+                        <strong style={{ fontSize: 14, flexShrink: 0 }}>
                           {analysis.project_ref?.display_name ||
                             analysis.project_hash}
                         </strong>
                       )}
+
                       <span style={{ color: "var(--fg-muted)" }}>/</span>
-                      <span style={{ color: "var(--fg-secondary)" }}>
+
+                      <span
+                        style={{
+                          color: "var(--fg-secondary)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={
+                          selectedSessionIdx === null
+                            ? `项目全量汇总（共 ${analysis.n_sessions} 个会话）`
+                            : activeEnvelope.report.meta.title ||
+                              activeEnvelope.report.meta.session_id ||
+                              ""
+                        }
+                      >
                         {selectedSessionIdx === null
-                          ? `全部汇总 (${analysis.n_sessions})`
+                          ? `汇总 (${analysis.n_sessions})`
                           : activeEnvelope.report.meta.title ||
                             activeEnvelope.report.meta.session_id ||
                             `会话 #${selectedSessionIdx + 1}`}
                       </span>
-                      <MeteringBadge badge={activeEnvelope.metering_badge} />
+
+                      <MeteringBadge
+                        badge={activeEnvelope.metering_badge}
+                        compact
+                      />
+
                       {analysis.n_subagents > 0 && (
-                        <Badge tone="neutral">
-                          已折叠子代理 {analysis.n_subagents}
-                          {analysis.n_killed_subagents > 0
-                            ? ` (含废弃执行体 ${analysis.n_killed_subagents})`
-                            : ""}
+                        <Badge
+                          tone="neutral"
+                          title={`已自动折叠并入 ${analysis.n_subagents} 个子代理会话${
+                            analysis.n_killed_subagents > 0
+                              ? `（含废弃执行体 ${analysis.n_killed_subagents} 个）`
+                              : ""
+                          }`}
+                        >
+                          <GitFork size={11} />
+                          <span className="tcer-num">{analysis.n_subagents}</span>
                         </Badge>
                       )}
                     </>
                   ) : (
                     <span style={{ color: "var(--fg-secondary)" }}>
-                      {analyzing ? "正在回放工具调用与精确计价…" : "请选择左侧项目"}
+                      {analyzing ? "正在解析会话…" : "请选择左侧项目"}
                     </span>
                   )}
                 </div>
 
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {/* Right Topbar: Segmented Sub-view Tabs + Icon-Only Actions */}
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    flexShrink: 0,
+                  }}
+                >
+                  {analysis && activeEnvelope && (
+                    <SegmentedTabs
+                      tabs={stageTabs}
+                      active={stageTab}
+                      onChange={(id) => setStageTab(id)}
+                    />
+                  )}
+
                   {analysis && (
-                    <>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <button
                         type="button"
-                        className="btn btn-sm"
+                        className="icon-btn"
+                        title="导出报告 (HTML / CSV / JSON / Markdown)"
                         onClick={() => setExportOpen(true)}
                       >
-                        <Download size={13} />
-                        导出报告
+                        <Download size={14} />
                       </button>
+
                       <button
                         type="button"
-                        className="btn btn-sm btn-danger"
+                        className="icon-btn"
+                        title="上传至团队服务端"
+                        onClick={() => setUploadOpen(true)}
+                      >
+                        <CloudUpload size={14} />
+                      </button>
+
+                      <button
+                        type="button"
+                        className="icon-btn icon-btn-danger"
+                        title={
+                          selectedSessionIdx === null
+                            ? isOrchView
+                              ? "隐藏当前项目全部编排流"
+                              : "清理当前项目全部会话"
+                            : isOrchView
+                              ? "隐藏当前编排工作流"
+                              : "删除当前选中会话"
+                        }
                         onClick={() => {
                           const projName =
                             analysis.project_ref?.display_name ||
@@ -1497,40 +1596,18 @@ export function App() {
                           }
                         }}
                       >
-                        <Trash2 size={13} />
-                        {selectedSessionIdx === null
-                          ? route === "orchestration"
-                            ? "隐藏全部"
-                            : "清理项目"
-                          : route === "orchestration"
-                            ? "隐藏工作流"
-                            : "删除会话"}
+                        <Trash2 size={14} />
                       </button>
-                    </>
+                    </div>
                   )}
                 </div>
               </header>
 
-              {/* Sub-view Tab Strip */}
-              {analysis && activeEnvelope && (
-                <div
-                  style={{
-                    padding: "8px 20px",
-                    background: "var(--bg-1)",
-                    borderBottom: "1px solid var(--border-subtle)",
-                  }}
-                >
-                  <SegmentedTabs
-                    tabs={stageTabs}
-                    active={stageTab}
-                    onChange={(id) => setStageTab(id)}
-                  />
-                </div>
-              )}
-
               {/* Stage Content */}
               <div className="wb-stage">
-                <ErrorBoundary resetKey={`${route}:${activeSource}:${stageTab}:${selectedSessionIdx}`}>
+                <ErrorBoundary
+                  resetKey={`${route}:${activeSource}:${stageTab}:${selectedSessionIdx}`}
+                >
                   {analyzeError && (
                     <div
                       className="card"
@@ -1540,18 +1617,15 @@ export function App() {
                         marginBottom: 14,
                       }}
                     >
-                      分析提示：{analyzeError}
+                      {analyzeError}
                     </div>
                   )}
 
                   {!analysis || !activeEnvelope ? (
                     <EmptyState
                       title={
-                        analyzing
-                          ? "正在并行解析会话日志与代码行回放…"
-                          : "请在左侧资源树选择一个项目"
+                        analyzing ? "正在解析本地会话…" : "在左侧选择一个项目"
                       }
-                      description="TCER 完全基于本地原始会话日志回放计算，零依赖版本控制与外部网络。"
                     />
                   ) : (
                     <>
@@ -1564,19 +1638,25 @@ export function App() {
                       )}
 
                       {stageTab === "overview" && (
-                        <>
-                          <FeaturedKpiStrip
-                            schema={bootstrap.schema}
-                            displayValues={activeEnvelope.display_values}
-                          />
-                          <MetricGrid
-                            schema={bootstrap.schema}
-                            displayValues={activeEnvelope.display_values}
-                          />
-                          <ConceptNotesPanel
-                            notes={bootstrap.schema.concept_notes}
-                          />
-                        </>
+                        <ObservatoryOverview
+                          project={analysis}
+                          activeEnvelope={activeEnvelope}
+                          schema={bootstrap.schema}
+                          isAggregate={selectedSessionIdx === null}
+                          onSelectSession={(idx) => setSelectedSessionIdx(idx)}
+                          onOpenTranscript={(idx) => {
+                            setSelectedSessionIdx(idx);
+                            setStageTab("transcript");
+                          }}
+                          onJumpTurn={(t) => {
+                            if (selectedSessionIdx !== null) {
+                              setJumpTurn(t);
+                              setStageTab("transcript");
+                            }
+                          }}
+                          onOpenModels={() => setStageTab("models")}
+                          onOpenInsights={() => setStageTab("insights")}
+                        />
                       )}
 
                       {stageTab === "models" && (
@@ -1616,7 +1696,7 @@ export function App() {
                             }}
                           >
                             <SessionTrendChart
-                              title="各会话 TCER 效率趋势"
+                              title="各会话 TCER 走势"
                               unit="行/MT"
                               color="#3b82f6"
                               points={analysis.sessions
@@ -1632,7 +1712,7 @@ export function App() {
                               onSelectIndex={(i) => setSelectedSessionIdx(i)}
                             />
                             <SessionTrendChart
-                              title="各会话计费成本分布"
+                              title="各会话成本走势"
                               unit="USD"
                               color="#f59e0b"
                               points={analysis.sessions.map((s, idx) => ({
@@ -1659,48 +1739,78 @@ export function App() {
                                 style={{
                                   marginBottom: 10,
                                   fontWeight: 600,
+                                  fontSize: 13,
+                                  color: "var(--fg-secondary)",
                                 }}
                               >
-                                当前为项目汇总视图，请选择一个会话查看对话记录与文件改动：
+                                选择会话查看对话与改动
                               </div>
                               <div
                                 style={{
                                   display: "flex",
                                   flexDirection: "column",
-                                  gap: 6,
+                                  gap: 5,
                                 }}
                               >
-                                {analysis.sessions.map((s, idx) => (
-                                  <button
-                                    key={idx}
-                                    type="button"
-                                    className="tree-item"
-                                    style={{
-                                      border: "1px solid var(--border-subtle)",
-                                      padding: "8px 12px",
-                                    }}
-                                    onClick={() => setSelectedSessionIdx(idx)}
-                                  >
-                                    <span>
-                                      {s.report.meta.title ||
-                                        s.report.meta.session_id ||
-                                        `会话 #${idx + 1}`}
-                                    </span>
-                                    <span
-                                      className="tcer-num"
+                                {analysis.sessions.map((s, idx) => {
+                                  const dm = dominantModelId(
+                                    s.report.usage.models,
+                                    s.report.usage.per_model,
+                                  );
+                                  return (
+                                    <button
+                                      key={idx}
+                                      type="button"
+                                      className="tree-item"
                                       style={{
-                                        display: "inline-flex",
-                                        alignItems: "center",
-                                        gap: 12,
+                                        border: "1px solid var(--border-subtle)",
+                                        padding: "8px 12px",
                                       }}
+                                      onClick={() => setSelectedSessionIdx(idx)}
                                     >
-                                      <span style={{ color: "var(--metric-cost)" }}>
-                                        ${s.report.cost.toFixed(2)}
+                                      <span
+                                        style={{
+                                          display: "inline-flex",
+                                          alignItems: "center",
+                                          gap: 8,
+                                          minWidth: 0,
+                                          overflow: "hidden",
+                                        }}
+                                      >
+                                        {dm && <VendorIcon model={dm} size={14} />}
+                                        <span
+                                          style={{
+                                            overflow: "hidden",
+                                            textOverflow: "ellipsis",
+                                            whiteSpace: "nowrap",
+                                          }}
+                                        >
+                                          {s.report.meta.title ||
+                                            s.report.meta.session_id ||
+                                            `会话 #${idx + 1}`}
+                                        </span>
                                       </span>
-                                      <span>净增 {s.report.net_loc ?? 0} 行</span>
-                                    </span>
-                                  </button>
-                                ))}
+                                      <span
+                                        className="tcer-num"
+                                        style={{
+                                          display: "inline-flex",
+                                          alignItems: "center",
+                                          gap: 12,
+                                          flexShrink: 0,
+                                        }}
+                                      >
+                                        <span
+                                          style={{ color: "var(--metric-cost)" }}
+                                        >
+                                          ${s.report.cost.toFixed(2)}
+                                        </span>
+                                        <span style={{ color: "var(--fg-secondary)" }}>
+                                          {s.report.net_loc ?? 0} 行
+                                        </span>
+                                      </span>
+                                    </button>
+                                  );
+                                })}
                               </div>
                             </div>
                           ) : (
@@ -1756,65 +1866,112 @@ export function App() {
         </main>
       </div>
 
-      {/* Zone 4: Telemetry Status Bar */}
+      {/* Zone 4: Minimal Icon-First Status Bar */}
       <footer className="wb-statusbar">
         <div className="wb-status-group">
           <span
             style={{
               display: "inline-flex",
               alignItems: "center",
-              gap: 4,
               color: "#86efac",
             }}
+            title="纯离线本地日志回放计算，零后台联网"
           >
             <ShieldCheck size={13} />
-            离线模式
           </span>
-          <span>
-            {routeStatusLabel(route, analysis?.source_label, activeSourceLabel)}
-          </span>
-          {showExplorer && analysis && (
+
+          {showExplorer && analysis ? (
             <>
-              <span>
-                项目：{analysis.project_ref?.display_name || analysis.project_hash}
-              </span>
-              <span className="tcer-num">会话 {analysis.n_sessions}</span>
-              <span className="tcer-num">
-                成本{" "}
-                <span style={{ color: "var(--metric-cost)" }}>
-                  ${analysis.aggregate.report.cost.toFixed(2)}
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                }}
+                title={analysis.code_dir || analysis.project_hash}
+              >
+                <SourceIcon
+                  source={analysis.source}
+                  iconKey={analysis.icon_key}
+                  size={12}
+                />
+                <span>
+                  {analysis.project_ref?.display_name || analysis.project_hash}
                 </span>
               </span>
-              <span className="tcer-num">
-                净增 {(analysis.aggregate.report.net_loc ?? 0).toLocaleString()} 行
+              <span className="tcer-num" style={{ color: "var(--fg-muted)" }}>
+                {analysis.n_sessions} 会话
+              </span>
+              <span
+                className="tcer-num"
+                style={{ color: "var(--metric-cost)" }}
+              >
+                ${analysis.aggregate.report.cost.toFixed(2)}
               </span>
             </>
+          ) : (
+            <span style={{ color: "var(--fg-muted)" }}>
+              {route === "rollup"
+                ? "项目聚合"
+                : route === "termbase"
+                  ? "术语库"
+                  : route === "artifacts"
+                    ? "产物"
+                    : route === "weekly"
+                      ? "周报"
+                      : ""}
+            </span>
           )}
         </div>
 
         <div className="wb-status-group">
-          {showExplorer && (
-            <>
-              <span style={{ color: "var(--fg-muted)" }}>Alt+↑↓ 切换会话</span>
-              <span style={{ color: "var(--fg-muted)" }}>Ctrl+K 命令</span>
-            </>
-          )}
           {hiddenEntries.length > 0 && (
-            <span>已隐藏记录 {hiddenEntries.length}</span>
+            <span
+              className="tcer-num"
+              title={`本地已隐藏 ${hiddenEntries.length} 条记录`}
+            >
+              隐藏 {hiddenEntries.length}
+            </span>
           )}
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              color: "var(--fg-muted)",
+              cursor: "help",
+            }}
+            title="快捷键：Ctrl+K 命令面板 | Ctrl+F 搜索 | Alt+↑↓ 切换会话 | F5 刷新"
+          >
+            <Keyboard size={13} />
+          </span>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              color: "var(--fg-muted)",
+              cursor: "help",
+            }}
+            title="白色数值为本地实测真值；琥珀色数值含参考基准；鼠标悬停任意卡片查看完整公式与口径"
+          >
+            <HelpCircle size={13} />
+          </span>
           <button
             type="button"
-            className="btn-ghost"
+            className="btn-ghost tcer-num"
+            title="检查版本更新"
             style={{
               border: "none",
               fontSize: 11.5,
               cursor: "pointer",
               padding: "0 6px",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
             }}
             onClick={() => setUpdateOpen(true)}
           >
-            <Activity size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-            TCER v{bootstrap.version}
+            <Activity size={12} />
+            v{bootstrap.version}
           </button>
         </div>
       </footer>

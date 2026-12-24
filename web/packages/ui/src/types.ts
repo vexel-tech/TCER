@@ -85,6 +85,7 @@ export interface ProjectEntryDto {
   latest_activity_ms: number | null;
   plane: SourcePlane;
   source_label: string;
+  icon_key?: string;
 }
 
 export interface ModelUsage {
@@ -419,6 +420,7 @@ export interface AnalyzedProjectDto {
   project_hash: string;
   source: string;
   source_label: string;
+  icon_key?: string;
   plane: SourcePlane;
   project_ref: ProjectRef | null;
   code_dir: string | null;

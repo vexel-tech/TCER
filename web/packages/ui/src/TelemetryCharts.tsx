@@ -1,13 +1,13 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import type { ReportEnvelopeDto, TurnStat } from "./types";
 
-function compactNum(v: number): string {
+export function compactTelemetryNum(v: number): string {
   if (!Number.isFinite(v)) return "-";
   const abs = Math.abs(v);
   if (abs >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
   if (abs >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
   if (Number.isInteger(v)) return String(v);
-  return abs < 1 ? v.toFixed(3) : v.toFixed(2);
+  return abs < 1 ? v.toFixed(2) : v.toFixed(1);
 }
 
 function shortAxisLabel(raw: string, fallbackIdx: number): string {
@@ -15,6 +15,543 @@ function shortAxisLabel(raw: string, fallbackIdx: number): string {
   if (!s) return `#${fallbackIdx + 1}`;
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s.slice(5);
   return s.length > 9 ? `${s.slice(0, 8)}…` : s;
+}
+
+/**
+ * Inline 2D Mini Sparkline (Polyline + Subtle Area Gradient) for Hero KPI Tiles.
+ */
+export function MiniSparkline({
+  values,
+  color = "#3b82f6",
+  width = 72,
+  height = 24,
+}: {
+  values: number[];
+  color?: string;
+  width?: number;
+  height?: number;
+}) {
+  const clean = useMemo(
+    () => values.filter((v) => Number.isFinite(v)),
+    [values],
+  );
+  const gradId = useMemo(
+    () => `spk-${color.replace(/[^a-z0-9]/gi, "")}-${Math.random().toString(36).slice(2, 7)}`,
+    [color],
+  );
+
+  if (clean.length < 2) return null;
+
+  const minV = Math.min(...clean);
+  const maxV = Math.max(...clean);
+  const span = Math.max(1e-9, maxV - minV);
+  const padX = 2;
+  const padY = 3;
+  const plotW = width - padX * 2;
+  const plotH = height - padY * 2;
+
+  const coords = clean.map((v, i) => {
+    const x = padX + (i / (clean.length - 1)) * plotW;
+    const norm = maxV === minV ? 0.5 : (v - minV) / span;
+    const y = padY + plotH * (1 - norm);
+    return { x, y };
+  });
+
+  const linePath = coords
+    .map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
+    .join(" ");
+  const areaPath = `${linePath} L${coords[coords.length - 1].x.toFixed(1)},${height - 1} L${coords[0].x.toFixed(1)},${height - 1} Z`;
+  const last = coords[coords.length - 1];
+
+  return (
+    <svg
+      width={width}
+      height={height}
+      viewBox={`0 0 ${width} ${height}`}
+      style={{ display: "block", flexShrink: 0, overflow: "visible" }}
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={color} stopOpacity={0.32} />
+          <stop offset="100%" stopColor={color} stopOpacity={0.0} />
+        </linearGradient>
+      </defs>
+      <path d={areaPath} fill={`url(#${gradId})`} />
+      <path
+        d={linePath}
+        fill="none"
+        stroke={color}
+        strokeWidth={1.6}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx={last.x} cy={last.y} r={2.2} fill={color} />
+    </svg>
+  );
+}
+
+export interface LineSeriesPoint {
+  xLabel: string;
+  title: string;
+  subtitle?: string;
+  y1: number;
+  y2?: number | null;
+  marker?: "error" | "compaction" | null;
+  extraLines?: string[];
+}
+
+export interface LineSeriesConfig {
+  label: string;
+  color: string;
+  unit?: string;
+  format?: (v: number) => string;
+}
+
+/**
+ * Interactive 2D Single / Dual-Axis Line & Area Chart with Crosshair Scrubbing & Floating Popover.
+ */
+export function MultiSeriesLineChart({
+  title,
+  headerRight,
+  points,
+  primary,
+  secondary,
+  dualAxis = true,
+  showMedian = false,
+  height = 224,
+  emptyText = "暂无序列样本",
+  onSelectIndex,
+}: {
+  title: React.ReactNode;
+  headerRight?: React.ReactNode;
+  points: LineSeriesPoint[];
+  primary: LineSeriesConfig;
+  secondary?: LineSeriesConfig;
+  dualAxis?: boolean;
+  showMedian?: boolean;
+  height?: number;
+  emptyText?: string;
+  onSelectIndex?: (idx: number) => void;
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const gradId = useMemo(
+    () => `msl-${Math.random().toString(36).slice(2, 8)}`,
+    [],
+  );
+
+  const hasSecondary = Boolean(
+    secondary && points.some((p) => p.y2 !== undefined && p.y2 !== null && Number.isFinite(p.y2)),
+  );
+
+  const medianY1 = useMemo(() => {
+    if (!showMedian || points.length === 0) return null;
+    const sorted = points
+      .map((p) => p.y1)
+      .filter((v) => Number.isFinite(v))
+      .sort((a, b) => a - b);
+    if (sorted.length === 0) return null;
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 !== 0
+      ? sorted[mid]
+      : (sorted[mid - 1] + sorted[mid]) / 2;
+  }, [points, showMedian]);
+
+  if (!points || points.length === 0) {
+    return (
+      <div className="card" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
+        <div className="card-header" style={{ marginBottom: 8 }}>
+          <div className="card-title">{title}</div>
+          {headerRight}
+        </div>
+        <div
+          style={{
+            height: height - 44,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            color: "var(--fg-muted)",
+            fontSize: 12,
+          }}
+        >
+          {emptyText}
+        </div>
+      </div>
+    );
+  }
+
+  const W = 740;
+  const H = height;
+  const padL = 52;
+  const padR = hasSecondary && dualAxis ? 52 : 18;
+  const padT = 16;
+  const padB = 28;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const y1Vals = points.map((p) => (Number.isFinite(p.y1) ? p.y1 : 0));
+  const y2Vals = hasSecondary
+    ? points.map((p) => (p.y2 !== null && p.y2 !== undefined && Number.isFinite(p.y2) ? p.y2 : 0))
+    : [];
+
+  const min1 = Math.min(0, ...y1Vals);
+  const rawMax1 = Math.max(min1 + 1e-6, ...y1Vals, !dualAxis ? Math.max(0, ...y2Vals) : 0);
+  const max1 = min1 + (rawMax1 - min1) * 1.12;
+
+  const min2 = hasSecondary && dualAxis ? Math.min(0, ...y2Vals) : min1;
+  const rawMax2 =
+    hasSecondary && dualAxis ? Math.max(min2 + 1e-6, ...y2Vals) : max1;
+  const max2 =
+    hasSecondary && dualAxis ? min2 + (rawMax2 - min2) * 1.12 : max1;
+
+  const xAt = (i: number) =>
+    points.length === 1
+      ? padL + plotW / 2
+      : padL + (i / (points.length - 1)) * plotW;
+
+  const y1At = (v: number) => {
+    const ratio = (v - min1) / Math.max(1e-9, max1 - min1);
+    return padT + plotH * (1 - Math.max(0, Math.min(1, ratio)));
+  };
+
+  const y2At = (v: number) => {
+    const ratio = (v - min2) / Math.max(1e-9, max2 - min2);
+    return padT + plotH * (1 - Math.max(0, Math.min(1, ratio)));
+  };
+
+  const base1Y = y1At(Math.max(0, min1));
+
+  const pts1 = points.map((p, i) => ({ x: xAt(i), y: y1At(p.y1) }));
+  const line1 = pts1
+    .map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
+    .join(" ");
+  const area1 =
+    pts1.length > 1
+      ? `${line1} L${pts1[pts1.length - 1].x.toFixed(1)},${base1Y.toFixed(1)} L${pts1[0].x.toFixed(1)},${base1Y.toFixed(1)} Z`
+      : "";
+
+  const pts2 = hasSecondary
+    ? points
+        .map((p, i) =>
+          p.y2 !== null && p.y2 !== undefined && Number.isFinite(p.y2)
+            ? { x: xAt(i), y: y2At(p.y2), idx: i }
+            : null,
+        )
+        .filter((x): x is { x: number; y: number; idx: number } => x !== null)
+    : [];
+  const line2 = pts2
+    .map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
+    .join(" ");
+
+  const fmt1 = primary.format ?? compactTelemetryNum;
+  const fmt2 = secondary?.format ?? compactTelemetryNum;
+
+  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const el = svgRef.current;
+    if (!el || points.length === 0) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const relX = ((e.clientX - rect.left) / rect.width) * W;
+    if (points.length === 1) {
+      setHoverIdx(0);
+      return;
+    }
+    const clamped = Math.max(padL, Math.min(padL + plotW, relX));
+    const idx = Math.round(((clamped - padL) / plotW) * (points.length - 1));
+    setHoverIdx(Math.max(0, Math.min(points.length - 1, idx)));
+  };
+
+  const hovPt = hoverIdx !== null ? points[hoverIdx] : null;
+  const hovX = hoverIdx !== null ? xAt(hoverIdx) : 0;
+  const hovLeftPct = hoverIdx !== null ? (hovX / W) * 100 : 50;
+
+  return (
+    <div className="card" style={{ position: "relative" }}>
+      <div className="card-header" style={{ marginBottom: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <h3 className="card-title">{title}</h3>
+          <div className="chart-legend-inline">
+            <span className="chart-legend-item">
+              <span className="chart-legend-dot" style={{ background: primary.color }} />
+              {primary.label}
+            </span>
+            {hasSecondary && secondary && (
+              <span className="chart-legend-item">
+                <span className="chart-legend-dot" style={{ background: secondary.color }} />
+                {secondary.label}
+              </span>
+            )}
+            {medianY1 !== null && (
+              <span className="chart-legend-item tcer-num" style={{ color: "var(--fg-muted)" }}>
+                中位 {fmt1(medianY1)}
+              </span>
+            )}
+          </div>
+        </div>
+        {headerRight}
+      </div>
+
+      <div style={{ position: "relative" }}>
+        <svg
+          ref={svgRef}
+          viewBox={`0 0 ${W} ${H}`}
+          style={{
+            width: "100%",
+            height,
+            display: "block",
+            cursor: onSelectIndex ? "pointer" : "crosshair",
+            userSelect: "none",
+          }}
+          onMouseMove={handleMouseMove}
+          onMouseLeave={() => setHoverIdx(null)}
+          onClick={() => {
+            if (hoverIdx !== null && onSelectIndex) {
+              onSelectIndex(hoverIdx);
+            }
+          }}
+        >
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={primary.color} stopOpacity={0.25} />
+              <stop offset="100%" stopColor={primary.color} stopOpacity={0.01} />
+            </linearGradient>
+          </defs>
+
+          {[0, 0.5, 1].map((frac) => {
+            const y = padT + plotH * (1 - frac);
+            const v1 = min1 + (max1 - min1) * frac;
+            const v2 = min2 + (max2 - min2) * frac;
+            return (
+              <g key={frac}>
+                <line
+                  x1={padL}
+                  x2={W - padR}
+                  y1={y}
+                  y2={y}
+                  stroke="rgba(255,255,255,0.055)"
+                />
+                <text
+                  x={padL - 7}
+                  y={y + 3.5}
+                  textAnchor="end"
+                  fill="#687282"
+                  fontSize={10}
+                  style={{ fontVariantNumeric: "tabular-nums" }}
+                >
+                  {fmt1(v1)}
+                </text>
+                {hasSecondary && dualAxis && (
+                  <text
+                    x={W - padR + 7}
+                    y={y + 3.5}
+                    textAnchor="start"
+                    fill="#687282"
+                    fontSize={10}
+                    style={{ fontVariantNumeric: "tabular-nums" }}
+                  >
+                    {fmt2(v2)}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+
+          {medianY1 !== null && (
+            <line
+              x1={padL}
+              x2={W - padR}
+              y1={y1At(medianY1)}
+              y2={y1At(medianY1)}
+              stroke="#eab308"
+              strokeDasharray="4 4"
+              strokeOpacity={0.55}
+              strokeWidth={1.1}
+            />
+          )}
+
+          {/* Compaction vertical markers */}
+          {points.map((p, i) =>
+            p.marker === "compaction" ? (
+              <line
+                key={`comp-${i}`}
+                x1={xAt(i)}
+                x2={xAt(i)}
+                y1={padT}
+                y2={padT + plotH}
+                stroke="#22d3ee"
+                strokeDasharray="3 3"
+                strokeOpacity={0.65}
+                strokeWidth={1.2}
+              />
+            ) : null,
+          )}
+
+          {area1 && <path d={area1} fill={`url(#${gradId})`} />}
+
+          {pts1.length > 1 && (
+            <path
+              d={line1}
+              fill="none"
+              stroke={primary.color}
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
+
+          {hasSecondary && secondary && pts2.length > 1 && (
+            <path
+              d={line2}
+              fill="none"
+              stroke={secondary.color}
+              strokeWidth={1.85}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
+
+          {/* Hover vertical crosshair */}
+          {hoverIdx !== null && (
+            <line
+              x1={hovX}
+              x2={hovX}
+              y1={padT}
+              y2={padT + plotH}
+              stroke="rgba(255,255,255,0.24)"
+              strokeDasharray="2 2"
+              strokeWidth={1}
+            />
+          )}
+
+          {/* Data dots (sparse when many points, always show hovered & error markers) */}
+          {pts1.map((pt, i) => {
+            const p = points[i];
+            const isHov = hoverIdx === i;
+            const isErr = p.marker === "error";
+            const showDot = points.length <= 28 || isHov || isErr || i === 0 || i === points.length - 1;
+            if (!showDot) return null;
+            return (
+              <circle
+                key={`p1-${i}`}
+                cx={pt.x}
+                cy={pt.y}
+                r={isHov ? 4.2 : isErr ? 3.4 : 2.5}
+                fill={isErr ? "#ef4444" : primary.color}
+                stroke={isHov ? "#ffffff" : "#0f1218"}
+                strokeWidth={isHov ? 1.6 : 1.1}
+              />
+            );
+          })}
+
+          {hasSecondary &&
+            secondary &&
+            pts2.map((pt) => {
+              const isHov = hoverIdx === pt.idx;
+              const showDot =
+                points.length <= 28 ||
+                isHov ||
+                pt.idx === 0 ||
+                pt.idx === points.length - 1;
+              if (!showDot) return null;
+              return (
+                <circle
+                  key={`p2-${pt.idx}`}
+                  cx={pt.x}
+                  cy={pt.y}
+                  r={isHov ? 4 : 2.3}
+                  fill={secondary.color}
+                  stroke={isHov ? "#ffffff" : "#0f1218"}
+                  strokeWidth={isHov ? 1.5 : 1}
+                />
+              );
+            })}
+
+          {/* X-axis sparse labels */}
+          {points.map((p, i) => {
+            const stride = Math.max(1, Math.ceil(points.length / 8));
+            const showLbl =
+              points.length <= 9 ||
+              i % stride === 0 ||
+              i === points.length - 1;
+            if (!showLbl) return null;
+            if (
+              i !== points.length - 1 &&
+              points.length > 9 &&
+              points.length - 1 - i < Math.ceil(stride * 0.6)
+            ) {
+              return null;
+            }
+            return (
+              <text
+                key={`xl-${i}`}
+                x={xAt(i)}
+                y={H - 8}
+                textAnchor={
+                  i === 0 && points.length > 1
+                    ? "start"
+                    : i === points.length - 1 && points.length > 1
+                      ? "end"
+                      : "middle"
+                }
+                fill="#768194"
+                fontSize={10}
+                style={{ fontVariantNumeric: "tabular-nums" }}
+              >
+                {shortAxisLabel(p.xLabel, i)}
+              </text>
+            );
+          })}
+        </svg>
+
+        {/* Floating HUD Tooltip inside chart bounds (Zero layout shift) */}
+        {hovPt && (
+          <div
+            className="chart-floating-hud tcer-num"
+            style={{
+              left: hovLeftPct > 56 ? undefined : `${Math.max(8, hovLeftPct + 2)}%`,
+              right: hovLeftPct > 56 ? `${Math.max(8, 100 - hovLeftPct + 2)}%` : undefined,
+            }}
+          >
+            <div className="chart-hud-title">{hovPt.title}</div>
+            {hovPt.subtitle && (
+              <div className="chart-hud-sub">{hovPt.subtitle}</div>
+            )}
+            <div className="chart-hud-row">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                <span className="chart-legend-dot" style={{ background: primary.color }} />
+                {primary.label}
+              </span>
+              <strong style={{ color: "var(--fg-white)" }}>
+                {fmt1(hovPt.y1)}
+                {primary.unit ? ` ${primary.unit}` : ""}
+              </strong>
+            </div>
+            {hasSecondary &&
+              secondary &&
+              hovPt.y2 !== undefined &&
+              hovPt.y2 !== null && (
+                <div className="chart-hud-row">
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                    <span className="chart-legend-dot" style={{ background: secondary.color }} />
+                    {secondary.label}
+                  </span>
+                  <strong style={{ color: "var(--fg-white)" }}>
+                    {fmt2(hovPt.y2)}
+                    {secondary.unit ? ` ${secondary.unit}` : ""}
+                  </strong>
+                </div>
+              )}
+            {hovPt.extraLines?.map((line, li) => (
+              <div key={li} className="chart-hud-sub">
+                {line}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -35,7 +572,7 @@ export function TurnTimelineChart({
   if (!turns || turns.length === 0) {
     return (
       <div className="card" style={{ color: "var(--fg-secondary)" }}>
-        该会话无逐回合 Token 时间线明细。
+        无逐回合时间线明细
       </div>
     );
   }
@@ -48,211 +585,202 @@ export function TurnTimelineChart({
   );
 
   const W = 880;
-  const H = 220;
-  const padL = 56;
+  const H = 216;
+  const padL = 54;
   const padR = 18;
-  const padT = 18;
-  const padB = 28;
+  const padT = 16;
+  const padB = 26;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const barStep = plotW / Math.max(turns.length, 1);
-  const barW = Math.max(3, Math.min(26, barStep * 0.72));
+  const barW = Math.max(3, Math.min(24, barStep * 0.7));
 
   const hovered = hoverIdx !== null ? turns[hoverIdx] : null;
+  const hovLeftPct =
+    hoverIdx !== null ? ((padL + hoverIdx * barStep) / W) * 100 : 50;
 
   return (
     <div className="card">
-      <div className="card-header">
-        <h3 className="card-title">逐回合 Token 结构与异常时间线</h3>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 12,
-            fontSize: 11.5,
-            color: "var(--fg-secondary)",
-            flexWrap: "wrap",
-          }}
-        >
-          <span>
-            <i style={{ color: "#3b82f6", fontStyle: "normal" }}>■</i> 非缓存输入
+      <div className="card-header" style={{ marginBottom: 8 }}>
+        <h3 className="card-title">逐回合 Token 构成</h3>
+        <div className="chart-legend-inline">
+          <span className="chart-legend-item">
+            <span className="chart-legend-dot" style={{ background: "#10b981" }} />
+            缓存读
           </span>
-          <span>
-            <i style={{ color: "#f59e0b", fontStyle: "normal" }}>■</i> 缓存写
+          <span className="chart-legend-item">
+            <span className="chart-legend-dot" style={{ background: "#f59e0b" }} />
+            缓存写
           </span>
-          <span>
-            <i style={{ color: "#10b981", fontStyle: "normal" }}>■</i> 缓存读
+          <span className="chart-legend-item">
+            <span className="chart-legend-dot" style={{ background: "#3b82f6" }} />
+            输入
           </span>
-          <span>
-            <i style={{ color: "#38bdf8", fontStyle: "normal" }}>■</i> 输出
+          <span className="chart-legend-item">
+            <span className="chart-legend-dot" style={{ background: "#38bdf8" }} />
+            输出
           </span>
-          <span>
-            <i style={{ color: "#ef4444", fontStyle: "normal" }}>●</i> 工具报错
+          <span className="chart-legend-item">
+            <span className="chart-legend-dot" style={{ background: "#ef4444" }} />
+            报错
           </span>
-          <span>
-            <i style={{ color: "#22d3ee", fontStyle: "normal" }}>◆</i> 上下文压缩
-          </span>
+          {compactionTurns.length > 0 && (
+            <span className="chart-legend-item">
+              <span className="chart-legend-dot" style={{ background: "#22d3ee" }} />
+              压缩
+            </span>
+          )}
         </div>
       </div>
 
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        style={{ width: "100%", maxHeight: 240, display: "block" }}
-      >
-        {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
-          const y = padT + plotH * (1 - frac);
-          return (
-            <g key={frac}>
-              <line
-                x1={padL}
-                x2={W - padR}
-                y1={y}
-                y2={y}
-                stroke="rgba(255,255,255,0.06)"
-              />
-              <text
-                x={padL - 8}
-                y={y + 3.5}
-                textAnchor="end"
-                fill="#687282"
-                fontSize={10}
-                fontFamily="var(--font-sans)"
-                style={{ fontVariantNumeric: "tabular-nums" }}
-              >
-                {compactNum(Math.round(maxTok * frac))}
-              </text>
-            </g>
-          );
-        })}
-
-        {turns.map((t, i) => {
-          const x = padL + i * barStep + (barStep - barW) / 2;
-          const hIn = (t.input_tokens / maxTok) * plotH;
-          const hCw = (t.cache_write / maxTok) * plotH;
-          const hCr = (t.cache_read / maxTok) * plotH;
-          const hOut = (t.output_tokens / maxTok) * plotH;
-
-          let curY = padT + plotH;
-          const yIn = (curY -= hIn);
-          const yCw = (curY -= hCw);
-          const yCr = (curY -= hCr);
-          const yOut = (curY -= hOut);
-
-          const isComp = compSet.has(t.turn);
-          return (
-            <g
-              key={`${t.turn}-${i}`}
-              style={{ cursor: onSelectTurn ? "pointer" : "default" }}
-              onMouseEnter={() => setHoverIdx(i)}
-              onMouseLeave={() => setHoverIdx(null)}
-              onClick={() => onSelectTurn?.(t.turn)}
-            >
-              <rect
-                x={padL + i * barStep}
-                y={padT}
-                width={barStep}
-                height={plotH}
-                fill={
-                  hoverIdx === i ? "rgba(255,255,255,0.055)" : "transparent"
-                }
-              />
-              {hIn > 0 && (
-                <rect x={x} y={yIn} width={barW} height={hIn} fill="#3b82f6" />
-              )}
-              {hCw > 0 && (
-                <rect x={x} y={yCw} width={barW} height={hCw} fill="#f59e0b" />
-              )}
-              {hCr > 0 && (
-                <rect x={x} y={yCr} width={barW} height={hCr} fill="#10b981" />
-              )}
-              {hOut > 0 && (
-                <rect x={x} y={yOut} width={barW} height={hOut} fill="#38bdf8" />
-              )}
-              {t.errors > 0 && (
-                <circle
-                  cx={x + barW / 2}
-                  cy={Math.max(padT + 5, yOut - 6)}
-                  r={3.5}
-                  fill="#ef4444"
-                />
-              )}
-              {isComp && (
+      <div style={{ position: "relative" }}>
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: "100%", maxHeight: 230, display: "block" }}
+        >
+          {[0, 0.5, 1].map((frac) => {
+            const y = padT + plotH * (1 - frac);
+            return (
+              <g key={frac}>
                 <line
-                  x1={x + barW / 2}
-                  x2={x + barW / 2}
-                  y1={padT}
-                  y2={padT + plotH}
-                  stroke="#22d3ee"
-                  strokeDasharray="3 3"
-                  strokeWidth={1.3}
+                  x1={padL}
+                  x2={W - padR}
+                  y1={y}
+                  y2={y}
+                  stroke="rgba(255,255,255,0.055)"
                 />
-              )}
-              {(turns.length <= 24 || i % Math.ceil(turns.length / 16) === 0) && (
                 <text
-                  x={x + barW / 2}
-                  y={H - 8}
-                  textAnchor="middle"
-                  fill="#8b95a5"
+                  x={padL - 8}
+                  y={y + 3.5}
+                  textAnchor="end"
+                  fill="#687282"
                   fontSize={10}
-                  fontFamily="var(--font-sans)"
-                style={{ fontVariantNumeric: "tabular-nums" }}
+                  style={{ fontVariantNumeric: "tabular-nums" }}
                 >
-                  #{t.turn + 1}
+                  {compactTelemetryNum(Math.round(maxTok * frac))}
                 </text>
-              )}
-            </g>
-          );
-        })}
-      </svg>
+              </g>
+            );
+          })}
 
-      <div
-        className="tcer-num"
-        style={{
-          marginTop: 8,
-          padding: "0 11px",
-          borderRadius: 6,
-          background: "var(--bg-1)",
-          border: "1px solid var(--border-subtle)",
-          fontSize: 11.5,
-          height: 32,
-          minHeight: 32,
-          maxHeight: 32,
-          display: "flex",
-          alignItems: "center",
-          whiteSpace: "nowrap",
-          overflow: "hidden",
-          gap: 12,
-          color: "var(--fg-secondary)",
-        }}
-      >
-        {hovered ? (
-          <>
-            <strong style={{ color: "var(--fg-white)" }}>
+          {turns.map((t, i) => {
+            const x = padL + i * barStep + (barStep - barW) / 2;
+            const hCr = (t.cache_read / maxTok) * plotH;
+            const hCw = (t.cache_write / maxTok) * plotH;
+            const hIn = (t.input_tokens / maxTok) * plotH;
+            const hOut = (t.output_tokens / maxTok) * plotH;
+
+            let curY = padT + plotH;
+            const yCr = (curY -= hCr);
+            const yCw = (curY -= hCw);
+            const yIn = (curY -= hIn);
+            const yOut = (curY -= hOut);
+
+            const isComp = compSet.has(t.turn);
+            return (
+              <g
+                key={`${t.turn}-${i}`}
+                style={{ cursor: onSelectTurn ? "pointer" : "default" }}
+                onMouseEnter={() => setHoverIdx(i)}
+                onMouseLeave={() => setHoverIdx(null)}
+                onClick={() => onSelectTurn?.(t.turn)}
+              >
+                <rect
+                  x={padL + i * barStep}
+                  y={padT}
+                  width={barStep}
+                  height={plotH}
+                  fill={
+                    hoverIdx === i ? "rgba(255,255,255,0.055)" : "transparent"
+                  }
+                />
+                {hCr > 0 && (
+                  <rect x={x} y={yCr} width={barW} height={hCr} fill="#10b981" />
+                )}
+                {hCw > 0 && (
+                  <rect x={x} y={yCw} width={barW} height={hCw} fill="#f59e0b" />
+                )}
+                {hIn > 0 && (
+                  <rect x={x} y={yIn} width={barW} height={hIn} fill="#3b82f6" />
+                )}
+                {hOut > 0 && (
+                  <rect x={x} y={yOut} width={barW} height={hOut} fill="#38bdf8" />
+                )}
+                {t.errors > 0 && (
+                  <circle
+                    cx={x + barW / 2}
+                    cy={Math.max(padT + 5, yOut - 6)}
+                    r={3.3}
+                    fill="#ef4444"
+                  />
+                )}
+                {isComp && (
+                  <line
+                    x1={x + barW / 2}
+                    x2={x + barW / 2}
+                    y1={padT}
+                    y2={padT + plotH}
+                    stroke="#22d3ee"
+                    strokeDasharray="3 3"
+                    strokeWidth={1.3}
+                  />
+                )}
+                {(turns.length <= 24 || i % Math.ceil(turns.length / 14) === 0) && (
+                  <text
+                    x={x + barW / 2}
+                    y={H - 7}
+                    textAnchor="middle"
+                    fill="#768194"
+                    fontSize={10}
+                    style={{ fontVariantNumeric: "tabular-nums" }}
+                  >
+                    #{t.turn + 1}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+
+        {hovered && (
+          <div
+            className="chart-floating-hud tcer-num"
+            style={{
+              left: hovLeftPct > 56 ? undefined : `${Math.max(8, hovLeftPct + 2)}%`,
+              right: hovLeftPct > 56 ? `${Math.max(8, 100 - hovLeftPct + 2)}%` : undefined,
+            }}
+          >
+            <div className="chart-hud-title">
               回合 #{hovered.turn + 1}
-            </strong>
-            {hovered.user_turn !== null && (
-              <span>提问 U{hovered.user_turn}</span>
+              {hovered.user_turn !== null ? ` (U${hovered.user_turn})` : ""}
+            </div>
+            {hovered.model && <div className="chart-hud-sub">{hovered.model}</div>}
+            <div className="chart-hud-row">
+              <span>缓存读 / 写</span>
+              <strong>
+                {compactTelemetryNum(hovered.cache_read)} / {compactTelemetryNum(hovered.cache_write)}
+              </strong>
+            </div>
+            <div className="chart-hud-row">
+              <span>输入 / 输出</span>
+              <strong>
+                {compactTelemetryNum(hovered.input_tokens)} / {compactTelemetryNum(hovered.output_tokens)}
+              </strong>
+            </div>
+            {(hovered.duration_ms !== null || hovered.tool_calls > 0 || hovered.errors > 0) && (
+              <div className="chart-hud-sub">
+                {[
+                  hovered.duration_ms !== null
+                    ? `${(hovered.duration_ms / 1000).toFixed(1)}s`
+                    : "",
+                  hovered.tool_calls > 0 ? `工具 ${hovered.tool_calls}` : "",
+                  hovered.errors > 0 ? `报错 ${hovered.errors}` : "",
+                ]
+                  .filter(Boolean)
+                  .join("  ")}
+              </div>
             )}
-            <span>模型：{hovered.model || "-"}</span>
-            <span>非缓存输入：{compactNum(hovered.input_tokens)}</span>
-            <span>缓存写：{compactNum(hovered.cache_write)}</span>
-            <span>缓存读：{compactNum(hovered.cache_read)}</span>
-            <span>输出：{compactNum(hovered.output_tokens)}</span>
-            {hovered.duration_ms !== null && (
-              <span>耗时：{(hovered.duration_ms / 1000).toFixed(1)}s</span>
-            )}
-            {hovered.tool_calls > 0 && (
-              <span>工具：{hovered.tool_calls} 次</span>
-            )}
-            {hovered.errors > 0 && (
-              <span style={{ color: "#fca5a5" }}>报错：{hovered.errors}</span>
-            )}
-          </>
-        ) : (
-          <span style={{ fontFamily: "var(--font-sans)", color: "var(--fg-muted)" }}>
-            鼠标移至柱体查看单回合 Token 构成与耗时
-            {onSelectTurn ? "（点击可跳转至对应对话回合）" : ""}
-          </span>
+          </div>
         )}
       </div>
     </div>
@@ -260,7 +788,7 @@ export function TurnTimelineChart({
 }
 
 /**
- * Generic Time-Series / Session Trend Bar Chart with Median Reference Line.
+ * 2D Time-Series / Session Trend Line & Area Chart with Median Reference Line.
  */
 export function SessionTrendChart({
   title,
@@ -275,176 +803,30 @@ export function SessionTrendChart({
   color?: string;
   onSelectIndex?: (idx: number) => void;
 }) {
-  const [hover, setHover] = useState<number | null>(null);
-
-  const median = useMemo(() => {
-    if (points.length === 0) return 0;
-    const sorted = [...points].map((p) => p.value).sort((a, b) => a - b);
-    const mid = Math.floor(sorted.length / 2);
-    return sorted.length % 2 !== 0
-      ? sorted[mid]
-      : (sorted[mid - 1] + sorted[mid]) / 2;
-  }, [points]);
-
-  if (points.length === 0) {
-    return (
-      <div className="card" style={{ color: "var(--fg-secondary)" }}>
-        {title}：暂无足够的有效样本。
-      </div>
-    );
-  }
-
-  // Pad Y top by 12% so top bars & median line never collide with top Y-axis tick label
-  const rawMax = Math.max(1e-9, ...points.map((p) => Math.max(0, p.value)));
-  const maxV = rawMax * 1.12;
-  const W = 560;
-  const H = 200;
-  const padL = 56;
-  const padR = 16;
-  const padT = 16;
-  const padB = 30;
-  const plotW = W - padL - padR;
-  const plotH = H - padT - padB;
-  const step = plotW / Math.max(points.length, 1);
-  const barW = Math.max(4, Math.min(34, step * 0.62));
-  const medY = padT + plotH * (1 - Math.min(1, Math.max(0, median / maxV)));
+  const linePts: LineSeriesPoint[] = useMemo(
+    () =>
+      points.map((p, i) => ({
+        xLabel: p.label || `#${i + 1}`,
+        title: p.label || `#${i + 1}`,
+        subtitle: p.sub,
+        y1: p.value,
+      })),
+    [points],
+  );
 
   return (
-    <div className="card">
-      <div className="card-header">
-        <h3 className="card-title">{title}</h3>
-        <span
-          className="tcer-num"
-          style={{
-            fontSize: 11.5,
-            color: "var(--fg-secondary)",
-            display: "inline-flex",
-            gap: 10,
-          }}
-        >
-          <span>样本 {points.length}</span>
-          <span style={{ color: "#eab308" }}>
-            中位数 {compactNum(median)}
-            {unit ? ` ${unit}` : ""}
-          </span>
-        </span>
-      </div>
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        style={{ width: "100%", maxHeight: 220, display: "block" }}
-      >
-        {[0, 0.5, 1].map((frac) => {
-          const y = padT + plotH * (1 - frac);
-          return (
-            <g key={frac}>
-              <line
-                x1={padL}
-                x2={W - padR}
-                y1={y}
-                y2={y}
-                stroke="rgba(255,255,255,0.06)"
-              />
-              <text
-                x={padL - 8}
-                y={y + 3.5}
-                textAnchor="end"
-                fill="#687282"
-                fontSize={10}
-                fontFamily="var(--font-sans)"
-                style={{ fontVariantNumeric: "tabular-nums" }}
-              >
-                {compactNum(maxV * frac)}
-              </text>
-            </g>
-          );
-        })}
-
-        <line
-          x1={padL}
-          x2={W - padR}
-          y1={medY}
-          y2={medY}
-          stroke="#eab308"
-          strokeDasharray="4 4"
-          strokeOpacity={0.75}
-          strokeWidth={1.1}
-        />
-
-        {points.map((p, i) => {
-          const v = Math.max(0, p.value);
-          const h = (v / maxV) * plotH;
-          const x = padL + i * step + (step - barW) / 2;
-          const y = padT + plotH - h;
-          const showLbl =
-            points.length <= 10 || i % Math.ceil(points.length / 8) === 0;
-          return (
-            <g
-              key={`${p.label}-${i}`}
-              style={{ cursor: onSelectIndex ? "pointer" : "default" }}
-              onMouseEnter={() => setHover(i)}
-              onMouseLeave={() => setHover(null)}
-              onClick={() => onSelectIndex?.(i)}
-            >
-              <rect
-                x={padL + i * step}
-                y={padT}
-                width={step}
-                height={plotH}
-                fill={hover === i ? "rgba(255,255,255,0.045)" : "transparent"}
-              />
-              <rect
-                x={x}
-                y={y}
-                width={barW}
-                height={Math.max(2, h)}
-                rx={3}
-                fill={color}
-                opacity={hover === i ? 1 : 0.84}
-              />
-              {showLbl && (
-                <text
-                  x={x + barW / 2}
-                  y={H - 9}
-                  textAnchor="middle"
-                  fill="#8b95a5"
-                  fontSize={10}
-                >
-                  {shortAxisLabel(p.label, i)}
-                </text>
-              )}
-            </g>
-          );
-        })}
-      </svg>
-      <div
-        className="tcer-num"
-        style={{
-          marginTop: 6,
-          fontSize: 11.5,
-          height: 20,
-          lineHeight: "20px",
-          whiteSpace: "nowrap",
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-          color: "var(--fg-secondary)",
-        }}
-      >
-        {hover !== null && points[hover] ? (
-          <>
-            <strong style={{ color: "var(--fg-white)", marginRight: 10 }}>
-              {points[hover].label || `#${hover + 1}`}
-            </strong>
-            {compactNum(points[hover].value)}
-            {unit ? ` ${unit}` : ""}
-            {points[hover].sub ? ` (${points[hover].sub})` : ""}
-          </>
-        ) : (
-          <span style={{ fontFamily: "var(--font-sans)", color: "var(--fg-muted)" }}>
-            鼠标移至柱体查看数值明细
-          </span>
-        )}
-      </div>
-    </div>
+    <MultiSeriesLineChart
+      title={title}
+      points={linePts}
+      primary={{
+        label: title,
+        color,
+        unit,
+      }}
+      showMedian
+      height={208}
+      onSelectIndex={onSelectIndex}
+    />
   );
 }
 
@@ -575,9 +957,8 @@ export function CorrelationMatrixChart({
 
   if (sessions.length < 3) {
     return (
-      <div className="card" style={{ color: "var(--fg-secondary)" }}>
-        多维相关性矩阵：至少需要 3 个有效会话样本以计算皮尔逊相关系数（当前{" "}
-        {sessions.length} 个）。
+      <div className="card" style={{ color: "var(--fg-secondary)", fontSize: 12 }}>
+        相关性矩阵需至少 3 个会话样本（当前 {sessions.length}）
       </div>
     );
   }
@@ -592,7 +973,7 @@ export function CorrelationMatrixChart({
     >
       <div className="card">
         <div className="card-header">
-          <h3 className="card-title">指标皮尔逊相关性热力矩阵 (点击联动散点)</h3>
+          <h3 className="card-title">相关性矩阵</h3>
         </div>
         <div className="data-table-wrap">
           <table className="data-table" style={{ fontSize: 11.5, tableLayout: "fixed" }}>
@@ -638,6 +1019,11 @@ export function CorrelationMatrixChart({
                       <td
                         key={col.key}
                         className="num"
+                        title={
+                          row.key !== col.key
+                            ? `点击查看 ${col.label} vs ${row.label} 散点分布`
+                            : undefined
+                        }
                         onClick={() => {
                           if (row.key !== col.key) {
                             setPair([col.key, row.key]);
@@ -677,7 +1063,7 @@ export function CorrelationMatrixChart({
 }
 
 /**
- * Shared 2D Bubble / Scatter Plot with Constrained Aspect Ratio & Collision-Free Label Anchoring.
+ * Shared 2D Bubble / Scatter Plot with Constrained Aspect Ratio & Floating Hover HUD.
  */
 export function BubbleScatterChart({
   title,
@@ -695,7 +1081,7 @@ export function BubbleScatterChart({
   if (points.length === 0) {
     return (
       <div className="card" style={{ color: "var(--fg-secondary)" }}>
-        {title}：暂无散点数据。
+        {title}：暂无散点数据
       </div>
     );
   }
@@ -715,17 +1101,16 @@ export function BubbleScatterChart({
   const maxY = rawMaxY + spanY * 0.2;
 
   const W = 820;
-  const H = 240;
-  const padL = 62;
-  const padR = 28;
-  const padT = 18;
-  const padB = 34;
+  const H = 236;
+  const padL = 58;
+  const padR = 24;
+  const padT = 16;
+  const padB = 32;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
   const showDirectLabels = points.length <= 10;
 
-  // Precompute bubble coordinates & smart non-overlapping label positions
   const placed = points.map((p) => {
     const cx = padL + ((p.x - minX) / (maxX - minX)) * plotW;
     const cy = padT + plotH - ((p.y - minY) / (maxY - minY)) * plotH;
@@ -745,157 +1130,149 @@ export function BubbleScatterChart({
     }
   }
 
+  const hovPt = hover !== null ? points[hover] : null;
+  const hovLeftPct = hover !== null ? (placed[hover].cx / W) * 100 : 50;
+
   return (
     <div className="card">
-      <div className="card-header">
+      <div className="card-header" style={{ marginBottom: 8 }}>
         <h3 className="card-title">{title}</h3>
       </div>
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        style={{ width: "100%", maxHeight: 255, display: "block" }}
-      >
-        <rect
-          x={padL}
-          y={padT}
-          width={plotW}
-          height={plotH}
-          rx={4}
-          fill="rgba(10, 12, 16, 0.55)"
-          stroke="rgba(255,255,255,0.08)"
-        />
-        {[0.25, 0.5, 0.75].map((f) => {
-          const gy = padT + plotH * (1 - f);
-          const gx = padL + plotW * f;
-          return (
-            <g key={f}>
-              <line
-                x1={padL}
-                x2={padL + plotW}
-                y1={gy}
-                y2={gy}
-                stroke="rgba(255,255,255,0.045)"
-                strokeDasharray="3 3"
-              />
-              <line
-                x1={gx}
-                x2={gx}
-                y1={padT}
-                y2={padT + plotH}
-                stroke="rgba(255,255,255,0.045)"
-                strokeDasharray="3 3"
-              />
-              <text
-                x={padL - 8}
-                y={gy + 3.5}
-                textAnchor="end"
-                fill="#687282"
-                fontSize={10}
-                fontFamily="var(--font-sans)"
-                style={{ fontVariantNumeric: "tabular-nums" }}
-              >
-                {compactNum(minY + (maxY - minY) * f)}
-              </text>
-              <text
-                x={gx}
-                y={padT + plotH + 13}
-                textAnchor="middle"
-                fill="#687282"
-                fontSize={9.5}
-                fontFamily="var(--font-sans)"
-                style={{ fontVariantNumeric: "tabular-nums" }}
-              >
-                {compactNum(minX + (maxX - minX) * f)}
-              </text>
-            </g>
-          );
-        })}
-
-        <text
-          x={padL + plotW / 2}
-          y={H - 5}
-          textAnchor="middle"
-          fill="#9aa3b2"
-          fontSize={11}
+      <div style={{ position: "relative" }}>
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          style={{ width: "100%", maxHeight: 248, display: "block" }}
         >
-          {xLabel}
-        </text>
-        <text
-          x={15}
-          y={padT + plotH / 2}
-          textAnchor="middle"
-          fill="#9aa3b2"
-          fontSize={11}
-          transform={`rotate(-90 15 ${padT + plotH / 2})`}
-        >
-          {yLabel}
-        </text>
-
-        {points.map((p, idx) => {
-          const { cx, cy, r, anchorLeft, dyOffset } = placed[idx];
-          const isHov = hover === idx;
-          const shortLbl =
-            p.label.length > 14 ? `${p.label.slice(0, 13)}…` : p.label;
-          return (
-            <g
-              key={`${p.label}-${idx}`}
-              style={{ cursor: "pointer" }}
-              onMouseEnter={() => setHover(idx)}
-              onMouseLeave={() => setHover(null)}
-            >
-              <circle
-                cx={cx}
-                cy={cy}
-                r={isHov ? r + 2.5 : r}
-                fill={p.tone || "#3b82f6"}
-                fillOpacity={isHov ? 0.92 : 0.72}
-                stroke={isHov ? "#ffffff" : "#93c5fd"}
-                strokeWidth={isHov ? 1.8 : 1}
-              />
-              {showDirectLabels && (
+          <rect
+            x={padL}
+            y={padT}
+            width={plotW}
+            height={plotH}
+            rx={4}
+            fill="rgba(10, 12, 16, 0.45)"
+            stroke="rgba(255,255,255,0.065)"
+          />
+          {[0.25, 0.5, 0.75].map((f) => {
+            const gy = padT + plotH * (1 - f);
+            const gx = padL + plotW * f;
+            return (
+              <g key={f}>
+                <line
+                  x1={padL}
+                  x2={padL + plotW}
+                  y1={gy}
+                  y2={gy}
+                  stroke="rgba(255,255,255,0.045)"
+                  strokeDasharray="3 3"
+                />
+                <line
+                  x1={gx}
+                  x2={gx}
+                  y1={padT}
+                  y2={padT + plotH}
+                  stroke="rgba(255,255,255,0.045)"
+                  strokeDasharray="3 3"
+                />
                 <text
-                  x={anchorLeft ? cx - r - 6 : cx + r + 6}
-                  y={cy + dyOffset}
-                  textAnchor={anchorLeft ? "end" : "start"}
-                  fill="#edf0f5"
-                  fontSize={11}
-                  fontWeight={500}
+                  x={padL - 8}
+                  y={gy + 3.5}
+                  textAnchor="end"
+                  fill="#687282"
+                  fontSize={10}
+                  style={{ fontVariantNumeric: "tabular-nums" }}
                 >
-                  {shortLbl}
+                  {compactTelemetryNum(minY + (maxY - minY) * f)}
                 </text>
-              )}
-            </g>
-          );
-        })}
-      </svg>
-      <div
-        className="tcer-num"
-        style={{
-          marginTop: 6,
-          fontSize: 11.5,
-          height: 20,
-          lineHeight: "20px",
-          whiteSpace: "nowrap",
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-          color: "var(--fg-secondary)",
-        }}
-      >
-        {hover !== null && points[hover] ? (
-          <>
-            <strong style={{ color: "var(--fg-white)", marginRight: 10 }}>
-              {points[hover].label}
-            </strong>
-            <span style={{ marginRight: 12 }}>
-              {xLabel}: {compactNum(points[hover].x)}
-            </span>
-            <span>
-              {yLabel}: {compactNum(points[hover].y)}
-            </span>
-          </>
-        ) : (
-          <span style={{ fontFamily: "var(--font-sans)", color: "var(--fg-muted)" }}>
-            鼠标移至气泡查看对应坐标数值
-          </span>
+                <text
+                  x={gx}
+                  y={padT + plotH + 13}
+                  textAnchor="middle"
+                  fill="#687282"
+                  fontSize={9.5}
+                  style={{ fontVariantNumeric: "tabular-nums" }}
+                >
+                  {compactTelemetryNum(minX + (maxX - minX) * f)}
+                </text>
+              </g>
+            );
+          })}
+
+          <text
+            x={padL + plotW / 2}
+            y={H - 4}
+            textAnchor="middle"
+            fill="#8b95a5"
+            fontSize={10.5}
+          >
+            {xLabel}
+          </text>
+          <text
+            x={14}
+            y={padT + plotH / 2}
+            textAnchor="middle"
+            fill="#8b95a5"
+            fontSize={10.5}
+            transform={`rotate(-90 14 ${padT + plotH / 2})`}
+          >
+            {yLabel}
+          </text>
+
+          {points.map((p, idx) => {
+            const { cx, cy, r, anchorLeft, dyOffset } = placed[idx];
+            const isHov = hover === idx;
+            const shortLbl =
+              p.label.length > 14 ? `${p.label.slice(0, 13)}…` : p.label;
+            return (
+              <g
+                key={`${p.label}-${idx}`}
+                style={{ cursor: "pointer" }}
+                onMouseEnter={() => setHover(idx)}
+                onMouseLeave={() => setHover(null)}
+              >
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={isHov ? r + 2.5 : r}
+                  fill={p.tone || "#3b82f6"}
+                  fillOpacity={isHov ? 0.94 : 0.74}
+                  stroke={isHov ? "#ffffff" : "#93c5fd"}
+                  strokeWidth={isHov ? 1.8 : 1}
+                />
+                {showDirectLabels && (
+                  <text
+                    x={anchorLeft ? cx - r - 6 : cx + r + 6}
+                    y={cy + dyOffset}
+                    textAnchor={anchorLeft ? "end" : "start"}
+                    fill="#edf0f5"
+                    fontSize={10.5}
+                    fontWeight={500}
+                  >
+                    {shortLbl}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+        </svg>
+
+        {hovPt && (
+          <div
+            className="chart-floating-hud tcer-num"
+            style={{
+              left: hovLeftPct > 56 ? undefined : `${Math.max(8, hovLeftPct + 2)}%`,
+              right: hovLeftPct > 56 ? `${Math.max(8, 100 - hovLeftPct + 2)}%` : undefined,
+            }}
+          >
+            <div className="chart-hud-title">{hovPt.label}</div>
+            <div className="chart-hud-row">
+              <span>{xLabel}</span>
+              <strong>{compactTelemetryNum(hovPt.x)}</strong>
+            </div>
+            <div className="chart-hud-row">
+              <span>{yLabel}</span>
+              <strong>{compactTelemetryNum(hovPt.y)}</strong>
+            </div>
+          </div>
         )}
       </div>
     </div>

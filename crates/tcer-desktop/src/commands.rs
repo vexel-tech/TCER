@@ -112,6 +112,7 @@ pub struct ProjectEntryDto {
     pub latest_activity_ms: Option<i64>,
     pub plane: SourcePlane,
     pub source_label: String,
+    pub icon_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +144,7 @@ pub struct AnalyzedProjectDto {
     pub project_hash: String,
     pub source: String,
     pub source_label: String,
+    pub icon_key: String,
     pub plane: SourcePlane,
     pub project_ref: Option<ProjectRef>,
     pub code_dir: Option<String>,
@@ -403,8 +405,14 @@ pub fn wrap_report_envelope(
     let mut wire_report = report;
     wire_report.usage.tool_ops = Vec::new();
     wire_report.usage.user_message_texts = Vec::new();
-    wire_report.usage.turn_net_locs = Vec::new();
-    wire_report.files_touched_details = None;
+    if let Some(ftd) = wire_report.files_touched_details.take() {
+        let mut pairs: Vec<(String, i64)> = ftd.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pairs.truncate(24);
+        if !pairs.is_empty() {
+            wire_report.files_touched_details = Some(pairs.into_iter().collect());
+        }
+    }
     ReportEnvelopeDto {
         report: wire_report,
         display_values,
@@ -566,28 +574,56 @@ pub fn bootstrap_bundle_inner() -> BootstrapBundleDto {
     }
 }
 
+pub fn project_icon_key(r: &ProjectRef) -> String {
+    if r.source == "claude" && r.path.as_deref().is_some_and(paths::is_custom_claude_root) {
+        "ccswitch".to_string()
+    } else {
+        r.source.clone()
+    }
+}
+
 pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
     let src = if source.trim().is_empty() {
-        "claude"
+        "native"
     } else {
         source.trim()
     };
     let refs = paths::list_project_refs(src);
     let (empty_set, latest_map) = paths::scan_projects_status(&refs);
-    refs.into_iter()
+    let mut entries: Vec<ProjectEntryDto> = refs
+        .into_iter()
         .enumerate()
         .map(|(idx, r)| {
             let plane = source_plane(&r.source);
             let lbl = source_display_label(&r.source).to_string();
+            let icon_key = project_icon_key(&r);
             ProjectEntryDto {
                 project_ref: r,
                 has_sessions: !empty_set.contains(&idx),
                 latest_activity_ms: latest_map.get(&idx).copied().flatten(),
                 plane,
                 source_label: lbl,
+                icon_key,
             }
         })
-        .collect()
+        .collect();
+    entries.sort_by(|a, b| {
+        b.has_sessions
+            .cmp(&a.has_sessions)
+            .then_with(|| {
+                b.latest_activity_ms
+                    .unwrap_or(0)
+                    .cmp(&a.latest_activity_ms.unwrap_or(0))
+            })
+            .then_with(|| {
+                a.project_ref
+                    .display_name
+                    .to_lowercase()
+                    .cmp(&b.project_ref.display_name.to_lowercase())
+            })
+            .then_with(|| a.project_ref.source.cmp(&b.project_ref.source))
+    });
+    entries
 }
 
 pub fn analyze_project_inner(
@@ -668,10 +704,17 @@ pub fn analyze_project_inner(
         .map(|r| wrap_report_envelope(r, &schema, true))
         .collect();
 
+    let icon_key = analysis
+        .project_ref
+        .as_ref()
+        .map(project_icon_key)
+        .unwrap_or_else(|| analysis.source.clone());
+
     let dto = AnalyzedProjectDto {
         project_hash: analysis.project_hash.clone(),
         source: analysis.source.clone(),
         source_label: source_display_label(&analysis.source).to_string(),
+        icon_key,
         plane: analysis.plane,
         project_ref: analysis.project_ref.clone(),
         code_dir: analysis

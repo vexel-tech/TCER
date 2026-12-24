@@ -128,37 +128,38 @@ export function RealProjectsView({
           flexWrap: "wrap",
         }}
       >
-        <div>
-          <h2 style={{ margin: 0, fontSize: 16 }}>项目聚合总览</h2>
-          <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-            按工作区目录合并各工具的会话数据，分别列出原生执行器总计、编排流重叠扣除与去重后项目总计（比率按{" "}
-            <code>Σ分子 / Σ分母</code> 重算）。
-          </div>
+        <div
+          style={{ display: "flex", alignItems: "center", gap: 8 }}
+          title="按工作区目录合并各工具会话数据，自动扣除编排流与原生执行器的跨源重叠，比率按 Σ分子 / Σ分母 重算"
+        >
+          <h2 style={{ margin: 0, fontSize: 15 }}>项目聚合</h2>
+          <span className="wb-pane-count tcer-num">{filtered.length}</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <input
             type="search"
             className="input"
-            placeholder="过滤工作区或来源…"
-            style={{ width: 210 }}
+            placeholder="搜工作区…"
+            style={{ width: 180, padding: "4.5px 9px" }}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
           <button
             type="button"
-            className="btn"
+            className="btn btn-sm"
             disabled={loading}
             onClick={() => runScan()}
           >
-            {loading ? "扫描中…" : "重新扫描"}
+            {loading ? "扫描中…" : "刷新"}
           </button>
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn btn-sm btn-primary"
             disabled={filtered.length === 0}
+            title="导出跨源去重 HTML 汇总报告"
             onClick={handleExportHtml}
           >
-            导出跨源 HTML 总览
+            导出 HTML
           </button>
         </div>
       </div>
@@ -179,38 +180,42 @@ export function RealProjectsView({
         <KpiCard
           label="活跃项目"
           value={String(filtered.length)}
-          sub={`任务 ${totalTasks}，执行会话 ${totalExecs}`}
+          tip={`跨源合并后共 ${filtered.length} 个活跃项目（任务 ${totalTasks}，执行会话 ${totalExecs}）`}
+          sub={`${totalTasks} 任务 / ${totalExecs} 会话`}
         />
         <KpiCard
-          label="去重后总成本"
+          label="去重总成本"
           value={`$${totalCost.toFixed(2)}`}
-          sub={`已扣除跨源重叠 ${fmtTok(totalDedupeTok)} tok`}
+          tip="合并各工具会话并扣除编排流与原生执行器的跨源重叠成本"
+          sub={
+            totalDedupeTok > 0
+              ? `已扣重叠 ${fmtTok(totalDedupeTok)}`
+              : undefined
+          }
         />
         <KpiCard
-          label="去重后总 Token"
+          label="去重总 Token"
           value={fmtTok(totalTok)}
-          sub="合并所有原生源与 T3 未重叠部分"
+          tip="合并所有原生源与 T3 未重叠部分的计费 Token 总量"
         />
         <KpiCard
-          label="去重后净增行数"
+          label="去重净增行"
           value={totalNet.toLocaleString()}
+          tip="跨源合并去重后的净增代码与文档行数"
           sub={
             totalNet > 0 && totalCost > 0
-              ? `千行成本 $${(totalCost / (totalNet / 1000)).toFixed(2)}`
-              : "-"
+              ? `$${(totalCost / (totalNet / 1000)).toFixed(2)} / 千行`
+              : undefined
           }
         />
       </div>
 
       {loading && rows.length === 0 ? (
         <div className="card" style={{ padding: 32, textAlign: "center" }}>
-          正在扫描本地项目并核对跨工具重叠会话…
+          正在扫描本地项目…
         </div>
       ) : filtered.length === 0 ? (
-        <EmptyState
-          title="当前区间未发现非空本地项目"
-          description="请确认本机存在 Claude Code、Codex、OpenCode、Oh My Pi、Pi、Antigravity 或 T3 Code 的本地会话数据。"
-        />
+        <EmptyState title="未发现非空本地项目" />
       ) : (
         <div className="data-table-wrap">
           <table className="data-table">
@@ -255,12 +260,19 @@ export function RealProjectsView({
                           </div>
                         )}
                       </td>
-                      <td style={{ maxWidth: 260 }}>
+                      <td style={{ maxWidth: 200 }}>
                         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                           {row.refs.map((rf, i) => (
                             <SourceBadge
                               key={`${rf.source}-${i}`}
                               source={rf.source}
+                              iconKey={
+                                rf.source === "claude" && rf.label.includes("(")
+                                  ? "ccswitch"
+                                  : undefined
+                              }
+                              label={rf.label}
+                              iconOnly
                             />
                           ))}
                         </div>
