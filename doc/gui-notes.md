@@ -1,8 +1,6 @@
-# GUI 细节与踩坑（gui-notes）
+# GUI 交互约定与历史经验（gui-notes）
 
-> 配色/图标/组件规范的 SSOT 是 [style.md](style.md) 与 `TCER/gui/theme.py`；本文收录从 CLAUDE.md 迁出的 GUI 实现细节、交互约定与踩坑。
-
-> 本节自 CLAUDE.md 迁移而来（2026-10 瘦身）：CLAUDE.md 只保留一行硬规则，完整细节、实测数据与历史缘由在此。条目前缀「原 #N」= 瘦身前 CLAUDE.md 的「关键注意事项」编号，可据此追溯。
+> **v3.0 实现说明（2026-12）**：桌面前端位于 `web/apps/desktop/src/`（Tauri v2 IPC 命令桥接位于 `crates/tcer-desktop/src/commands.rs`），左侧活动栏确立「原生执行（6 源）」与「编排流（T3 Code）」双平面一级入口，会话转录采用 `@tanstack/react-virtual` 虚拟化渲染。下文保留交互语义规范与历史经验备查。
 
 ## 样式与基础设施
 

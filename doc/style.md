@@ -1,9 +1,11 @@
-# TCER Monokai Dimmed 工作台样式系统 2.0 (Workbench 2.0)
+# TCER Workbench 3.0 — 精密暗色观测台样式系统 (Precision Dark Observatory)
 
-界面视觉与工程规范的唯一参考。配色 / 间距 / 字体的**代码 SSOT** 在 `tcer/gui/theme.py`；组件 SSOT 在 `tcer/gui/widgets.py`。
-本文详细解释每条规范的**为什么**与**怎么用**，供后续迭代时对照，严禁回退。
-
-> 基于 VS Code 官方 **Monokai Dimmed** 调色板与材质体系构建，纯 Python ≥3.11 标准库 Tkinter 零依赖实现。任何新组件必须从 `theme` 取色取间距，禁止散落 magic number。
+> **v3.0 视觉系统升级（2026-12）**：界面已由 Tkinter 升级为 Tauri v2 + React 19 + TypeScript，视觉令牌与共享组件唯一真理源（SSOT）位于 [`web/packages/ui/src/styles.css`](../web/packages/ui/src/styles.css) 与 [`web/packages/ui/src/`](../web/packages/ui/src/)（同时驱动桌面端 `@tcer/desktop` 与团队服务端 `@tcer/server-web`）。
+> - **表面层级**：`#0B0D12`（`--bg-0`）→ `#10131B`（`--bg-1`）→ `#151923`（`--bg-2`）→ `#1B2030`（`--bg-3`）曜石暗色阶 + 1px 微光边框。
+> - **数据真值色彩纪律（永不回退）**：白色（`#F3F4F6`）= 纯实测基准数据（`basic`）；琥珀黄（`#EAB308`）= 含基准或拟合参数的参考指标（`compound`）；不支持字段显示灰底胶囊「不适用」。
+> - **排版纪律**：全部数值强制 `font-variant-numeric: tabular-nums` 等宽对齐；代码与 Diff 行号列强制 `user-select: none`（复制代码绝不混入行号）；图标统一使用 `lucide-react` 矢量图标（严禁 emoji 当图标）。
+>
+> 下文保留自 Workbench 2.0 延续的四区拓扑设计哲学与历史规范背景。
 
 ---
 

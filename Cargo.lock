@@ -3636,7 +3636,7 @@ dependencies = [
 
 [[package]]
 name = "tcer-audit"
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3648,7 +3648,7 @@ dependencies = [
 
 [[package]]
 name = "tcer-core"
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "once_cell",
@@ -3664,7 +3664,7 @@ dependencies = [
 
 [[package]]
 name = "tcer-desktop"
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "once_cell",
@@ -3678,7 +3678,7 @@ dependencies = [
 
 [[package]]
 name = "tcer-server"
-version = "3.0.0-alpha.1"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "axum",

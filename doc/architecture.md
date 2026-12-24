@@ -1,40 +1,26 @@
-# 架构与工程规范
+# 架构与工程规范（TCER v3.0 — Rust + Tauri v2 + React 19 + Axum）
 
-## 可选加速依赖（msgspec）
+> **v3.0 架构迁移说明（2026-12）**：全仓库已由 Python + Tkinter 重构为 Cargo 工作区（`tcer-core` / `tcer-desktop` / `tcer-server` / `tcer-audit`）+ `pnpm` 工作区（`@tcer/ui` / `@tcer/desktop` / `@tcer/server-web`）；客户端本地移除 Devin 数据源，并将 T3 Code 升格为独立一级类别「编排流」（`SourcePlane::OrchestrationFlow`）。下文保留全部核心数据不变量与历史设计教训。
 
-`tcer/core/json_fast.py` 是唯一集成点：bytes 输入走 msgspec C 解码（免 str 物化），str 走 stdlib；msgspec 未安装或解码失败均回退 stdlib json，**正确性语义不变**。devin 读取路径用 `cast(x as blob)` 直接从 SQLite 取 bytes（省 40% fetch 物化），88MB 真实会话扫描 0.34s → 0.22s（1.5×）。`_json_obj`/`_json_role_fast` 均 bytes/str 双模。CI 打包经 requirements.txt pin 版本带入；源码运行可选 `pip install -r requirements.txt` 提速。
+## 工作区模块职责
 
-## 源码模块
-
-| 模块 | 职责 |
+| Crate / 包 | 职责 |
 |------|------|
-| `tcer/core/reader.py` | Claude JSONL 发现/解析、isMeta 过滤、head/tail 取样、时间戳归一化、message.usage 聚合 |
-| `tcer/core/codex_reader.py` | Codex JSONL 发现/解析、cwd 项目分组、token_count 聚合、工具调用/运行环境/上下文/限流/补丁事件统计、apply_patch LOC |
-| `tcer/core/opencode_reader.py` | OpenCode SQLite（仅 `opencode.db`）发现、project/session/message/part 读取、Token/工具/summary diff 聚合 |
-| `tcer/core/omp_reader.py` | omp（Oh My Pi）`~/.omp/agent/sessions` JSONL 发现/解析、header cwd 分组、`message.usage` 单响应聚合、子代理 `<stem>/` 折叠、edit/write LOC |
-| `tcer/core/pi_reader.py` | Pi（earendil-works/pi）`~/.pi/agent/sessions` 薄壳，复用 omp 解析层（`durationMs`、`provider`+`modelId`、`cacheWrite1h`/`reasoning`） |
-| `tcer/core/antigravity_reader.py` | Antigravity（CLI / 桌面 App / IDE）`~/.gemini/antigravity-cli` + `antigravity` + `antigravity-ide` 会话发现/解析、新旧两套工具参数名 LOC |
-| `tcer/core/paths.py` | 定位 `~/.claude`（含 `.zclaude` 等自定义 `CLAUDE_CONFIG_DIR` 兄弟目录自动识别）/ `~/.codex` / `~/.local/share/opencode` / `~/.omp` / `~/.pi` / `~/.gemini/antigravity-cli` + `antigravity` + `antigravity-ide` 根、项目哈希编解码、统一项目引用 |
-| `tcer/core/loc.py` | git-free 代码量统计：session_loc（会话内工具调用回放，含 originalFile F1 修正；不读磁盘） |
-| `tcer/core/metrics.py` | 全部公式：TCER/CHR/CPE/CAF/TTAF/NTCER/churn + 综合效率分 v2（`score_axes`/`efficiency_score`）+ 评级 + 逐模型成本 |
-| `tcer/core/pricing.py` | 逐模型计价：从 `tcer/config/model_pricing.json`（当前 414 条，以文件 `_meta.model_count` 为准）解析 $/MTok |
-| `tcer/core/models.py` | 数据类：TokenUsage / ModelUsage / TurnStat / ToolOp / SessionMeta / SessionReport |
-| `tcer/core/analyze.py` | 编排层：Claude 独立路径（子代理折叠）+ 非 Claude 各源共享骨架 `_analyze_source_project` + `_SourceAdapter` 钩子（见下） |
-| `tcer/core/parse_util.py` | 跨 reader 共享解析小工具（as_int / first_str） |
-| `tcer/core/file_cache.py` | 进程级 mtime/size LRU 缓存（scan/usage/loc） |
-| `tcer/core/format.py` | 纯值格式化器（千分位/百分比/时间戳/模型名） |
-| `tcer/core/export.py` | JSON/CSV/Markdown 序列化 + 综合效率分排名数据 + 文本条形图（`_CSV_FIELDS`/`_CSV_EXCLUDED` 有漂移护栏测试） |
-| `tcer/core/audit.py` | 闭环审计：`analyze` 结果对照原始会话文件重算（`python -m tcer.audit`） |
-| `tcer/core/artifacts.py` | 全局产物索引：各源会话侧产物文件枚举（Antigravity `brain/<cid>`/`scratch/teamwork`、Claude `plans`/`file-history`），分类标注、子代理归根会话；纯展示不进指标 |
-| `tcer/core/delete.py` | 会话/项目删除统一入口：官方命令优先（`claude purge` / `codex delete` / `agy conversations clean`），没有官方命令的才由 TCER 直接删除，没有官方途径的不删不隐藏、如实说明；仅 T3 / Devin 云端走 TCER 级隐藏（详见「会话删除」节） |
-| `tcer/core/hidden_store.py` | TCER 级隐藏存储（prefs 目录落盘）：隐藏键集合/恢复/枚举，供 analyze 排除与全隐藏项目过滤 |
-| `tcer/core/upload_client.py` / `upload_prefs.py` | 显式 opt-in 的上传（纯离线原则的例外之一，另有负责人） |
-| `tcer/core/llm_client.py` / `llm_prefs.py` / `llm_prompts.py` | 显式 opt-in 的 LLM 语义解读（纯 urllib 调 OpenAI-compatible 端点；数据出境范围多选 metrics/dialog/tools；结果仅展示不参与指标计算；未配置零联网零入口） |
-| `tcer/gui/` | Tkinter 图形界面（MVC 架构） |
-
-### 非 Claude 源的 SourceAdapter
-
-Codex / OpenCode / omp / Pi / Antigravity 共享 `analyze._analyze_source_project` 一条「逐会话 → 聚合」流水线；源差异收敛为 `_SourceAdapter` 的六个钩子：`resolve`（项目解析）、`sessions`（会话句柄枚举——Codex/omp/Pi 等为文件 Path，OpenCode 为 session id）、`read_meta`、`usage_of`、`loc_of`、`session_key`（可选 `subagents_of` 统计折叠子代理数，omp 用之）。file_cache 的失效 key 在钩子内构造（如 Codex / omp 必须并入子代理文件签名，否则子代理追写后折叠结果不失效）。**新增数据源 = 实现一个 adapter**。Claude 因子代理折叠与 cwd-keyed 扫描保持独立路径，但复用 `_mk_report` / `_MetricCtx` / LOC 聚合等共享件。
+| `crates/tcer-core/src/readers/` | 六大原生执行源（`claude.rs` / `codex.rs` / `opencode.rs` / `omp.rs` / `pi.rs` / `antigravity.rs`）与 T3 编排流（`t3.rs`）解析器 |
+| `crates/tcer-core/src/cross_source.rs` | 编排流与本地原生执行会话（Claude / Antigravity / Codex）的强引用身份、Token/成本与 LOC 事件对账引擎 |
+| `crates/tcer-core/src/paths.rs` | 本地七源目录发现、自定义 Claude 兄弟配置根扫描、项目卡片非空与最新活动时间戳探测 |
+| `crates/tcer-core/src/loc.rs` | 零 git 依赖代码量回放（含 `originalFile` F1 回溯修正与高返工文件合并） |
+| `crates/tcer-core/src/metrics.rs` / `pricing.rs` | 全部指标公式、`model_pricing.json`（414 条）四级匹配计价、1h 缓存写溢价、Waddington 相空间模型 |
+| `crates/tcer-core/src/metric_defs.rs` | **唯一真理源（SSOT）**：6 组 89 项指标定义、`MODEL_GROUPS`、源能力支持矩阵（`"不适用"`）与格式化器 |
+| `crates/tcer-core/src/analyze.rs` | `rayon` 多核并行分析、`AtomicBool` 毫秒级取消、以及输出双平面账本（`native_totals` / `orchestration` / `totals`）的 `real_projects_scan` |
+| `crates/tcer-core/src/transcript.rs` / `transcript_sources.rs` | 跨源会话转录 AST、回合构建、虚拟行扁平化、懒加载 `ContentRef`、Unified Diff 解析与 Markdown 导出 |
+| `crates/tcer-core/src/delete.rs` / `hidden_store.rs` | 官方命令优先删除（`claude purge` / `codex delete` / `agy conversations clean`）与 T3 事件溯源本地隐藏 |
+| `crates/tcer-core/src/audit.rs` / `coverage.rs` | 闭环重算审计与七源原始数据逐值覆盖守恒普查 |
+| `crates/tcer-core/src/{insights,termbase,weekly,artifacts,html_report,export,prefs,app_dirs}.rs` | 离线洞察引擎、术语库匹配引擎、跨源周报、项目外产物索引、自包含 HTML 报告与绿色便携配置 |
+| `crates/tcer-core/src/{llm_client,llm_prompts,typesafe_client,upload_client,updater}.rs` | 显式 Opt-in 的 LLM / TypeSafe Jev 双引擎、团队上传与 GitHub Release 自更新 |
+| `crates/tcer-desktop` + `web/apps/desktop` | Tauri v2 桌面宿主（预计算 SSOT `display_values` + 强制 `confirmed==true` 外发门禁）与 Workbench 3.0 四区前端 |
+| `crates/tcer-server` + `web/apps/server` | Rust `axum` + `rusqlite` 单二进制团队服务端（100% 兼容 `tcer_server.db` 与 `/api/*`）及团队观测台 SPA |
+| `crates/tcer-audit` | CLI 审计与冻结黄金快照零差异验证（`tcer-audit verify-golden` / `--coverage` / `--ci`） |
 
 <a id="delete"></a>
 ### 会话删除（`core/delete.py`，2026-11；2026-12-21 改为官方命令优先）

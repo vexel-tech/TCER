@@ -4,75 +4,65 @@
   <img src="img/tcer_logo.png" width="200" alt="TCER">
 </p>
 
-# TCER
+# TCER v3.0
 
-> **Token-to-Code Efficiency Ratio** — 度量 AI 编程效率的离线分析工具
+> **Token-to-Code Efficiency Ratio** — 基于本地真实会话回放的 AI 编程效率精密观测台
 
-基于 Claude Code、Codex、OpenCode、Oh My Pi（omp）、Pi 与 Antigravity 本地会话数据，多维度量化「每消耗多少 Token、产出多少有效代码」。
+基于 **Rust 遥测内核（`tcer-core`）+ Tauri v2 + React 19（Workbench 3.0 精密暗色观测台）** 构建，纯离线运行、零 git 依赖，多维度量化「每消耗多少 Token 与成本、产出多少有效代码与返工」。
 
-Tkinter 桌面界面，纯离线运行。需要 Python ≥3.11 标准库，零依赖，免安装。
+## 双平面数据源架构（Two-Plane Architecture）
 
-![主界面](img/主界面.png)
+- **平面一：原生执行平面（6 大直接执行器）**
+  - **Claude Code**（`~/.claude` · 含自定义根与 1h 缓存 TTL 溢价分档）
+  - **Codex**（`~/.codex` · 线程族折叠与 `.jsonl.zst` 原生流式解压）
+  - **OpenCode**（`opencode.db` · SQLite 部件流回放）
+  - **Oh My Pi / omp**（`~/.omp` · 子代理折叠与快照回退）
+  - **Pi**（`~/.pi` · 原生推理与自报吞吐率）
+  - **Antigravity**（`~/.gemini/antigravity*` · 多根只读 SQLite + Protobuf 解码 + `brain/` 产物索引）
+- **平面二：编排流平面（Orchestration Flows，独立一级类别）**
+  - **T3 Code**（`~/.t3/userdata/statev2.sqlite` · 跨执行器委派任务树 DAG、计量完整度徽标、`otherUsage` 未归因账本、与本地原生执行会话双向对账及一键跳转）
 
 ## 快速开始
 
-**方式一：下载预编译版**（无需安装 Python）
+### 方式一：下载预编译桌面版（零环境依赖）
 
-从 [Releases](https://github.com/vexel-tech/TCER/releases) 下载对应平台文件，双击即可运行。
+从 [Releases](https://github.com/vexel-tech/TCER/releases) 下载对应平台产物：
 
-- **Windows**：`TCER-windows-x64.exe`，双击运行。
-- **macOS（M 芯片）**：`TCER-macos-arm64`。因未做代码签名，首次打开会被 Gatekeeper 拦截，任选其一解除：
-  - Finder 中**右键 → 打开**（确认对话框再点「打开」）；或
-  - 终端执行 `xattr -dr com.apple.quarantine /路径/TCER-macos-arm64`，随后 `chmod +x` 运行。
+- **Windows**：`TCER-windows-x64-v3.0.0.exe`（绿色单文件便携版，双击即用，配置优先存于同目录）
+- **macOS（Apple Silicon）**：`TCER-macos-arm64-v3.0.0.zip`（解压得 `TCER.app`；首次打开可在 Finder 右键 → 打开，或执行 `xattr -dr com.apple.quarantine /路径/TCER.app`）
+- **Linux**：`TCER-linux-x64-v3.0.0`（`chmod +x` 后运行）
 
-启动时默认自动检查新版本（联网仅查公开 Release，不发送任何用户数据）；可在「工具」菜单点「检查更新…」手动检查或关闭自动检查。
+### 方式二：从源码构建与开发
 
-**方式二：已装 Python / 开发者**
-
-- Windows：`launch.bat`
-- macOS：`launch.command`
-- 命令行：
+环境要求：Rust stable（Edition 2024）、Node.js ≥ 22、`pnpm`。
 
 ```bash
-python -m tcer
+pnpm install
+pnpm -r typecheck && pnpm -r build
+cargo test --workspace
+cargo run -p tcer-desktop          # 启动桌面端
+cargo run -p tcer-server           # 启动 Axum 团队服务端 (http://127.0.0.1:8890)
+cargo run -p tcer-audit -- --ci    # 运行本地会话闭环审计
 ```
 
+## 核心特性
 
-## 特性
+- **6 组 89 项指标唯一真理源（SSOT）**：Rust 内核统一格式化，白色字体代表实测真值、琥珀色代表含基准参考值；对不支持的数据源严格显示「不适用」。
+- **编排流专属工作台**：完整呈现多执行器调度链路（如 `Claude Code → Antigravity → Codex`）、层级委派节点耗时/成本，以及跨平面对账抽屉。
+- **双平面项目聚合**：按规范化真实工作区目录合并同一工程在所有工具下的活动，并列展示「原生平面总计」、「编排流重叠扣除」与「去重后真实总计」（比率恒按 `Σ分子 ÷ Σ分母` 重算）。
+- **虚拟化取证级会话转录器 2.0**：万级回合 60fps 流畅滚动、左侧异常/变更标记轨、非可选行号的代码 Diff 阅读器、续聊 CLI 一键复制与 Markdown 导出。
+- **纯离线洞察 + 显式 Opt-in 相空间动力学**：内置零幻觉规则诊断与可复制 `CLAUDE.md` 约束建议；可选接入 OpenAI 兼容 LLM 或 TypeSafe Jev 渲染 2D Waddington 势能地形图（每次外发均经不可跳过的明文载荷确认门禁）。
+- **Axum 团队服务端与概念对齐（红线 R1–R5）**：`tcer-server` 单二进制提供团队 ROI 看板、分层 Bootstrap 决策实验室与满足 R1–R5 隐私红线的团队概念对齐中心。
 
-**85 项指标，6 组分类**：鼠标悬停即有中文解释。
+## 文档索引
 
-![指标分类](img/指标分类.png)
-
-**项目聚合**：按真实工作目录跨会话、跨数据源汇总一个项目的全部活动，比率一律以「分子和 ÷ 分母和」重算。
-
-**趋势分析**：按时间维度追踪效率变化。
-
-![趋势](img/趋势.png)
-
-**模型对比**：多模型并排横评，一眼看清各模型的性价比与产出特征。
-
-![模型对比](img/模型对比.png)
-
-**逐模型详情**：四色堆叠条展示每种模型的 Token 构成。
-
-![子窗口-模型使用详情](img/子窗口-模型使用详情.png)
-
-**会话对比**：选 2~3 个会话并排对比全部指标，标注每行最优值。
-![子窗口-会话对比](img/子窗口-会话对比.png)
-
-**HTML 报告导出**：导出菜单支持项目级 / 会话级自包含单文件 HTML 报告（深色主题、可排序会话表、模型对比表），零依赖、可直接分享；另有 Markdown / JSON / CSV。
-
-**团队术语库与语义判定层（SharedBrain MVP）**：术语库页签提供概念定义、MDA 语义通道对齐、常见误解防范；支持反向查询 (F3)、歧义探测 (F4) 与会话术语考古 (F2)。
-
-## 文档
-
-- [指标公式与计算步骤](doc/metrics.md)
-- [JSONL 数据格式](doc/data-format.md)
-- [架构与工程规范](doc/architecture.md)
-- [项目规格](AGENTS.md)
-
-> 团队术语库（SharedBrain）的设计依据与实施规格不在本仓库维护，归档于调研目录 `terminology-baseline/`。
+- [项目规格与关键不变量](AGENTS.md)
+- [工作区架构与模块设计](doc/architecture.md)
+- [各源数据格式与对账规则](doc/data-format.md)
+- [指标公式与计价算例](doc/metrics.md)
+- [Workbench 3.0 视觉规范](doc/style.md) · [前端交互说明](doc/gui-notes.md)
+- [LLM 解读、相空间动力学与术语库](doc/llm-layer.md)
+- [团队服务端手册](server/README.md) · [概念对齐设计](doc/concept-alignment-server.md)
 
 ## 许可
 

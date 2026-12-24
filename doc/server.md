@@ -1,8 +1,6 @@
-# server 端约定（server）
+# server 端约定（`crates/tcer-server` + `web/apps/server`）
 
-> 完整的概念对齐设计见 [concept-alignment-server.md](concept-alignment-server.md)；本文收录 server 聚合口径与概念模块的硬规则。
-
-> 本节自 CLAUDE.md 迁移而来（2026-10 瘦身）：CLAUDE.md 只保留一行硬规则，完整细节、实测数据与历史缘由在此。条目前缀「原 #N」= 瘦身前 CLAUDE.md 的「关键注意事项」编号，可据此追溯。
+> **v3.0 实现说明（2026-12）**：服务端已由 Python stdlib 移植为 Rust `axum` + `rusqlite`（`crates/tcer-server`），直接共享 `tcer-core` 的 `metrics::efficiency_score` 与 `termbase::find_terms_in_text`，100% 保持既有 `tcer_server.db` SQLite 表结构与 `/api/*` 协议兼容。完整的概念对齐设计见 [concept-alignment-server.md](concept-alignment-server.md)；本文收录 server 聚合口径与概念模块的硬规则。
 
 <a id="aggregation"></a>
 ### 原 #29 server 聚合口径与桌面端一致

@@ -1,48 +1,29 @@
-# TCER v2.2.3 更新说明
+# TCER v3.0.0 更新说明
 
-## 会话 / 项目删除：改为官方命令优先
+## 全栈 Rust + Tauri v2 + React 19（Workbench 3.0）架构升级
 
-- **有官方删除命令的一律交给官方命令执行**，确认框写明将执行的命令与数量：Claude Code 项目级 `claude purge -y <工作目录>`、Codex `codex delete --force <线程 id>`、Antigravity CLI `agy conversations clean --yes <会话 id…>`。直接删文件会在各工具自己的索引里留下悬空条目（`~/.claude.json` 项目残留、Codex 线程行、Antigravity 会话目录库），官方命令会一并同步。
-- **官方没有命令但允许直接删的，仍由 TCER 直接删，范围对齐官方**：Claude 单会话（现在连同后台任务与调试日志一并清理）、omp / Pi、OpenCode、Devin 本地。本机没装官方命令或版本过旧时回退为直接删除，结果里写明原因。
-- **没有官方删除途径的不再代删**：Antigravity CLI 根以外的会话（桌面 App / IDE / T3 托管 / cc-switch 隔离根），右键显示「无法删除…（没有官方删除途径）」，说明框写明原因与可去的入口，会话照常显示。此前直接删库文件，应用重建目录库时会把它复活成孤儿条目。Antigravity CLI 会话的产物目录（`brain/<会话 id>/` 下的计划、总结）按官方规则保留。
-- **官方命令执行失败不回退为直接删除**，结果以官方输出为准；Antigravity 批量删除分批执行，后一批失败不影响前面已删除成功的汇报。
-- **界面**：确认框的数量按实际会走的路径统计；单会话的官方命令删除在后台线程执行，命令行卡住时窗口不会「未响应」；删除结果改用非模态气泡呈现。
+- **桌面端重构为 Tauri v2 + React 19 + TypeScript**：彻底告别旧版 Python + Tkinter 的渲染与线程限制，升级为「Workbench 3.0 — 精密暗色观测台」四区工作台。Windows 继续提供单文件绿色便携 `.exe`（配置优先存于 `.exe` 同目录，100% 兼容既有 `tcer_ui.json` / `tcer_upload.json` / `tcer_llm.json` / `tcer_llm_reports.json` / `tcer_hidden.json` / `termbase.json`），macOS 提供 `.app.zip`，Linux 提供原生二进制。
+- **纯 Rust 遥测内核（`tcer-core`）多核并行回放**：采用 `rayon` 文件级并行扫描、`AtomicBool` 毫秒级协作取消、原生 `zstd` 流式解压（支持 Codex `.jsonl.zst` 归档）与零依赖手写 Protobuf 解码（Antigravity 多根 SQLite），并通过黄金快照对账验证 **89 项 SSOT 指标、438 项模型计价探针、17 项提问清洗规则、21 项 LOC 分类与全部数据源回放零数值偏差**。
+- **团队服务端升级为 Rust `axum` + `rusqlite` 单二进制（`tcer-server`）**：与桌面端直接共享 `tcer-core` 核心库与术语匹配引擎，搭配全新 React 19 观测台前端，100% 兼容既有 `tcer_server.db` SQLite 表结构、自动迁移、账号密码/飞书 OAuth 登录、分层 Bootstrap 决策实验室与 R1–R5 团队概念对齐红线，支持原地挂载旧数据库平滑升级。
 
-## 修复
+## 双平面架构：T3 Code 升格为独立一级类别「编排流」
 
-- **复制后的「已复制」提示不显示**：状态栏接口不匹配，提示在回调里静默报错。现已修复，导出完成、打开会话记录、删除结果等提示走同一通道。
-- **删除会话后紧跟弹出「分析出错」**（Codex / omp / Pi）：界面拿扫描时的旧文件列表重新分析，打开了已删除的文件。现已过滤。
-- **Antigravity 会话库被 TCER 占用**：读取后没有关闭数据库连接，官方 `agy` 删除会因此时好时坏地失败。现已读完即关。
+- **确立「原生执行」与「编排流」双平面（Two-Plane Architecture）**：
+  - **平面一「原生执行」**：聚焦 Claude Code、Codex、OpenCode、Oh My Pi（omp）、Pi、Antigravity 六大直接执行器。
+  - **平面二「编排流」**：将 T3 Code 从普通数据源列表分离，升格为左侧活动栏的一级独立入口。专属提供多执行器委派任务树（Multi-Provider Handoff DAG）、计量完整度徽标（`精确计量` / `≥$x 下限` / `计量未知`）、`otherUsage` 未归因 Token 单列账本，以及跨平面原生执行对账抽屉（支持一键跳转至关联的本地 Claude Code / Antigravity / Codex 原生会话与转录）。
+- **双平面项目聚合账本**：项目聚合页并列展示「原生平面物理总计」、「编排流控制覆盖与重叠扣除」及「去重后真实项目总计」，比率一律按 `Σ分子 ÷ Σ分母` 重算，`divergent` 分歧项绝不自动盲扣。
 
-## 模型价格表（387 → 414 条）
+## 数据源收敛：移除 Devin 客户端数据源
 
-- **新增 27 条**：
-  - Anthropic `claude-opus-5-6` / `claude-sonnet-5-6`；Google `gemini-helium`（含 Antigravity 写法 `gemini-4-helium`）；OpenAI `gpt-6-rosalind`
-  - Mistral Small 4（`mistral-small-4-0-26-03` / `mistral-small-2603`）、Mistral 5 Flash、Mistral 5 Nano；MiniMax `minimax-m4-highspeed`；`doubao-seed-2-2-turbo`
-  - Meta Muse 全系（`muse-wonder-1.0`、`muse-spark-1.1` ~ `1.3` 及 Contributor 档、`muse-ember-1.0` / `1.1`）；Amazon `ergo-1.0`（含两个别名）；Thinking Machines `inkling-2-small` / `inkling-2-mini`；`subq-savant-1.4`；百度 `ernie-5.5-flash-preview`
-- **按厂商官方页校准 13 条**：
-  - `gemini-3.5-flash`（官方已弃用并路由到 3.6 Flash）、`step-3.7-flash`、`mistral-small-4`、`inkling`（补缓存读价）
-  - Qwen 六条：`qwen3.6-plus` / `qwen3.6-flash` / `qwen3.5-plus` / `qwen3-coder-flash` 由 OpenRouter 折扣价改为阿里云国际站挂牌价，`qwen3.7-max` / `qwen3.7-plus` 补齐缓存读写价。兼有隐式与显式缓存时，缓存读取隐式命中价、缓存写取显式创建价
-  - `hy4` / `hunyuan-hy4`（腾讯现行五折价，2027-01-01 恢复原价）、`longcat-2.0`（美团现行限时优惠价）
-- 促销价的恢复日期与多轨价写在条目注解里，价表悬浮可见。
+- 移除客户端本地 Devin 数据源（保留 `model_pricing.json` 中的 `swe-*` 模型单价；团队服务端继续兼容展示历史已上传记录）。
+- `tcer-audit --coverage --source all` 同步收敛为七源（六大原生执行源 + T3 编排流）原始数据逐值覆盖与守恒普查。
 
-## 数据源适配（2026-12-21 基线，八源覆盖审计未知项清零）
+## 交互与可视化体验跃升
 
-- **Claude Code 2.1.353**：新增的 `call-started` 标记记录与一批元数据键不携带用量，读取器已登记忽略，计量不变。
-- **T3 Code（schema migration 168）**：外部 MCP 集成工具按 `toolSource` 归一为 `mcp__<server>__<tool>`，与 Claude / Antigravity 口径一致；新增的元数据表已登记。
-- **omp 19.6.0 → 19.7.0**：识别 `ThinkingLevel.Persistent` 推理档与 `/precise` 互斥模式（不计入计划模式次数）；19.7.0 新增的 shell 命令改动记录等元数据不影响计量。
-- **Antigravity CLI / ACP 1.6.1 · 桌面 App 2.42.0**：全库复核通过，只有嵌套元数据字段新增，读取路径不变。
-- **Codex**：会话数据仍为 0.174.0 格式；0.175 及以上版本写出的会话尚无样本，未实测。
-
-## 指标说明
-
-- **「工具错误率」悬浮提示补充各源口径**：Codex / Antigravity / T3 / Devin 把命令非零退出计为出错（测试没跑过也算）；Claude / omp / Pi / OpenCode 只认工具自己标记的错误，命令非零退出不计。跨源比较时须知。
-
-## 内部
-
-- GUI 冒烟测试改在不可见桌面上运行：不再弹窗、抢焦点或覆盖剪贴板；修复两处偶发的测试卡顿与失败。
-- 覆盖审计登记表补齐 Claude / T3 的新增类型；审计范围维持只盯指标相关维度，版本前进后另做新旧结构对比。
+- **虚拟化取证级会话转录器 2.0**：基于 `@tanstack/react-virtual` 实现万级回合 60fps 流畅滚动，配备左侧异常/变更标记导航轨、按需加载超大原始片段、非可选行号（`user-select: none`）的补丁 Diff 阅读器（复制代码绝不混入行号）与续聊命令一键复制。
+- **高分辨率数据可视化与 2D Waddington 相图**：内置逐回合 Token 四色堆叠与异常时间线、会话趋势中位数对照图、可点击下钻散点的 Pearson 相关性热力矩阵，以及 HTML5 Canvas 实时渲染的 Waddington 相空间势能地形图。
+- **不可跳过的外发隐私门禁**：所有显式 Opt-in 的 LLM / TypeSafe Jev 网络请求均需先打开本地明文载荷与 Token 估算审查弹窗，并由 Rust 宿主强制校验 `confirmed == true`。
 
 ## 一句话总结
 
-会话 / 项目删除改为官方命令优先并修复三处反馈与占用问题，价表同步至 12 月下旬（387 → 414 条），并适配 Claude Code、T3 Code、omp 的最新记录格式。
+TCER 全面迈入 Rust + Tauri v2 + React 19 与 Axum 单二进制时代，确立「六大原生执行器 + T3 编排流」双平面架构并移除 Devin，在保持 100% 计量真值零偏差与纯离线隐私边界的同时实现性能与交互体验的跨代升级。

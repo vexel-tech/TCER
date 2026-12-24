@@ -97,7 +97,12 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run field-by-field differential verification against Python `tcer.core` & `tcer.gui.metric_defs`
+    /// Verify 0-diff parity against the frozen Python-verified golden telemetry snapshot (zero Python dependency)
+    VerifyGolden {
+        #[arg(long, default_value = ".")]
+        repo_root: PathBuf,
+    },
+    /// Run field-by-field differential verification against a historic Python `tcer/` checkout
     DiffPython {
         /// Repository root containing the Python `tcer/` oracle package
         #[arg(long, default_value = ".")]
@@ -261,8 +266,10 @@ fn run_audit_cli(mut cli: Cli) -> Result<i32> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(Commands::DiffPython { repo_root }) = cli.command {
-        return run_diff_python(&repo_root);
+    match cli.command {
+        Some(Commands::VerifyGolden { repo_root }) => return verify_golden_snapshot(&repo_root),
+        Some(Commands::DiffPython { repo_root }) => return run_diff_python(&repo_root),
+        None => {}
     }
     let code = run_audit_cli(cli)?;
     if code != 0 {
@@ -459,7 +466,17 @@ fn build_rust_snapshot(repo_root: &Path) -> Result<Value> {
         })
         .collect();
 
-    let sample_fixture = repo_root.join("tests/fixtures/sample.jsonl");
+    let bundled_sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sample.jsonl");
+    let sample_fixture = if bundled_sample.is_file() {
+        bundled_sample
+    } else {
+        let cand = repo_root.join("crates/tcer-audit/fixtures/sample.jsonl");
+        if cand.is_file() {
+            cand
+        } else {
+            repo_root.join("tests/fixtures/sample.jsonl")
+        }
+    };
     let sample_loc = if sample_fixture.is_file() {
         serde_json::to_value(loc::session_loc_full(&sample_fixture))?
     } else {
@@ -2460,17 +2477,47 @@ fn run_diff_python(repo_root: &Path) -> Result<()> {
     Ok(())
 }
 
+const PYTHON_PARITY_GOLDEN_JSON: &str = include_str!("../fixtures/python_parity_golden.json");
+
+fn verify_golden_snapshot(repo_root: &Path) -> Result<()> {
+    let rust_snap = build_rust_snapshot(repo_root)?;
+    let golden_snap: Value = serde_json::from_str(PYTHON_PARITY_GOLDEN_JSON)
+        .context("failed to parse bundled python_parity_golden.json")?;
+    let mut diffs = Vec::new();
+    compare_json("golden", &rust_snap, &golden_snap, &mut diffs);
+    if !diffs.is_empty() {
+        eprintln!(
+            "❌ Golden parity check found {} discrepancies:",
+            diffs.len()
+        );
+        for d in diffs.iter().take(40) {
+            eprintln!("  - {d}");
+        }
+        bail!(
+            "Golden parity verification FAILED ({} diffs)",
+            diffs.len()
+        );
+    }
+    println!(
+        "✅ Golden parity PASS (0 diffs across 89 metric SSOT definitions, 438 pricing probes, 17 user_input probes, 21 LOC path rules, sample.jsonl replay, and 7-source SessionReports)"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_python_differential_parity() {
+    fn test_golden_telemetry_parity() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir
             .parent()
             .and_then(|p| p.parent())
             .expect("workspace root");
-        run_diff_python(repo_root).expect("Python <-> Rust 0-diff parity");
+        verify_golden_snapshot(repo_root).expect("Golden 0-diff parity");
+        if repo_root.join("tcer/__init__.py").is_file() {
+            run_diff_python(repo_root).expect("Live Python <-> Rust 0-diff parity");
+        }
     }
 }

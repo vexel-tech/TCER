@@ -7,11 +7,11 @@ TCER 包含或移植了以下第三方项目的代码 / 规则，其许可证声
 - 上游：https://github.com/farion1231/cc-switch
 - 版权：Copyright (c) 2025 Jason Young
 - 许可证：MIT
-- 用途：会话记录阅读器（`TCER/core/transcript.py`、`TCER/core/tool_summary.py`）的
+- 用途：会话记录阅读器（`crates/tcer-core/src/transcript.rs`、`crates/tcer-core/src/transcript_sources.rs`、`crates/tcer-core/src/tool_summary.rs`）的
   数据模型、Turn 构建算法、工具名归一化 / 标题提炼 / 步骤合并规则、各数据源解析规则；
-  阅读器窗口的版式 / 文案（`TCER/gui/transcript_view.py`、`TCER/gui/transcript_md.py`）；
-  「用户提问」判定口径（`TCER/core/user_input.py`）；以及 `TCER/core/reader.py`
-  中的头尾采样与时间戳解析。逐行 / 近逐行移植的源文件头部另有声明。
+  阅读器前端版式与交互（`web/apps/desktop/src/components/TranscriptReader.tsx`）；
+  「用户提问」判定口径（`crates/tcer-core/src/user_input.rs`）；以及 `crates/tcer-core/src/readers/claude.rs`
+  中的头尾采样与时间戳解析。
 
 ```
 MIT License
@@ -39,9 +39,9 @@ SOFTWARE.
 
 ## lucide
 
-- 上游：https://lucide.dev （lucide-static 0.542.0）
+- 上游：https://lucide.dev （`lucide-react`）
 - 许可证：ISC（部分源自 Feather，MIT）
-- 用途：`TCER/gui/assets/ui-*.png` 全部 UI 图标，由 `scripts/build_icons.py` 从 lucide SVG 光栅化生成。
+- 用途：`web/` 桌面观测台与团队服务端界面的全部线性矢量图标。
 
 ```
 ISC License
