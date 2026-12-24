@@ -13,6 +13,12 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    proxy: {
+      "/__tcer_ipc": {
+        target: "http://127.0.0.1:1421",
+        changeOrigin: false,
+      },
+    },
   },
   build: {
     target: "es2022",

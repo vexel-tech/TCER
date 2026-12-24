@@ -33,6 +33,13 @@ function waddingtonPotential(ds: number, costFrac: number): number {
   return vDirac + ridge + driftTrap + costGravity;
 }
 
+const LOGICAL_W = 780;
+const LOGICAL_H = 300;
+const PAD_L = 54;
+const PAD_R = 24;
+const PAD_T = 22;
+const PAD_B = 36;
+
 export function WaddingtonPhasePortrait({
   dynamics,
   onSelectTurn,
@@ -42,6 +49,7 @@ export function WaddingtonPhasePortrait({
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [selectedIdx, setSelectedIdx] = useState<number>(0);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const trajectory: PhaseTrajectoryPoint[] = useMemo(() => {
     if (!dynamics || typeof dynamics !== "object") return [];
@@ -87,25 +95,23 @@ export function WaddingtonPhasePortrait({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+    canvas.width = Math.round(LOGICAL_W * dpr);
+    canvas.height = Math.round(LOGICAL_H * dpr);
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const W = canvas.width;
-    const H = canvas.height;
-    const padL = 52;
-    const padR = 22;
-    const padT = 20;
-    const padB = 36;
-    const pW = W - padL - padR;
-    const pH = H - padT - padB;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const pW = LOGICAL_W - PAD_L - PAD_R;
+    const pH = LOGICAL_H - PAD_T - PAD_B;
 
-    ctx.clearRect(0, 0, W, H);
-    ctx.fillStyle = "#0b0d12";
-    ctx.fillRect(0, 0, W, H);
+    ctx.clearRect(0, 0, LOGICAL_W, LOGICAL_H);
+    ctx.fillStyle = "#0a0c10";
+    ctx.fillRect(0, 0, LOGICAL_W, LOGICAL_H);
 
     // Draw Waddington potential contour field U(ds, c)
-    const cols = 88;
-    const rows = 56;
+    const cols = 96;
+    const rows = 60;
     const cellW = pW / cols;
     const cellH = pH / rows;
     for (let r = 0; r < rows; r++) {
@@ -114,84 +120,134 @@ export function WaddingtonPhasePortrait({
         const ds = c / Math.max(1, cols - 1);
         const u = waddingtonPotential(ds, cFrac);
         const norm = Math.max(0, Math.min(1, u / 1.65));
-        // Deep blue valley (Dirac attractor ds->0) -> slate ridge -> amber/red drift trap
-        const red = Math.round(18 + norm * 165 + (ds > 0.62 ? 35 : 0));
-        const green = Math.round(28 + (1 - Math.abs(norm - 0.45)) * 62);
-        const blue = Math.round(68 + (1 - norm) * 145);
-        ctx.fillStyle = `rgba(${red}, ${green}, ${blue}, 0.52)`;
+        const red = Math.round(14 + norm * 168 + (ds > 0.62 ? 36 : 0));
+        const green = Math.round(32 + (1 - Math.abs(norm - 0.42)) * 66);
+        const blue = Math.round(72 + (1 - norm) * 145);
+        ctx.fillStyle = `rgba(${red}, ${green}, ${blue}, 0.54)`;
         ctx.fillRect(
-          padL + c * cellW,
-          padT + r * cellH,
+          PAD_L + c * cellW,
+          PAD_T + r * cellH,
           Math.ceil(cellW),
           Math.ceil(cellH),
         );
       }
     }
 
-    // Grid & attractor labels
-    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    // Subtle contour gridlines
+    ctx.strokeStyle = "rgba(255,255,255,0.08)";
     ctx.lineWidth = 1;
-    ctx.strokeRect(padL, padT, pW, pH);
+    for (const f of [0.25, 0.5, 0.75]) {
+      ctx.beginPath();
+      ctx.moveTo(PAD_L + pW * f, PAD_T);
+      ctx.lineTo(PAD_L + pW * f, PAD_T + pH);
+      ctx.stroke();
+    }
+    ctx.strokeStyle = "rgba(255,255,255,0.14)";
+    ctx.strokeRect(PAD_L, PAD_T, pW, pH);
 
-    ctx.fillStyle = "rgba(147, 197, 253, 0.85)";
-    ctx.font = "11px sans-serif";
-    ctx.fillText("收敛谷 (ds → 0)", padL + 8, padT + 16);
-    ctx.fillStyle = "rgba(252, 165, 165, 0.85)";
-    ctx.fillText("发散陷阱 (ds → 1)", padL + pW - 106, padT + pH - 10);
+    ctx.fillStyle = "rgba(125, 211, 252, 0.9)";
+    ctx.font = "600 11px Inter, sans-serif";
+    ctx.fillText("← 目标吸引子收敛谷 (ds → 0)", PAD_L + 10, PAD_T + 17);
+    ctx.fillStyle = "rgba(252, 165, 165, 0.9)";
+    ctx.fillText("亚稳态发散陷阱 (ds → 1) →", PAD_L + pW - 146, PAD_T + pH - 10);
 
-    ctx.fillStyle = "#9ca3af";
-    ctx.fillText("语义距离 ds (0 → 1)", padL + pW / 2 - 48, H - 10);
+    ctx.fillStyle = "#9aa3b2";
+    ctx.font = "11px Inter, sans-serif";
+    ctx.fillText("语义距离 ds (0.0 → 1.0)", PAD_L + pW / 2 - 56, LOGICAL_H - 10);
+
+    ctx.save();
+    ctx.translate(16, PAD_T + pH / 2 + 34);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText("累计成本演化", 0, 0);
+    ctx.restore();
 
     // Trajectory polyline + directional nodes
     if (trajectory.length > 0) {
       ctx.beginPath();
       trajectory.forEach((pt, idx) => {
-        const x = padL + (pt.ds ?? 0.5) * pW;
-        const y = padT + Math.min(1, pt.cost_fraction ?? 0) * pH;
+        const x = PAD_L + (pt.ds ?? 0.5) * pW;
+        const y = PAD_T + Math.min(1, pt.cost_fraction ?? 0) * pH;
         if (idx === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
-      ctx.strokeStyle = "#f8fafc";
+      ctx.strokeStyle = "rgba(248, 250, 252, 0.92)";
       ctx.lineWidth = 2.2;
       ctx.stroke();
 
       trajectory.forEach((pt, idx) => {
-        const x = padL + (pt.ds ?? 0.5) * pW;
-        const y = padT + Math.min(1, pt.cost_fraction ?? 0) * pH;
-        const isSel = idx === selectedIdx;
+        const x = PAD_L + (pt.ds ?? 0.5) * pW;
+        const y = PAD_T + Math.min(1, pt.cost_fraction ?? 0) * pH;
+        const isSel = idx === (hoverIdx ?? selectedIdx);
         const isHighRisk = (pt.ds ?? 0) >= 0.62;
+        if (isSel) {
+          ctx.beginPath();
+          ctx.arc(x, y, 12, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
+          ctx.fill();
+        }
         ctx.beginPath();
-        ctx.arc(x, y, isSel ? 7 : 4.6, 0, Math.PI * 2);
+        ctx.arc(x, y, isSel ? 6.8 : 4.8, 0, Math.PI * 2);
         ctx.fillStyle =
-          idx === 0
+          idx === trajectory.length - 1 && (pt.ds ?? 1) <= 0.2
             ? "#22c55e"
             : isHighRisk
               ? "#ef4444"
               : "#38bdf8";
         ctx.fill();
-        ctx.lineWidth = isSel ? 2.4 : 1.2;
+        ctx.lineWidth = isSel ? 2.2 : 1.3;
         ctx.strokeStyle = "#ffffff";
         ctx.stroke();
 
         ctx.fillStyle = "#ffffff";
-        ctx.font = "10px monospace";
-        ctx.fillText(`T${pt.turn}`, x + 7, y - 5);
+        ctx.font = "600 10.5px JetBrains Mono, monospace";
+        ctx.fillText(`T${pt.turn}`, x + 8, y - 6);
       });
     }
-  }, [trajectory, selectedIdx]);
+  }, [trajectory, selectedIdx, hoverIdx]);
 
   if (trajectory.length === 0) {
     return null;
   }
 
-  const active = trajectory[selectedIdx] ?? trajectory[0];
+  const findNearestPoint = (e: React.MouseEvent<HTMLCanvasElement>): number | null => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    const mx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * LOGICAL_W;
+    const my = ((e.clientY - rect.top) / Math.max(1, rect.height)) * LOGICAL_H;
+    const pW = LOGICAL_W - PAD_L - PAD_R;
+    const pH = LOGICAL_H - PAD_T - PAD_B;
+    let bestIdx: number | null = null;
+    let bestDist = 24;
+    trajectory.forEach((pt, idx) => {
+      const x = PAD_L + (pt.ds ?? 0.5) * pW;
+      const y = PAD_T + Math.min(1, pt.cost_fraction ?? 0) * pH;
+      const dist = Math.hypot(mx - x, my - y);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
+    });
+    return bestIdx;
+  };
+
+  const focusIdx = hoverIdx ?? selectedIdx;
+  const active = trajectory[focusIdx] ?? trajectory[0];
   const damping =
     typeof dynamics?.cybernetic_damping === "number"
       ? (dynamics.cybernetic_damping as number)
-      : null;
-  const dampingLabel =
-    typeof dynamics?.damping_label === "string"
-      ? (dynamics.damping_label as string)
+      : typeof dynamics?.damping_ratio === "number"
+        ? (dynamics.damping_ratio as number)
+        : null;
+  const verdictLabel =
+    typeof dynamics?.verdict_label === "string"
+      ? (dynamics.verdict_label as string)
+      : typeof dynamics?.damping_label === "string"
+        ? (dynamics.damping_label as string)
+        : null;
+  const caps =
+    dynamics?.capabilities && typeof dynamics.capabilities === "object"
+      ? (dynamics.capabilities as Record<string, unknown>)
       : null;
 
   return (
@@ -199,24 +255,80 @@ export function WaddingtonPhasePortrait({
       <div className="card-header">
         <h3 className="card-title">
           <span>Waddington 相空间势能地形与收敛轨迹</span>
-          {dampingLabel && <Badge tone="orch">{dampingLabel}</Badge>}
+          {verdictLabel && <Badge tone="success">{verdictLabel}</Badge>}
         </h3>
         {damping !== null && (
           <span className="tcer-num" style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-            控制论阻尼比 ζ = {damping.toFixed(2)}
+            控制论阻尼比 ζ = <strong style={{ color: "var(--fg-white)" }}>{damping.toFixed(2)}</strong>
           </span>
         )}
       </div>
 
+      {/* 4-Capability Telemetry Chips Cabin */}
+      {caps && (
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+            gap: 8,
+            marginBottom: 12,
+          }}
+        >
+          {[
+            ["intent_entropy_reduction", "意图降熵"],
+            ["drift_sensitivity", "偏离敏锐"],
+            ["feedback_convergence", "反馈收敛"],
+            ["cognitive_balance", "认知平衡"],
+          ].map(([k, lbl]) => {
+            const v = caps[k];
+            if (v === undefined || v === null) return null;
+            return (
+              <div
+                key={k}
+                style={{
+                  padding: "7px 10px",
+                  borderRadius: 6,
+                  background: "var(--bg-1)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <span style={{ fontSize: 11.5, color: "var(--fg-secondary)" }}>
+                  {lbl}
+                </span>
+                <span
+                  className="tcer-num"
+                  style={{ fontWeight: 650, color: "var(--accent-orch-bright)" }}
+                >
+                  {String(v)}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       <canvas
         ref={canvasRef}
-        width={760}
-        height={320}
         style={{
           width: "100%",
           height: "auto",
           borderRadius: 8,
           border: "1px solid var(--border-subtle)",
+          cursor: hoverIdx !== null ? "pointer" : "crosshair",
+          display: "block",
+        }}
+        onMouseMove={(e) => setHoverIdx(findNearestPoint(e))}
+        onMouseLeave={() => setHoverIdx(null)}
+        onClick={(e) => {
+          const hit = findNearestPoint(e);
+          if (hit !== null) {
+            setSelectedIdx(hit);
+            const pt = trajectory[hit];
+            if (pt) onSelectTurn?.(pt.turn);
+          }
         }}
       />
 
@@ -225,7 +337,7 @@ export function WaddingtonPhasePortrait({
           marginTop: 10,
           display: "flex",
           alignItems: "center",
-          gap: 8,
+          gap: 7,
           flexWrap: "wrap",
         }}
       >
@@ -233,14 +345,15 @@ export function WaddingtonPhasePortrait({
           <button
             key={`${pt.turn}-${idx}`}
             type="button"
-            className={`btn btn-sm ${idx === selectedIdx ? "btn-primary" : ""}`}
+            className={`btn btn-sm ${idx === focusIdx ? "btn-primary" : ""}`}
             onClick={() => {
               setSelectedIdx(idx);
               onSelectTurn?.(pt.turn);
             }}
           >
             T{pt.turn}
-            {pt.user_turn ? ` (U${pt.user_turn})` : ""} · ds={(pt.ds ?? 0).toFixed(2)}
+            {pt.user_turn ? ` (U${pt.user_turn})` : ""} · ds=
+            {(pt.ds ?? 0).toFixed(2)}
           </button>
         ))}
       </div>
@@ -256,10 +369,10 @@ export function WaddingtonPhasePortrait({
             fontSize: 12.5,
           }}
         >
-          <div style={{ fontWeight: 600, marginBottom: 3 }}>
-            节点 T{active.turn}
+          <div style={{ fontWeight: 600, marginBottom: 2 }}>
+            节点 T{active.turn} · 语义距离 ds = {(active.ds ?? 0).toFixed(2)}
             {active.regime ? ` · 相态：${active.regime}` : ""}
-            {active.event ? ` · 事件：${active.event}` : ""}
+            {active.event ? ` · ${active.event}` : ""}
           </div>
           {active.note && (
             <div style={{ color: "var(--fg-secondary)" }}>{active.note}</div>

@@ -2,6 +2,11 @@ import React, { useMemo } from "react";
 import { CopyButton } from "./primitives";
 import type { DiffLine } from "./types";
 
+function diffKind(ln: DiffLine): string {
+  const k = ln.type || ln.line_type || ln.kind || "context";
+  return k === "ctx" ? "context" : k;
+}
+
 /**
  * Parse raw unified diff text on the client when `DiffLine[]` wasn't pre-supplied.
  */
@@ -18,7 +23,7 @@ export function parseUnifiedDiffClient(raw: string): DiffLine[] {
       oldNo = Number(hunk[1]);
       newNo = Number(hunk[2]);
       inHunk = true;
-      out.push({ kind: "hunk", old_lineno: null, new_lineno: null, text: ln });
+      out.push({ type: "hunk", old_no: null, new_no: null, text: ln });
       continue;
     }
     if (!inHunk) {
@@ -28,30 +33,30 @@ export function parseUnifiedDiffClient(raw: string): DiffLine[] {
         ln.startsWith("diff ") ||
         ln.startsWith("index ")
       ) {
-        out.push({ kind: "meta", old_lineno: null, new_lineno: null, text: ln });
+        out.push({ type: "meta", old_no: null, new_no: null, text: ln });
         continue;
       }
     }
-    if (inHunk && ln.startsWith("+") && !ln.startsWith("+++")) {
+    if (ln.startsWith("+") && !ln.startsWith("+++")) {
       out.push({
-        kind: "add",
-        old_lineno: null,
-        new_lineno: newNo++,
+        type: "add",
+        old_no: null,
+        new_no: inHunk ? newNo++ : null,
         text: ln.slice(1),
       });
-    } else if (inHunk && ln.startsWith("-") && !ln.startsWith("---")) {
+    } else if (ln.startsWith("-") && !ln.startsWith("---")) {
       out.push({
-        kind: "del",
-        old_lineno: oldNo++,
-        new_lineno: null,
+        type: "del",
+        old_no: inHunk ? oldNo++ : null,
+        new_no: null,
         text: ln.slice(1),
       });
     } else {
       const content = inHunk && ln.startsWith(" ") ? ln.slice(1) : ln;
       out.push({
-        kind: "ctx",
-        old_lineno: inHunk ? oldNo++ : null,
-        new_lineno: inHunk ? newNo++ : null,
+        type: "context",
+        old_no: inHunk ? oldNo++ : null,
+        new_no: inHunk ? newNo++ : null,
         text: content,
       });
     }
@@ -77,9 +82,12 @@ export function DiffViewer({
   }, [lines, rawDiff]);
 
   const extractedNew = useMemo(() => {
-    if (newCode !== undefined) return newCode;
+    if (newCode !== undefined && newCode.length > 0) return newCode;
     return parsed
-      .filter((l) => l.kind === "add" || l.kind === "ctx")
+      .filter((l) => {
+        const k = diffKind(l);
+        return k === "add" || k === "context";
+      })
       .map((l) => l.text)
       .join("\n");
   }, [parsed, newCode]);
@@ -88,8 +96,9 @@ export function DiffViewer({
     let added = 0;
     let deleted = 0;
     for (const l of parsed) {
-      if (l.kind === "add") added++;
-      if (l.kind === "del") deleted++;
+      const k = diffKind(l);
+      if (k === "add") added++;
+      if (k === "del") deleted++;
     }
     return { added, deleted };
   }, [parsed]);
@@ -117,25 +126,47 @@ export function DiffViewer({
       </div>
       <div className="diff-scroll">
         {parsed.map((ln, idx) => {
+          const k = diffKind(ln);
+          if (k === "gap") {
+            return (
+              <div key={idx} className="diff-row diff-row-hunk">
+                <span className="tcer-gutter">⋯</span>
+                <span className="tcer-gutter">⋯</span>
+                <span className="tcer-gutter" style={{ minWidth: 18 }} />
+                <span className="diff-code">⋯</span>
+              </div>
+            );
+          }
+          if (k === "file") {
+            return (
+              <div key={idx} className="diff-row diff-row-hunk">
+                <span className="tcer-gutter" />
+                <span className="tcer-gutter" />
+                <span className="tcer-gutter" style={{ minWidth: 18 }} />
+                <span className="diff-code">{ln.path || ln.text}</span>
+              </div>
+            );
+          }
+          const oldNo = ln.old_no ?? ln.old_lineno ?? "";
+          const newNo = ln.new_no ?? ln.new_lineno ?? "";
           const rowClass =
-            ln.kind === "add"
+            k === "add"
               ? "diff-row diff-row-add"
-              : ln.kind === "del"
+              : k === "del"
                 ? "diff-row diff-row-del"
-                : ln.kind === "hunk"
+                : k === "hunk"
                   ? "diff-row diff-row-hunk"
                   : "diff-row";
-          const prefix =
-            ln.kind === "add" ? "+" : ln.kind === "del" ? "-" : " ";
+          const prefix = k === "add" ? "+" : k === "del" ? "-" : " ";
           return (
             <div key={idx} className={rowClass}>
-              <span className="tcer-gutter">{ln.old_lineno ?? ""}</span>
-              <span className="tcer-gutter">{ln.new_lineno ?? ""}</span>
+              <span className="tcer-gutter">{oldNo}</span>
+              <span className="tcer-gutter">{newNo}</span>
               <span
                 className="tcer-gutter"
                 style={{ minWidth: 18, paddingRight: 4, textAlign: "center" }}
               >
-                {ln.kind === "hunk" || ln.kind === "meta" ? "" : prefix}
+                {k === "hunk" || k === "meta" ? "" : prefix}
               </span>
               <span className="diff-code">{ln.text}</span>
             </div>
@@ -155,12 +186,12 @@ export function CodeBlock({
   code: string;
   maxHeight?: number;
 }) {
-  const lines = useMemo(() => code.replace(/\r\n/g, "\n").split("\n"), [code]);
+  const lines = useMemo(() => (code || "").replace(/\r\n/g, "\n").split("\n"), [code]);
   return (
     <div className="diff-box">
       <div className="diff-toolbar">
         <span>{title || `${lines.length} 行`}</span>
-        <CopyButton text={code} label="复制全文" className="btn btn-sm" />
+        <CopyButton text={code || ""} label="复制全文" className="btn btn-sm" />
       </div>
       <div className="diff-scroll" style={{ maxHeight, padding: "6px 0" }}>
         {lines.map((ln, idx) => (

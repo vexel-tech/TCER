@@ -239,8 +239,6 @@ export interface ReconciliationLedger {
   native_only: number;
   duplicate_t3: number;
   conflict: number;
-  loc_duplicate: number;
-  user_msg_duplicate: number;
 }
 
 export interface SessionMeta {
@@ -382,17 +380,19 @@ export interface FileHotspot {
 }
 
 export interface ModelSwitchStats {
-  multi_model_sessions: number;
-  total_sessions: number;
-  total_switches: number;
-  top_pairs: [[string, string], number][];
+  single_model_sessions: number;
+  switch_sessions: number;
+  switch_count: number;
+  delegations: number;
+  escalations: number;
 }
 
 export interface ToolProfile {
-  total_calls: number;
-  total_errors: number;
-  by_category: Record<string, number>;
-  top_tools: [string, number, number][];
+  skills: [string, number][];
+  agents: [string, number][];
+  mcp: [string, number][];
+  skills_sessions: number;
+  mcp_sessions: number;
 }
 
 export interface MeteringBadgeDto {
@@ -524,9 +524,14 @@ export interface RealProjectSummaryRow {
 export type ContentRef = Record<string, unknown>;
 
 export interface DiffLine {
-  kind: "hunk" | "add" | "del" | "ctx" | "meta" | string;
-  old_lineno: number | null;
-  new_lineno: number | null;
+  type?: "file" | "gap" | "hunk" | "add" | "del" | "context" | "meta" | string;
+  line_type?: "hunk" | "add" | "del" | "context" | "meta" | string;
+  kind?: "hunk" | "add" | "del" | "ctx" | "context" | "meta" | string;
+  path?: string;
+  old_no?: number | null;
+  new_no?: number | null;
+  old_lineno?: number | null;
+  new_lineno?: number | null;
   text: string;
 }
 
@@ -565,10 +570,18 @@ export interface ToolResultBlock {
 export interface ToolStep {
   id: string;
   message_index: number;
-  call: ToolCallBlock;
+  call: ToolCallBlock | null;
   result: ToolResultBlock | null;
   status: string;
   cost: { tokens: number | null; cost_usd: number | null } | null;
+}
+
+export interface ThinkingBlockDto {
+  text: string;
+  summary: string | null;
+  redacted: boolean;
+  duration_ms: number | null;
+  full: ContentRef | null;
 }
 
 export type TranscriptStep =
@@ -576,11 +589,12 @@ export type TranscriptStep =
   | {
       kind: "thinking";
       id: string;
-      summary: string | null;
-      text: string;
-      redacted: boolean;
-      duration_ms: number | null;
-      full: ContentRef | null;
+      block?: ThinkingBlockDto;
+      summary?: string | null;
+      text?: string;
+      redacted?: boolean;
+      duration_ms?: number | null;
+      full?: ContentRef | null;
     }
   | { kind: "note"; id: string; text: string }
   | {
@@ -597,7 +611,13 @@ export type TranscriptStep =
       block: { kind: string; text: string | null; url: string | null; full: ContentRef | null };
       body: string | null;
     }
-  | { kind: "image"; id: string; media_type: string; path: string | null };
+  | {
+      kind: "image";
+      id: string;
+      image?: { media_type: string; path: string | null; alt: string | null };
+      media_type?: string;
+      path?: string | null;
+    };
 
 export interface TurnSummary {
   tool_count: number;
@@ -663,32 +683,47 @@ export type TranscriptRow =
   | { kind: "turn_divider"; key: string; turn: number };
 
 export interface TurnIndexEntry {
-  index: number;
-  key: string;
-  preview: string;
+  turn_id?: string;
+  turn_index?: number;
+  question_preview?: string;
+  step_count?: number;
+  error_count?: number;
+  has_error?: boolean;
+  has_final_reply?: boolean;
+  index?: number;
+  key?: string;
+  preview?: string;
   ts: number | null;
-  has_failure: boolean;
-  has_change: boolean;
+  has_failure?: boolean;
+  has_change?: boolean;
   aborted: boolean;
 }
 
 export interface TurnTelemetry {
   turn_index: number;
-  tokens: number;
-  cost_usd: number;
-  added_lines: number;
-  removed_lines: number;
-  duration_ms: number | null;
-  failures: number;
+  total_tokens?: number;
+  tokens?: number;
+  cost_usd: number | null;
+  added?: number;
+  removed?: number;
+  added_lines?: number;
+  removed_lines?: number;
+  has_code_change?: boolean;
+  is_hotspot?: boolean;
+  duration_ms?: number | null;
+  failures?: number;
   model: string | null;
 }
 
 export interface FileChangeEntry {
   path: string;
+  display_path?: string;
   ops: string[];
   added: number;
   removed: number;
-  turns: number[];
+  edit_count?: number;
+  turn_indices?: number[];
+  turns?: number[];
 }
 
 export interface Transcript {
@@ -712,42 +747,45 @@ export interface Artifact {
   session_id: string;
   session_title: string;
   project: string;
-  kind: string;
-  name: string;
   path: string;
+  kind: string;
+  zone: string;
   size: number;
-  mtime_ms: number;
+  mtime_ns: number;
+  count: number;
 }
 
 export interface Misconception {
+  role: string;
   wrong: string;
-  why_wrong: string;
+  actual: string;
 }
 
 export interface TermEntry {
   slug: string;
-  canonical: string;
-  aliases: string[];
+  pref_label: string;
+  term_en: string;
+  alt_labels: string[];
+  mda_layer: "mechanics" | "dynamics" | "aesthetics" | "" | string;
   status: "active" | "draft" | "deprecated" | string;
-  mda_layer: "mechanics" | "dynamics" | "aesthetics" | "cross" | string;
+  owner: string;
   definition: string;
   renderings: Record<string, string>;
   misconceptions: Misconception[];
-  related: string[];
-  owner: string;
-  updated_at: string;
+  notes: string;
 }
 
 export interface Termbase {
-  schema_version: number;
-  project: string;
+  version: number;
   terms: TermEntry[];
+  errors?: string[];
 }
 
 export interface TermHit {
   term: TermEntry;
-  matched_surface: string;
+  matched_label: string;
   start: number;
   end: number;
-  is_alias: boolean;
+  byte_start: number;
+  byte_end: number;
 }

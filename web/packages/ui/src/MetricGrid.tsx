@@ -36,7 +36,7 @@ export function FeaturedKpiStrip({
   const keys =
     schema.featured_keys.length > 0
       ? schema.featured_keys
-      : ["net_loc", "cost", "tcer", "cpe", "chr", "churn_ratio", "tool_error_rate"];
+      : ["total_tokens", "chr", "net_loc", "cost", "tcer"];
 
   return (
     <div className="kpi-grid">
@@ -56,7 +56,7 @@ export function FeaturedKpiStrip({
             key={k}
             label={def.name}
             value={val}
-            compound={def.level === "compound"}
+            compound={def.level === "compound" || def.fmt === "money"}
             tip={`${def.tip}${def.unit ? `（单位：${def.unit}）` : ""}`}
             sub={[def.unit, sentimentLabel, isApprox ? "估算值" : undefined]
               .filter(Boolean)
@@ -86,16 +86,27 @@ export function MetricGrid({
 }) {
   const [activeGroup, setActiveGroup] = useState<string>("all");
   const [search, setSearch] = useState<string>("");
+  const [hideEmpty, setHideEmpty] = useState<boolean>(false);
   const [showTips, setShowTips] = useState<boolean>(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [inspected, setInspected] = useState<{
+    groupId: string;
+    metric: MetricDef;
+  } | null>(null);
 
   const q = search.trim().toLowerCase();
   const approxSet = useMemo(() => new Set(schema.approx_keys), [schema.approx_keys]);
+
+  const isEmptyVal = (val: string) =>
+    !val || val === "-" || val === schema.unsupported_label || val === "不适用";
 
   const filteredGroups = useMemo(() => {
     return schema.groups
       .filter((g) => activeGroup === "all" || g.id === activeGroup)
       .map((g) => {
         const matchMetric = (m: MetricDef) => {
+          const val = displayValues[m.key] ?? "-";
+          if (hideEmpty && isEmptyVal(val)) return false;
           if (!q) return true;
           return (
             m.name.toLowerCase().includes(q) ||
@@ -103,6 +114,14 @@ export function MetricGrid({
             m.tip.toLowerCase().includes(q)
           );
         };
+        const allInGroup =
+          g.subgroups && g.subgroups.length > 0
+            ? g.subgroups.flatMap((sg) => sg.metrics)
+            : g.metrics;
+        const activeCount = allInGroup.filter(
+          (m) => !isEmptyVal(displayValues[m.key] ?? "-"),
+        ).length;
+
         if (g.subgroups && g.subgroups.length > 0) {
           const sgs = g.subgroups
             .map((sg) => ({
@@ -110,39 +129,78 @@ export function MetricGrid({
               metrics: sg.metrics.filter(matchMetric),
             }))
             .filter((sg) => sg.metrics.length > 0);
-          return { ...g, subgroups: sgs, metrics: [] };
+          return {
+            ...g,
+            subgroups: sgs,
+            metrics: [],
+            totalCount: allInGroup.length,
+            activeCount,
+          };
         }
-        return { ...g, metrics: g.metrics.filter(matchMetric), subgroups: null };
+        return {
+          ...g,
+          metrics: g.metrics.filter(matchMetric),
+          subgroups: null,
+          totalCount: allInGroup.length,
+          activeCount,
+        };
       })
       .filter(
         (g) =>
           g.metrics.length > 0 ||
           (g.subgroups !== null && g.subgroups.length > 0),
       );
-  }, [schema.groups, activeGroup, q]);
+  }, [schema.groups, activeGroup, q, hideEmpty, displayValues]);
 
-  const renderMetricCell = (m: MetricDef) => {
+  const toggleCollapse = (gid: string) => {
+    setCollapsedGroups((prev) => ({ ...prev, [gid]: !prev[gid] }));
+  };
+
+  const renderMetricCell = (groupId: string, m: MetricDef) => {
     const val = displayValues[m.key] ?? "-";
     const isNa = val === schema.unsupported_label || val === "不适用";
+    const isDash = val === "-";
     const isCompound = m.level === "compound";
+    const isMoney = m.fmt === "money" && !isNa && !isDash;
     const isApprox = approxSet.has(m.key);
     const sentimentText =
       m.sentiment === "up" ? "↑" : m.sentiment === "down" ? "↓" : "";
+    const isInspected = inspected?.metric.key === m.key;
 
     return (
       <div
         key={m.key}
-        className="metric-cell"
-        title={`${m.name}${m.unit ? ` (${m.unit})` : ""}\n${m.tip}`}
+        className={`metric-cell ${isNa || isDash ? "metric-cell-dim" : ""} ${
+          isInspected ? "inspected" : ""
+        }`}
         style={{ cursor: onSelectMetric ? "pointer" : "default" }}
-        onClick={() => onSelectMetric?.(m)}
+        onMouseEnter={() => setInspected({ groupId, metric: m })}
+        onClick={() => {
+          setInspected({ groupId, metric: m });
+          onSelectMetric?.(m);
+        }}
       >
         <div className="metric-cell-top">
-          <span style={{ fontWeight: 500, color: "var(--fg-secondary)" }}>
+          <span
+            style={{
+              fontWeight: 500,
+              color: "var(--fg-secondary)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
             {m.name}
             {isApprox ? " ≈" : ""}
           </span>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              flexShrink: 0,
+            }}
+          >
             {m.unit && (
               <span style={{ fontSize: 10.5, color: "var(--fg-muted)" }}>
                 {m.unit}
@@ -165,7 +223,13 @@ export function MetricGrid({
         </div>
         <div
           className={`metric-cell-val ${
-            isNa ? "" : isCompound ? "metric-val-compound" : "metric-val-basic"
+            isNa
+              ? ""
+              : isCompound
+                ? "metric-val-compound"
+                : isMoney
+                  ? "metric-val-cost"
+                  : "metric-val-basic"
           }`}
         >
           {isNa ? <span className="metric-val-na">{val}</span> : val}
@@ -177,14 +241,15 @@ export function MetricGrid({
 
   return (
     <div>
+      {/* Single-Row Precision Toolbar */}
       <div
         style={{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 12,
+          gap: 10,
           flexWrap: "wrap",
-          marginBottom: 12,
+          marginBottom: 10,
         }}
       >
         <div className="seg-tabs" style={{ flexWrap: "wrap" }}>
@@ -207,74 +272,159 @@ export function MetricGrid({
           ))}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
-            <span style={{ color: "var(--metric-basic)", fontWeight: 600 }}>●</span>{" "}
-            白色=实测真值{" "}
-            <span
-              style={{
-                color: "var(--metric-compound)",
-                fontWeight: 600,
-                marginLeft: 6,
-              }}
-            >
-              ●
-            </span>{" "}
-            琥珀色=含基准参考
-          </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <button
             type="button"
-            className="btn btn-sm"
+            className={`btn btn-sm ${hideEmpty ? "btn-primary" : ""}`}
+            title="隐藏当前会话未触发或数据源不适用的空指标项"
+            onClick={() => setHideEmpty((v) => !v)}
+          >
+            {hideEmpty ? "已过滤空项" : "仅看有效值"}
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${showTips ? "btn-orch" : ""}`}
             onClick={() => setShowTips((v) => !v)}
           >
-            {showTips ? "隐藏释义" : "展开释义"}
+            {showTips ? "收起格内释义" : "展开释义"}
           </button>
           <input
             type="search"
             className="input"
-            placeholder="搜索指标名称、缩写或口径…"
-            style={{ width: 210 }}
+            placeholder="搜索指标名或口径…"
+            style={{ width: 185, padding: "4.5px 9px" }}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
         </div>
       </div>
 
+      {/* Live Hover Formula & Ground-Truth Legend Strip (Zero Layout Jump) */}
+      <div className="metric-inspector-bar">
+        {inspected ? (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+              minWidth: 0,
+            }}
+          >
+            <Badge tone="neutral">{inspected.groupId}</Badge>
+            <strong style={{ color: "var(--fg-white)" }}>
+              {inspected.metric.name}
+            </strong>
+            {inspected.metric.unit && (
+              <span style={{ color: "var(--fg-muted)", fontSize: 11.5 }}>
+                ({inspected.metric.unit})
+              </span>
+            )}
+            <Badge
+              tone={inspected.metric.level === "compound" ? "warn" : "native"}
+            >
+              {inspected.metric.level === "compound"
+                ? "含基准参考"
+                : "实测基准真值"}
+            </Badge>
+            <span style={{ color: "var(--fg-secondary)" }}>
+              {inspected.metric.tip}
+            </span>
+          </div>
+        ) : (
+          <span style={{ color: "var(--fg-secondary)" }}>
+            <span style={{ color: "var(--metric-basic)", fontWeight: 700 }}>
+              ●
+            </span>{" "}
+            白色 = 纯实测基准真值{" "}
+            <span
+              style={{
+                color: "var(--metric-compound)",
+                fontWeight: 700,
+                marginLeft: 10,
+              }}
+            >
+              ●
+            </span>{" "}
+            琥珀黄 = 含基准或拟合参数参考 · 悬停任意指标可在此检视完整计算公式与口径说明
+          </span>
+        )}
+      </div>
+
+      {/* 6-Group Collapsible Accordion Cards */}
       <div className="metric-groups-stack">
-        {filteredGroups.map((g) => (
-          <div key={g.id} className="card">
-            <div className="card-header">
-              <h3 className="card-title">
-                <Badge tone="neutral">{g.id}</Badge>
-                <span>{g.name}</span>
-              </h3>
-            </div>
-            {g.subgroups && g.subgroups.length > 0 ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {g.subgroups.map((sg) => (
-                  <div key={sg.name}>
+        {filteredGroups.map((g) => {
+          const isCollapsed = Boolean(collapsedGroups[g.id]);
+          return (
+            <div key={g.id} className="metric-group-card">
+              <button
+                type="button"
+                className={`metric-group-header ${!isCollapsed ? "open" : ""}`}
+                onClick={() => toggleCollapse(g.id)}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span
+                    style={{
+                      color: "var(--fg-muted)",
+                      fontSize: 12,
+                      width: 12,
+                      display: "inline-block",
+                    }}
+                  >
+                    {isCollapsed ? "▸" : "▾"}
+                  </span>
+                  <Badge tone="neutral">{g.id}</Badge>
+                  <span style={{ fontWeight: 600, fontSize: 13.5 }}>
+                    {g.name}
+                  </span>
+                </div>
+                <span
+                  className="tcer-num"
+                  style={{ fontSize: 11.5, color: "var(--fg-muted)" }}
+                >
+                  有效 {g.activeCount} / {g.totalCount} 项
+                </span>
+              </button>
+
+              {!isCollapsed && (
+                <div className="metric-group-body">
+                  {g.subgroups && g.subgroups.length > 0 ? (
                     <div
                       style={{
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        color: "var(--fg-secondary)",
-                        marginBottom: 6,
-                        paddingLeft: 2,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 12,
                       }}
                     >
-                      {sg.name}
+                      {g.subgroups.map((sg) => (
+                        <div key={sg.name}>
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 600,
+                              color: "var(--fg-secondary)",
+                              marginBottom: 6,
+                              paddingLeft: 2,
+                            }}
+                          >
+                            {sg.name}
+                          </div>
+                          <div className="metric-subgrid">
+                            {sg.metrics.map((m) => renderMetricCell(g.id, m))}
+                          </div>
+                        </div>
+                      ))}
                     </div>
+                  ) : (
                     <div className="metric-subgrid">
-                      {sg.metrics.map(renderMetricCell)}
+                      {g.metrics.map((m) => renderMetricCell(g.id, m))}
                     </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="metric-subgrid">{g.metrics.map(renderMetricCell)}</div>
-            )}
-          </div>
-        ))}
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -303,8 +453,8 @@ export function ModelComparisonGrid({
         <div
           className="card"
           style={{
-            borderColor: "rgba(245, 158, 11, 0.35)",
-            background: "rgba(245, 158, 11, 0.08)",
+            borderColor: "rgba(245, 158, 11, 0.3)",
+            background: "rgba(245, 158, 11, 0.07)",
             fontSize: 12,
             color: "#fde68a",
           }}
@@ -315,24 +465,46 @@ export function ModelComparisonGrid({
         </div>
       )}
 
-      {/* Share Overview Bar */}
+      {/* Share Overview Bar (with Explicit Dual-Bar Legend) */}
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">模型成本与用量份额分布</h3>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 14,
+              fontSize: 11.5,
+              color: "var(--fg-secondary)",
+            }}
+          >
+            <span>
+              <i style={{ color: "var(--accent-native)", fontStyle: "normal" }}>
+                ■
+              </i>{" "}
+              计费成本份额
+            </span>
+            <span>
+              <i style={{ color: "var(--accent-orch)", fontStyle: "normal" }}>
+                ■
+              </i>{" "}
+              Token 用量份额
+            </span>
+          </div>
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
           {models.map((row) => {
             const mc = row.comparison;
-            const costPct = Math.max(0, Math.min(100, mc.cost_share * 100));
-            const tokPct = Math.max(0, Math.min(100, mc.token_share * 100));
+            const costPct = Math.max(0, Math.min(100, mc.cost_share));
+            const tokPct = Math.max(0, Math.min(100, mc.token_share));
             return (
               <div
                 key={mc.model_id}
                 style={{
                   display: "grid",
-                  gridTemplateColumns: "220px 1fr 150px",
+                  gridTemplateColumns: "220px 1fr 160px",
                   alignItems: "center",
-                  gap: 12,
+                  gap: 14,
                 }}
               >
                 <div style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
@@ -342,15 +514,15 @@ export function ModelComparisonGrid({
                     {mc.mixed_only ? " · 仅混用" : ""}
                   </div>
                 </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                   <div
                     style={{
                       height: 7,
                       borderRadius: 4,
-                      background: "rgba(255,255,255,0.06)",
+                      background: "rgba(255,255,255,0.055)",
                       overflow: "hidden",
                     }}
-                    title={`成本占比 ${costPct.toFixed(1)}%`}
+                    title={`计费成本占比 ${costPct.toFixed(1)}%`}
                   >
                     <div
                       style={{
@@ -364,10 +536,10 @@ export function ModelComparisonGrid({
                     style={{
                       height: 5,
                       borderRadius: 4,
-                      background: "rgba(255,255,255,0.05)",
+                      background: "rgba(255,255,255,0.045)",
                       overflow: "hidden",
                     }}
-                    title={`Token 占比 ${tokPct.toFixed(1)}%`}
+                    title={`Token 用量占比 ${tokPct.toFixed(1)}%`}
                   >
                     <div
                       style={{
@@ -379,11 +551,11 @@ export function ModelComparisonGrid({
                   </div>
                 </div>
                 <div className="tcer-num" style={{ textAlign: "right", fontSize: 12 }}>
-                  <div>
+                  <div className="metric-val-cost" style={{ fontWeight: 600 }}>
                     ${mc.cost.toFixed(2)} ({costPct.toFixed(1)}%)
                   </div>
                   <div style={{ color: "var(--fg-muted)", fontSize: 11 }}>
-                    Token {tokPct.toFixed(1)}%
+                    用量占比 {tokPct.toFixed(1)}%
                   </div>
                 </div>
               </div>
@@ -402,7 +574,7 @@ export function ModelComparisonGrid({
           <div key={g.id} className="data-table-wrap">
             <div
               style={{
-                padding: "10px 14px",
+                padding: "9px 14px",
                 borderBottom: "1px solid var(--border-subtle)",
                 fontWeight: 600,
                 background: "var(--bg-2)",
@@ -413,7 +585,7 @@ export function ModelComparisonGrid({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>模型</th>
+                  <th style={{ minWidth: 190 }}>模型</th>
                   {cols.map((m) => (
                     <th key={m.key} className="num" title={m.tip}>
                       {m.name}
@@ -447,7 +619,9 @@ export function ModelComparisonGrid({
                               ? ""
                               : m.level === "compound"
                                 ? "metric-val-compound"
-                                : "metric-val-basic"
+                                : m.fmt === "money"
+                                  ? "metric-val-cost"
+                                  : "metric-val-basic"
                           }`}
                         >
                           {isNa ? (
@@ -470,54 +644,71 @@ export function ModelComparisonGrid({
 }
 
 export function ConceptNotesPanel({ notes }: { notes: ConceptNote[] }) {
+  const [open, setOpen] = useState(false);
   if (!notes || notes.length === 0) return null;
   return (
-    <div className="card" style={{ marginTop: 14 }}>
-      <div className="card-header">
-        <h3 className="card-title">统计口径与计量说明</h3>
-      </div>
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))",
-          gap: 10,
-        }}
+    <div className="metric-group-card" style={{ marginTop: 14 }}>
+      <button
+        type="button"
+        className={`metric-group-header ${open ? "open" : ""}`}
+        onClick={() => setOpen((v) => !v)}
       >
-        {notes.map((n) => (
-          <div
-            key={n.name}
-            style={{
-              padding: "10px 12px",
-              borderRadius: 7,
-              background: "rgba(11, 13, 18, 0.45)",
-              border: "1px solid var(--border-subtle)",
-            }}
-          >
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <span style={{ color: "var(--fg-muted)", fontSize: 12 }}>
+            {open ? "▾" : "▸"}
+          </span>
+          <span style={{ fontWeight: 600, fontSize: 13.5 }}>
+            统计口径与计量守恒说明 ({notes.length})
+          </span>
+        </div>
+        <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+          {open ? "点击收起" : "点击展开完整口径词典"}
+        </span>
+      </button>
+      {open && (
+        <div
+          className="metric-group-body"
+          style={{
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))",
+            gap: 10,
+          }}
+        >
+          {notes.map((n) => (
             <div
+              key={n.name}
               style={{
-                fontWeight: 600,
-                fontSize: 12.5,
-                marginBottom: 4,
-                color:
-                  n.level === "compound"
-                    ? "var(--metric-compound)"
-                    : "var(--fg-primary)",
+                padding: "10px 12px",
+                borderRadius: 7,
+                background: "var(--bg-tile)",
               }}
             >
-              {n.name}
+              <div
+                style={{
+                  fontWeight: 600,
+                  fontSize: 12.5,
+                  marginBottom: 4,
+                  color:
+                    n.level === "compound"
+                      ? "var(--metric-compound)"
+                      : "var(--fg-primary)",
+                }}
+              >
+                {n.name}
+              </div>
+              <div
+                style={{
+                  fontSize: 12,
+                  color: "var(--fg-secondary)",
+                  lineHeight: 1.55,
+                }}
+              >
+                {n.explanation}
+              </div>
             </div>
-            <div
-              style={{
-                fontSize: 12,
-                color: "var(--fg-secondary)",
-                lineHeight: 1.5,
-              }}
-            >
-              {n.explanation}
-            </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

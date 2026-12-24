@@ -75,7 +75,7 @@ export function SourceBadge({
 export function CopyButton({
   text,
   label = "复制",
-  copiedLabel = "已复制",
+  copiedLabel = "✓ 已复制",
   className = "btn btn-sm",
 }: {
   text: string;
@@ -90,7 +90,6 @@ export function CopyButton({
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     } catch {
-      // Fallback textarea copy
       const ta = document.createElement("textarea");
       ta.value = text;
       document.body.appendChild(ta);
@@ -102,10 +101,88 @@ export function CopyButton({
     }
   };
   return (
-    <button type="button" className={className} onClick={handleCopy}>
+    <button
+      type="button"
+      className={className}
+      style={
+        copied
+          ? {
+              borderColor: "rgba(34, 197, 94, 0.45)",
+              color: "#86efac",
+            }
+          : undefined
+      }
+      onClick={handleCopy}
+    >
       {copied ? copiedLabel : label}
     </button>
   );
+}
+
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+export interface ErrorBoundaryProps {
+  fallbackTitle?: string;
+  resetKey?: string;
+  children: React.ReactNode;
+}
+
+export class ErrorBoundary extends React.Component<
+  ErrorBoundaryProps,
+  ErrorBoundaryState
+> {
+  constructor(props: ErrorBoundaryProps) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps: ErrorBoundaryProps) {
+    if (this.state.error && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div
+          className="card"
+          style={{
+            borderColor: "rgba(239, 68, 68, 0.35)",
+            padding: "22px 20px",
+          }}
+        >
+          <div style={{ fontWeight: 650, color: "#fca5a5", marginBottom: 6 }}>
+            {this.props.fallbackTitle || "视图渲染遇到异常"}
+          </div>
+          <div
+            className="tcer-mono"
+            style={{
+              fontSize: 12,
+              color: "var(--fg-secondary)",
+              marginBottom: 12,
+            }}
+          >
+            {this.state.error.message}
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => this.setState({ error: null })}
+          >
+            重试渲染
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 export function KpiCard({
@@ -124,6 +201,7 @@ export function KpiCard({
   tip?: string;
 }) {
   const isNa = value === "不适用";
+  const isMoney = !isNa && !compound && value.trim().startsWith("$");
   return (
     <div className="kpi-card" title={tip}>
       <div className="kpi-label">
@@ -132,7 +210,13 @@ export function KpiCard({
       </div>
       <div
         className={`kpi-value ${
-          isNa ? "" : compound ? "metric-val-compound" : "metric-val-basic"
+          isNa
+            ? ""
+            : compound
+              ? "metric-val-compound"
+              : isMoney
+                ? "metric-val-cost"
+                : "metric-val-basic"
         }`}
       >
         {isNa ? <span className="metric-val-na">不适用</span> : value}

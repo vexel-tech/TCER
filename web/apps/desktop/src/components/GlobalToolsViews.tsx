@@ -34,26 +34,69 @@ import { OutboundConfirmModal } from "./InsightsAndSemantics";
 
 const EMPTY_TERM: TermEntry = {
   slug: "",
-  canonical: "",
-  aliases: [],
+  pref_label: "",
+  term_en: "",
+  alt_labels: [],
   status: "active",
   mda_layer: "mechanics",
   definition: "",
   renderings: {},
   misconceptions: [],
-  related: [],
+  notes: "",
   owner: "",
-  updated_at: new Date().toISOString().slice(0, 10),
 };
+
+function mdaLayerLabel(layer: string): string {
+  switch (layer) {
+    case "mechanics":
+      return "机制层";
+    case "dynamics":
+      return "动态层";
+    case "aesthetics":
+      return "体验层";
+    case "cross":
+      return "跨层";
+    default:
+      return layer || "未分类";
+  }
+}
+
+function termStatusLabel(status: string): string {
+  switch (status) {
+    case "active":
+      return "生效";
+    case "draft":
+      return "草稿";
+    case "deprecated":
+      return "已废弃";
+    default:
+      return status;
+  }
+}
+
+function deleteModeLabel(mode: string): string {
+  switch (mode) {
+    case "official":
+      return "官方命令";
+    case "physical":
+      return "直接清理";
+    case "hidden":
+      return "本地隐藏";
+    case "unsupported":
+      return "保留不删";
+    default:
+      return mode;
+  }
+}
 
 export function TermbaseView() {
   const [bundle, setBundle] = useState<TermbaseBundleDto | null>(null);
   const [editing, setEditing] = useState<TermEntry | null>(null);
   const [origSlug, setOrigSlug] = useState<string | null>(null);
   const [aliasesText, setAliasesText] = useState("");
-  const [relatedText, setRelatedText] = useState("");
   const [scanInput, setScanInput] = useState("");
   const [scanHits, setScanHits] = useState<TermHit[]>([]);
+  const [scanDone, setScanDone] = useState(false);
   const [outboundTask, setOutboundTask] = useState<
     "ambiguity" | "lookup" | null
   >(null);
@@ -75,8 +118,7 @@ export function TermbaseView() {
     const target = entry ? { ...entry } : { ...EMPTY_TERM };
     setEditing(target);
     setOrigSlug(entry ? entry.slug : null);
-    setAliasesText(target.aliases.join(", "));
-    setRelatedText(target.related.join(", "));
+    setAliasesText((target.alt_labels || []).join(", "));
     setError(null);
   };
 
@@ -85,15 +127,10 @@ export function TermbaseView() {
     setError(null);
     const next: TermEntry = {
       ...editing,
-      aliases: aliasesText
+      alt_labels: aliasesText
         .split(/[,，]/)
         .map((s) => s.trim())
         .filter(Boolean),
-      related: relatedText
-        .split(/[,，]/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-      updated_at: new Date().toISOString().slice(0, 10),
     };
     try {
       const updated = await desktopApi.saveTermbaseEntry(next, origSlug);
@@ -105,9 +142,11 @@ export function TermbaseView() {
   };
 
   const handleOfflineScan = async () => {
+    setError(null);
     try {
       const hits = await desktopApi.scanTextTerms(scanInput, false);
       setScanHits(hits);
+      setScanDone(true);
     } catch (err) {
       setError(String(err));
     }
@@ -170,9 +209,12 @@ export function TermbaseView() {
         <textarea
           className="textarea"
           style={{ width: "100%", marginBottom: 8 }}
-          placeholder="粘贴需求描述、Prompt 或设计文档片段：支持纯离线术语识别，或通过 TypeSafe Jev 进行歧义检测与反向查词…"
+          placeholder="粘贴需求描述、提问内容或设计文档片段：支持纯离线确定性术语识别，或通过 TypeSafe Jev 进行歧义检测与反向查词…"
           value={scanInput}
-          onChange={(e) => setScanInput(e.target.value)}
+          onChange={(e) => {
+            setScanInput(e.target.value);
+            setScanDone(false);
+          }}
         />
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button
@@ -201,13 +243,22 @@ export function TermbaseView() {
           </button>
         </div>
 
-        {scanHits.length > 0 && (
-          <div style={{ marginTop: 10, display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {scanHits.map((h, i) => (
-              <Badge key={i} tone={h.is_alias ? "warn" : "success"}>
-                {h.matched_surface} → {h.term.canonical} ({h.term.slug})
-              </Badge>
-            ))}
+        {scanDone && (
+          <div style={{ marginTop: 10, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {scanHits.length === 0 ? (
+              <span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+                未在当前文本中检测到已收录术语或别名。
+              </span>
+            ) : (
+              scanHits.map((h, i) => (
+                <Badge
+                  key={i}
+                  tone={h.matched_label === h.term.pref_label ? "success" : "warn"}
+                >
+                  命中「{h.matched_label}」→ 标准术语：{h.term.pref_label} ({h.term.slug})
+                </Badge>
+              ))
+            )}
           </div>
         )}
 
@@ -231,10 +282,10 @@ export function TermbaseView() {
           <table className="data-table">
             <thead>
               <tr>
-                <th>Slug</th>
+                <th>概念标识</th>
                 <th>标准术语</th>
-                <th>别名</th>
-                <th>MDA 层级</th>
+                <th>常见别名</th>
+                <th>架构层级</th>
                 <th>状态</th>
                 <th>核心定义</th>
                 <th>操作</th>
@@ -244,10 +295,17 @@ export function TermbaseView() {
               {bundle.termbase.terms.map((t) => (
                 <tr key={t.slug}>
                   <td className="tcer-mono">{t.slug}</td>
-                  <td style={{ fontWeight: 600 }}>{t.canonical}</td>
-                  <td>{t.aliases.join(", ") || "-"}</td>
                   <td>
-                    <Badge tone="neutral">{t.mda_layer}</Badge>
+                    <div style={{ fontWeight: 600 }}>{t.pref_label}</div>
+                    {t.term_en && (
+                      <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
+                        {t.term_en}
+                      </div>
+                    )}
+                  </td>
+                  <td>{(t.alt_labels || []).join("、") || "-"}</td>
+                  <td>
+                    <Badge tone="neutral">{mdaLayerLabel(t.mda_layer)}</Badge>
                   </td>
                   <td>
                     <Badge
@@ -259,10 +317,10 @@ export function TermbaseView() {
                             : "warn"
                       }
                     >
-                      {t.status}
+                      {termStatusLabel(t.status)}
                     </Badge>
                   </td>
-                  <td style={{ maxWidth: 340 }}>{t.definition}</td>
+                  <td style={{ maxWidth: 360 }}>{t.definition}</td>
                   <td>
                     <div style={{ display: "flex", gap: 6 }}>
                       <button
@@ -319,11 +377,12 @@ export function TermbaseView() {
       >
         {editing && (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>唯一标识 (slug，小写字母/数字/连字符)</span>
+                <span>唯一标识（小写字母/连字符）</span>
                 <input
                   className="input"
+                  placeholder="例如 hot-patch"
                   value={editing.slug}
                   onChange={(e) =>
                     setEditing({ ...editing, slug: e.target.value })
@@ -331,12 +390,24 @@ export function TermbaseView() {
                 />
               </label>
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>标准名称 (canonical)</span>
+                <span>标准中文术语</span>
                 <input
                   className="input"
-                  value={editing.canonical}
+                  placeholder="例如 在线热补丁"
+                  value={editing.pref_label}
                   onChange={(e) =>
-                    setEditing({ ...editing, canonical: e.target.value })
+                    setEditing({ ...editing, pref_label: e.target.value })
+                  }
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <span>英文对照（可选）</span>
+                <input
+                  className="input"
+                  placeholder="例如 Live Hot Patch"
+                  value={editing.term_en}
+                  onChange={(e) =>
+                    setEditing({ ...editing, term_en: e.target.value })
                   }
                 />
               </label>
@@ -344,7 +415,7 @@ export function TermbaseView() {
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>状态</span>
+                <span>词条状态</span>
                 <select
                   className="select"
                   value={editing.status}
@@ -352,13 +423,13 @@ export function TermbaseView() {
                     setEditing({ ...editing, status: e.target.value })
                   }
                 >
-                  <option value="active">active (生效)</option>
-                  <option value="draft">draft (草稿)</option>
-                  <option value="deprecated">deprecated (废弃)</option>
+                  <option value="active">生效</option>
+                  <option value="draft">草稿</option>
+                  <option value="deprecated">已废弃</option>
                 </select>
               </label>
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>MDA 层级</span>
+                <span>架构层级</span>
                 <select
                   className="select"
                   value={editing.mda_layer}
@@ -366,14 +437,13 @@ export function TermbaseView() {
                     setEditing({ ...editing, mda_layer: e.target.value })
                   }
                 >
-                  <option value="mechanics">mechanics (机制层)</option>
-                  <option value="dynamics">dynamics (动态层)</option>
-                  <option value="aesthetics">aesthetics (体验层)</option>
-                  <option value="cross">cross (跨层)</option>
+                  <option value="mechanics">机制层</option>
+                  <option value="dynamics">动态层</option>
+                  <option value="aesthetics">体验层</option>
                 </select>
               </label>
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>负责人 (owner)</span>
+                <span>负责人</span>
                 <input
                   className="input"
                   value={editing.owner}
@@ -385,9 +455,10 @@ export function TermbaseView() {
             </div>
 
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span>别名列表（逗号分隔）</span>
+              <span>常见别名列表（逗号分隔）</span>
               <input
                 className="input"
+                placeholder="例如 热更新, 动态替换"
                 value={aliasesText}
                 onChange={(e) => setAliasesText(e.target.value)}
               />
@@ -405,11 +476,13 @@ export function TermbaseView() {
             </label>
 
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span>关联术语 slug（逗号分隔）</span>
+              <span>补充说明 / 边界备注（可选）</span>
               <input
                 className="input"
-                value={relatedText}
-                onChange={(e) => setRelatedText(e.target.value)}
+                value={editing.notes}
+                onChange={(e) =>
+                  setEditing({ ...editing, notes: e.target.value })
+                }
               />
             </label>
           </div>
@@ -432,37 +505,31 @@ export function TermbaseView() {
    2. Global Artifacts Index (会话产物索引)
    ========================================================================== */
 
+function artifactFileName(path: string): string {
+  return path.split(/[/\\]/).pop() || path;
+}
+
+function artifactKindLabel(kind: string): string {
+  switch (kind) {
+    case "brain_doc":
+      return "调研与规划稿";
+    case "scratch":
+      return "草稿与脚本";
+    case "teamwork":
+      return "多代理协作";
+    case "plan":
+      return "架构方案";
+    default:
+      return kind || "会话产物";
+  }
+}
+
 export function ArtifactsView() {
   const [items, setItems] = useState<Artifact[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<Artifact | null>(null);
   const [preview, setPreview] = useState<string>("");
-
-  const load = () => {
-    setLoading(true);
-    desktopApi
-      .collectArtifacts()
-      .then((res) => setItems(res))
-      .catch(() => {})
-      .finally(() => setLoading(false));
-  };
-
-  useEffect(() => {
-    load();
-  }, []);
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter(
-      (a) =>
-        a.name.toLowerCase().includes(q) ||
-        a.project.toLowerCase().includes(q) ||
-        a.session_title.toLowerCase().includes(q) ||
-        a.kind.toLowerCase().includes(q),
-    );
-  }, [items, search]);
 
   const handleSelect = async (a: Artifact) => {
     setSelected(a);
@@ -475,6 +542,40 @@ export function ArtifactsView() {
     }
   };
 
+  const load = () => {
+    setLoading(true);
+    desktopApi
+      .collectArtifacts()
+      .then((res) => {
+        setItems(res);
+        if (res.length > 0 && !selected) {
+          handleSelect(res[0]);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter((a) => {
+      const fname = artifactFileName(a.path).toLowerCase();
+      return (
+        fname.includes(q) ||
+        (a.project || "").toLowerCase().includes(q) ||
+        (a.session_title || "").toLowerCase().includes(q) ||
+        (a.kind || "").toLowerCase().includes(q)
+      );
+    });
+  }, [items, search]);
+
+  const selName = selected ? artifactFileName(selected.path) : "";
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div
@@ -484,14 +585,15 @@ export function ArtifactsView() {
           alignItems: "center",
           justifyContent: "space-between",
           gap: 12,
+          flexWrap: "wrap",
         }}
       >
         <div>
           <h2 style={{ margin: 0, fontSize: 16 }}>
-            项目外会话产物索引（Antigravity brain / scratch 与计划稿）
+            项目外会话产物索引（架构规划稿 · 调研报告 · 多代理草稿）
           </h2>
           <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-            检索写入工作区目录外的调研报告、架构规划、子代理草稿与 Swarm 派发材料（共{" "}
+            自动检索写入工程工作区之外的设计方案、审计报告、子代理草稿与协作材料（共{" "}
             {items.length} 份）。
           </div>
         </div>
@@ -523,7 +625,7 @@ export function ArtifactsView() {
           minHeight: 520,
         }}
       >
-        <div className="data-table-wrap" style={{ maxHeight: "72vh", overflowY: "auto" }}>
+        <div className="data-table-wrap" style={{ maxHeight: "74vh", overflowY: "auto" }}>
           {filtered.length === 0 ? (
             <div style={{ padding: 24 }}>
               <EmptyState title="未发现本地会话产物文件" />
@@ -539,45 +641,48 @@ export function ArtifactsView() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((a) => (
-                  <tr
-                    key={a.path}
-                    style={{
-                      cursor: "pointer",
-                      background:
-                        selected?.path === a.path
-                          ? "var(--bg-active)"
-                          : undefined,
-                    }}
-                    onClick={() => handleSelect(a)}
-                  >
-                    <td>
-                      <SourceBadge source={a.source} />
-                    </td>
-                    <td>
-                      <div style={{ fontWeight: 600 }}>{a.name}</div>
-                      <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-                        {a.project || a.session_title || a.session_id}
-                      </div>
-                    </td>
-                    <td>
-                      <Badge tone="neutral">{a.kind}</Badge>
-                    </td>
-                    <td className="num">
-                      {(a.size / 1024).toFixed(1)} KB
-                    </td>
-                  </tr>
-                ))}
+                {filtered.map((a) => {
+                  const fname = artifactFileName(a.path);
+                  return (
+                    <tr
+                      key={a.path}
+                      style={{
+                        cursor: "pointer",
+                        background:
+                          selected?.path === a.path
+                            ? "var(--bg-active)"
+                            : undefined,
+                      }}
+                      onClick={() => handleSelect(a)}
+                    >
+                      <td>
+                        <SourceBadge source={a.source} />
+                      </td>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{fname}</div>
+                        <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
+                          {a.project || a.session_title || a.session_id}
+                        </div>
+                      </td>
+                      <td>
+                        <Badge tone="neutral">{artifactKindLabel(a.kind)}</Badge>
+                      </td>
+                      <td className="num">
+                        {(a.size / 1024).toFixed(1)} KB
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}
         </div>
 
-        <div className="card" style={{ maxHeight: "72vh", overflowY: "auto" }}>
+        <div className="card" style={{ maxHeight: "74vh", overflowY: "auto" }}>
           {!selected ? (
             <EmptyState
               title="点击左侧产物条目即可实时预览内容"
-              description="支持 Markdown 富排版渲染与代码全文复制。"
+              description="支持 Markdown 富排版渲染与代码全文一键复制。"
             />
           ) : (
             <div>
@@ -586,24 +691,26 @@ export function ArtifactsView() {
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  marginBottom: 10,
+                  marginBottom: 12,
+                  paddingBottom: 10,
+                  borderBottom: "1px solid var(--border-subtle)",
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 650 }}>{selected.name}</div>
+                  <div style={{ fontWeight: 650, fontSize: 14 }}>{selName}</div>
                   <div
                     className="tcer-mono"
-                    style={{ fontSize: 11, color: "var(--fg-muted)" }}
+                    style={{ fontSize: 11, color: "var(--fg-muted)", wordBreak: "break-all" }}
                   >
                     {selected.path}
                   </div>
                 </div>
-                <CopyButton text={preview} label="复制内容" />
+                <CopyButton text={preview} label="复制全文" />
               </div>
-              {selected.name.endsWith(".md") ? (
+              {selName.toLowerCase().endsWith(".md") ? (
                 <MarkdownBlock text={preview} />
               ) : (
-                <CodeBlock title={selected.name} code={preview} maxHeight={520} />
+                <CodeBlock title={selName} code={preview} maxHeight={540} />
               )}
             </div>
           )}
@@ -723,7 +830,7 @@ export function WeeklyView() {
               checked={workdayOnly}
               onChange={(e) => setWorkdayOnly(e.target.checked)}
             />
-            仅工作日
+            仅统计工作日
           </label>
 
           <button
@@ -732,7 +839,7 @@ export function WeeklyView() {
             disabled={loading}
             onClick={generate}
           >
-            {loading ? "汇总中…" : "生成离线周报"}
+            {loading ? "汇总中…" : "重新生成周报"}
           </button>
         </div>
 
@@ -751,7 +858,7 @@ export function WeeklyView() {
                   )
                 }
               >
-                下载 .md
+                下载 Markdown
               </button>
             </>
           )}
@@ -761,7 +868,7 @@ export function WeeklyView() {
             disabled={!bundle || bundle.aggregate.total_sessions === 0}
             onClick={() => setConfirmOpen(true)}
           >
-            LLM 润色归纳（需确认外发）
+            智能归纳润色（需确认外发）
           </button>
         </div>
       </div>
@@ -772,21 +879,22 @@ export function WeeklyView() {
             <KpiCard
               label="统计区间"
               value={`${bundle.aggregate.since} ~ ${bundle.aggregate.until}`}
-              sub={bundle.aggregate.title_label}
+              sub={`${bundle.aggregate.title_label} · 活跃 ${bundle.aggregate.active_days} 天`}
             />
             <KpiCard
               label="活跃会话 / 工作流"
               value={String(bundle.aggregate.total_sessions)}
-              sub={`真实用户提问 ${bundle.aggregate.total_user_msgs} 条`}
+              sub={`真实用户提问 ${(bundle.aggregate.total_prompts ?? 0).toLocaleString()} 条`}
             />
             <KpiCard
               label="区间总成本"
               value={`$${bundle.aggregate.total_cost.toFixed(2)}`}
-              sub={`Token ${bundle.aggregate.total_tokens.toLocaleString()}`}
+              sub={`总 Token ${bundle.aggregate.total_tokens.toLocaleString()}`}
             />
             <KpiCard
               label="区间净增代码行"
               value={bundle.aggregate.total_net_loc.toLocaleString()}
+              sub={`涉及工程项目 ${(bundle.aggregate.project_summaries || []).length} 个`}
             />
           </div>
 
@@ -923,7 +1031,7 @@ export function DeleteModal({
                 <thead>
                   <tr>
                     <th>会话</th>
-                    <th>执行路径</th>
+                    <th>执行方式</th>
                     <th>官方命令 / 详细说明</th>
                   </tr>
                 </thead>
@@ -951,7 +1059,7 @@ export function DeleteModal({
                                 : "native"
                           }
                         >
-                          {item.effective_mode}
+                          {deleteModeLabel(item.effective_mode)}
                         </Badge>
                       </td>
                       <td style={{ fontSize: 12, whiteSpace: "pre-wrap" }}>
@@ -1049,7 +1157,7 @@ export function UploadModal({
   const [url, setUrl] = useState(initialConfig.url);
   const [token, setToken] = useState(initialConfig.auth_token);
   const [detail, setDetail] = useState(initialConfig.detail);
-  const [autoUpload, setAutoUpload] = useState(initialConfig.auto_upload);
+  const [autoUpload] = useState(initialConfig.auto_upload);
   const [semanticConsent, setSemanticConsent] = useState(
     initialConfig.semantic_consent,
   );
@@ -1070,7 +1178,7 @@ export function UploadModal({
     <Modal
       open={open}
       large
-      title="上传至 TCER 团队服务端（显式 Opt-in）"
+      title="上传至 TCER 团队服务端（显式授权）"
       onClose={onClose}
       footer={
         <>
@@ -1130,7 +1238,7 @@ export function UploadModal({
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>团队服务端地址 (例如 http://127.0.0.1:8890)</span>
+            <span>团队服务端地址（例如 http://127.0.0.1:8890）</span>
             <input
               className="input"
               value={url}
@@ -1138,7 +1246,7 @@ export function UploadModal({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>Auth Token (tcer_...)</span>
+            <span>长期上传令牌 (tcer_...)</span>
             <input
               type="password"
               className="input"
@@ -1175,7 +1283,7 @@ export function UploadModal({
 
         {preview && (
           <CodeBlock
-            title={`上传 JSON 载荷预览 (${preview.project_name} · ${preview.session_count} 会话 · ${(
+            title={`上传载荷明文预览 (${preview.project_name} · ${preview.session_count} 会话 · ${(
               preview.payload_bytes / 1024
             ).toFixed(1)} KB)`}
             code={preview.payload_preview}
@@ -1313,7 +1421,7 @@ export function UpdateModal({
     <Modal open={open} title="检查版本更新（GitHub Releases）" onClose={onClose}>
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         {checking ? (
-          <div>正在查询最新 GitHub Release…</div>
+          <div>正在查询最新稳定版发布记录…</div>
         ) : info ? (
           <>
             <div>

@@ -48,11 +48,9 @@ export interface LlmPrefs {
 }
 
 export interface TypesafeUsageStats {
-  total_requests: number;
-  total_questions: number;
-  prompt_tokens: number;
-  completion_tokens: number;
-  cached_tokens: number;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
 }
 
 export interface HiddenEntry {
@@ -85,8 +83,9 @@ export interface TranscriptBundleDto {
   file_changes: FileChangeEntry[];
   rows: TranscriptRow[];
   search_hits: {
-    total_matches: number;
-    matches: { turn: number; kind: string; step_id?: string | null }[];
+    total?: number;
+    total_matches?: number;
+    matches: { turn: number; target?: string; kind?: string; target_id?: string | null; step_id?: string | null }[];
   } | null;
   resume_cli: string | null;
   cd_resume_bash: string | null;
@@ -96,8 +95,9 @@ export interface TranscriptBundleDto {
 export interface TranscriptSliceDto {
   rows: TranscriptRow[];
   search_hits: {
-    total_matches: number;
-    matches: { turn: number; kind: string; step_id?: string | null }[];
+    total?: number;
+    total_matches?: number;
+    matches: { turn: number; target?: string; kind?: string; target_id?: string | null; step_id?: string | null }[];
   } | null;
 }
 
@@ -122,17 +122,17 @@ export interface WeeklyAggregate {
   until: string;
   title_label: string;
   total_sessions: number;
-  total_user_msgs: number;
+  total_prompts: number;
+  active_days: number;
   total_tokens: number;
   total_cost: number;
   total_net_loc: number;
   project_summaries: {
     name: string;
-    source: string;
     cwd: string | null;
     sources: string[];
     session_count: number;
-    user_msgs: number;
+    prompt_count: number;
     tokens: number;
     cost: number;
     net_loc: number;
@@ -253,10 +253,24 @@ export function isTauriRuntime(): boolean {
 }
 
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isTauriRuntime()) {
-    throw new Error(`当前不在 Tauri 桌面宿主环境中（命令 ${cmd} 不可用）`);
+  if (isTauriRuntime()) {
+    return invoke<T>(cmd, args);
   }
-  return invoke<T>(cmd, args);
+  const res = await fetch("/__tcer_ipc", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cmd, args: args ?? {} }),
+  });
+  let body: { ok?: boolean; data?: T; error?: string } | null = null;
+  try {
+    body = await res.json();
+  } catch {
+    throw new Error(`桌面本地桥接不可用（命令 ${cmd}，HTTP ${res.status}）`);
+  }
+  if (!res.ok || !body?.ok) {
+    throw new Error(body?.error || `命令 ${cmd} 执行失败（HTTP ${res.status}）`);
+  }
+  return body.data as T;
 }
 
 export const desktopApi = {

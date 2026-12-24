@@ -126,7 +126,11 @@ export function TranscriptReader({
         showInjected: si,
       });
       setRows(slice.rows);
-      setMatchCount(slice.search_hits ? slice.search_hits.total_matches : null);
+      setMatchCount(
+        slice.search_hits
+          ? (slice.search_hits.total ?? slice.search_hits.total_matches ?? 0)
+          : null,
+      );
     } catch (err) {
       setError(String(err));
     }
@@ -226,48 +230,51 @@ export function TranscriptReader({
       const loadedDiff = lazyDiffs[diffKey];
       const inputKey = `in:${step.id}`;
       const outKey = `out:${step.id}`;
+      const callObj = step.call;
       return (
         <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <Badge tone="neutral">{step.call.raw_name}</Badge>
-            {step.call.detail && (
-              <span className="tcer-mono" style={{ fontSize: 11.5, color: "var(--fg-secondary)" }}>
-                {step.call.detail}
-              </span>
-            )}
-            {(step.call.diff || step.call.kind === "edit" || step.call.kind === "write") &&
-              !loadedDiff && (
+          {callObj && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <Badge tone="neutral">{callObj.raw_name}</Badge>
+              {callObj.detail && (
+                <span className="tcer-mono" style={{ fontSize: 11.5, color: "var(--fg-secondary)" }}>
+                  {callObj.detail}
+                </span>
+              )}
+              {(callObj.diff || callObj.kind === "edit" || callObj.kind === "write") &&
+                !loadedDiff && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => handleLoadToolDiff(diffKey, callObj)}
+                  >
+                    展开代码变更 Diff
+                  </button>
+                )}
+              {callObj.input_full && !lazyTexts[inputKey] && (
                 <button
                   type="button"
-                  className="btn btn-sm btn-primary"
-                  onClick={() => handleLoadToolDiff(diffKey, step.call)}
+                  className="btn btn-sm"
+                  onClick={() => handleLoadFullContent(inputKey, callObj.input_full)}
                 >
-                  展开代码变更 Diff
+                  加载完整入参 ({callObj.input_total_len} 字节)
                 </button>
               )}
-            {step.call.input_full && !lazyTexts[inputKey] && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => handleLoadFullContent(inputKey, step.call.input_full)}
-              >
-                加载完整入参 ({step.call.input_total_len} 字节)
-              </button>
-            )}
-          </div>
+            </div>
+          )}
 
           {loadedDiff ? (
             <DiffViewer
-              title={step.call.detail || step.call.title}
+              title={callObj?.detail || callObj?.title || "代码变更"}
               lines={loadedDiff.lines}
               rawDiff={loadedDiff.raw_diff}
               newCode={loadedDiff.new_code}
             />
           ) : (
-            step.call.input_preview && (
+            callObj?.input_preview && (
               <CodeBlock
                 title="调用参数"
-                code={lazyTexts[inputKey] || step.call.input_preview}
+                code={lazyTexts[inputKey] || callObj.input_preview}
                 maxHeight={240}
               />
             )
@@ -294,7 +301,7 @@ export function TranscriptReader({
                 >
                   执行结果 ({step.result.line_count} 行
                   {step.result.exit_code !== null
-                    ? ` · exit=${step.result.exit_code}`
+                    ? ` · 退出码 ${step.result.exit_code}`
                     : ""}
                   {step.result.duration_ms !== null
                     ? ` · ${(step.result.duration_ms / 1000).toFixed(1)}s`
@@ -328,25 +335,33 @@ export function TranscriptReader({
 
     if (step.kind === "thinking") {
       const tk = `think:${step.id}`;
+      const bodyText =
+        lazyTexts[tk] ||
+        step.block?.text ||
+        step.text ||
+        step.block?.summary ||
+        step.summary ||
+        "（内部推理已折叠或脱敏）";
+      const fullRef = step.block?.full ?? step.full ?? null;
       return (
         <div
           style={{
             marginTop: 6,
             padding: "8px 11px",
             borderRadius: 6,
-            background: "rgba(139, 92, 246, 0.08)",
-            border: "1px solid rgba(139, 92, 246, 0.25)",
+            background: "rgba(6, 182, 212, 0.07)",
+            border: "1px solid rgba(6, 182, 212, 0.24)",
             fontSize: 12,
             whiteSpace: "pre-wrap",
           }}
         >
-          {lazyTexts[tk] || step.text || step.summary || "（内部推理已折叠或脱敏）"}
-          {step.full && !lazyTexts[tk] && (
+          {bodyText}
+          {fullRef && !lazyTexts[tk] && (
             <div style={{ marginTop: 6 }}>
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => handleLoadFullContent(tk, step.full)}
+                onClick={() => handleLoadFullContent(tk, fullRef)}
               >
                 展开完整思考链
               </button>
@@ -359,7 +374,7 @@ export function TranscriptReader({
     if (step.kind === "merged") {
       return (
         <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
-          {step.children.map((ch) => (
+          {(step.children || []).map((ch) => (
             <div
               key={ch.id}
               style={{
@@ -372,13 +387,13 @@ export function TranscriptReader({
               }}
             >
               <span>
-                <strong>{ch.call.title || ch.call.raw_name}</strong>{" "}
+                <strong>{ch.call?.title || ch.call?.raw_name || "工具调用"}</strong>{" "}
                 <span className="tcer-mono" style={{ color: "var(--fg-secondary)" }}>
-                  {ch.call.detail}
+                  {ch.call?.detail || ""}
                 </span>
               </span>
               <Badge tone={ch.status === "error" ? "danger" : "neutral"}>
-                {ch.status}
+                {ch.status === "error" ? "失败" : "完成"}
               </Badge>
             </div>
           ))}
@@ -387,13 +402,13 @@ export function TranscriptReader({
     }
 
     if (step.kind === "note") {
-      return <MarkdownBlock text={step.text} />;
+      return <MarkdownBlock text={step.text || ""} />;
     }
 
     if (step.kind === "event") {
       return (
         <div style={{ marginTop: 4, fontSize: 12, color: "var(--fg-secondary)" }}>
-          {step.body || step.block.text || step.block.kind}
+          {step.body || step.block?.text || step.block?.kind || ""}
         </div>
       );
     }
@@ -403,25 +418,24 @@ export function TranscriptReader({
 
   const stepHeadline = (step: TranscriptStep): string => {
     if (step.kind === "tool") {
-      return `${step.call.title || step.call.raw_name}${
-        step.call.detail ? ` — ${step.call.detail}` : ""
-      }`;
+      const c = step.call;
+      if (!c) return "工具返回结果";
+      return `${c.title || c.raw_name}${c.detail ? ` — ${c.detail}` : ""}`;
     }
     if (step.kind === "thinking") {
-      return `推理思考${
-        step.duration_ms ? ` (${(step.duration_ms / 1000).toFixed(1)}s)` : ""
-      }`;
+      const dur = step.block?.duration_ms ?? step.duration_ms ?? null;
+      return `推理思考${dur ? ` (${(dur / 1000).toFixed(1)}s)` : ""}`;
     }
     if (step.kind === "merged") {
-      return `聚合操作 (${step.children.length} 步 ${step.merge_kind})`;
+      return `聚合探索 (${(step.children || []).length} 步)`;
     }
     if (step.kind === "note") {
-      return `中间说明：${step.text.slice(0, 72)}`;
+      return `中间说明：${(step.text || "").slice(0, 72)}`;
     }
     if (step.kind === "event") {
-      return `事件：${step.block.kind}`;
+      return `事件：${step.block?.kind || ""}`;
     }
-    return `图像 (${step.media_type})`;
+    return `图像 (${step.image?.media_type || step.media_type || "image"})`;
   };
 
   return (
@@ -552,59 +566,68 @@ export function TranscriptReader({
           >
             回合导航 ({bundle.turn_index.length} 轮)
           </div>
-          {bundle.turn_index.map((ti) => (
-            <button
-              key={ti.key}
-              type="button"
-              className="tree-item"
-              style={{ padding: "6px 8px", marginBottom: 2 }}
-              onClick={() => scrollToTurn(ti.index)}
-            >
-              <div style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 5,
-                    fontSize: 11.5,
-                    fontWeight: 600,
-                  }}
-                >
-                  <span className="tcer-num">U{ti.index + 1}</span>
-                  {ti.has_change && (
-                    <span
-                      title="包含文件编辑/写入"
-                      style={{ color: "#22c55e", fontSize: 10 }}
-                    >
-                      ●
-                    </span>
-                  )}
-                  {ti.has_failure && (
-                    <span
-                      title="包含失败工具调用"
-                      style={{ color: "#ef4444", fontSize: 10 }}
-                    >
-                      ▲
-                    </span>
-                  )}
-                  {ti.aborted && (
-                    <span style={{ color: "#f59e0b", fontSize: 10 }}>中断</span>
-                  )}
+          {bundle.turn_index.map((ti, idx) => {
+            const tIdx = ti.turn_index ?? ti.index ?? idx;
+            const tKey = ti.turn_id ?? ti.key ?? `turn-${tIdx}`;
+            const qPrev = ti.question_preview ?? ti.preview ?? "";
+            const tm = bundle.telemetries?.find((x) => x.turn_index === tIdx);
+            const hasChange = Boolean(ti.has_change || tm?.has_code_change);
+            const hasErr = Boolean(ti.has_error || ti.has_failure);
+            return (
+              <button
+                key={tKey}
+                type="button"
+                className="tree-item"
+                style={{ padding: "6px 8px", marginBottom: 2 }}
+                onClick={() => scrollToTurn(tIdx)}
+              >
+                <div style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 5,
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                    }}
+                  >
+                    <span className="tcer-num">U{tIdx + 1}</span>
+                    {hasChange && (
+                      <span
+                        title="包含文件编辑/写入"
+                        style={{ color: "#22c55e", fontSize: 10 }}
+                      >
+                        ●
+                      </span>
+                    )}
+                    {hasErr && (
+                      <span
+                        title="包含失败工具调用"
+                        style={{ color: "#ef4444", fontSize: 10 }}
+                      >
+                        ▲
+                      </span>
+                    )}
+                    {ti.aborted && (
+                      <span style={{ color: "#f59e0b", fontSize: 10 }}>中断</span>
+                    )}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11,
+                      color: "var(--fg-secondary)",
+                      whiteSpace: "nowrap",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                    }}
+                    title={qPrev}
+                  >
+                    {qPrev || "（无用户文本）"}
+                  </div>
                 </div>
-                <div
-                  style={{
-                    fontSize: 11,
-                    color: "var(--fg-secondary)",
-                    whiteSpace: "nowrap",
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {ti.preview || "（无用户文本）"}
-                </div>
-              </div>
-            </button>
-          ))}
+              </button>
+            );
+          })}
         </div>
 
         {/* Virtualized Main Transcript Stream */}
@@ -769,12 +792,24 @@ export function TranscriptReader({
                           cursor: "pointer",
                         }}
                         onClick={() => {
+                          const willExpand = !row.expanded;
                           const nextSo = {
                             ...stepOverrides,
-                            [row.step.id]: !row.expanded,
+                            [row.step.id]: willExpand,
                           };
                           setStepOverrides(nextSo);
                           refreshSlice({ stepOverrides: nextSo });
+                          if (
+                            willExpand &&
+                            row.step.kind === "tool" &&
+                            row.step.call &&
+                            (row.step.call.diff ||
+                              row.step.call.kind === "edit" ||
+                              row.step.call.kind === "write") &&
+                            !lazyDiffs[`diff:${row.step.id}`]
+                          ) {
+                            handleLoadToolDiff(`diff:${row.step.id}`, row.step.call);
+                          }
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -791,7 +826,11 @@ export function TranscriptReader({
                                 : "neutral"
                             }
                           >
-                            {row.step.status}
+                            {row.step.status === "error"
+                              ? "失败"
+                              : row.step.status === "pending"
+                                ? "执行中"
+                                : "完成"}
                           </Badge>
                         )}
                       </div>
@@ -893,37 +932,41 @@ export function TranscriptReader({
                 </tr>
               </thead>
               <tbody>
-                {bundle.file_changes.map((fc) => (
-                  <tr key={fc.path}>
-                    <td className="tcer-mono" style={{ fontSize: 12 }}>
-                      {fc.path}
-                    </td>
-                    <td>{fc.ops.join(", ")}</td>
-                    <td className="num" style={{ color: "#86efac" }}>
-                      +{fc.added}
-                    </td>
-                    <td className="num" style={{ color: "#fca5a5" }}>
-                      -{fc.removed}
-                    </td>
-                    <td>
-                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                        {fc.turns.slice(0, 8).map((tIdx) => (
-                          <button
-                            key={tIdx}
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => {
-                              setFilesDrawerOpen(false);
-                              scrollToTurn(tIdx);
-                            }}
-                          >
-                            U{tIdx + 1}
-                          </button>
-                        ))}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {bundle.file_changes.map((fc) => {
+                  const turnList = fc.turn_indices ?? fc.turns ?? [];
+                  const opsList = Array.isArray(fc.ops) ? fc.ops : [];
+                  return (
+                    <tr key={fc.path}>
+                      <td className="tcer-mono" style={{ fontSize: 12 }}>
+                        {fc.display_path || fc.path}
+                      </td>
+                      <td>{opsList.join(", ")}</td>
+                      <td className="num" style={{ color: "#86efac" }}>
+                        +{fc.added}
+                      </td>
+                      <td className="num" style={{ color: "#fca5a5" }}>
+                        -{fc.removed}
+                      </td>
+                      <td>
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          {turnList.slice(0, 8).map((tIdx) => (
+                            <button
+                              key={tIdx}
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => {
+                                setFilesDrawerOpen(false);
+                                scrollToTurn(tIdx);
+                              }}
+                            >
+                              U{tIdx + 1}
+                            </button>
+                          ))}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

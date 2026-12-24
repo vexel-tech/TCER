@@ -14,7 +14,7 @@ import {
   Stethoscope,
   Users,
 } from "lucide-react";
-import { Badge, SegmentedTabs } from "@tcer/ui";
+import { Badge, ErrorBoundary, SegmentedTabs } from "@tcer/ui";
 import {
   consumeFeishuCallback,
   getStoredToken,
@@ -51,6 +51,23 @@ type ServerNav =
   | "aliases"
   | "tokens"
   | "rbac";
+
+function roleLabel(role: string): string | null {
+  switch (role) {
+    case "admin":
+      return "站点管理员";
+    case "manager":
+      return "团队管理者";
+    case "reviewer":
+      return "概念评审员";
+    case "concept_owner":
+      return "概念负责人";
+    case "member":
+      return null;
+    default:
+      return role;
+  }
+}
 
 export function App() {
   const [loginCfg, setLoginCfg] = useState<{
@@ -193,7 +210,7 @@ export function App() {
                 TCER 团队效能与概念对齐中心
               </div>
               <div style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-                Precision Dark Observatory · Rust Axum Server
+                团队效能计量与概念对齐精密观测台
               </div>
             </div>
           </div>
@@ -386,11 +403,11 @@ export function App() {
           <button
             type="button"
             className={`wb-activity-btn ${nav === "tokens" ? "active" : ""}`}
-            title="上传 Auth Token"
+            title="上传令牌管理"
             onClick={() => setNav("tokens")}
           >
             <KeyRound size={17} />
-            <span>Token</span>
+            <span>令牌</span>
           </button>
 
           {isAdmin && (
@@ -464,12 +481,15 @@ export function App() {
               </select>
             </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              {roles.map((r) => (
-                <Badge key={r} tone="orch">
-                  {r}
-                </Badge>
-              ))}
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {roles
+                .map((r) => roleLabel(r))
+                .filter((lbl): lbl is string => Boolean(lbl))
+                .map((lbl) => (
+                  <Badge key={lbl} tone="orch">
+                    {lbl}
+                  </Badge>
+                ))}
               <span style={{ fontWeight: 600 }}>{authedUser.name}</span>
               <button
                 type="button"
@@ -487,36 +507,38 @@ export function App() {
 
           {/* Active View */}
           <div className="wb-stage">
-            {nav === "projects" && <ProjectsBoard filters={filters} />}
-            {nav === "exec" && <ExecBoard filters={filters} />}
-            {nav === "engineering" && <EngineeringBoard filters={filters} />}
-            {nav === "diagnosis" && <DiagnosisAndLabBoard filters={filters} />}
-            {nav === "sessions" && <SessionsBoard filters={filters} />}
-            {nav === "concepts_me" && (
-              <ConceptsMeView
-                username={authedUser.username}
-                grantedBy={grantedBy}
-                functionsMap={functionsMap}
-              />
-            )}
-            {nav === "concepts_org" && (
-              <ConceptsOrgView canReview={canReview} />
-            )}
-            {nav === "concepts_diag" && <ConceptsDiagView />}
-            {nav === "concepts_admin" && (
-              <ConceptsAdminView isAdmin={isAdmin} />
-            )}
-            {(nav === "aliases" || nav === "tokens" || nav === "rbac") && (
-              <SettingsAndAdminViews tab={nav} isAdmin={isAdmin} />
-            )}
+            <ErrorBoundary resetKey={nav}>
+              {nav === "projects" && <ProjectsBoard filters={filters} />}
+              {nav === "exec" && <ExecBoard filters={filters} />}
+              {nav === "engineering" && <EngineeringBoard filters={filters} />}
+              {nav === "diagnosis" && <DiagnosisAndLabBoard filters={filters} />}
+              {nav === "sessions" && <SessionsBoard filters={filters} />}
+              {nav === "concepts_me" && (
+                <ConceptsMeView
+                  username={authedUser.username}
+                  grantedBy={grantedBy}
+                  functionsMap={functionsMap}
+                />
+              )}
+              {nav === "concepts_org" && (
+                <ConceptsOrgView canReview={canReview} />
+              )}
+              {nav === "concepts_diag" && <ConceptsDiagView />}
+              {nav === "concepts_admin" && (
+                <ConceptsAdminView isAdmin={isAdmin} />
+              )}
+              {(nav === "aliases" || nav === "tokens" || nav === "rbac") && (
+                <SettingsAndAdminViews tab={nav} isAdmin={isAdmin} />
+              )}
+            </ErrorBoundary>
           </div>
         </main>
       </div>
 
       <footer className="wb-statusbar">
         <div className="wb-status-group">
-          <span>TCER Team Server · 聚合比率恒走 Σ分子 / Σ分母</span>
-          <span>概念对齐红线 R1–R5 已启用</span>
+          <span>TCER 团队观测台 · 聚合比率恒走 Σ分子 / Σ分母</span>
+          <span>概念对齐隐私红线 R1–R5 已启用</span>
         </div>
         <div className="wb-status-group">
           <span>登录身份：{authedUser.username}</span>

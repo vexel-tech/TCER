@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
 import {
-  Badge,
   EmptyState,
   KpiCard,
   PlaneBadge,
@@ -13,6 +12,22 @@ function fmtTok(n: number): string {
   if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (Math.abs(n) >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(n);
+}
+
+function formatWorkspaceLabel(display: string, key: string): {
+  title: string;
+  subtitle: string | null;
+} {
+  const parts = display.split(/[/\\]/).filter(Boolean);
+  const title = parts[parts.length - 1] || display;
+  const rawPath = key || display;
+  if (rawPath === title) {
+    return { title, subtitle: null };
+  }
+  const segs = rawPath.split(/[/\\]/).filter(Boolean);
+  const short =
+    segs.length > 3 ? `…/${segs.slice(-3).join("/")}` : rawPath;
+  return { title, subtitle: short };
 }
 
 export function RealProjectsView({
@@ -28,18 +43,33 @@ export function RealProjectsView({
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [search, setSearch] = useState("");
 
-  const load = () => {
+  const runScan = (isCancelled?: () => boolean) => {
     setLoading(true);
     setError(null);
     desktopApi
       .scanRealProjects(since || undefined, until || undefined)
-      .then((res) => setRows(res))
-      .catch((err) => setError(String(err)))
-      .finally(() => setLoading(false));
+      .then((res) => {
+        if (!isCancelled?.()) {
+          setRows(res);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        const msg = String(err);
+        if (isCancelled?.() || msg.includes("cancelled")) return;
+        setError(msg);
+      })
+      .finally(() => {
+        if (!isCancelled?.()) setLoading(false);
+      });
   };
 
   useEffect(() => {
-    load();
+    let cancelled = false;
+    runScan(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
   }, [since, until]);
 
   const filtered = rows.filter((r) => {
@@ -103,7 +133,7 @@ export function RealProjectsView({
             项目聚合总览（双平面去重合并账本）
           </h2>
           <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-            按规范化工作区路径聚合全部非空数据源：分别列示「原生执行物理总计」、「编排流控制覆盖与重叠扣除」以及「去重后真实项目总计」（比率一律按{" "}
+            按规范化工作区路径聚合全部非空数据源：分别列示「原生执行物理总计」、「编排流控制覆盖与重叠扣除」以及「去重后真实项目总计」（比率恒按{" "}
             <code>Σ分子 / Σ分母</code> 重算）。
           </div>
         </div>
@@ -120,7 +150,7 @@ export function RealProjectsView({
             type="button"
             className="btn"
             disabled={loading}
-            onClick={load}
+            onClick={() => runScan()}
           >
             {loading ? "扫描中…" : "重新扫描"}
           </button>
@@ -143,7 +173,7 @@ export function RealProjectsView({
             color: "#fca5a5",
           }}
         >
-          扫描出错：{error}
+          扫描提示：{error}
         </div>
       )}
 
@@ -168,7 +198,7 @@ export function RealProjectsView({
           value={totalNet.toLocaleString()}
           sub={
             totalNet > 0 && totalCost > 0
-              ? `综合每行成本 $${(totalCost / totalNet).toFixed(4)}`
+              ? `综合千行成本 $${(totalCost / (totalNet / 1000)).toFixed(2)}`
               : "-"
           }
         />
@@ -197,33 +227,37 @@ export function RealProjectsView({
                 <th className="num">去重总 Token</th>
                 <th className="num">去重净增行</th>
                 <th className="num">TCER</th>
-                <th className="num">每行成本</th>
+                <th className="num">千行成本</th>
               </tr>
             </thead>
             <tbody>
               {filtered.map((row) => {
                 const isExp = expandedKey === row.key;
+                const ws = formatWorkspaceLabel(row.display, row.key);
                 return (
                   <React.Fragment key={row.key}>
                     <tr
                       style={{ cursor: "pointer" }}
+                      title={row.key}
                       onClick={() =>
                         setExpandedKey(isExp ? null : row.key)
                       }
                     >
                       <td>
-                        <div style={{ fontWeight: 600 }}>
+                        <div style={{ fontWeight: 650 }}>
                           {isExp ? "▾ " : "▸ "}
-                          {row.display}
+                          {ws.title}
                         </div>
-                        <div
-                          className="tcer-mono"
-                          style={{ fontSize: 11, color: "var(--fg-muted)" }}
-                        >
-                          {row.key}
-                        </div>
+                        {ws.subtitle && (
+                          <div
+                            className="tcer-mono"
+                            style={{ fontSize: 11, color: "var(--fg-muted)" }}
+                          >
+                            {ws.subtitle}
+                          </div>
+                        )}
                       </td>
-                      <td>
+                      <td style={{ maxWidth: 260 }}>
                         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                           {row.refs.map((rf, i) => (
                             <SourceBadge
@@ -241,7 +275,7 @@ export function RealProjectsView({
                       </td>
                       <td className="num">
                         {row.orchestration.dedupe_tokens > 0 ? (
-                          <span style={{ color: "#c4b5fd" }}>
+                          <span style={{ color: "#67e8f9" }}>
                             -${row.orchestration.dedupe_cost.toFixed(2)} (
                             {fmtTok(row.orchestration.dedupe_tokens)})
                           </span>
@@ -249,7 +283,10 @@ export function RealProjectsView({
                           "-"
                         )}
                       </td>
-                      <td className="num" style={{ fontWeight: 600 }}>
+                      <td
+                        className="num"
+                        style={{ fontWeight: 650, color: "var(--metric-cost)" }}
+                      >
                         ${row.totals.cost.toFixed(2)}
                       </td>
                       <td className="num">{fmtTok(row.totals.tokens)}</td>
@@ -261,7 +298,7 @@ export function RealProjectsView({
                       </td>
                       <td className="num">
                         {row.totals.cpe !== null
-                          ? `$${row.totals.cpe.toFixed(4)}`
+                          ? `$${row.totals.cpe.toFixed(2)}`
                           : "-"}
                       </td>
                     </tr>
@@ -312,8 +349,8 @@ export function RealProjectsView({
                             <thead>
                               <tr>
                                 <th>子来源卡片</th>
-                                <th>平面</th>
-                                <th className="num">会话/工作流</th>
+                                <th>所属平面</th>
+                                <th className="num">会话 / 工作流</th>
                                 <th className="num">提问数</th>
                                 <th className="num">Token</th>
                                 <th className="num">成本</th>
@@ -336,7 +373,9 @@ export function RealProjectsView({
                                   <td className="num">{rf.n}</td>
                                   <td className="num">{rf.user_msgs}</td>
                                   <td className="num">{fmtTok(rf.tokens)}</td>
-                                  <td className="num">${rf.cost.toFixed(2)}</td>
+                                  <td className="num" style={{ color: "var(--metric-cost)" }}>
+                                    ${rf.cost.toFixed(2)}
+                                  </td>
                                   <td className="num">{rf.net}</td>
                                   <td className="num">
                                     {rf.tcer !== null ? rf.tcer.toFixed(2) : "-"}

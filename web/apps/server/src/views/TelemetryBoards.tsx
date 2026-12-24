@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   BubbleScatterChart,
@@ -28,6 +28,53 @@ function money(v: unknown): string {
   return `$${Number(v).toFixed(2)}`;
 }
 
+function fmtDayLabel(d: Record<string, unknown>): string {
+  if (d.day || d.date) return String(d.day ?? d.date);
+  const ts = Number(d.ts ?? 0);
+  if (ts > 0) {
+    const ms = ts > 1e11 ? ts : ts * 1000;
+    return new Date(ms).toLocaleDateString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+    });
+  }
+  return "-";
+}
+
+function severityBadge(sev: string): {
+  label: string;
+  tone: "danger" | "warn" | "native" | "success";
+} {
+  switch (sev) {
+    case "high":
+      return { label: "告警", tone: "danger" };
+    case "medium":
+      return { label: "预警", tone: "warn" };
+    case "low":
+      return { label: "关注", tone: "native" };
+    default:
+      return { label: "健康", tone: "success" };
+  }
+}
+
+function weakKindLabel(k: string): string {
+  switch (k) {
+    case "high_churn":
+    case "churn_ratio":
+      return "高返工率";
+    case "tool_error":
+    case "tool_error_rate":
+      return "高工具错误率";
+    case "low_rbw":
+    case "read_before_write":
+      return "先读后写偏低";
+    case "low_chr":
+      return "缓存命中偏低";
+    default:
+      return k;
+  }
+}
+
 /* ==========================================================================
    1. 项目总览 (Projects ROI & Penetration Board)
    ========================================================================== */
@@ -46,7 +93,7 @@ export function ProjectsBoard({ filters }: { filters: GlobalFilters }) {
   }, [filters]);
 
   if (loading && !data) {
-    return <div className="card">正在加载项目 ROI 与渗透率看板…</div>;
+    return <div className="card">正在加载项目投入产出与渗透率看板…</div>;
   }
   const kpis = (data?.kpis as Record<string, unknown>) || {};
   const projects = (data?.projects as Record<string, unknown>[]) || [];
@@ -70,7 +117,7 @@ export function ProjectsBoard({ filters }: { filters: GlobalFilters }) {
           }
         />
         <KpiCard
-          label="综合投入产出比 (ROI)"
+          label="综合投入产出比"
           value={
             kpis.blended_roi !== null && kpis.blended_roi !== undefined
               ? `${num(kpis.blended_roi, 1)}x`
@@ -125,7 +172,7 @@ export function ProjectsBoard({ filters }: { filters: GlobalFilters }) {
                   </Badge>
                 </div>
                 <div style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-                  ROI {num(o.roi, 1)}x · {String(o.reason ?? "")}
+                  回报倍数 {num(o.roi, 1)}x · {String(o.reason ?? "")}
                 </div>
               </div>
             ))}
@@ -136,15 +183,15 @@ export function ProjectsBoard({ filters }: { filters: GlobalFilters }) {
       {projects.length > 0 ? (
         <>
           <BubbleScatterChart
-            title="各项目 AI 渗透率 vs 投入产出比 (气泡大小 = 会话规模)"
+            title="各项目 AI 渗透率 vs 投入产出倍数（气泡大小 = 会话规模）"
             xLabel="AI 渗透率 (%)"
-            yLabel="ROI 倍数"
+            yLabel="产出回报倍数"
             points={projects
               .filter((p) => p.penetration !== null && p.roi !== null)
               .map((p) => ({
                 x: Number(p.penetration ?? 0) * 100,
                 y: Number(p.roi ?? 0),
-                size: Math.max(5, Math.min(18, Math.sqrt(Number(p.sessions ?? 1)) * 2.5)),
+                size: Math.max(6, Math.min(18, Math.sqrt(Number(p.sessions ?? 1)) * 2.5)),
                 label: String(p.project ?? "-"),
               }))}
           />
@@ -162,7 +209,7 @@ export function ProjectsBoard({ filters }: { filters: GlobalFilters }) {
                   <th className="num">TCER</th>
                   <th className="num">返工率</th>
                   <th className="num">估算节省工时</th>
-                  <th className="num">ROI</th>
+                  <th className="num">回报倍数</th>
                 </tr>
               </thead>
               <tbody>
@@ -175,7 +222,9 @@ export function ProjectsBoard({ filters }: { filters: GlobalFilters }) {
                     <td className="num">{num(p.sessions, 0)}</td>
                     <td className="num">{pct(p.penetration)}</td>
                     <td className="num">{num(p.net_loc, 0)}</td>
-                    <td className="num">{money(p.cost_usd)}</td>
+                    <td className="num" style={{ color: "var(--metric-cost)" }}>
+                      {money(p.cost_usd)}
+                    </td>
                     <td className="num">{num(p.tcer, 2)}</td>
                     <td className="num">{pct(p.churn_ratio)}</td>
                     <td className="num metric-val-compound">
@@ -193,7 +242,7 @@ export function ProjectsBoard({ filters }: { filters: GlobalFilters }) {
       ) : (
         <EmptyState
           title="暂无团队上传项目记录"
-          description="桌面端配置服务端地址与 Auth Token 后上传的汇总或会话明细将实时呈现在此处。"
+          description="桌面端配置服务端地址与上传令牌后，上传的汇总或会话明细将实时呈现在此处。"
         />
       )}
     </div>
@@ -231,12 +280,13 @@ export function ExecBoard({ filters }: { filters: GlobalFilters }) {
           sub={`上期 ${num(kpis.net_loc?.prev, 0)} 行`}
         />
         <KpiCard
-          label="每行代码成本 (CPE)"
+          label="千行代码成本"
           value={
             kpis.cpe?.value !== null && kpis.cpe?.value !== undefined
-              ? `$${Number(kpis.cpe.value).toFixed(4)}`
+              ? `$${Number(kpis.cpe.value).toFixed(2)}`
               : "-"
           }
+          sub="计费总成本 / 千行净增代码"
         />
         <KpiCard
           label="团队综合 TCER"
@@ -259,11 +309,11 @@ export function ExecBoard({ filters }: { filters: GlobalFilters }) {
           }}
         >
           <SessionTrendChart
-            title="每日 Token 投入成本趋势 (USD)"
+            title="每日 Token 计费投入趋势 (USD)"
             unit="USD"
-            color="#3b82f6"
+            color="#f59e0b"
             points={trend.map((d) => ({
-              label: String(d.day ?? d.date ?? ""),
+              label: fmtDayLabel(d),
               value: Number(d.cost_usd ?? 0),
               sub: `净增 ${num(d.net_loc, 0)} 行`,
             }))}
@@ -273,7 +323,7 @@ export function ExecBoard({ filters }: { filters: GlobalFilters }) {
             unit="行"
             color="#22c55e"
             points={trend.map((d) => ({
-              label: String(d.day ?? d.date ?? ""),
+              label: fmtDayLabel(d),
               value: Number(d.net_loc ?? 0),
             }))}
           />
@@ -290,7 +340,7 @@ export function ExecBoard({ filters }: { filters: GlobalFilters }) {
                 <th className="num">成本 (USD)</th>
                 <th className="num">成本占比</th>
                 <th className="num">净增行</th>
-                <th className="num">每行成本</th>
+                <th className="num">千行成本</th>
                 <th className="num">TCER</th>
               </tr>
             </thead>
@@ -299,12 +349,14 @@ export function ExecBoard({ filters }: { filters: GlobalFilters }) {
                 <tr key={i}>
                   <td style={{ fontWeight: 600 }}>{String(p.project ?? p.key ?? "-")}</td>
                   <td className="num">{num(p.sessions, 0)}</td>
-                  <td className="num">{money(p.cost_usd)}</td>
+                  <td className="num" style={{ color: "var(--metric-cost)" }}>
+                    {money(p.cost_usd)}
+                  </td>
                   <td className="num">{pct(p.cost_share)}</td>
                   <td className="num">{num(p.net_loc, 0)}</td>
                   <td className="num">
                     {p.cpe !== null && p.cpe !== undefined
-                      ? `$${Number(p.cpe).toFixed(4)}`
+                      ? `$${Number(p.cpe).toFixed(2)}`
                       : "-"}
                   </td>
                   <td className="num">{num(p.tcer, 2)}</td>
@@ -322,18 +374,43 @@ export function ExecBoard({ filters }: { filters: GlobalFilters }) {
    3. 工程效能 (Engineering Quality & Adoption Board)
    ========================================================================== */
 
+type PeopleSortKey = "sessions" | "net_loc" | "cost_usd" | "tcer" | "churn_ratio";
+
 export function EngineeringBoard({ filters }: { filters: GlobalFilters }) {
   const [data, setData] = useState<Record<string, unknown> | null>(null);
+  const [sortKey, setSortKey] = useState<PeopleSortKey>("net_loc");
+  const [sortDesc, setSortDesc] = useState<boolean>(true);
 
   useEffect(() => {
     serverApi.engineering(filters).then(setData).catch(() => {});
   }, [filters]);
 
+  const people = (data?.people as Record<string, unknown>[]) || [];
+  const sortedPeople = useMemo(() => {
+    const arr = [...people];
+    arr.sort((a, b) => {
+      const av = Number(a[sortKey] ?? -Infinity);
+      const bv = Number(b[sortKey] ?? -Infinity);
+      return sortDesc ? bv - av : av - bv;
+    });
+    return arr;
+  }, [people, sortKey, sortDesc]);
+
   if (!data) return <div className="card">正在计算工程质量矩阵…</div>;
   const kpis = (data.kpis as Record<string, Record<string, unknown>>) || {};
-  const people = (data.people as Record<string, unknown>[]) || [];
   const models = (data.models as Record<string, unknown>[]) || [];
   const weakSpots = (data.weak_spots as Record<string, unknown>[]) || [];
+
+  const toggleSort = (k: PeopleSortKey) => {
+    if (sortKey === k) setSortDesc((d) => !d);
+    else {
+      setSortKey(k);
+      setSortDesc(true);
+    }
+  };
+
+  const sortArrow = (k: PeopleSortKey) =>
+    sortKey === k ? (sortDesc ? " ▾" : " ▴") : "";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -368,8 +445,8 @@ export function EngineeringBoard({ filters }: { filters: GlobalFilters }) {
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
             {weakSpots.map((w, idx) => (
               <Badge key={idx} tone="warn">
-                {String(w.kind ?? "")}: {String(w.target ?? w.key ?? "")} (
-                {pct(w.value)})
+                {weakKindLabel(String(w.label ?? w.kind ?? ""))}:{" "}
+                {String(w.target ?? w.key ?? "")} ({pct(w.value)})
               </Badge>
             ))}
           </div>
@@ -389,30 +466,68 @@ export function EngineeringBoard({ filters }: { filters: GlobalFilters }) {
               padding: "10px 14px",
               fontWeight: 600,
               borderBottom: "1px solid var(--border-subtle)",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
             }}
           >
-            成员协作效率矩阵 ({people.length})
+            <span>成员协作效率矩阵 ({people.length})</span>
+            <span style={{ fontSize: 11, color: "var(--fg-muted)", fontWeight: 400 }}>
+              点击表头排序
+            </span>
           </div>
           <table className="data-table">
             <thead>
               <tr>
                 <th>成员</th>
-                <th className="num">会话</th>
-                <th className="num">净增行</th>
-                <th className="num">成本</th>
-                <th className="num">TCER</th>
-                <th className="num">返工率</th>
+                <th
+                  className="num"
+                  style={{ cursor: "pointer" }}
+                  onClick={() => toggleSort("sessions")}
+                >
+                  会话{sortArrow("sessions")}
+                </th>
+                <th
+                  className="num"
+                  style={{ cursor: "pointer" }}
+                  onClick={() => toggleSort("net_loc")}
+                >
+                  净增行{sortArrow("net_loc")}
+                </th>
+                <th
+                  className="num"
+                  style={{ cursor: "pointer" }}
+                  onClick={() => toggleSort("cost_usd")}
+                >
+                  成本{sortArrow("cost_usd")}
+                </th>
+                <th
+                  className="num"
+                  style={{ cursor: "pointer" }}
+                  onClick={() => toggleSort("tcer")}
+                >
+                  TCER{sortArrow("tcer")}
+                </th>
+                <th
+                  className="num"
+                  style={{ cursor: "pointer" }}
+                  onClick={() => toggleSort("churn_ratio")}
+                >
+                  返工率{sortArrow("churn_ratio")}
+                </th>
               </tr>
             </thead>
             <tbody>
-              {people.map((p, i) => (
+              {sortedPeople.map((p, i) => (
                 <tr key={i}>
                   <td style={{ fontWeight: 600 }}>
-                    {String(p.person ?? p.key ?? "-")}
+                    {String(p.display ?? p.person ?? p.key ?? "-")}
                   </td>
                   <td className="num">{num(p.sessions, 0)}</td>
                   <td className="num">{num(p.net_loc, 0)}</td>
-                  <td className="num">{money(p.cost_usd)}</td>
+                  <td className="num" style={{ color: "var(--metric-cost)" }}>
+                    {money(p.cost_usd)}
+                  </td>
                   <td className="num">{num(p.tcer, 2)}</td>
                   <td className="num">{pct(p.churn_ratio)}</td>
                 </tr>
@@ -446,10 +561,12 @@ export function EngineeringBoard({ filters }: { filters: GlobalFilters }) {
               {models.map((m, i) => (
                 <tr key={i}>
                   <td className="tcer-mono" style={{ fontSize: 11.5 }}>
-                    {String(m.model ?? m.key ?? "-")}
+                    {String(m.display ?? m.model ?? m.key ?? "-")}
                   </td>
                   <td className="num">{num(m.sessions, 0)}</td>
-                  <td className="num">{money(m.cost_usd)}</td>
+                  <td className="num" style={{ color: "var(--metric-cost)" }}>
+                    {money(m.cost_usd)}
+                  </td>
                   <td className="num">{pct(m.chr)}</td>
                   <td className="num">{num(m.tcer, 2)}</td>
                   <td className="num">{pct(m.tool_error_rate)}</td>
@@ -474,7 +591,7 @@ export function DiagnosisAndLabBoard({ filters }: { filters: GlobalFilters }) {
     metrics: { key: string; label: string }[];
   } | null>(null);
   const [selDim, setSelDim] = useState("model");
-  const [selMetric, setSelMetric] = useState("ntcer");
+  const [selMetric, setSelMetric] = useState("tcer");
   const [cmp, setCmp] = useState<Record<string, unknown> | null>(null);
   const [recs, setRecs] = useState<Record<string, unknown>[]>([]);
 
@@ -482,14 +599,20 @@ export function DiagnosisAndLabBoard({ filters }: { filters: GlobalFilters }) {
     serverApi.diagnosis(filters).then(setDiag).catch(() => {});
     serverApi
       .dimensions()
-      .then((d) =>
-        setDims(
-          d as {
-            dimensions: { key: string; label: string }[];
-            metrics: { key: string; label: string }[];
-          },
-        ),
-      )
+      .then((d) => {
+        const typed = d as {
+          dimensions: { key: string; label: string }[];
+          metrics: { key: string; label: string }[];
+        };
+        setDims(typed);
+        if (
+          typed.metrics &&
+          typed.metrics.length > 0 &&
+          !typed.metrics.some((m) => m.key === selMetric)
+        ) {
+          setSelMetric(typed.metrics[0].key);
+        }
+      })
       .catch(() => {});
     serverApi
       .insights(filters)
@@ -509,6 +632,22 @@ export function DiagnosisAndLabBoard({ filters }: { filters: GlobalFilters }) {
   const domains = (diag?.domains as Record<string, unknown>[]) || [];
   const cohorts = (cmp?.cohorts as Record<string, unknown>[]) || [];
 
+  // Compute CI domain across cohorts for visual whisker bars
+  const ciExtent = useMemo(() => {
+    let lo = 0;
+    let hi = 0;
+    for (const c of cohorts) {
+      if (c.ci_low !== null && c.ci_low !== undefined) {
+        lo = Math.min(lo, Number(c.ci_low));
+      }
+      if (c.ci_high !== null && c.ci_high !== undefined) {
+        hi = Math.max(hi, Number(c.ci_high));
+      }
+    }
+    const maxAbs = Math.max(Math.abs(lo), Math.abs(hi), 1);
+    return { min: -maxAbs * 1.1, max: maxAbs * 1.1 };
+  }, [cohorts]);
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       {/* 6-Domain Manager Diagnosis */}
@@ -524,7 +663,7 @@ export function DiagnosisAndLabBoard({ filters }: { filters: GlobalFilters }) {
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
+            gridTemplateColumns: "repeat(auto-fit, minmax(340px, 1fr))",
             gap: 10,
           }}
         >
@@ -544,18 +683,10 @@ export function DiagnosisAndLabBoard({ filters }: { filters: GlobalFilters }) {
                   {String(dom.label)}
                 </div>
                 {findings.map((f, i) => {
-                  const sev = String(f.severity ?? "ok");
-                  const tone =
-                    sev === "high"
-                      ? "danger"
-                      : sev === "medium"
-                        ? "warn"
-                        : sev === "low"
-                          ? "native"
-                          : "success";
+                  const sb = severityBadge(String(f.severity ?? "ok"));
                   return (
                     <div key={i} style={{ marginBottom: 6, fontSize: 12 }}>
-                      <Badge tone={tone}>{sev}</Badge>{" "}
+                      <Badge tone={sb.tone}>{sb.label}</Badge>{" "}
                       <strong>{String(f.title ?? "")}</strong>
                       {f.detail ? (
                         <div
@@ -605,7 +736,7 @@ export function DiagnosisAndLabBoard({ filters }: { filters: GlobalFilters }) {
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">
-            分层对照决策实验室（控制任务类型 × 会话规模 S/M/L · 1000 次 Bootstrap 置信区间）
+            分层对照决策实验室（控制任务类型 × 会话规模 · 1000 次重采样置信区间）
           </h3>
           <div style={{ display: "flex", gap: 8 }}>
             <select
@@ -646,7 +777,7 @@ export function DiagnosisAndLabBoard({ filters }: { filters: GlobalFilters }) {
         ) : null}
 
         {cohorts.length === 0 ? (
-          <EmptyState title="当前筛选条件下样本不足以构成最小对照分组" />
+          <EmptyState title="当前筛选条件下样本不足以构成最小分层对照分组" />
         ) : (
           <div className="data-table-wrap">
             <table className="data-table">
@@ -657,7 +788,7 @@ export function DiagnosisAndLabBoard({ filters }: { filters: GlobalFilters }) {
                   <th className="num">组内中位数</th>
                   <th className="num">其余对照中位数</th>
                   <th className="num">分层校正差异</th>
-                  <th className="num">95% Bootstrap CI</th>
+                  <th>95% 置信区间分布</th>
                   <th className="num">未分层原始差异</th>
                   <th>证据等级</th>
                 </tr>
@@ -668,21 +799,109 @@ export function DiagnosisAndLabBoard({ filters }: { filters: GlobalFilters }) {
                   const cStats =
                     (c.contrast_stats as Record<string, unknown>) || {};
                   const grade = String(c.grade ?? "insufficient");
+                  const hasCi =
+                    c.ci_low !== null &&
+                    c.ci_low !== undefined &&
+                    c.ci_high !== null &&
+                    c.ci_high !== undefined;
+                  const span = ciExtent.max - ciExtent.min || 1;
+                  const pctPos = (v: number) =>
+                    Math.max(0, Math.min(100, ((v - ciExtent.min) / span) * 100));
+                  const loPct = hasCi ? pctPos(Number(c.ci_low)) : 50;
+                  const hiPct = hasCi ? pctPos(Number(c.ci_high)) : 50;
+                  const midPct =
+                    c.diff !== null && c.diff !== undefined
+                      ? pctPos(Number(c.diff))
+                      : 50;
+                  const barColor =
+                    hasCi && Number(c.ci_low) > 0
+                      ? "#22c55e"
+                      : hasCi && Number(c.ci_high) < 0
+                        ? "#ef4444"
+                        : "#38bdf8";
+
                   return (
                     <tr key={i}>
                       <td style={{ fontWeight: 600 }}>{String(c.label)}</td>
                       <td className="num">{num(c.sessions, 0)}</td>
-                      <td className="num">{num(stats.median, 3)}</td>
-                      <td className="num">{num(cStats.median, 3)}</td>
-                      <td className="num">
-                        {c.diff !== null ? num(c.diff, 3) : "-"}
-                      </td>
-                      <td className="num">
-                        {c.ci_low !== null && c.ci_high !== null
-                          ? `[${num(c.ci_low, 3)}, ${num(c.ci_high, 3)}]`
+                      <td className="num">{num(stats.median, 2)}</td>
+                      <td className="num">{num(cStats.median, 2)}</td>
+                      <td
+                        className="num"
+                        style={{
+                          fontWeight: 600,
+                          color:
+                            c.diff !== null && Number(c.diff) > 0
+                              ? "#86efac"
+                              : c.diff !== null && Number(c.diff) < 0
+                                ? "#fca5a5"
+                                : undefined,
+                        }}
+                      >
+                        {c.diff !== null
+                          ? `${Number(c.diff) > 0 ? "+" : ""}${num(c.diff, 2)}`
                           : "-"}
                       </td>
-                      <td className="num">{num(c.naive_diff, 3)}</td>
+                      <td style={{ minWidth: 195 }}>
+                        {hasCi ? (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                            <div
+                              style={{
+                                position: "relative",
+                                height: 10,
+                                borderRadius: 5,
+                                background: "rgba(255,255,255,0.05)",
+                              }}
+                            >
+                              {/* Zero baseline */}
+                              <div
+                                style={{
+                                  position: "absolute",
+                                  left: "50%",
+                                  top: 0,
+                                  bottom: 0,
+                                  width: 1,
+                                  background: "rgba(255,255,255,0.22)",
+                                }}
+                              />
+                              {/* CI Whisker */}
+                              <div
+                                style={{
+                                  position: "absolute",
+                                  left: `${loPct}%`,
+                                  width: `${Math.max(2, hiPct - loPct)}%`,
+                                  top: 3,
+                                  height: 4,
+                                  borderRadius: 2,
+                                  background: barColor,
+                                  opacity: 0.75,
+                                }}
+                              />
+                              {/* Point Estimate */}
+                              <div
+                                style={{
+                                  position: "absolute",
+                                  left: `calc(${midPct}% - 3px)`,
+                                  top: 2,
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: "50%",
+                                  background: "#f3f4f6",
+                                }}
+                              />
+                            </div>
+                            <span
+                              className="tcer-num"
+                              style={{ fontSize: 10.5, color: "var(--fg-secondary)" }}
+                            >
+                              [{num(c.ci_low, 2)}, {num(c.ci_high, 2)}]
+                            </span>
+                          </div>
+                        ) : (
+                          "-"
+                        )}
+                      </td>
+                      <td className="num">{num(c.naive_diff, 2)}</td>
                       <td>
                         <Badge
                           tone={
@@ -740,6 +959,14 @@ export function SessionsBoard({ filters }: { filters: GlobalFilters }) {
     load();
   };
 
+  const detailRaw =
+    detail && typeof detail.raw === "object" && detail.raw !== null
+      ? (detail.raw as Record<string, unknown>)
+      : detail;
+  const detailConversation = (detailRaw?.conversation ??
+    detail?.conversation ??
+    []) as Record<string, unknown>[];
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div
@@ -748,6 +975,8 @@ export function SessionsBoard({ filters }: { filters: GlobalFilters }) {
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
+          gap: 12,
+          flexWrap: "wrap",
         }}
       >
         <div>
@@ -787,13 +1016,23 @@ export function SessionsBoard({ filters }: { filters: GlobalFilters }) {
             {rows.map((r) => {
               const id = Number(r.id);
               const vis = String(r.visibility ?? "private");
-              const canView = Boolean(r.can_view ?? r.is_owner ?? vis === "public");
+              const canView = Boolean(
+                r.can_view || r.is_owner || vis === "public",
+              );
               const isOwner = Boolean(r.is_owner);
-              const ts = Number(r.started_at ?? r.uploaded_at ?? 0);
+              const tsRaw = Number(r.ts ?? r.started_at ?? r.uploaded_at ?? 0);
+              const tsMs = tsRaw > 1e11 ? tsRaw : tsRaw * 1000;
               return (
                 <tr key={id}>
-                  <td className="tcer-num" style={{ fontSize: 11.5 }}>
-                    {ts ? new Date(ts).toLocaleString("zh-CN") : "-"}
+                  <td className="tcer-num" style={{ fontSize: 11.5, whiteSpace: "nowrap" }}>
+                    {tsRaw > 0
+                      ? new Date(tsMs).toLocaleString("zh-CN", {
+                          month: "2-digit",
+                          day: "2-digit",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })
+                      : "-"}
                   </td>
                   <td>
                     <SourceBadge source={String(r.source || "claude")} />
@@ -804,7 +1043,9 @@ export function SessionsBoard({ filters }: { filters: GlobalFilters }) {
                     {String(r.title ?? r.session_id ?? "-")}
                   </td>
                   <td className="num">{num(r.net_loc, 0)}</td>
-                  <td className="num">{money(r.cost_usd)}</td>
+                  <td className="num" style={{ color: "var(--metric-cost)" }}>
+                    {money(r.cost_usd)}
+                  </td>
                   <td className="num">{num(r.tcer, 2)}</td>
                   <td>
                     <Badge tone={vis === "public" ? "success" : "neutral"}>
@@ -845,50 +1086,102 @@ export function SessionsBoard({ filters }: { filters: GlobalFilters }) {
 
       <Drawer
         open={detail !== null}
-        title={String(detail?.title ?? detail?.session_id ?? "会话详情")}
+        title={String(
+          detail?.title ??
+            detailRaw?.title ??
+            detail?.session_id ??
+            "会话详情",
+        )}
         onClose={() => setDetail(null)}
       >
         {detail && (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div className="kpi-grid">
-              <KpiCard label="项目" value={String(detail.project ?? "-")} />
-              <KpiCard label="计费成本" value={money(detail.cost_usd)} />
-              <KpiCard label="净增行数" value={num(detail.net_loc, 0)} />
-              <KpiCard label="TCER" value={num(detail.tcer, 2)} />
+              <KpiCard
+                label="项目"
+                value={String(detail.project ?? detailRaw?.project ?? "-")}
+              />
+              <KpiCard
+                label="计费成本"
+                value={money(detail.cost_usd ?? detailRaw?.cost_usd)}
+              />
+              <KpiCard
+                label="净增行数"
+                value={num(detail.net_loc ?? detailRaw?.net_loc, 0)}
+              />
+              <KpiCard
+                label="TCER"
+                value={num(detail.tcer ?? detailRaw?.tcer, 2)}
+              />
             </div>
 
-            {Array.isArray(detail.conversation) &&
-            detail.conversation.length > 0 ? (
+            {Array.isArray(detailConversation) &&
+            detailConversation.length > 0 ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {(detail.conversation as Record<string, unknown>[]).map(
-                  (msg, idx) => (
+                {detailConversation.map((msg, idx) => {
+                  const textBody = String(msg.text ?? msg.content ?? "").trim();
+                  const isToolUse =
+                    !textBody &&
+                    (msg.type === "tool_use" || Boolean(msg.name));
+                  const toolTarget =
+                    msg.input && typeof msg.input === "object"
+                      ? String(
+                          (msg.input as Record<string, unknown>).file_path ??
+                            (msg.input as Record<string, unknown>).path ??
+                            "",
+                        )
+                      : "";
+                  return (
                     <div
                       key={idx}
                       className="card"
                       style={{
+                        padding: isToolUse ? "8px 12px" : undefined,
                         borderColor:
                           msg.role === "user"
                             ? "rgba(59, 130, 246, 0.35)"
                             : "var(--border-subtle)",
                       }}
                     >
-                      <div
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: 600,
-                          marginBottom: 4,
-                          color:
-                            msg.role === "user"
-                              ? "#93c5fd"
-                              : "var(--fg-secondary)",
-                        }}
-                      >
-                        {msg.role === "user" ? "用户提问" : "AI 回复"}
-                      </div>
-                      <MarkdownBlock text={String(msg.text ?? msg.content ?? "")} />
+                      {isToolUse ? (
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            fontSize: 12,
+                            color: "var(--fg-secondary)",
+                          }}
+                        >
+                          <Badge tone="neutral">工具调用</Badge>
+                          <strong className="tcer-mono">
+                            {String(msg.name ?? "Tool")}
+                          </strong>
+                          {toolTarget && (
+                            <span className="tcer-mono">{toolTarget}</span>
+                          )}
+                        </div>
+                      ) : (
+                        <>
+                          <div
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 600,
+                              marginBottom: 4,
+                              color:
+                                msg.role === "user"
+                                  ? "#93c5fd"
+                                  : "var(--fg-secondary)",
+                            }}
+                          >
+                            {msg.role === "user" ? "用户提问" : "AI 回复"}
+                          </div>
+                          <MarkdownBlock text={textBody} />
+                        </>
+                      )}
                     </div>
-                  ),
-                )}
+                  );
+                })}
               </div>
             ) : (
               <EmptyState title="该上传记录未附带对话正文" />

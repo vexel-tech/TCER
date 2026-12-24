@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Badge,
   CodeBlock,
@@ -36,6 +36,40 @@ function insightTone(kind: string): {
   }
 }
 
+function reportKindLabel(k: string): string {
+  switch (k) {
+    case "dynamics":
+      return "相空间动力学";
+    case "convergence":
+      return "会话收敛诊断";
+    case "jev_cascade":
+      return "Jev 奇点尸检";
+    case "weekly":
+      return "周报润色";
+    case "ambiguity":
+      return "术语歧义扫描";
+    case "lookup":
+      return "反向概念查词";
+    default:
+      return k || "语义诊断";
+  }
+}
+
+function fmtSavedTime(raw: unknown): string {
+  if (!raw) return "-";
+  if (typeof raw === "string") {
+    const parsed = Date.parse(raw);
+    if (!Number.isNaN(parsed)) {
+      return new Date(parsed).toLocaleString("zh-CN");
+    }
+    return raw;
+  }
+  const n = Number(raw);
+  if (Number.isNaN(n) || n <= 0) return "-";
+  const ms = n > 1e11 ? n : n * 1000;
+  return new Date(ms).toLocaleString("zh-CN");
+}
+
 export function InsightsPanel({
   project,
   activeEnvelope,
@@ -49,6 +83,29 @@ export function InsightsPanel({
     ? project.project_insights
     : activeEnvelope.insights;
 
+  const toolRows = useMemo(() => {
+    const calls = activeEnvelope.report.usage.tool_calls || {};
+    const errs = activeEnvelope.report.usage.tool_errors_by_tool || {};
+    return Object.entries(calls)
+      .map(([name, cnt]) => ({
+        name,
+        count: Number(cnt || 0),
+        errors: Number(errs[name] || 0),
+      }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [activeEnvelope]);
+
+  const totalToolCalls = useMemo(
+    () => toolRows.reduce((acc, r) => acc + r.count, 0),
+    [toolRows],
+  );
+
+  const tp = project.tool_profile;
+  const hasExtensions =
+    (tp?.skills?.length ?? 0) > 0 ||
+    (tp?.agents?.length ?? 0) > 0 ||
+    (tp?.mcp?.length ?? 0) > 0;
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       {/* Offline Rule-Based Insights */}
@@ -61,7 +118,7 @@ export function InsightsPanel({
         </div>
         {insights.length === 0 ? (
           <div style={{ color: "var(--fg-secondary)", fontSize: 12.5 }}>
-            当前指标均在正常基准区间，未触发显著异常或拖累告警。
+            当前各项核心效率与返工指标均处于良性基准区间，未触发异常拖累或成本告警。
           </div>
         ) : (
           <div
@@ -80,7 +137,7 @@ export function InsightsPanel({
                     padding: "12px 14px",
                     borderRadius: 8,
                     background: "rgba(11, 13, 18, 0.55)",
-                    border: "1px solid var(--border-default)",
+                    border: "1px solid var(--border-subtle)",
                     display: "flex",
                     flexDirection: "column",
                     gap: 6,
@@ -122,7 +179,7 @@ export function InsightsPanel({
         <div className="card">
           <div className="card-header">
             <h3 className="card-title">
-              可一键写入 CLAUDE.md / AGENTS.md 的工程约束建议
+              可一键写入项目规则文件（CLAUDE.md / AGENTS.md）的工程约束建议
             </h3>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -267,7 +324,7 @@ export function InsightsPanel({
                         fontSize: 12,
                         padding: "6px 9px",
                         borderRadius: 5,
-                        background: "rgba(139, 92, 246, 0.09)",
+                        background: "rgba(6, 182, 212, 0.09)",
                       }}
                     >
                       {r.prompt}
@@ -277,6 +334,32 @@ export function InsightsPanel({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Skills / Subagents / MCP Extension Profile */}
+      {hasExtensions && (
+        <div className="card">
+          <div className="card-header">
+            <h3 className="card-title">技能、子代理与外部工具扩展画像</h3>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            {tp.skills.map(([name, cnt]) => (
+              <Badge key={`skill-${name}`} tone="native">
+                技能 {name} × {cnt}
+              </Badge>
+            ))}
+            {tp.agents.map(([name, cnt]) => (
+              <Badge key={`agent-${name}`} tone="orch">
+                子代理 {name} × {cnt}
+              </Badge>
+            ))}
+            {tp.mcp.map(([name, cnt]) => (
+              <Badge key={`mcp-${name}`} tone="neutral">
+                外部扩展 {name} × {cnt}
+              </Badge>
+            ))}
+          </div>
         </div>
       )}
 
@@ -296,11 +379,11 @@ export function InsightsPanel({
               borderBottom: "1px solid var(--border-subtle)",
             }}
           >
-            热点编辑文件与返工频次 Top 15
+            热点编辑文件与返工频次前 15 项
           </div>
           {project.file_hotspots.length === 0 ? (
             <div style={{ padding: 16, color: "var(--fg-secondary)" }}>
-              暂无热点文件记录。
+              暂无热点文件编辑记录。
             </div>
           ) : (
             <table className="data-table">
@@ -308,7 +391,7 @@ export function InsightsPanel({
                 <tr>
                   <th>文件</th>
                   <th className="num">涉及会话</th>
-                  <th className="num">操作次数</th>
+                  <th className="num">编辑次数</th>
                   <th className="num">高返工会话</th>
                 </tr>
               </thead>
@@ -343,9 +426,9 @@ export function InsightsPanel({
               borderBottom: "1px solid var(--border-subtle)",
             }}
           >
-            工具调用画像与失败分布（共 {project.tool_profile.total_calls} 次）
+            工具调用画像与失败分布（共 {totalToolCalls.toLocaleString()} 次）
           </div>
-          {project.tool_profile.top_tools.length === 0 ? (
+          {toolRows.length === 0 ? (
             <div style={{ padding: 16, color: "var(--fg-secondary)" }}>
               暂无工具调用统计。
             </div>
@@ -359,15 +442,15 @@ export function InsightsPanel({
                 </tr>
               </thead>
               <tbody>
-                {project.tool_profile.top_tools.slice(0, 15).map(([name, cnt, errs]) => (
-                  <tr key={name}>
-                    <td className="tcer-mono">{name}</td>
-                    <td className="num">{cnt}</td>
+                {toolRows.slice(0, 15).map((row) => (
+                  <tr key={row.name}>
+                    <td className="tcer-mono">{row.name}</td>
+                    <td className="num">{row.count.toLocaleString()}</td>
                     <td
                       className="num"
-                      style={{ color: errs > 0 ? "#fca5a5" : undefined }}
+                      style={{ color: row.errors > 0 ? "#fca5a5" : undefined }}
                     >
-                      {errs}
+                      {row.errors}
                     </td>
                   </tr>
                 ))}
@@ -487,7 +570,7 @@ export function OutboundConfirmModal({
           >
             {sending
               ? "正在请求远端模型…"
-              : "我已核验外发载荷，确认发送 (confirmed=true)"}
+              : "我已核验外发载荷，确认发送"}
           </button>
         </>
       }
@@ -501,7 +584,7 @@ export function OutboundConfirmModal({
             fontSize: 12,
           }}
         >
-          TCER 默认纯离线运行。本次操作将向您自行配置的外部接口发送以下明文数据，请核对目标地址、出境字段范围与完整载荷后再确认。
+          TCER 默认纯离线运行。本次操作将向您自行配置的外部模型接口发送以下明文数据，请逐项核对目标地址、出境字段范围与完整载荷后再确认。
         </div>
 
         {(task === "convergence" ||
@@ -550,9 +633,9 @@ export function OutboundConfirmModal({
               value={detail}
               onChange={(e) => setDetail(e.target.value)}
             >
-              <option value="standard">采样密度：标准 (standard)</option>
-              <option value="rich">采样密度：详尽 (rich)</option>
-              <option value="full">采样密度：全量 (full)</option>
+              <option value="standard">采样密度：标准采样</option>
+              <option value="rich">采样密度：详尽采样</option>
+              <option value="full">采样密度：全量采样</option>
             </select>
           </div>
         )}
@@ -600,14 +683,14 @@ export function OutboundConfirmModal({
                         >
                           {prepared.engine === "typesafe"
                             ? "TypeSafe Jev 概率引擎"
-                            : "OpenAI 兼容 LLM"}
+                            : "OpenAI 兼容模型接口"}
                         </Badge>
                       </td>
                       <th style={{ width: 140 }}>模型名称</th>
                       <td className="tcer-mono">{prepared.model || "-"}</td>
                     </tr>
                     <tr>
-                      <th>外发目标 URL</th>
+                      <th>外发目标地址</th>
                       <td className="tcer-mono" colSpan={3}>
                         {prepared.endpoint_url}
                       </td>
@@ -615,9 +698,9 @@ export function OutboundConfirmModal({
                     <tr>
                       <th>出境范围摘要</th>
                       <td>{prepared.scope_summary}</td>
-                      <th>预估输入 Token</th>
+                      <th>预估输入规模</th>
                       <td className="tcer-num">
-                        ≈ {prepared.estimated_tokens.toLocaleString()} tokens
+                        ≈ {prepared.estimated_tokens.toLocaleString()} Token
                       </td>
                     </tr>
                   </tbody>
@@ -625,12 +708,12 @@ export function OutboundConfirmModal({
               </div>
 
               <CodeBlock
-                title="System Prompt（系统指令明文）"
+                title="系统指令明文"
                 code={prepared.system_prompt}
                 maxHeight={150}
               />
               <CodeBlock
-                title="User Payload（实际外发载荷明文）"
+                title="实际外发载荷明文"
                 code={prepared.user_payload}
                 maxHeight={260}
               />
@@ -674,22 +757,27 @@ export function SemanticsAndDynamicsPanel({
     useState<TypesafeUsageStats>(initialTypesafeUsage);
   const [tsCost, setTsCost] = useState<number>(initialTypesafeCost);
 
-  const refreshSaved = () => {
+  const refreshSaved = (autoSelectFirst = false) => {
     desktopApi
       .listSavedLlmReports()
-      .then((list) => setSavedReports(list))
+      .then((list) => {
+        setSavedReports(list);
+        if (autoSelectFirst && list.length > 0) {
+          setActiveSaved((prev) => prev ?? list[0]);
+        }
+      })
       .catch(() => {});
   };
 
   useEffect(() => {
-    refreshSaved();
+    refreshSaved(true);
   }, []);
 
   const handleSaveCfg = async () => {
     try {
       const saved = await desktopApi.saveLlmConfig(cfg);
       setCfg(saved);
-      setConnMsg("配置已保存至本地 tcer_llm.json");
+      setConnMsg("配置已保存至本地配置文件");
     } catch (err) {
       setConnMsg(`保存失败：${String(err)}`);
     }
@@ -719,6 +807,10 @@ export function SemanticsAndDynamicsPanel({
     ? (activeSaved.dynamics as Record<string, unknown> | null)
     : latestResult?.structured ?? null;
 
+  const tsReq = Number(tsUsage?.requests ?? 0);
+  const tsIn = Number(tsUsage?.input_tokens ?? 0);
+  const tsOut = Number(tsUsage?.output_tokens ?? 0);
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       {/* Action Header */}
@@ -734,10 +826,10 @@ export function SemanticsAndDynamicsPanel({
       >
         <div>
           <h3 className="card-title">
-            语义收敛诊断与 Waddington 相空间动力学（显式 Opt-in）
+            语义收敛诊断与 Waddington 相空间动力学（显式授权外发）
           </h3>
           <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-            支持标准 OpenAI 兼容接口与 TypeSafe Jev 双通道概率引擎；每次运行均弹出明文载荷审查窗。
+            支持标准模型接口与 TypeSafe Jev 双通道概率引擎；每次运行均强制经过明文载荷审查窗，绝不污染实测指标。
           </div>
         </div>
 
@@ -747,13 +839,12 @@ export function SemanticsAndDynamicsPanel({
             className="btn"
             onClick={() => setConfigOpen(true)}
           >
-            配置 LLM / TypeSafe
+            接口参数设置
           </button>
           <button
             type="button"
             className="btn btn-primary"
             onClick={() => {
-              setActiveSaved(null);
               setPendingTask("convergence");
             }}
           >
@@ -763,7 +854,6 @@ export function SemanticsAndDynamicsPanel({
             type="button"
             className="btn btn-primary"
             onClick={() => {
-              setActiveSaved(null);
               setPendingTask("dynamics");
             }}
           >
@@ -773,7 +863,6 @@ export function SemanticsAndDynamicsPanel({
             type="button"
             className="btn btn-orch"
             onClick={() => {
-              setActiveSaved(null);
               setPendingTask("jev_cascade");
             }}
           >
@@ -791,14 +880,16 @@ export function SemanticsAndDynamicsPanel({
           justifyContent: "space-between",
           fontSize: 12,
           color: "var(--fg-secondary)",
+          flexWrap: "wrap",
+          gap: 8,
         }}
       >
         <div className="tcer-num">
-          TypeSafe Jev 累计统计：{tsUsage.total_requests} 次网络请求 ·{" "}
-          {tsUsage.total_questions} 个概率问题 · 输入{" "}
-          {tsUsage.prompt_tokens.toLocaleString()} / 输出{" "}
-          {tsUsage.completion_tokens.toLocaleString()} tok · 累计估算费用 $
-          {tsCost.toFixed(4)}
+          TypeSafe Jev 本地累计用量：{tsReq.toLocaleString()} 次外发请求 · 输入{" "}
+          {tsIn.toLocaleString()} / 输出 {tsOut.toLocaleString()} Token · 累计估算费用{" "}
+          <span style={{ color: "var(--metric-cost)" }}>
+            ${Number(tsCost || 0).toFixed(4)}
+          </span>
         </div>
         <button
           type="button"
@@ -823,8 +914,15 @@ export function SemanticsAndDynamicsPanel({
       {activeMarkdown ? (
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">深度诊断报告</h3>
-            <CopyButton text={activeMarkdown} label="复制 Markdown" />
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <h3 className="card-title">深度语义与动力学诊断报告</h3>
+              {activeSaved && (
+                <Badge tone="orch">
+                  {reportKindLabel(String(activeSaved.kind ?? ""))}
+                </Badge>
+              )}
+            </div>
+            <CopyButton text={activeMarkdown} label="复制报告全文" />
           </div>
           {latestResult &&
             !activeSaved &&
@@ -847,7 +945,7 @@ export function SemanticsAndDynamicsPanel({
       ) : (
         <EmptyState
           title="尚未运行语义或相空间动力学分析"
-          description="点击上方按钮发起分析（将先打开本地明文审查确认弹窗），或在下方加载历史已保存报告。"
+          description="点击上方按钮发起分析（将先打开本地明文审查确认弹窗），或在下方加载历史已保存诊断归档。"
         />
       )}
 
@@ -866,42 +964,49 @@ export function SemanticsAndDynamicsPanel({
           <table className="data-table">
             <thead>
               <tr>
-                <th>时间</th>
-                <th>类型</th>
+                <th>生成时间</th>
+                <th>诊断类型</th>
                 <th>项目 / 会话</th>
-                <th>模型</th>
+                <th>推理模型</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody>
               {savedReports.map((r) => {
                 const id = String(r.id ?? "");
-                const ts = Number(r.created_at ?? 0);
+                const isSelected = Boolean(activeSaved && activeSaved.id === id);
                 return (
-                  <tr key={id}>
+                  <tr
+                    key={id}
+                    style={{
+                      background: isSelected ? "var(--bg-active)" : undefined,
+                    }}
+                  >
                     <td className="tcer-num">
-                      {ts ? new Date(ts).toLocaleString("zh-CN") : "-"}
+                      {fmtSavedTime(r.created_at)}
                     </td>
                     <td>
                       <Badge
-                        tone={r.engine === "typesafe" ? "orch" : "native"}
+                        tone={r.engine === "typesafe" || r.kind === "dynamics" ? "orch" : "native"}
                       >
-                        {String(r.kind ?? "report")}
+                        {reportKindLabel(String(r.kind ?? "report"))}
                       </Badge>
                     </td>
                     <td>
-                      {String(r.project ?? "")}{" "}
-                      {r.title ? `· ${String(r.title)}` : ""}
+                      {String(r.project ?? "")}
+                      {r.session_title || r.title
+                        ? ` · ${String(r.session_title ?? r.title)}`
+                        : ""}
                     </td>
                     <td className="tcer-mono">{String(r.model ?? "-")}</td>
                     <td>
                       <div style={{ display: "flex", gap: 6 }}>
                         <button
                           type="button"
-                          className="btn btn-sm"
+                          className={`btn btn-sm ${isSelected ? "btn-primary" : ""}`}
                           onClick={() => setActiveSaved(r)}
                         >
-                          查看
+                          {isSelected ? "当前展示中" : "加载报告"}
                         </button>
                         <button
                           type="button"
@@ -911,7 +1016,7 @@ export function SemanticsAndDynamicsPanel({
                               await desktopApi.deleteSavedLlmReport(id);
                             setSavedReports(next);
                             if (activeSaved && activeSaved.id === id) {
-                              setActiveSaved(null);
+                              setActiveSaved(next[0] ?? null);
                             }
                           }}
                         >
@@ -934,22 +1039,23 @@ export function SemanticsAndDynamicsPanel({
         sessionIndex={sessionIndex}
         onClose={() => setPendingTask(null)}
         onCompleted={(res) => {
+          setActiveSaved(null);
           setLatestResult(res);
           setTsUsage(res.typesafe_usage);
           setTsCost(res.typesafe_cost_usd);
-          refreshSaved();
+          refreshSaved(false);
         }}
       />
 
       {/* LLM & TypeSafe Config Drawer */}
       <Drawer
         open={configOpen}
-        title="LLM 与 TypeSafe Jev 接口设置"
+        title="外部模型与 TypeSafe Jev 接口配置"
         onClose={() => setConfigOpen(false)}
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>OpenAI 兼容服务地址 (base_url)</span>
+            <span>OpenAI 兼容服务地址</span>
             <input
               type="text"
               className="input"
@@ -959,7 +1065,7 @@ export function SemanticsAndDynamicsPanel({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>API Key</span>
+            <span>接口密钥</span>
             <input
               type="password"
               className="input"
@@ -969,7 +1075,7 @@ export function SemanticsAndDynamicsPanel({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>模型名称 (model)</span>
+            <span>推理模型名称</span>
             <input
               type="text"
               className="input"
@@ -988,7 +1094,7 @@ export function SemanticsAndDynamicsPanel({
           />
 
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>TypeSafe 服务地址</span>
+            <span>TypeSafe Jev 服务地址</span>
             <input
               type="text"
               className="input"
@@ -999,7 +1105,7 @@ export function SemanticsAndDynamicsPanel({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>TypeSafe API Key</span>
+            <span>TypeSafe 接口密钥</span>
             <input
               type="password"
               className="input"
@@ -1035,14 +1141,14 @@ export function SemanticsAndDynamicsPanel({
               disabled={testingConn}
               onClick={handleTestConn}
             >
-              {testingConn ? "测试中…" : "测试 LLM 连接"}
+              {testingConn ? "测试中…" : "测试接口连通性"}
             </button>
             <button
               type="button"
               className="btn btn-primary"
               onClick={handleSaveCfg}
             >
-              保存配置
+              保存本地配置
             </button>
           </div>
         </div>

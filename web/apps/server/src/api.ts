@@ -62,9 +62,9 @@ export function buildFilterParams(
 ): string {
   const qs = new URLSearchParams();
   if (filters.days && filters.days > 0) {
-    const now = Date.now();
-    qs.set("start", String(now - filters.days * 86_400_000));
-    qs.set("end", String(now));
+    const nowSec = Math.floor(Date.now() / 1000);
+    qs.set("start", String(nowSec - filters.days * 86_400));
+    qs.set("end", String(nowSec));
   }
   if (filters.persons.length > 0) {
     qs.set("persons", filters.persons.join(","));

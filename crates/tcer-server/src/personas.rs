@@ -289,6 +289,7 @@ where
             "cpe",
             "net_loc",
             "cost_usd",
+            "chr",
             "churn_ratio",
             "tool_error_rate",
             "read_before_write",

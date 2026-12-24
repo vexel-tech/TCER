@@ -585,6 +585,51 @@ pub fn scan_projects_status(refs: &[ProjectRef]) -> (BTreeSet<usize>, BTreeMap<u
     (empty, activity)
 }
 
+fn peek_claude_project_cwd(dir: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let rd = fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !fname.ends_with(".jsonl") || fname == "journal.jsonl" {
+            continue;
+        }
+        let Ok(f) = fs::File::open(&p) else {
+            continue;
+        };
+        let reader = BufReader::new(f);
+        for line in reader.lines().take(20).flatten() {
+            if !line.contains("\"cwd\"") {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                if let Some(c) = val.get("cwd").and_then(|v| v.as_str()).map(str::trim) {
+                    if !c.is_empty() {
+                        return Some(c.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn humanize_claude_slug(slug: &str) -> String {
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        return slug.to_string();
+    }
+    if slug.starts_with('-') || slug.contains("--") {
+        if let Some(last) = trimmed.rsplit('-').find(|s| !s.is_empty()) {
+            return last.to_string();
+        }
+    }
+    slug.to_string()
+}
+
 /// Enumerate source-aware `ProjectRef`s (`source` in `"all"`, `"native"`, `"orchestration"`, or a specific source ID).
 pub fn list_project_refs(source: &str) -> Vec<ProjectRef> {
     let mut refs: Vec<ProjectRef> = Vec::new();
@@ -592,22 +637,52 @@ pub fn list_project_refs(source: &str) -> Vec<ProjectRef> {
     let include_orch = matches!(source, "all" | "orchestration");
 
     if include_native || source == "claude" {
+        let mut claude_refs = Vec::new();
         for d in list_projects() {
             let name = d
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let config_root = d.parent().and_then(|p| p.parent()).map(Path::to_path_buf);
-            refs.push(ProjectRef {
+            let cwd = peek_claude_project_cwd(&d);
+            let display_name = match cwd.as_deref() {
+                Some(c) => Path::new(c)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&name)
+                    .to_string(),
+                None => humanize_claude_slug(&name),
+            };
+            claude_refs.push(ProjectRef {
                 source: "claude".to_string(),
-                key: name.clone(),
-                display_name: name,
-                cwd: None,
+                key: name,
+                display_name,
+                cwd,
                 path: Some(d),
                 session_paths: Vec::new(),
                 config_root,
             });
         }
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for r in &claude_refs {
+            *counts.entry(r.display_name.to_lowercase()).or_insert(0) += 1;
+        }
+        for r in &mut claude_refs {
+            if counts.get(&r.display_name.to_lowercase()).copied().unwrap_or(0) > 1 {
+                if let Some(ref c) = r.cwd {
+                    if let Some(parent) = Path::new(c)
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        r.display_name = format!("{parent}/{}", r.display_name);
+                    }
+                }
+            }
+        }
+        refs.extend(claude_refs);
     }
     if include_native || source == "codex" {
         refs.extend(crate::readers::codex::list_project_refs());

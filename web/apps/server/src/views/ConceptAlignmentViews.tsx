@@ -10,6 +10,97 @@ import {
 } from "@tcer/ui";
 import { serverApi } from "../api";
 
+function mdaLabel(layer: unknown): string {
+  switch (String(layer || "")) {
+    case "mechanics":
+      return "机制层";
+    case "dynamics":
+      return "动态层";
+    case "aesthetics":
+      return "体验层";
+    case "cross":
+      return "跨层";
+    default:
+      return String(layer || "-");
+  }
+}
+
+function statusText(st: unknown): string {
+  switch (String(st || "")) {
+    case "active":
+      return "生效";
+    case "draft":
+      return "草稿";
+    case "deprecated":
+      return "已废弃";
+    case "open":
+      return "待评审";
+    case "approved":
+      return "已批准";
+    case "rejected":
+      return "已退回";
+    default:
+      return String(st || "-");
+  }
+}
+
+function precisionText(p: unknown): string {
+  switch (String(p || "")) {
+    case "exact_turn":
+      return "精确回合";
+    case "exact_ts":
+      return "精确时戳";
+    case "block_share_est":
+      return "区间分摊估算";
+    default:
+      return String(p || "-");
+  }
+}
+
+function auditViewText(v: unknown): string {
+  switch (String(v || "")) {
+    case "personal_grantee":
+      return "同伴授权查看";
+    case "diagnosis":
+      return "管理聚合诊断";
+    case "personal_self":
+      return "本人查阅";
+    default:
+      return String(v || "-");
+  }
+}
+
+function verdictText(v: unknown): {
+  label: string;
+  tone: "success" | "danger" | "neutral";
+} {
+  switch (String(v || "")) {
+    case "improved":
+      return { label: "显著改善", tone: "success" };
+    case "regressed":
+      return { label: "回退恶化", tone: "danger" };
+    case "unchanged":
+      return { label: "无显著差异", tone: "neutral" };
+    default:
+      return { label: "样本积累中", tone: "neutral" };
+  }
+}
+
+function roleDisplay(r: string): string {
+  switch (r) {
+    case "reviewer":
+      return "概念评审员";
+    case "manager":
+      return "团队管理者";
+    case "admin":
+      return "站点管理员";
+    case "concept_owner":
+      return "概念负责人";
+    default:
+      return r;
+  }
+}
+
 /* ==========================================================================
    1. 我的概念 (Personal Concept Alignment & Privacy Controls — Redlines R1, R2, R4)
    ========================================================================== */
@@ -142,7 +233,7 @@ export function ConceptsMeView({
                 <option value="">未设置</option>
                 {Object.entries(functionsMap).map(([k, lbl]) => (
                   <option key={k} value={k}>
-                    {lbl} ({k})
+                    {lbl}
                   </option>
                 ))}
               </select>
@@ -242,14 +333,14 @@ export function ConceptsMeView({
                     {String(m.label ?? m.slug ?? "-")}
                   </td>
                   <td>{String(m.project ?? "-")}</td>
-                  <td className="num">
+                  <td className="num" style={{ color: "var(--metric-cost)" }}>
                     {m.cost_usd_est !== null && m.cost_usd_est !== undefined
                       ? `$${Number(m.cost_usd_est).toFixed(3)}`
                       : "-"}
                   </td>
                   <td>
                     <Badge tone="neutral">
-                      {String(m.cost_precision ?? "-")}
+                      {precisionText(m.cost_precision)}
                     </Badge>
                   </td>
                 </tr>
@@ -413,7 +504,7 @@ export function ConceptsMeView({
                         : "-"}
                     </td>
                     <td>{String(l.viewer ?? "-")}</td>
-                    <td>{String(l.view ?? "-")}</td>
+                    <td>{auditViewText(l.view)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -450,8 +541,17 @@ export function ConceptsOrgView({ canReview }: { canReview: boolean }) {
 
   const concepts = (data.concepts as Record<string, unknown>[]) || [];
   const projects = (data.projects as string[]) || [];
-  const coocc = (data.cooccurrence as Record<string, unknown>[]) || [];
+  const cooccRaw = data.cooccurrence as
+    | Record<string, unknown>[]
+    | { edges?: Record<string, unknown>[] }
+    | null;
+  const coocc: Record<string, unknown>[] = Array.isArray(cooccRaw)
+    ? cooccRaw
+    : cooccRaw?.edges || [];
   const candidates = (data.candidates as Record<string, unknown>[]) || [];
+
+  const detailConcept =
+    (detail?.concept as Record<string, unknown> | undefined) ?? detail;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
@@ -459,7 +559,7 @@ export function ConceptsOrgView({ canReview }: { canReview: boolean }) {
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">
-            项目级 CLAUDE.md / AGENTS.md 概念上下文包生成与介入点记录 (T0)
+            项目级规则文件（CLAUDE.md / AGENTS.md）概念上下文包生成与介入点登记
           </h3>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -480,8 +580,8 @@ export function ConceptsOrgView({ canReview }: { canReview: boolean }) {
             value={ctxMode}
             onChange={(e) => setCtxMode(e.target.value)}
           >
-            <option value="compact">紧凑模式 (compact)</option>
-            <option value="full">完整含反例模式 (full)</option>
+            <option value="compact">紧凑定义模式</option>
+            <option value="full">完整含误读反例模式</option>
           </select>
           <button
             type="button"
@@ -506,7 +606,7 @@ export function ConceptsOrgView({ canReview }: { canReview: boolean }) {
                   note: "写入项目 CLAUDE.md / AGENTS.md",
                 });
                 setMsg(
-                  `已记录项目「${ctxProject}」上下文介入时间锚点 T0，后续可在「概念诊断」观察前后Bootstrap改善效果！`,
+                  `已记录项目「${ctxProject}」上下文介入时间锚点 T0，后续可在「概念诊断」观察前后改善效果！`,
                 );
               }}
             >
@@ -549,9 +649,9 @@ export function ConceptsOrgView({ canReview }: { canReview: boolean }) {
           <table className="data-table">
             <thead>
               <tr>
-                <th>Slug</th>
+                <th>概念标识</th>
                 <th>标准术语</th>
-                <th>MDA 层级</th>
+                <th>架构层级</th>
                 <th>状态</th>
                 <th>权威定义</th>
                 <th className="num">误读率 (≥3人披露)</th>
@@ -564,15 +664,17 @@ export function ConceptsOrgView({ canReview }: { canReview: boolean }) {
                 return (
                   <tr key={slug}>
                     <td className="tcer-mono">{slug}</td>
-                    <td style={{ fontWeight: 600 }}>{String(c.label ?? slug)}</td>
+                    <td style={{ fontWeight: 600 }}>
+                      {String(c.pref_label ?? c.label ?? slug)}
+                    </td>
                     <td>
-                      <Badge tone="neutral">{String(c.mda_layer || "-")}</Badge>
+                      <Badge tone="neutral">{mdaLabel(c.mda_layer)}</Badge>
                     </td>
                     <td>
                       <Badge
                         tone={c.status === "active" ? "success" : "warn"}
                       >
-                        {String(c.status ?? "active")}
+                        {statusText(c.status ?? "active")}
                       </Badge>
                     </td>
                     <td style={{ maxWidth: 340 }}>
@@ -619,28 +721,34 @@ export function ConceptsOrgView({ canReview }: { canReview: boolean }) {
               borderBottom: "1px solid var(--border-subtle)",
             }}
           >
-            概念共现网络 (NPMI 关联度)
+            概念共现网络（归一化互信息关联度）
           </div>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>概念 A</th>
-                <th>概念 B</th>
-                <th className="num">共现会话</th>
-                <th className="num">NPMI</th>
-              </tr>
-            </thead>
-            <tbody>
-              {coocc.slice(0, 15).map((e, idx) => (
-                <tr key={idx}>
-                  <td>{String(e.a_label ?? e.a ?? "")}</td>
-                  <td>{String(e.b_label ?? e.b ?? "")}</td>
-                  <td className="num">{String(e.sessions ?? e.count ?? 0)}</td>
-                  <td className="num">{Number(e.npmi ?? 0).toFixed(2)}</td>
+          {coocc.length === 0 ? (
+            <div style={{ padding: 16, color: "var(--fg-secondary)", fontSize: 12.5 }}>
+              当前共现样本积累中（满足最小共现频次与人数门槛后展示）。
+            </div>
+          ) : (
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>概念 A</th>
+                  <th>概念 B</th>
+                  <th className="num">共现会话</th>
+                  <th className="num">关联度</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {coocc.slice(0, 15).map((e, idx) => (
+                  <tr key={idx}>
+                    <td style={{ fontWeight: 600 }}>{String(e.a_label ?? e.a ?? "")}</td>
+                    <td style={{ fontWeight: 600 }}>{String(e.b_label ?? e.b ?? "")}</td>
+                    <td className="num">{String(e.sessions ?? e.count ?? 0)}</td>
+                    <td className="num">{Number(e.npmi ?? 0).toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </div>
 
         <div className="data-table-wrap">
@@ -651,76 +759,129 @@ export function ConceptsOrgView({ canReview }: { canReview: boolean }) {
               borderBottom: "1px solid var(--border-subtle)",
             }}
           >
-            跨成员高频新词发现池 (Dunning G² · ≥3 人使用才公开)
+            跨成员高频新词发现池（似然比显著度 · ≥3 人使用才公开）
           </div>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>候选词面</th>
-                <th className="num">使用人数</th>
-                <th className="num">G² 显著度</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {candidates.slice(0, 15).map((cand, idx) => {
-                const surf = String(cand.surface ?? "");
-                return (
-                  <tr key={idx}>
-                    <td style={{ fontWeight: 600 }}>{surf}</td>
-                    <td className="num">{String(cand.persons ?? 0)}</td>
-                    <td className="num">{Number(cand.g2 ?? 0).toFixed(1)}</td>
-                    <td>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          onClick={async () => {
-                            await serverApi.conceptsPost("/candidate", {
-                              surface: surf,
-                              action: "nominate",
-                            });
-                            load();
-                          }}
-                        >
-                          提名
-                        </button>
-                        {canReview && (
+          {candidates.length === 0 ? (
+            <div style={{ padding: 16, color: "var(--fg-secondary)", fontSize: 12.5 }}>
+              暂无待提名的跨成员高频新词候选。
+            </div>
+          ) : (
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>候选词面</th>
+                  <th className="num">使用人数</th>
+                  <th className="num">显著度</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {candidates.slice(0, 15).map((cand, idx) => {
+                  const surf = String(cand.surface ?? "");
+                  return (
+                    <tr key={idx}>
+                      <td style={{ fontWeight: 600 }}>{surf}</td>
+                      <td className="num">
+                        {String(cand.n_persons ?? cand.persons ?? 0)}
+                      </td>
+                      <td className="num">{Number(cand.g2 ?? 0).toFixed(1)}</td>
+                      <td>
+                        <div style={{ display: "flex", gap: 6 }}>
                           <button
                             type="button"
-                            className="btn btn-sm btn-danger"
+                            className="btn btn-sm btn-primary"
                             onClick={async () => {
                               await serverApi.conceptsPost("/candidate", {
                                 surface: surf,
-                                action: "reject",
+                                action: "nominate",
                               });
                               load();
                             }}
                           >
-                            驳回
+                            提名
                           </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                          {canReview && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-danger"
+                              onClick={async () => {
+                                await serverApi.conceptsPost("/candidate", {
+                                  surface: surf,
+                                  action: "reject",
+                                });
+                                load();
+                              }}
+                            >
+                              驳回
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
 
       <Drawer
         open={detail !== null}
-        title={String(detail?.slug ?? "概念详情")}
+        title={`概念详情：${String(
+          detailConcept?.pref_label ??
+            detailConcept?.label ??
+            detailConcept?.slug ??
+            "",
+        )}`}
         onClose={() => setDetail(null)}
       >
-        {detail && (
-          <CodeBlock
-            title="概念完整元数据、职能分布与脱敏公共语料证据"
-            code={JSON.stringify(detail, null, 2)}
-            maxHeight={620}
-          />
+        {detail && detailConcept && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="card">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                <Badge tone="orch">{String(detailConcept.slug ?? "")}</Badge>
+                <Badge tone="neutral">{mdaLabel(detailConcept.mda_layer)}</Badge>
+                <Badge tone="success">{statusText(detailConcept.status ?? "active")}</Badge>
+              </div>
+              <div style={{ fontSize: 13.5, lineHeight: 1.6 }}>
+                {String(detailConcept.definition ?? "暂无定义")}
+              </div>
+              {Array.isArray(detailConcept.alt_labels) &&
+                detailConcept.alt_labels.length > 0 && (
+                  <div style={{ marginTop: 8, fontSize: 12, color: "var(--fg-secondary)" }}>
+                    常见别名：{(detailConcept.alt_labels as string[]).join("、")}
+                  </div>
+                )}
+            </div>
+
+            {Array.isArray(detailConcept.misconceptions) &&
+              detailConcept.misconceptions.length > 0 && (
+                <div className="card">
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                    常见误读与反例边界
+                  </div>
+                  {(detailConcept.misconceptions as Record<string, unknown>[]).map(
+                    (m, i) => (
+                      <div key={i} style={{ fontSize: 12.5, marginBottom: 6 }}>
+                        <div style={{ color: "#fca5a5" }}>
+                          ✕ 误解：{String(m.wrong ?? "")}
+                        </div>
+                        <div style={{ color: "#86efac" }}>
+                          ✓ 正解：{String(m.right ?? "")}
+                        </div>
+                      </div>
+                    ),
+                  )}
+                </div>
+              )}
+
+            <CodeBlock
+              title="完整概念元数据与脱敏语料证据"
+              code={JSON.stringify(detail, null, 2)}
+              maxHeight={360}
+            />
+          </div>
         )}
       </Drawer>
     </div>
@@ -764,14 +925,36 @@ export function ConceptsDiagView() {
   }
 
   const byConcept =
-    (data.misread_by_concept as Record<string, unknown>[]) || [];
+    ((data.misread_concepts ?? data.misread_by_concept) as Record<
+      string,
+      unknown
+    >[]) || [];
   const byProject =
-    (data.misread_by_project as Record<string, unknown>[]) || [];
+    ((data.misread_projects ?? data.misread_by_project) as Record<
+      string,
+      unknown
+    >[]) || [];
+  const cov = (data.coverage as Record<string, unknown>) || {};
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="card">
-        <Badge tone="orch">R3 聚合披露门禁：所有切片均满足 ≥ 5 名成员且绝不含个人排行</Badge>
+      <div
+        className="card"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 10,
+        }}
+      >
+        <Badge tone="orch">
+          R3 聚合披露门禁：所有切片均满足 ≥ 5 名成员且绝不含个人排行
+        </Badge>
+        <span className="tcer-num" style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+          已授权分析成员 {String(cov.analysed_persons ?? 0)} 人 · 授权会话{" "}
+          {String(cov.consented ?? 0)} 条
+        </span>
       </div>
 
       <div
@@ -789,34 +972,57 @@ export function ConceptsDiagView() {
               borderBottom: "1px solid var(--border-subtle)",
             }}
           >
-            高误读成本概念排行
+            高误读成本概念排行 ({byConcept.length})
           </div>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>概念</th>
-                <th className="num">涉及人数</th>
-                <th className="num">误读次数</th>
-                <th className="num">估算浪费成本</th>
-              </tr>
-            </thead>
-            <tbody>
-              {byConcept.map((c, i) => (
-                <tr key={i}>
-                  <td style={{ fontWeight: 600 }}>
-                    {String(c.label ?? c.key ?? "-")}
-                  </td>
-                  <td className="num">{String(c.n_persons ?? 0)}</td>
-                  <td className="num">{String(c.events ?? 0)}</td>
-                  <td className="num">
-                    {c.cost_usd_est !== null && c.cost_usd_est !== undefined
-                      ? `$${Number(c.cost_usd_est).toFixed(2)}`
-                      : "-"}
-                  </td>
+          {byConcept.length === 0 ? (
+            <div style={{ padding: 18, color: "var(--fg-secondary)", fontSize: 12.5 }}>
+              当前暂无触发 ≥5 人同时误读的高损耗概念。
+            </div>
+          ) : (
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>概念</th>
+                  <th className="num">涉及人数</th>
+                  <th className="num">误读次数</th>
+                  <th className="num">误读率</th>
+                  <th className="num">估算浪费成本</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {byConcept.map((c, i) => {
+                  const sup = Boolean(c.suppressed);
+                  return (
+                    <tr key={i}>
+                      <td style={{ fontWeight: 600 }}>
+                        {String(c.label ?? c.key ?? "-")}
+                      </td>
+                      {sup ? (
+                        <td colSpan={4} className="num">
+                          <Badge tone="neutral">R3 隐私隐藏 (&lt;5人)</Badge>
+                        </td>
+                      ) : (
+                        <>
+                          <td className="num">{String(c.n_persons ?? 0)}</td>
+                          <td className="num">{String(c.events ?? 0)}</td>
+                          <td className="num">
+                            {c.rate !== null && c.rate !== undefined
+                              ? `${(Number(c.rate) * 100).toFixed(1)}%`
+                              : "-"}
+                          </td>
+                          <td className="num" style={{ color: "var(--metric-cost)" }}>
+                            {c.cost_usd_est !== null && c.cost_usd_est !== undefined
+                              ? `$${Number(c.cost_usd_est).toFixed(2)}`
+                              : "-"}
+                          </td>
+                        </>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
         </div>
 
         <div className="data-table-wrap">
@@ -827,32 +1033,55 @@ export function ConceptsDiagView() {
               borderBottom: "1px solid var(--border-subtle)",
             }}
           >
-            项目级概念误读损耗分布
+            项目级概念误读损耗分布 ({byProject.length})
           </div>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>项目</th>
-                <th className="num">涉及人数</th>
-                <th className="num">误读事件</th>
-                <th className="num">估算损耗</th>
-              </tr>
-            </thead>
-            <tbody>
-              {byProject.map((p, i) => (
-                <tr key={i}>
-                  <td style={{ fontWeight: 600 }}>{String(p.label ?? "-")}</td>
-                  <td className="num">{String(p.n_persons ?? 0)}</td>
-                  <td className="num">{String(p.events ?? 0)}</td>
-                  <td className="num">
-                    {p.cost_usd_est !== null && p.cost_usd_est !== undefined
-                      ? `$${Number(p.cost_usd_est).toFixed(2)}`
-                      : "-"}
-                  </td>
+          {byProject.length === 0 ? (
+            <div style={{ padding: 18, color: "var(--fg-secondary)", fontSize: 12.5 }}>
+              当前暂无满足 ≥5 人聚合披露门槛的项目误读切片。
+            </div>
+          ) : (
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>项目</th>
+                  <th className="num">涉及人数</th>
+                  <th className="num">误读事件</th>
+                  <th>高频误读概念</th>
+                  <th className="num">估算损耗</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {byProject.map((p, i) => {
+                  const sup = Boolean(p.suppressed);
+                  return (
+                    <tr key={i}>
+                      <td style={{ fontWeight: 600 }}>{String(p.label ?? "-")}</td>
+                      {sup ? (
+                        <td colSpan={4} className="num">
+                          <Badge tone="neutral">R3 隐私隐藏 (&lt;5人)</Badge>
+                        </td>
+                      ) : (
+                        <>
+                          <td className="num">{String(p.n_persons ?? 0)}</td>
+                          <td className="num">{String(p.events ?? 0)}</td>
+                          <td style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+                            {Array.isArray(p.top_concepts)
+                              ? (p.top_concepts as string[]).join("、")
+                              : "-"}
+                          </td>
+                          <td className="num" style={{ color: "var(--metric-cost)" }}>
+                            {p.cost_usd_est !== null && p.cost_usd_est !== undefined
+                              ? `$${Number(p.cost_usd_est).toFixed(2)}`
+                              : "-"}
+                          </td>
+                        </>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
         </div>
       </div>
 
@@ -865,7 +1094,7 @@ export function ConceptsDiagView() {
               borderBottom: "1px solid var(--border-subtle)",
             }}
           >
-            CLAUDE.md / AGENTS.md 上下文介入前后 Bootstrap 效果评估
+            项目规则文件介入前后重采样效果评估
           </div>
           <table className="data-table">
             <thead>
@@ -877,36 +1106,29 @@ export function ConceptsDiagView() {
               </tr>
             </thead>
             <tbody>
-              {interventions.map((iv, idx) => (
-                <tr key={idx}>
-                  <td style={{ fontWeight: 600 }}>
-                    {String(iv.project ?? "-")}
-                  </td>
-                  <td className="num">
-                    {iv.before_rate !== null && iv.before_rate !== undefined
-                      ? `${(Number(iv.before_rate) * 100).toFixed(1)}%`
-                      : "-"}
-                  </td>
-                  <td className="num">
-                    {iv.after_rate !== null && iv.after_rate !== undefined
-                      ? `${(Number(iv.after_rate) * 100).toFixed(1)}%`
-                      : "-"}
-                  </td>
-                  <td>
-                    <Badge
-                      tone={
-                        iv.verdict === "improved"
-                          ? "success"
-                          : iv.verdict === "regressed"
-                            ? "danger"
-                            : "neutral"
-                      }
-                    >
-                      {String(iv.verdict ?? "insufficient")}
-                    </Badge>
-                  </td>
-                </tr>
-              ))}
+              {interventions.map((iv, idx) => {
+                const vd = verdictText(iv.verdict);
+                return (
+                  <tr key={idx}>
+                    <td style={{ fontWeight: 600 }}>
+                      {String(iv.project ?? "-")}
+                    </td>
+                    <td className="num">
+                      {iv.before_rate !== null && iv.before_rate !== undefined
+                        ? `${(Number(iv.before_rate) * 100).toFixed(1)}%`
+                        : "-"}
+                    </td>
+                    <td className="num">
+                      {iv.after_rate !== null && iv.after_rate !== undefined
+                        ? `${(Number(iv.after_rate) * 100).toFixed(1)}%`
+                        : "-"}
+                    </td>
+                    <td>
+                      <Badge tone={vd.tone}>{vd.label}</Badge>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -975,7 +1197,7 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
         <div>
           <strong>团队概念变更提案与文档语料治理</strong>
           <div style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-            支持成员发起词条新增/修订提案、评审员审批、桌面端 termbase.json 双向同步与 PRD/Wiki 文档摄取。
+            支持成员发起词条新增/修订提案、评审员审批、桌面端术语库双向同步与技术文档语料摄取。
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
@@ -994,7 +1216,7 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
               a.click();
             }}
           >
-            导出团队 termbase.json
+            导出团队术语库 JSON
           </button>
           <button
             type="button"
@@ -1022,11 +1244,11 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
         <table className="data-table">
           <thead>
             <tr>
-              <th>ID</th>
-              <th>Slug</th>
+              <th>编号</th>
+              <th>概念标识</th>
               <th>动作</th>
               <th>提案人</th>
-              <th>理由</th>
+              <th>提案理由</th>
               <th>状态</th>
               <th>评审操作</th>
             </tr>
@@ -1035,11 +1257,18 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
             {proposals.map((p) => {
               const pid = Number(p.id);
               const st = String(p.status ?? "open");
+              const act = String(p.action ?? "");
               return (
                 <tr key={pid}>
                   <td className="tcer-num">#{pid}</td>
                   <td className="tcer-mono">{String(p.slug ?? "")}</td>
-                  <td>{String(p.action ?? "")}</td>
+                  <td>
+                    {act === "deprecate"
+                      ? "废弃词条"
+                      : act === "add"
+                        ? "新增词条"
+                        : "新增 / 修订"}
+                  </td>
                   <td>{String(p.author ?? "")}</td>
                   <td>{String(p.reason ?? "")}</td>
                   <td>
@@ -1052,7 +1281,7 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
                             : "warn"
                       }
                     >
-                      {st}
+                      {statusText(st)}
                     </Badge>
                   </td>
                   <td>
@@ -1106,7 +1335,7 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
       >
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">导入桌面端 termbase.json</h3>
+            <h3 className="card-title">导入桌面端术语库文件</h3>
           </div>
           <textarea
             className="textarea"
@@ -1127,13 +1356,13 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
                     termbase: parsed,
                     dry_run: true,
                   });
-                  setStatusMsg(`Dry-run 校验结果：${JSON.stringify(res)}`);
+                  setStatusMsg(`预校验通过：${JSON.stringify(res)}`);
                 } catch (err) {
                   setStatusMsg(`导入预览失败：${String(err)}`);
                 }
               }}
             >
-              预览差异 (Dry-run)
+              预校验差异
             </button>
             <button
               type="button"
@@ -1161,7 +1390,7 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
 
         <div className="card">
           <div className="card-header">
-            <h3 className="card-title">上传团队基准文档 (Wiki / PRD / 术语表)</h3>
+            <h3 className="card-title">上传团队基准文档（设计文档 / 架构说明 / 术语表）</h3>
           </div>
           <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
             <select
@@ -1186,7 +1415,7 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
           <textarea
             className="textarea"
             style={{ width: "100%", marginBottom: 8 }}
-            placeholder="粘贴 Markdown 或纯文本内容（自动做 PII 脱敏并参与概念共现挖掘）…"
+            placeholder="粘贴文档正文（服务端自动执行隐私信息脱敏并参与概念共现挖掘）…"
             value={docText}
             onChange={(e) => setDocText(e.target.value)}
           />
@@ -1206,7 +1435,7 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
               load();
             }}
           >
-            上传文档 ({docs.length} 份已收录)
+            上传文档（已收录 {docs.length} 份）
           </button>
         </div>
       </div>
@@ -1254,13 +1483,13 @@ export function ConceptsAdminView({ isAdmin }: { isAdmin: boolean }) {
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <input
             className="input"
-            placeholder="概念标识 slug (例如 context-compaction)"
+            placeholder="概念标识（例如 context-compaction）"
             value={slug}
             onChange={(e) => setSlug(e.target.value)}
           />
           <input
             className="input"
-            placeholder="标准中文名称 (例如 上下文压缩)"
+            placeholder="标准中文名称（例如 上下文压缩）"
             value={prefLabel}
             onChange={(e) => setPrefLabel(e.target.value)}
           />
@@ -1362,22 +1591,24 @@ export function SettingsAndAdminViews({
               setAliasKind(e.target.value as "project" | "model" | "person")
             }
           >
-            <option value="project">项目名称归并 (project)</option>
-            <option value="model">模型 ID 归并 (model)</option>
-            <option value="person">成员标识归并 (person)</option>
+            <option value="project">项目名称归并</option>
+            <option value="model">模型标识归并</option>
+            <option value="person">成员姓名归并</option>
           </select>
         </div>
 
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <input
             className="input"
-            placeholder="原始上报名称 (raw)"
+            style={{ minWidth: 230 }}
+            placeholder="原始上报名称…"
             value={rawName}
             onChange={(e) => setRawName(e.target.value)}
           />
           <input
             className="input"
-            placeholder="归并后标准名称 (canonical)"
+            style={{ minWidth: 230 }}
+            placeholder="归并后标准名称…"
             value={canonName}
             onChange={(e) => setCanonName(e.target.value)}
           />
@@ -1437,12 +1668,13 @@ export function SettingsAndAdminViews({
     return (
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <div className="card-header">
-          <h3 className="card-title">桌面端长期上传 Auth Token 管理</h3>
+          <h3 className="card-title">桌面端长期上传令牌管理</h3>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
           <input
             className="input"
-            placeholder="Token 备注用途…"
+            style={{ minWidth: 240 }}
+            placeholder="令牌备注用途…"
             value={tokenLabel}
             onChange={(e) => setTokenLabel(e.target.value)}
           />
@@ -1455,7 +1687,7 @@ export function SettingsAndAdminViews({
               loadTokens();
             }}
           >
-            签发新 Token
+            签发新令牌
           </button>
         </div>
 
@@ -1468,11 +1700,11 @@ export function SettingsAndAdminViews({
             }}
           >
             <div style={{ fontWeight: 600, marginBottom: 6 }}>
-              请立即复制保存（明文仅展示这一次，服务端仅存 SHA-256 哈希）：
+              请立即复制保存（明文仅展示这一次，服务端仅存储哈希指纹）：
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <code className="tcer-mono">{mintedToken}</code>
-              <CopyButton text={mintedToken} label="复制 Token" />
+              <CopyButton text={mintedToken} label="复制令牌" />
             </div>
           </div>
         )}
@@ -1480,9 +1712,9 @@ export function SettingsAndAdminViews({
         <table className="data-table">
           <thead>
             <tr>
-              <th>前缀</th>
-              <th>备注</th>
-              <th>创建时间</th>
+              <th>令牌前缀</th>
+              <th>用途备注</th>
+              <th>签发时间</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -1517,7 +1749,7 @@ export function SettingsAndAdminViews({
   return (
     <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <div className="card-header">
-        <h3 className="card-title">站点角色权限 (RBAC) 与概念索引重算</h3>
+        <h3 className="card-title">站点角色权限与概念索引全量重算</h3>
         <button
           type="button"
           className="btn btn-orch"
@@ -1525,26 +1757,47 @@ export function SettingsAndAdminViews({
             const res = await serverApi.conceptsPost("/rebuild", {
               full: true,
             });
-            setRebuildMsg(`全量重算完成：${JSON.stringify(res.stats)}`);
+            const st = (res.stats as Record<string, unknown>) || {};
+            setRebuildMsg(
+              `全量重算完成：已处理授权会话 ${String(st.sessions_scanned ?? 0)} 条，提取词库版本 v${String(st.termbase_version ?? 0)}，挖掘候选新词 ${String(st.candidates ?? 0)} 个。`,
+            );
           }}
         >
           触发概念对齐全量重算
         </button>
       </div>
 
-      {rebuildMsg && <div className="card">{rebuildMsg}</div>}
+      {rebuildMsg && (
+        <div
+          className="card"
+          style={{
+            borderColor: "rgba(6, 182, 212, 0.35)",
+            background: "rgba(6, 182, 212, 0.08)",
+            fontSize: 12.5,
+          }}
+        >
+          {rebuildMsg}
+        </div>
+      )}
 
-      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+      <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
         <input
           className="input"
-          placeholder="账号名 (username)"
+          style={{ minWidth: 190 }}
+          placeholder="成员账号名…"
           value={targetUser}
           onChange={(e) => setTargetUser(e.target.value)}
         />
         {["reviewer", "manager", "admin"].map((r) => (
           <label
             key={r}
-            style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 5,
+              cursor: "pointer",
+              fontSize: 12.5,
+            }}
           >
             <input
               type="checkbox"
@@ -1557,7 +1810,7 @@ export function SettingsAndAdminViews({
                 )
               }
             />
-            {r}
+            {roleDisplay(r)}
           </label>
         ))}
         <button
@@ -1589,10 +1842,10 @@ export function SettingsAndAdminViews({
             <tr key={u.username}>
               <td className="tcer-mono">{u.username}</td>
               <td>
-                <div style={{ display: "flex", gap: 6 }}>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {u.roles.map((r) => (
                     <Badge key={r} tone="orch">
-                      {r}
+                      {roleDisplay(r)}
                     </Badge>
                   ))}
                 </div>

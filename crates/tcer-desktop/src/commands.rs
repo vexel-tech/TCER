@@ -568,7 +568,7 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
         source.trim()
     };
     let refs = paths::list_project_refs(src);
-    let (non_empty, latest_map) = paths::scan_projects_status(&refs);
+    let (empty_set, latest_map) = paths::scan_projects_status(&refs);
     refs.into_iter()
         .enumerate()
         .map(|(idx, r)| {
@@ -576,7 +576,7 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
             let lbl = source_display_label(&r.source).to_string();
             ProjectEntryDto {
                 project_ref: r,
-                has_sessions: non_empty.contains(&idx),
+                has_sessions: !empty_set.contains(&idx),
                 latest_activity_ms: latest_map.get(&idx).copied().flatten(),
                 plane,
                 source_label: lbl,
@@ -2479,6 +2479,669 @@ pub async fn save_ui_prefs_cmd(patch: Map<String, Value>) -> Result<Map<String, 
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Optional Loopback Dev/Preview Bridge (`--web-bridge 127.0.0.1:1421`)
+// ---------------------------------------------------------------------------
+
+fn arg_val<'a>(args: &'a Value, camel: &str, snake: &str) -> Option<&'a Value> {
+    args.get(camel)
+        .or_else(|| args.get(snake))
+        .filter(|v| !v.is_null())
+}
+
+fn arg_opt<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<T>, String> {
+    match arg_val(args, camel, snake) {
+        None => Ok(None),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(Some)
+            .map_err(|e| format!("参数 {camel} 解析失败：{e}")),
+    }
+}
+
+fn arg_req<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    camel: &str,
+    snake: &str,
+) -> Result<T, String> {
+    let v = arg_val(args, camel, snake)
+        .ok_or_else(|| format!("缺少必填参数：{camel}"))?;
+    serde_json::from_value(v.clone()).map_err(|e| format!("参数 {camel} 解析失败：{e}"))
+}
+
+fn to_val<T: Serialize>(v: T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| e.to_string())
+}
+
+pub fn dispatch_web_bridge_rpc(
+    state: &Arc<DesktopState>,
+    cmd: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    match cmd {
+        "get_bootstrap_bundle" => to_val(bootstrap_bundle_inner()),
+        "list_projects_cmd" => {
+            let source: String = arg_req(args, "source", "source")?;
+            to_val(list_projects_inner(&source))
+        }
+        "analyze_project_cmd" => {
+            let project_ref: ProjectRef = arg_req(args, "projectRef", "project_ref")?;
+            let since: Option<String> = arg_opt(args, "since", "since")?;
+            let until: Option<String> = arg_opt(args, "until", "until")?;
+            to_val(analyze_project_inner(state, project_ref, since, until)?)
+        }
+        "cancel_analysis_cmd" => {
+            let guard = state
+                .analysis_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.store(true, Ordering::Relaxed);
+            to_val(true)
+        }
+        "scan_real_projects_cmd" => {
+            let since: Option<String> = arg_opt(args, "since", "since")?;
+            let until: Option<String> = arg_opt(args, "until", "until")?;
+            to_val(scan_real_projects_inner(state, since, until)?)
+        }
+        "resolve_native_session_cmd" => {
+            let source: String = arg_req(args, "source", "source")?;
+            let native_id: String = arg_req(args, "nativeId", "native_id")?;
+            let native_path: Option<String> = arg_opt(args, "nativePath", "native_path")?;
+            to_val(resolve_native_session_inner(&source, &native_id, native_path))
+        }
+        "load_session_transcript_cmd" => {
+            let source: String = arg_req(args, "source", "source")?;
+            let path: String = arg_req(args, "path", "path")?;
+            let session_id: Option<String> = arg_opt(args, "sessionId", "session_id")?;
+            let view: Option<String> = arg_opt(args, "view", "view")?;
+            let expand_all: bool = arg_opt(args, "expandAll", "expand_all")?.unwrap_or(false);
+            let show_injected: bool =
+                arg_opt(args, "showInjected", "show_injected")?.unwrap_or(false);
+            to_val(load_session_transcript_inner(
+                state,
+                &source,
+                &path,
+                session_id,
+                view,
+                expand_all,
+                show_injected,
+            )?)
+        }
+        "update_transcript_view_cmd" => {
+            let view: String = arg_req(args, "view", "view")?;
+            let expand_all: bool = arg_opt(args, "expandAll", "expand_all")?.unwrap_or(false);
+            let turn_overrides: HashMap<String, bool> =
+                arg_opt(args, "turnOverrides", "turn_overrides")?.unwrap_or_default();
+            let step_overrides: HashMap<String, bool> =
+                arg_opt(args, "stepOverrides", "step_overrides")?.unwrap_or_default();
+            let query: Option<String> = arg_opt(args, "query", "query")?;
+            let show_injected: bool =
+                arg_opt(args, "showInjected", "show_injected")?.unwrap_or(false);
+            to_val(update_transcript_view_inner(
+                state,
+                &view,
+                expand_all,
+                turn_overrides,
+                step_overrides,
+                query,
+                show_injected,
+            )?)
+        }
+        "read_transcript_content_cmd" => {
+            let content_ref: ContentRef = arg_req(args, "contentRef", "content_ref")?;
+            let limit: Option<usize> = arg_opt(args, "limit", "limit")?;
+            let cap = limit.unwrap_or(transcript::FULL_TEXT_CAP);
+            let text = transcript::read_content(Some(&content_ref), cap)
+                .ok_or_else(|| "无法读取原始会话内容片段".to_string())?;
+            to_val(text)
+        }
+        "parse_tool_diff_cmd" => {
+            let call: transcript::ToolCallBlock = arg_req(args, "call", "call")?;
+            let load_full: bool = arg_opt(args, "loadFull", "load_full")?.unwrap_or(true);
+            let raw_opt = transcript::build_input_diff(&call, load_full).or_else(|| {
+                call.diff.as_ref().and_then(|d| {
+                    transcript::read_content(d.full.as_ref(), transcript::FULL_TEXT_CAP)
+                })
+            });
+            let res = raw_opt.map(|raw_diff| {
+                let lines = transcript::parse_diff(&raw_diff);
+                let new_code = transcript::extract_diff_new_code(&lines);
+                ToolDiffDto {
+                    raw_diff,
+                    lines,
+                    new_code,
+                }
+            });
+            to_val(res)
+        }
+        "export_transcript_markdown_cmd" => {
+            let turn_index: Option<usize> = arg_opt(args, "turnIndex", "turn_index")?;
+            let include_tools: bool =
+                arg_opt(args, "includeTools", "include_tools")?.unwrap_or(true);
+            let target_path: Option<String> = arg_opt(args, "targetPath", "target_path")?;
+            let tr = {
+                let guard = state
+                    .loaded_transcript
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard
+                    .clone()
+                    .ok_or_else(|| "当前没有已加载的会话转录".to_string())?
+            };
+            let (filename, content) = match turn_index {
+                Some(idx) => {
+                    let turn = tr
+                        .turns
+                        .iter()
+                        .find(|t| t.index == idx)
+                        .or_else(|| tr.turns.get(idx))
+                        .ok_or_else(|| format!("未找到回合 #{idx}"))?;
+                    let style = tr.agent_style();
+                    let md = transcript::turn_to_markdown(
+                        turn,
+                        &style,
+                        source_display_label(&tr.source),
+                        "用户",
+                        tr.cwd.as_deref(),
+                        include_tools,
+                    );
+                    let fname = transcript::export_filename(
+                        tr.title.as_deref(),
+                        &format!("turn-{}", turn.index),
+                        "md",
+                    );
+                    (fname, md)
+                }
+                None => {
+                    let md = transcript::transcript_to_markdown(
+                        &tr,
+                        include_tools,
+                        "用户",
+                        None,
+                        None,
+                    );
+                    let fname = transcript::export_filename(
+                        tr.title.as_deref(),
+                        tr.session_id.as_deref().unwrap_or("transcript"),
+                        "md",
+                    );
+                    (fname, md)
+                }
+            };
+            let mut saved_path = None;
+            if let Some(tp) = target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                fs::write(tp, content.as_bytes()).map_err(|e| format!("写入失败：{e}"))?;
+                saved_path = Some(tp.to_string());
+            }
+            to_val(ExportResultDto {
+                filename,
+                mime_type: "text/markdown; charset=utf-8".to_string(),
+                content,
+                saved_path,
+            })
+        }
+        "collect_artifacts_cmd" => to_val(artifacts::collect(None)),
+        "read_artifact_preview_cmd" => {
+            let path: String = arg_req(args, "path", "path")?;
+            let max_bytes: Option<usize> = arg_opt(args, "maxBytes", "max_bytes")?;
+            let p = Path::new(&path);
+            if !p.is_file() {
+                return Err(format!("产物文件不存在：{path}"));
+            }
+            let cap = max_bytes.unwrap_or(256 * 1024);
+            let raw = fs::read(p).map_err(|e| format!("读取产物失败：{e}"))?;
+            let slice = if raw.len() > cap { &raw[..cap] } else { &raw[..] };
+            let mut text = String::from_utf8_lossy(slice).into_owned();
+            if raw.len() > cap {
+                text.push_str(&format!("\n\n…（已截断，完整文件共 {} 字节）", raw.len()));
+            }
+            to_val(text)
+        }
+        "collect_weekly_cmd" => {
+            let preset: String = arg_req(args, "preset", "preset")?;
+            let workday_only: bool =
+                arg_opt(args, "workdayOnly", "workday_only")?.unwrap_or(false);
+            let custom_since: Option<String> = arg_opt(args, "customSince", "custom_since")?;
+            let custom_until: Option<String> = arg_opt(args, "customUntil", "custom_until")?;
+            let source: String =
+                arg_opt::<String>(args, "source", "source")?.unwrap_or_else(|| "all".into());
+            let (since, until) = if preset == "custom" {
+                let s = custom_since
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .ok_or_else(|| "自定义区间缺少起始日期".to_string())?
+                    .to_string();
+                let u = custom_until
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .ok_or_else(|| "自定义区间缺少结束日期".to_string())?
+                    .to_string();
+                (s, u)
+            } else {
+                let (s, u, _) = weekly::resolve_week_range(&preset, None, workday_only);
+                (s, u)
+            };
+            let scope_src = if source.trim().is_empty() {
+                "all"
+            } else {
+                source.trim()
+            };
+            let agg = weekly::collect_weekly_data(&since, &until, None, scope_src, None);
+            let offline_markdown = weekly::generate_offline_markdown(&agg);
+            let session_details = weekly::render_session_details(&agg);
+            {
+                let mut guard = state
+                    .cached_weekly
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard = Some(agg.clone());
+            }
+            to_val(WeeklyBundleDto {
+                aggregate: agg,
+                offline_markdown,
+                session_details,
+            })
+        }
+        "export_report_cmd" => {
+            let kind: String = arg_req(args, "kind", "kind")?;
+            let format: String = arg_req(args, "format", "format")?;
+            let session_index: Option<usize> = arg_opt(args, "sessionIndex", "session_index")?;
+            let overview_rows: Option<Vec<OverviewRow>> =
+                arg_opt(args, "overviewRows", "overview_rows")?;
+            let target_path: Option<String> = arg_opt(args, "targetPath", "target_path")?;
+            to_val(export_report_inner(
+                state,
+                &kind,
+                &format,
+                session_index,
+                overview_rows,
+                target_path,
+            )?)
+        }
+        "preview_delete_cmd" => {
+            let project_ref: Option<ProjectRef> = arg_opt(args, "projectRef", "project_ref")?;
+            let identities: Vec<SessionIdentity> =
+                arg_opt(args, "identities", "identities")?.unwrap_or_default();
+            let whole_project: bool =
+                arg_opt(args, "wholeProject", "whole_project")?.unwrap_or(false);
+            to_val(preview_delete_inner(project_ref, identities, whole_project))
+        }
+        "execute_delete_cmd" => {
+            let project_ref: Option<ProjectRef> = arg_opt(args, "projectRef", "project_ref")?;
+            let identities: Vec<SessionIdentity> =
+                arg_opt(args, "identities", "identities")?.unwrap_or_default();
+            let whole_project: bool =
+                arg_opt(args, "wholeProject", "whole_project")?.unwrap_or(false);
+            to_val(execute_delete_inner(project_ref, identities, whole_project)?)
+        }
+        "unhide_session_cmd" => {
+            let source: String = arg_req(args, "source", "source")?;
+            let key: String = arg_req(args, "key", "key")?;
+            hidden_store::unhide_session(&source, &key);
+            to_val(hidden_store::all_entries())
+        }
+        "load_termbase_cmd" => {
+            let path = active_termbase_path();
+            let tb = termbase::load_termbase(Some(&path));
+            let alias_index = termbase::build_alias_index(&tb);
+            to_val(TermbaseBundleDto {
+                path: path.to_string_lossy().into_owned(),
+                termbase: tb,
+                alias_index,
+            })
+        }
+        "save_termbase_entry_cmd" => {
+            let entry: TermEntry = arg_req(args, "entry", "entry")?;
+            let original_slug: Option<String> = arg_opt(args, "originalSlug", "original_slug")?;
+            let path = active_termbase_path();
+            let mut tb = termbase::load_termbase(Some(&path));
+            let existing: HashSet<String> = tb
+                .terms
+                .iter()
+                .filter(|t| Some(t.slug.as_str()) != original_slug.as_deref())
+                .map(|t| t.slug.clone())
+                .collect();
+            let errs = termbase::validate_entry(&entry, Some(&existing));
+            if !errs.is_empty() {
+                return Err(errs.join("；"));
+            }
+            if let Some(ref orig) = original_slug {
+                if let Some(slot) = tb.terms.iter_mut().find(|t| &t.slug == orig) {
+                    *slot = entry;
+                } else {
+                    tb.terms.push(entry);
+                }
+            } else if let Some(slot) = tb.terms.iter_mut().find(|t| t.slug == entry.slug) {
+                *slot = entry;
+            } else {
+                tb.terms.push(entry);
+            }
+            termbase::save_termbase(&tb, Some(&path))
+                .map_err(|e| format!("保存术语库失败：{e}"))?;
+            let alias_index = termbase::build_alias_index(&tb);
+            to_val(TermbaseBundleDto {
+                path: path.to_string_lossy().into_owned(),
+                termbase: tb,
+                alias_index,
+            })
+        }
+        "delete_termbase_entry_cmd" => {
+            let slug: String = arg_req(args, "slug", "slug")?;
+            let path = active_termbase_path();
+            let mut tb = termbase::load_termbase(Some(&path));
+            tb.terms.retain(|t| t.slug != slug);
+            termbase::save_termbase(&tb, Some(&path))
+                .map_err(|e| format!("保存术语库失败：{e}"))?;
+            let alias_index = termbase::build_alias_index(&tb);
+            to_val(TermbaseBundleDto {
+                path: path.to_string_lossy().into_owned(),
+                termbase: tb,
+                alias_index,
+            })
+        }
+        "set_termbase_path_cmd" => {
+            let path: Option<String> = arg_opt(args, "path", "path")?;
+            prefs::ui::set_termbase_path(path.as_deref());
+            let p = active_termbase_path();
+            let tb = termbase::load_termbase(Some(&p));
+            let alias_index = termbase::build_alias_index(&tb);
+            to_val(TermbaseBundleDto {
+                path: p.to_string_lossy().into_owned(),
+                termbase: tb,
+                alias_index,
+            })
+        }
+        "export_termbase_markdown_cmd" => {
+            let target_path: Option<String> = arg_opt(args, "targetPath", "target_path")?;
+            let path = active_termbase_path();
+            let tb = termbase::load_termbase(Some(&path));
+            let content = termbase::export_markdown(&tb);
+            let mut saved_path = None;
+            if let Some(tp) = target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                fs::write(tp, content.as_bytes()).map_err(|e| format!("导出失败：{e}"))?;
+                saved_path = Some(tp.to_string());
+            }
+            to_val(ExportResultDto {
+                filename: "termbase-glossary.md".to_string(),
+                mime_type: "text/markdown; charset=utf-8".to_string(),
+                content,
+                saved_path,
+            })
+        }
+        "scan_text_terms_cmd" => {
+            let text: String = arg_req(args, "text", "text")?;
+            let include_deprecated: bool =
+                arg_opt(args, "includeDeprecated", "include_deprecated")?.unwrap_or(false);
+            let tb = termbase::load_termbase(Some(&active_termbase_path()));
+            to_val(termbase::find_terms_in_text(&text, &tb, include_deprecated))
+        }
+        "save_llm_config_cmd" => {
+            let cfg: prefs::llm::LlmPrefs = arg_req(args, "cfg", "cfg")?;
+            prefs::llm::save(&cfg).map_err(|e| format!("保存 LLM 配置失败：{e}"))?;
+            to_val(prefs::llm::load())
+        }
+        "test_llm_connection_cmd" => {
+            let base_url: String = arg_req(args, "baseUrl", "base_url")?;
+            let api_key: String = arg_opt(args, "apiKey", "api_key")?.unwrap_or_default();
+            let model: String = arg_req(args, "model", "model")?;
+            let key_opt = if api_key.trim().is_empty() {
+                None
+            } else {
+                Some(api_key.trim())
+            };
+            let reply =
+                llm_client::test_connection(&base_url, key_opt, &model, 20).map_err(|e| e.to_string())?;
+            to_val(reply)
+        }
+        "prepare_llm_request_cmd" => {
+            let task: String = arg_req(args, "task", "task")?;
+            let session_index: Option<usize> = arg_opt(args, "sessionIndex", "session_index")?;
+            let scopes_override: Option<Vec<String>> =
+                arg_opt(args, "scopesOverride", "scopes_override")?;
+            let dialog_detail_override: Option<String> =
+                arg_opt(args, "dialogDetailOverride", "dialog_detail_override")?;
+            let input_text: Option<String> = arg_opt(args, "inputText", "input_text")?;
+            to_val(prepare_llm_request_inner(
+                state,
+                &task,
+                session_index,
+                scopes_override,
+                dialog_detail_override,
+                input_text,
+            )?)
+        }
+        "execute_confirmed_llm_cmd" => {
+            let confirmed: bool = arg_opt(args, "confirmed", "confirmed")?.unwrap_or(false);
+            let task: String = arg_req(args, "task", "task")?;
+            let session_index: Option<usize> = arg_opt(args, "sessionIndex", "session_index")?;
+            let scopes_override: Option<Vec<String>> =
+                arg_opt(args, "scopesOverride", "scopes_override")?;
+            let dialog_detail_override: Option<String> =
+                arg_opt(args, "dialogDetailOverride", "dialog_detail_override")?;
+            let input_text: Option<String> = arg_opt(args, "inputText", "input_text")?;
+            to_val(execute_confirmed_llm_inner(
+                state,
+                confirmed,
+                &task,
+                session_index,
+                scopes_override,
+                dialog_detail_override,
+                input_text,
+            )?)
+        }
+        "list_saved_llm_reports_cmd" => to_val(prefs::llm_reports::load()),
+        "delete_saved_llm_report_cmd" => {
+            let report_id: String = arg_req(args, "reportId", "report_id")?;
+            prefs::llm_reports::delete(&report_id).map_err(|e| e.to_string())?;
+            to_val(prefs::llm_reports::load())
+        }
+        "clear_typesafe_cache_cmd" => {
+            typesafe_client::cache_clear();
+            to_val(true)
+        }
+        "save_upload_config_cmd" => {
+            let url: String = arg_opt(args, "url", "url")?.unwrap_or_default();
+            let auth_token: String = arg_opt(args, "authToken", "auth_token")?.unwrap_or_default();
+            let detail: bool = arg_opt(args, "detail", "detail")?.unwrap_or(false);
+            let auto_upload: bool =
+                arg_opt(args, "autoUpload", "auto_upload")?.unwrap_or(false);
+            let semantic_consent: bool =
+                arg_opt(args, "semanticConsent", "semantic_consent")?.unwrap_or(false);
+            prefs::upload_config::save(
+                &url,
+                &auth_token,
+                detail,
+                auto_upload,
+                None,
+                Some(semantic_consent),
+            );
+            to_val(prefs::upload_config::stored_config())
+        }
+        "save_upload_prefs_cmd" => {
+            let upload_prefs: prefs::upload_prefs::UploadPrefs =
+                arg_req(args, "uploadPrefs", "upload_prefs")?;
+            prefs::upload_prefs::save(&upload_prefs).map_err(|e| e.to_string())?;
+            to_val(prefs::upload_prefs::load())
+        }
+        "login_upload_server_cmd" => {
+            let server_url: String = arg_req(args, "serverUrl", "server_url")?;
+            let username: String = arg_req(args, "username", "username")?;
+            let password: String = arg_req(args, "password", "password")?;
+            let tok = upload_client::login(&server_url, &username, &password, 20)
+                .map_err(|e| e.to_string())?;
+            to_val(tok)
+        }
+        "preview_upload_payload_cmd" => {
+            let detail: Option<bool> = arg_opt(args, "detail", "detail")?;
+            let semantic_consent: Option<bool> =
+                arg_opt(args, "semanticConsent", "semantic_consent")?;
+            let cfg = prefs::upload_config::stored_config();
+            let guard = state.last_analysis.lock().unwrap_or_else(|e| e.into_inner());
+            let analysis = guard
+                .as_ref()
+                .ok_or_else(|| "请先选择并分析要上传的项目".to_string())?;
+            let use_detail = detail.unwrap_or(cfg.detail);
+            let use_sem = semantic_consent.unwrap_or(cfg.semantic_consent);
+            let project_name = analysis
+                .project_ref
+                .as_ref()
+                .map(|r| r.display_name.as_str())
+                .unwrap_or(&analysis.project_hash);
+            let seed = upload_client::anon_seed();
+            let user_label = upload_client::anon_label(Some(&seed));
+            let payload = upload_client::build_payload(
+                &analysis.aggregate,
+                &analysis.reports,
+                analysis.n_sessions,
+                project_name,
+                Some(&seed),
+                true,
+                use_detail,
+                use_sem,
+            );
+            let pretty = serde_json::to_string_pretty(&payload).unwrap_or_default();
+            let bytes = pretty.len();
+            let preview = if pretty.chars().count() > 4000 {
+                let mut s: String = pretty.chars().take(4000).collect();
+                s.push_str("\n…（预览已截断）");
+                s
+            } else {
+                pretty
+            };
+            to_val(UploadPreviewDto {
+                server_url: cfg.url.clone(),
+                has_auth_token: !cfg.auth_token.is_empty(),
+                detail: use_detail,
+                semantic_consent: use_sem,
+                user_label,
+                project_name: project_name.to_string(),
+                session_count: analysis.n_sessions,
+                payload_bytes: bytes,
+                payload_preview: preview,
+            })
+        }
+        "execute_upload_cmd" => {
+            let server_url: Option<String> = arg_opt(args, "serverUrl", "server_url")?;
+            let token: Option<String> = arg_opt(args, "token", "token")?;
+            let detail: Option<bool> = arg_opt(args, "detail", "detail")?;
+            let semantic_consent: Option<bool> =
+                arg_opt(args, "semanticConsent", "semantic_consent")?;
+            let cfg = prefs::upload_config::stored_config();
+            let url = server_url
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| cfg.url.clone());
+            if url.trim().is_empty() {
+                return Err("未配置团队服务端地址".to_string());
+            }
+            let tok = token.filter(|s| !s.trim().is_empty()).or_else(|| {
+                if cfg.auth_token.is_empty() {
+                    None
+                } else {
+                    Some(cfg.auth_token.clone())
+                }
+            });
+            let use_detail = detail.unwrap_or(cfg.detail);
+            let use_sem = semantic_consent.unwrap_or(cfg.semantic_consent);
+            let (agg, reports, n_sessions, project_name) = {
+                let guard = state.last_analysis.lock().unwrap_or_else(|e| e.into_inner());
+                let analysis = guard
+                    .as_ref()
+                    .ok_or_else(|| "当前尚未加载项目分析数据".to_string())?;
+                let pname = analysis
+                    .project_ref
+                    .as_ref()
+                    .map(|r| r.display_name.clone())
+                    .unwrap_or_else(|| analysis.project_hash.clone());
+                (
+                    analysis.aggregate.clone(),
+                    analysis.reports.clone(),
+                    analysis.n_sessions,
+                    pname,
+                )
+            };
+            let seed = upload_client::anon_seed();
+            let payload = upload_client::build_payload(
+                &agg,
+                &reports,
+                n_sessions,
+                &project_name,
+                Some(&seed),
+                true,
+                use_detail,
+                use_sem,
+            );
+            let inserted = upload_client::upload(&url, tok.as_deref(), &payload, 60)
+                .map_err(|e| e.to_string())?;
+            let now_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            prefs::upload_config::set_last_upload_ts(now_s);
+            to_val(inserted)
+        }
+        "check_update_cmd" => {
+            let rel = updater::latest_release();
+            let mut has_update = false;
+            let mut rendered_notes = String::new();
+            let mut asset_name = None;
+            if let Some(ref r) = rel {
+                has_update = updater::is_newer(&r.tag, Some(tcer_core::VERSION));
+                rendered_notes = updater::render_notes(&r.notes);
+                if let Some(a) = updater::asset_for_current_platform(r) {
+                    asset_name = Some(a.name);
+                }
+            }
+            {
+                let mut guard = state
+                    .cached_release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard = rel.clone();
+            }
+            to_val(UpdateCheckDto {
+                current_version: tcer_core::VERSION.to_string(),
+                has_update,
+                release: rel,
+                rendered_notes,
+                platform_asset_name: asset_name,
+                platform_asset_size: None,
+            })
+        }
+        "apply_update_cmd" => {
+            let rel = {
+                let guard = state
+                    .cached_release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            }
+            .or_else(updater::latest_release)
+            .ok_or_else(|| "无法获取远端发布版本信息".to_string())?;
+            let asset = updater::asset_for_current_platform(&rel)
+                .ok_or_else(|| "当前操作系统/架构暂无预编译更新包，请前往 GitHub Releases 下载".to_string())?;
+            let dest = updater::download_target()?;
+            updater::download::<fn(u64, Option<u64>)>(&asset.download_url, &dest, None)?;
+            updater::apply_and_restart(&dest)?;
+            to_val(format!("已下载 {} 并准备重启应用", rel.tag))
+        }
+        "save_ui_prefs_cmd" => {
+            let patch: Map<String, Value> = arg_req(args, "patch", "patch")?;
+            let mut cur = prefs::ui::load();
+            for (k, v) in patch {
+                cur.insert(k, v);
+            }
+            prefs::ui::save(&cur);
+            to_val(cur)
+        }
+        other => Err(format!("未知的桌面 IPC 命令：{other}")),
+    }
 }
 
 #[cfg(test)]

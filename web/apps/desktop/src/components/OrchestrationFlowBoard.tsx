@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   Badge,
   Drawer,
@@ -35,6 +35,39 @@ function statusLabel(status: string): {
   }
 }
 
+function unitStatusLabel(status: string): {
+  text: string;
+  tone: "success" | "danger" | "warn" | "neutral";
+} {
+  switch (status) {
+    case "completed":
+      return { text: "已完成", tone: "success" };
+    case "failed":
+    case "error":
+      return { text: "失败", tone: "danger" };
+    case "running":
+    case "in_progress":
+      return { text: "运行中", tone: "warn" };
+    default:
+      return { text: "已记录", tone: "neutral" };
+  }
+}
+
+function locStatusText(st: string): string {
+  switch (st) {
+    case "consistent":
+      return "一致重叠";
+    case "native_covering":
+      return "原生超集覆盖";
+    case "divergent":
+      return "行数分歧";
+    case "t3_only":
+      return "仅编排流记录";
+    default:
+      return st || "-";
+  }
+}
+
 function fmtTok(n: number): string {
   if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (Math.abs(n) >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
@@ -57,15 +90,77 @@ export function OrchestrationFlowBoard({
 
   const rep = activeEnvelope.report;
   const orch = rep.orchestration;
-  const units: OrchestrationUnit[] = orch?.units ?? [];
+  const rawUnits: OrchestrationUnit[] = orch?.units ?? [];
   const recons: ExecutionReconciliation[] =
     rep.reconciliation.length > 0
       ? rep.reconciliation
       : project.sessions.flatMap((s) => s.report.reconciliation);
 
+  // Synthesize the depth-0 Root Coordinator node when viewing a single T3 flow whose units start at depth >= 1
+  const displayUnits: OrchestrationUnit[] = useMemo(() => {
+    if (rawUnits.length === 0) return [];
+    if (rawUnits.some((u) => u.depth === 0)) return rawUnits;
+    const childCost = rawUnits.reduce((acc, u) => acc + (u.cost_usd ?? 0), 0);
+    const rootCost = Math.max(0, rep.cost - childCost);
+    const childIn = rawUnits.reduce(
+      (acc, u) =>
+        acc +
+        u.input_tokens +
+        u.cache_creation_input_tokens +
+        u.cache_read_input_tokens,
+      0,
+    );
+    const childOut = rawUnits.reduce((acc, u) => acc + u.output_tokens, 0);
+    const rootIn = Math.max(
+      0,
+      rep.usage.input_tokens +
+        rep.usage.cache_creation_input_tokens +
+        rep.usage.cache_read_input_tokens -
+        childIn,
+    );
+    const rootOut = Math.max(0, rep.usage.output_tokens - childOut);
+    const rootNode: OrchestrationUnit = {
+      unit_id: rep.meta.session_id || "root-coordinator",
+      title: rep.meta.title || "根编排协调主线程",
+      status: "completed",
+      origin: "root",
+      provider_instance_id: "t3",
+      provider_key: orch?.provider_chain?.[0] || "t3",
+      driver: orch?.provider_chain?.[0] || "t3",
+      model: rep.usage.models[0] || "",
+      depth: 0,
+      started_at: rep.usage.started_at,
+      completed_at: rep.usage.ended_at,
+      cost_usd: rootCost,
+      input_tokens: rootIn,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+      output_tokens: rootOut,
+      assistant_turns: Math.max(
+        1,
+        rep.usage.assistant_msgs -
+          rawUnits.reduce((acc, u) => acc + u.assistant_turns, 0),
+      ),
+      partial_usage_turns: 0,
+      empty_usage_skipped: 0,
+      unattributed_input_tokens: 0,
+      unattributed_output_tokens: 0,
+      native_ref: null,
+    };
+    return [rootNode, ...rawUnits];
+  }, [rawUnits, rep, orch]);
+
   const unattributedTokens =
     rep.usage.unattributed_input_tokens + rep.usage.unattributed_output_tokens;
   const ledger = project.reconciliation_ledger;
+  const locOverlap = recons.reduce(
+    (acc, r) => acc + (r.loc_overlap_added - r.loc_overlap_deleted),
+    0,
+  );
+  const userMsgOverlap = recons.reduce(
+    (acc, r) => acc + (r.user_msg_overlap || 0),
+    0,
+  );
 
   const handleJump = async (r: ExecutionReconciliation) => {
     setResolvingKey(r.key);
@@ -96,8 +191,8 @@ export function OrchestrationFlowBoard({
         className="card"
         style={{
           background:
-            "linear-gradient(135deg, rgba(139, 92, 246, 0.14) 0%, rgba(21, 25, 35, 0.96) 65%)",
-          borderColor: "rgba(139, 92, 246, 0.35)",
+            "linear-gradient(135deg, rgba(6, 182, 212, 0.13) 0%, rgba(19, 23, 32, 0.96) 68%)",
+          borderColor: "rgba(6, 182, 212, 0.28)",
         }}
       >
         <div
@@ -110,13 +205,13 @@ export function OrchestrationFlowBoard({
           }}
         >
           <div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <Badge tone="orch">编排流 · 控制平面</Badge>
               <MeteringBadge badge={activeEnvelope.metering_badge} />
               {orch && orch.provider_chain.length > 0 && (
                 <span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
                   调度链路：
-                  <strong style={{ color: "#e9d5ff", marginLeft: 4 }}>
+                  <strong style={{ color: "#67e8f9", marginLeft: 4 }}>
                     {orch.provider_chain.join(" → ")}
                   </strong>
                 </span>
@@ -135,7 +230,7 @@ export function OrchestrationFlowBoard({
 
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
             <Badge tone="neutral">
-              委派执行体 {units.length} 个
+              委派子执行体 {rawUnits.length} 个
             </Badge>
             <Badge tone="neutral">
               原生强引用对账 {recons.length} 条
@@ -143,7 +238,7 @@ export function OrchestrationFlowBoard({
             {unattributedTokens > 0 && (
               <Badge
                 tone="warn"
-                title="otherUsage 单列未归因 Token，绝不混入 per_model 精确单价"
+                title="未标明具体模型的 Token 单列展示，绝不混入逐模型精确单价"
               >
                 未归因 Token {fmtTok(unattributedTokens)}
               </Badge>
@@ -159,53 +254,51 @@ export function OrchestrationFlowBoard({
           value={activeEnvelope.display_values.cost ?? `$${rep.cost.toFixed(2)}`}
           sub={
             rep.usage.partial_usage_turns > 0
-              ? `含 ${rep.usage.partial_usage_turns} 个 partial 回合（成本下限）`
-              : "模型单价精确匹配"
+              ? `含 ${rep.usage.partial_usage_turns} 个部分计量回合（成本下限）`
+              : "逐模型单价精确匹配"
           }
         />
         <KpiCard
-          label="未归因 Token (otherUsage)"
+          label="未归因 Token 单列账本"
           value={fmtTok(unattributedTokens)}
           sub={`输入 ${fmtTok(rep.usage.unattributed_input_tokens)} · 输出 ${fmtTok(
             rep.usage.unattributed_output_tokens,
           )}`}
-          tip="T3 otherUsage 未指明具体模型的 Token 单列展示，绝不强套默认模型价格"
+          tip="T3 未指明具体模型的 Token 单列展示，绝不强套默认模型价格"
         />
         <KpiCard
           label="跨源重叠去重 Token"
           value={ledger ? fmtTok(ledger.duplicate_t3) : "0"}
           sub={
-            ledger
-              ? `重叠净增代码 ${ledger.loc_duplicate} 行 · 提问重叠 ${ledger.user_msg_duplicate}`
+            recons.length > 0
+              ? `重叠净增代码 ${locOverlap} 行 · 提问重叠 ${userMsgOverlap} 条`
               : "无跨源重叠"
           }
         />
         <KpiCard
           label="计量分歧保留 Token"
           value={ledger ? fmtTok(ledger.conflict) : "0"}
-          sub="divergent 状态绝不自动盲扣"
+          sub="存在计量分歧时保留双方真值、绝不盲扣"
         />
       </div>
 
       {/* Multi-Provider Delegation Swimlane / Tree */}
       <div className="card">
         <div className="card-header">
-          <h3 className="card-title">
-            多执行器委派任务树（Multi-Provider Handoff DAG）
-          </h3>
+          <h3 className="card-title">多执行器委派任务拓扑树</h3>
           <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
-            递归折叠 delegate_task 与 provider-native 子线程，每个后代仅计一次
+            递归折叠委派任务与子线程，每个后代执行体仅计入一次
           </span>
         </div>
 
-        {units.length === 0 ? (
+        {displayUnits.length === 0 ? (
           <EmptyState
-            title="请在左侧选择一条具体编排流查看其多执行器委派拓扑"
-            description="项目级汇总视图已合并全部根工作流指标；点击左侧单条 T3 工作流可展开完整委派节点树。"
+            title="请在左侧选择一条具体编排流查看多执行器委派拓扑"
+            description="项目级汇总视图已合并全部根工作流指标；点击左侧单条 T3 编排流即可展开完整协调与委派节点树。"
           />
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-            {units.map((u) => {
+            {displayUnits.map((u) => {
               const tot =
                 u.input_tokens +
                 u.cache_creation_input_tokens +
@@ -217,17 +310,21 @@ export function OrchestrationFlowBoard({
                 u.started_at && u.completed_at && u.completed_at >= u.started_at
                   ? ((u.completed_at - u.started_at) / 1000).toFixed(1)
                   : null;
+              const uSt = unitStatusLabel(u.status);
               return (
                 <div
                   key={u.unit_id}
                   style={{
-                    marginLeft: Math.min(u.depth, 6) * 22,
+                    marginLeft: Math.min(u.depth, 6) * 24,
                     padding: "10px 13px",
                     borderRadius: 8,
-                    background: "rgba(11, 13, 18, 0.58)",
-                    border: "1px solid var(--border-default)",
+                    background:
+                      u.depth === 0
+                        ? "rgba(6, 182, 212, 0.07)"
+                        : "rgba(11, 13, 18, 0.58)",
+                    border: "1px solid var(--border-subtle)",
                     borderLeft: `3px solid ${
-                      u.depth === 0 ? "#8b5cf6" : "#3b82f6"
+                      u.depth === 0 ? "#06b6d4" : "#3b82f6"
                     }`,
                     display: "flex",
                     alignItems: "center",
@@ -239,7 +336,7 @@ export function OrchestrationFlowBoard({
                   <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <Badge tone={u.depth === 0 ? "orch" : "native"}>
-                        {u.depth === 0 ? "根编排线程" : `L${u.depth} 委派子代理`}
+                        {u.depth === 0 ? "根编排协调线程" : `L${u.depth} 委派执行体`}
                       </Badge>
                       <SourceBadge source={u.driver || u.provider_key || "t3"} />
                       <strong style={{ fontSize: 13 }}>
@@ -253,27 +350,17 @@ export function OrchestrationFlowBoard({
                           {u.model}
                         </span>
                       )}
-                      <Badge
-                        tone={
-                          u.status === "completed"
-                            ? "success"
-                            : u.status === "failed" || u.status === "error"
-                              ? "danger"
-                              : "neutral"
-                        }
-                      >
-                        {u.status || "recorded"}
-                      </Badge>
+                      <Badge tone={uSt.tone}>{uSt.text}</Badge>
                     </div>
                     <div style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
-                      单元 ID: <span className="tcer-mono">{u.unit_id}</span>
+                      节点标识: <span className="tcer-mono">{u.unit_id}</span>
                       {u.native_ref && (
                         <>
-                          {" · "}原生引用:{" "}
+                          {" · "}原生关联:{" "}
                           <span className="tcer-mono">
-                            {u.native_ref.driver}:{u.native_ref.native_id} (
-                            {u.native_ref.strength})
-                          </span>
+                            {u.native_ref.driver}:{u.native_ref.native_id}
+                          </span>{" "}
+                          ({u.native_ref.strength === "strong" ? "强引用" : "弱引用"})
                         </>
                       )}
                       {durSec && ` · 耗时 ${durSec}s`}
@@ -285,13 +372,15 @@ export function OrchestrationFlowBoard({
                     style={{ textAlign: "right", fontSize: 12 }}
                   >
                     <div style={{ fontWeight: 600 }}>
-                      {u.cost_usd !== null ? `$${u.cost_usd.toFixed(3)}` : "-"}{" "}
+                      <span style={{ color: "var(--metric-cost)" }}>
+                        {u.cost_usd !== null ? `$${u.cost_usd.toFixed(3)}` : "-"}
+                      </span>{" "}
                       · {fmtTok(tot)} tok
                     </div>
                     <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
                       {u.assistant_turns} 回合
                       {u.partial_usage_turns > 0
-                        ? ` (${u.partial_usage_turns} partial)`
+                        ? ` (含 ${u.partial_usage_turns} 轮部分计量)`
                         : ""}
                       {unattr > 0 ? ` · 未归因 ${fmtTok(unattr)}` : ""}
                     </div>
@@ -316,7 +405,7 @@ export function OrchestrationFlowBoard({
           }}
         >
           <div style={{ fontWeight: 600 }}>
-            跨平面原生执行对账账本（Orchestration ↔ Native Harness Reconciliation）
+            跨平面原生执行双向对账账本
           </div>
           {resolveNote && (
             <span style={{ fontSize: 12, color: "#fcd34d" }}>{resolveNote}</span>
@@ -331,7 +420,7 @@ export function OrchestrationFlowBoard({
             <thead>
               <tr>
                 <th>原生执行器</th>
-                <th>原生线程 ID</th>
+                <th>原生线程标识</th>
                 <th>对账裁决状态</th>
                 <th className="num">T3 侧 Token</th>
                 <th className="num">原生侧 Token</th>
@@ -407,7 +496,7 @@ export function OrchestrationFlowBoard({
                 </Badge>
               </div>
               <div className="tcer-mono" style={{ fontSize: 12, marginBottom: 6 }}>
-                Native Thread ID: {selectedRecon.native_id}
+                原生线程标识：{selectedRecon.native_id}
               </div>
               {selectedRecon.native_path && (
                 <div
@@ -428,7 +517,7 @@ export function OrchestrationFlowBoard({
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>维度</th>
+                    <th>计量维度</th>
                     <th className="num">T3 编排流投影</th>
                     <th className="num">本地原生执行器实测</th>
                   </tr>
@@ -441,12 +530,12 @@ export function OrchestrationFlowBoard({
                   </tr>
                   <tr>
                     <td>计费成本 (USD)</td>
-                    <td className="num">
+                    <td className="num" style={{ color: "var(--metric-cost)" }}>
                       {selectedRecon.t3_cost_usd !== null
                         ? `$${selectedRecon.t3_cost_usd.toFixed(4)}`
                         : "-"}
                     </td>
-                    <td className="num">
+                    <td className="num" style={{ color: "var(--metric-cost)" }}>
                       {selectedRecon.native_cost_usd !== null
                         ? `$${selectedRecon.native_cost_usd.toFixed(4)}`
                         : "-"}
@@ -462,8 +551,8 @@ export function OrchestrationFlowBoard({
                     </td>
                   </tr>
                   <tr>
-                    <td>LOC 对账状态 / 重叠行数</td>
-                    <td className="num">{selectedRecon.loc_status}</td>
+                    <td>代码行对账 / 重叠行数</td>
+                    <td className="num">{locStatusText(selectedRecon.loc_status)}</td>
                     <td className="num">
                       +{selectedRecon.loc_overlap_added} / -
                       {selectedRecon.loc_overlap_deleted} (匹配事件{" "}
@@ -488,7 +577,7 @@ export function OrchestrationFlowBoard({
                 className="btn btn-primary"
                 onClick={() => handleJump(selectedRecon)}
               >
-                在原生执行平面打开该会话与转录
+                在原生执行平面打开该会话与取证转录
               </button>
             </div>
           </div>
