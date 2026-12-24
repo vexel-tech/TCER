@@ -18,13 +18,13 @@ export function Badge({ tone = "neutral", title, children }: BadgeProps) {
 export function PlaneBadge({ plane }: { plane: SourcePlane }) {
   if (plane === "orchestration_flow") {
     return (
-      <Badge tone="orch" title="控制平面编排流（跨原生执行器调度与任务树对账）">
+      <Badge tone="orch" title="编排流（调度多执行器并与本地会话核对）">
         编排流
       </Badge>
     );
   }
   return (
-    <Badge tone="native" title="直接执行平面（原生编程 Agent 精确计量）">
+    <Badge tone="native" title="原生编程执行器">
       原生执行
     </Badge>
   );

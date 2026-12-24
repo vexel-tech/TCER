@@ -1368,7 +1368,7 @@ pub fn format_step_meta_text(meta: &StepMeta) -> String {
     if let Some(cost) = meta.cost_usd {
         parts.push(format!("${cost:.4}"));
     }
-    parts.join(" · ")
+    parts.join("，")
 }
 
 pub fn format_turn_summary(
@@ -1379,15 +1379,15 @@ pub fn format_turn_summary(
     steps_override: Option<usize>,
 ) -> String {
     let n_steps = steps_override.unwrap_or(summary.step_count);
-    let mut parts = vec![format!("执行过程 · {n_steps} 步")];
+    let mut parts = vec![format!("共 {n_steps} 步")];
     if summary.command_count > 0 {
-        parts.push(format!("{} 个命令", summary.command_count));
+        parts.push(format!("{} 条命令", summary.command_count));
     }
     if summary.files_changed > 0 {
-        parts.push(format!("改了 {} 个文件", summary.files_changed));
+        parts.push(format!("修改 {} 个文件", summary.files_changed));
     }
     if summary.error_count > 0 {
-        parts.push(format!("{} 个失败", summary.error_count));
+        parts.push(format!("{} 次失败", summary.error_count));
     }
     if let Some(dur) = summary.duration_ms.filter(|&d| d > 0) {
         parts.push(format!("耗时 {}", format_duration(dur as f64)));
@@ -1399,12 +1399,12 @@ pub fn format_turn_summary(
         parts.push(format!("${cost:.4}"));
     }
     if hidden_failures > 0 {
-        parts.push(format!("还有 {hidden_failures} 个失败"));
+        parts.push(format!("另有 {hidden_failures} 次失败"));
     }
     if no_final && !aborted {
-        parts.push("这一轮没有最终回复".to_string());
+        parts.push("无最终回复".to_string());
     }
-    parts.join(" · ")
+    parts.join("，")
 }
 
 #[cfg(test)]

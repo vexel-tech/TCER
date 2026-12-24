@@ -395,12 +395,12 @@ fn mini_timeline(report: &SessionReport, cap: usize) -> String {
         let h = ((tot as f64 / max_tok as f64 * 24.0).round() as i64).max(2);
         let color = if t.errors > 0 { ERROR } else { ACCENT };
         let mut tip = format!(
-            "回合 {} · {} tok",
+            "回合 {} ({} tok)",
             t.turn + 1,
             fmt::fmt_int(Some(tot))
         );
         if let Some(dur) = t.duration_ms {
-            tip.push_str(&format!(" · {}", fmt::fmt_duration_ms(Some(dur), true)));
+            tip.push_str(&format!(", {}", fmt::fmt_duration_ms(Some(dur), true)));
         }
         spans.push(format!(
             r#"<span title="{}" style="display:inline-block;width:3px;margin-right:1px;height:{h}px;background:{color};vertical-align:bottom"></span>"#,
@@ -426,7 +426,7 @@ fn session_details_section(reports: &[SessionReport]) -> String {
         .iter()
         .map(|r| {
             let summary = format!(
-                "{}<span style=\"color:{MUTED}\"> · {} · {} tok · {}</span>",
+                "{}<span style=\"color:{MUTED}\"> &nbsp; {} &nbsp; {} tok &nbsp; {}</span>",
                 esc(&trunc_chars(&session_title(r), 60)),
                 esc(&fmt::fmt_dt(r.usage.started_at, fmt::FMT_MINUTE)),
                 esc(&metric_defs::display(r, "total_tokens")),
@@ -477,7 +477,7 @@ fn meta_line(rep: &SessionReport, source_label: &str, extra: &str) -> String {
         parts.push(extra.to_string());
     }
     parts.push(format!(
-        "生成于 <b>{}</b> · TCER v{}",
+        "生成于 <b>{}</b> (TCER v{})",
         fmt::fmt_now(fmt::FMT_MINUTE),
         esc(env!("CARGO_PKG_VERSION"))
     ));
@@ -518,7 +518,7 @@ pub fn render_project_html(
         extra.push_str(&format!("（含 {n_subagents} 个子代理）"));
     }
     let mut body = vec![
-        format!("<h1>TCER 效率报告 · {}</h1>", esc(project_name)),
+        format!("<h1>TCER 效率报告 — {}</h1>", esc(project_name)),
         meta_line(agg, source_label, &extra),
     ];
     if sel.contains("kpi") {
@@ -554,12 +554,12 @@ pub fn render_project_html(
     }
     body.push(format!(
         concat!(
-            "<footer>由 TCER v{} 生成 · 纯离线分析，LOC 来自会话内工具调用回放，",
-            "不依赖 git · 成本按 API 官方标价估算，非订阅实际扣费。</footer>"
+            "<footer>由 TCER v{} 生成，离线分析，LOC 来自会话内工具调用回放，",
+            "不依赖 git；成本按 API 官方标价估算，非订阅实际扣费。</footer>"
         ),
         esc(env!("CARGO_PKG_VERSION"))
     ));
-    shell(&format!("TCER 效率报告 · {project_name}"), &body.join("\n"))
+    shell(&format!("TCER 效率报告 — {project_name}"), &body.join("\n"))
 }
 
 fn timeline_section(report: &SessionReport) -> String {
@@ -647,7 +647,7 @@ pub fn render_session_html(
 ) -> String {
     let title = session_title(report);
     let body = [
-        format!("<h1>TCER 会话报告 · {}</h1>", esc(&trunc_chars(&title, 60))),
+        format!("<h1>TCER 会话报告 — {}</h1>", esc(&trunc_chars(&title, 60))),
         meta_line(
             report,
             source_label,
@@ -664,14 +664,14 @@ pub fn render_session_html(
         models_section(std::slice::from_ref(report)),
         format!(
             concat!(
-                "<footer>由 TCER v{} 生成 · 纯离线分析，LOC 来自会话内工具调用回放，",
-                "不依赖 git · 成本按 API 官方标价估算，非订阅实际扣费。</footer>"
+                "<footer>由 TCER v{} 生成，离线分析，LOC 来自会话内工具调用回放，",
+                "不依赖 git；成本按 API 官方标价估算，非订阅实际扣费。</footer>"
             ),
             esc(env!("CARGO_PKG_VERSION"))
         ),
     ];
     shell(
-        &format!("TCER 会话报告 · {}", trunc_chars(&title, 40)),
+        &format!("TCER 会话报告 — {}", trunc_chars(&title, 40)),
         &body.join("\n"),
     )
 }
@@ -719,7 +719,7 @@ pub fn render_overview_html(rows: &[OverviewRow]) -> String {
         format!(
             concat!(
                 r#"<div class="meta">{} 个项目 ｜ <b>{}</b> Token ｜ "#,
-                "<b>{}</b> ｜ 净增 <b>{}</b> 行 ｜ 生成于 <b>{}</b> · TCER v{}</div>"
+                "<b>{}</b> ｜ 净增 <b>{}</b> 行 ｜ 生成于 <b>{}</b> (TCER v{})</div>"
             ),
             rows.len(),
             fmt::fmt_int(Some(total_tok)),
@@ -733,7 +733,7 @@ pub fn render_overview_html(rows: &[OverviewRow]) -> String {
         ),
         r#"<p class="note">点击表头排序。</p>"#.to_string(),
         format!(
-            "<footer>由 TCER v{} 生成 · 聚合口径与桌面端项目总览一致。</footer>",
+            "<footer>由 TCER v{} 生成，聚合口径与桌面端项目总览一致。</footer>",
             esc(env!("CARGO_PKG_VERSION"))
         ),
     ];

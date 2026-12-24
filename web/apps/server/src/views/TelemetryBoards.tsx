@@ -172,7 +172,7 @@ export function ProjectsBoard({ filters }: { filters: GlobalFilters }) {
                   </Badge>
                 </div>
                 <div style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-                  回报倍数 {num(o.roi, 1)}x · {String(o.reason ?? "")}
+                  回报倍数 {num(o.roi, 1)}x{o.reason ? `，${String(o.reason)}` : ""}
                 </div>
               </div>
             ))}
@@ -736,7 +736,7 @@ export function DiagnosisAndLabBoard({ filters }: { filters: GlobalFilters }) {
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">
-            分层对照决策实验室（控制任务类型 × 会话规模 · 1000 次重采样置信区间）
+            分层对比分析（按任务类型与会话规模分层，1000 次重采样 95% 置信区间）
           </h3>
           <div style={{ display: "flex", gap: 8 }}>
             <select

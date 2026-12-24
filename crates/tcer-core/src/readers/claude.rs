@@ -89,10 +89,18 @@ pub fn discover_jsonl(project_hash: Option<&str>, roots: Option<&[PathBuf]>) -> 
 
     files.sort();
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for f in files {
-        let rp = fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
-        if seen.insert(rp) {
+        let is_link = fs::symlink_metadata(&f)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let key = if is_link {
+            let rp = fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
+            crate::parse_util::normcase_path(&rp.to_string_lossy())
+        } else {
+            crate::parse_util::normcase_path(&f.to_string_lossy())
+        };
+        if seen.insert(key) {
             out.push(f);
         }
     }
@@ -168,6 +176,367 @@ pub fn delete_session(any_path: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(removed)
 }
 
+fn raw_line_is_non_event(buf: &[u8]) -> bool {
+    buf.windows(20).any(|w| w == b"\"api-request-blob\"" || w == b"\"api-request-route\"")
+        && serde_json::from_slice::<SlimTypeProbe>(buf)
+            .ok()
+            .and_then(|p| p.r#type)
+            .is_some_and(|t| NON_EVENT_TYPES.contains(&t.as_str()))
+}
+
+#[derive(serde::Deserialize)]
+struct SlimTypeProbe {
+    #[serde(default)]
+    r#type: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SlimAttachment {
+    #[serde(default)]
+    r#type: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SlimHookInfo {
+    #[serde(default, rename = "durationMs")]
+    duration_ms: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct SlimApiError {
+    #[serde(default)]
+    status: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct SlimToolUseResult {
+    #[serde(default, rename = "filePath")]
+    file_path: Option<String>,
+    #[serde(default, rename = "originalFile")]
+    original_file: Option<String>,
+    #[serde(default, rename = "userModified")]
+    user_modified: Option<bool>,
+    #[serde(default, rename = "structuredPatch")]
+    structured_patch: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct SlimContentItem {
+    #[serde(default)]
+    r#type: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    server_name: Option<String>,
+    #[serde(default)]
+    tool_use_id: Option<String>,
+    #[serde(default)]
+    is_error: Option<bool>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    input: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SlimContent {
+    Str(String),
+    Arr(Vec<SlimContentItem>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize)]
+struct SlimMessage {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    stop_reason: Option<Value>,
+    #[serde(default)]
+    usage: Option<Value>,
+    #[serde(default)]
+    content: Option<SlimContent>,
+}
+
+#[derive(serde::Deserialize)]
+struct SlimClaudeScanLine {
+    #[serde(default)]
+    r#type: Option<String>,
+    #[serde(default)]
+    subtype: Option<String>,
+    #[serde(default)]
+    uuid: Option<String>,
+    #[serde(default, rename = "parentUuid")]
+    parent_uuid: Option<String>,
+    #[serde(default)]
+    timestamp: Option<Value>,
+    #[serde(default, rename = "isMeta")]
+    is_meta: Option<bool>,
+    #[serde(default, rename = "isCompactSummary")]
+    is_compact_summary: Option<bool>,
+    #[serde(default, rename = "isSidechain")]
+    is_sidechain: Option<bool>,
+    #[serde(default, rename = "userType")]
+    user_type: Option<String>,
+    #[serde(default)]
+    origin: Option<Value>,
+    #[serde(default, rename = "apiBlockIndex")]
+    api_block_index: Option<Value>,
+    #[serde(default, rename = "totalCostUSD")]
+    total_cost_usd: Option<Value>,
+    #[serde(default, rename = "hasUnknownModelCost")]
+    has_unknown_model_cost: Option<bool>,
+    #[serde(default)]
+    attachment: Option<SlimAttachment>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default, rename = "hookCount")]
+    hook_count: Option<Value>,
+    #[serde(default, rename = "hookErrors")]
+    hook_errors: Option<Value>,
+    #[serde(default, rename = "hookInfos")]
+    hook_infos: Option<Vec<SlimHookInfo>>,
+    #[serde(default, rename = "durationMs")]
+    duration_ms: Option<Value>,
+    #[serde(default)]
+    error: Option<SlimApiError>,
+    #[serde(default, rename = "compactMetadata")]
+    compact_metadata: Option<Value>,
+    #[serde(default, rename = "attributionMcpServer")]
+    attribution_mcp_server: Option<String>,
+    #[serde(default, rename = "attributionMcpTool")]
+    attribution_mcp_tool: Option<String>,
+    #[serde(default, rename = "toolUseResult")]
+    tool_use_result: Option<SlimToolUseResult>,
+    #[serde(default)]
+    message: Option<SlimMessage>,
+}
+
+fn parse_slim_scan_line(buf: &[u8]) -> Option<Value> {
+    if buf.len() <= 4096 {
+        return parse_json_line_lossy(buf);
+    }
+    let slim: SlimClaudeScanLine = match serde_json::from_slice(buf) {
+        Ok(s) => s,
+        Err(_) => return parse_json_line_lossy(buf),
+    };
+    if let Some(ref t) = slim.r#type {
+        if NON_EVENT_TYPES.contains(&t.as_str()) {
+            return None;
+        }
+    }
+    let mut map = serde_json::Map::new();
+    if let Some(v) = slim.r#type {
+        map.insert("type".into(), Value::String(v));
+    }
+    if let Some(v) = slim.subtype {
+        map.insert("subtype".into(), Value::String(v));
+    }
+    if let Some(v) = slim.uuid {
+        map.insert("uuid".into(), Value::String(v));
+    }
+    if let Some(v) = slim.parent_uuid {
+        map.insert("parentUuid".into(), Value::String(v));
+    }
+    if let Some(v) = slim.timestamp {
+        map.insert("timestamp".into(), v);
+    }
+    if let Some(v) = slim.is_meta {
+        map.insert("isMeta".into(), Value::Bool(v));
+    }
+    if let Some(v) = slim.is_compact_summary {
+        map.insert("isCompactSummary".into(), Value::Bool(v));
+    }
+    if let Some(v) = slim.is_sidechain {
+        map.insert("isSidechain".into(), Value::Bool(v));
+    }
+    if let Some(v) = slim.user_type {
+        map.insert("userType".into(), Value::String(v));
+    }
+    if let Some(v) = slim.origin {
+        map.insert("origin".into(), v);
+    }
+    if let Some(v) = slim.api_block_index {
+        map.insert("apiBlockIndex".into(), v);
+    }
+    if let Some(v) = slim.total_cost_usd {
+        map.insert("totalCostUSD".into(), v);
+    }
+    if let Some(v) = slim.has_unknown_model_cost {
+        map.insert("hasUnknownModelCost".into(), Value::Bool(v));
+    }
+    if let Some(att) = slim.attachment {
+        if let Some(at) = att.r#type {
+            map.insert("attachment".into(), json!({ "type": at }));
+        }
+    }
+    if let Some(v) = slim.mode {
+        map.insert("mode".into(), Value::String(v));
+    }
+    if let Some(v) = slim.hook_count {
+        map.insert("hookCount".into(), v);
+    }
+    if let Some(v) = slim.hook_errors {
+        map.insert("hookErrors".into(), v);
+    }
+    if let Some(infos) = slim.hook_infos {
+        let arr: Vec<Value> = infos
+            .into_iter()
+            .map(|i| json!({ "durationMs": i.duration_ms }))
+            .collect();
+        map.insert("hookInfos".into(), Value::Array(arr));
+    }
+    if let Some(v) = slim.duration_ms {
+        map.insert("durationMs".into(), v);
+    }
+    if let Some(err) = slim.error {
+        map.insert("error".into(), json!({ "status": err.status }));
+    }
+    if let Some(v) = slim.compact_metadata {
+        map.insert("compactMetadata".into(), v);
+    }
+    if let Some(v) = slim.attribution_mcp_server {
+        map.insert("attributionMcpServer".into(), Value::String(v));
+    }
+    if let Some(v) = slim.attribution_mcp_tool {
+        map.insert("attributionMcpTool".into(), Value::String(v));
+    }
+    if let Some(tur) = slim.tool_use_result {
+        let mut tmap = serde_json::Map::new();
+        if let Some(fp) = tur.file_path {
+            tmap.insert("filePath".into(), Value::String(fp));
+        }
+        if let Some(of) = tur.original_file {
+            tmap.insert("originalFile".into(), Value::String(of));
+        }
+        if let Some(um) = tur.user_modified {
+            tmap.insert("userModified".into(), Value::Bool(um));
+        }
+        if let Some(sp) = tur.structured_patch {
+            tmap.insert("structuredPatch".into(), sp);
+        }
+        if !tmap.is_empty() {
+            map.insert("toolUseResult".into(), Value::Object(tmap));
+        }
+    }
+    if let Some(msg) = slim.message {
+        let is_assistant = msg.role.as_deref() == Some("assistant");
+        let mut mmap = serde_json::Map::new();
+        if let Some(r) = msg.role {
+            mmap.insert("role".into(), Value::String(r));
+        }
+        if let Some(id) = msg.id {
+            mmap.insert("id".into(), Value::String(id));
+        }
+        if let Some(m) = msg.model {
+            mmap.insert("model".into(), Value::String(m));
+        }
+        if let Some(sr) = msg.stop_reason {
+            mmap.insert("stop_reason".into(), sr);
+        }
+        if let Some(u) = msg.usage {
+            mmap.insert("usage".into(), u);
+        }
+        if let Some(c) = msg.content {
+            match c {
+                SlimContent::Str(s) => {
+                    if !is_assistant {
+                        mmap.insert("content".into(), Value::String(s));
+                    }
+                }
+                SlimContent::Arr(items) => {
+                    let mut out_items = Vec::with_capacity(items.len());
+                    for it in items {
+                        let mut imap = serde_json::Map::new();
+                        let itype = it.r#type.unwrap_or_default();
+                        if is_assistant && itype == "text" {
+                            continue;
+                        }
+                        if !itype.is_empty() {
+                            imap.insert("type".into(), Value::String(itype.clone()));
+                        }
+                        if let Some(id) = it.id {
+                            imap.insert("id".into(), Value::String(id));
+                        }
+                        if let Some(nm) = it.name {
+                            imap.insert("name".into(), Value::String(nm));
+                        }
+                        if let Some(sn) = it.server_name {
+                            imap.insert("server_name".into(), Value::String(sn));
+                        }
+                        if let Some(tid) = it.tool_use_id {
+                            imap.insert("tool_use_id".into(), Value::String(tid));
+                        }
+                        if let Some(ie) = it.is_error {
+                            imap.insert("is_error".into(), Value::Bool(ie));
+                        }
+                        if !is_assistant {
+                            if let Some(txt) = it.text {
+                                imap.insert("text".into(), Value::String(txt));
+                            }
+                        }
+                        if let Some(inp) = it.input {
+                            imap.insert("input".into(), inp);
+                        }
+                        out_items.push(Value::Object(imap));
+                    }
+                    mmap.insert("content".into(), Value::Array(out_items));
+                }
+                SlimContent::Other(_) => {}
+            }
+        }
+        map.insert("message".into(), Value::Object(mmap));
+    }
+    Some(Value::Object(map))
+}
+
+fn iter_scan_messages<F>(path: &Path, mut callback: F)
+where
+    F: FnMut(Value) -> bool,
+{
+    let Ok(file) = File::open(path) else {
+        return;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::with_capacity(8192);
+    loop {
+        if buf.capacity() > 131_072 {
+            buf = Vec::with_capacity(8192);
+        } else {
+            buf.clear();
+        }
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if raw_line_is_non_event(&buf) {
+            continue;
+        }
+        let Some(obj) = parse_slim_scan_line(&buf) else {
+            continue;
+        };
+        let Some(map) = obj.as_object() else {
+            continue;
+        };
+        if let Some(t) = map.get("type").and_then(|v| v.as_str()) {
+            if NON_EVENT_TYPES.contains(&t) {
+                continue;
+            }
+        }
+        if !callback(obj) {
+            break;
+        }
+    }
+}
+
 /// Iterate parsed JSON objects in a Claude session JSONL, skipping non-event archive records.
 pub fn iter_messages<F>(path: &Path, keep_meta: bool, mut callback: F)
 where
@@ -176,15 +545,22 @@ where
     let Ok(file) = File::open(path) else {
         return;
     };
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::with_capacity(4096);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::with_capacity(8192);
     loop {
-        buf.clear();
+        if buf.capacity() > 131_072 {
+            buf = Vec::with_capacity(8192);
+        } else {
+            buf.clear();
+        }
         let Ok(n) = reader.read_until(b'\n', &mut buf) else {
             break;
         };
         if n == 0 {
             break;
+        }
+        if raw_line_is_non_event(&buf) {
+            continue;
         }
         let Some(obj) = parse_json_line_lossy(&buf) else {
             continue;
@@ -665,15 +1041,14 @@ pub fn scan_session(
     cancel_check: Option<&dyn Fn() -> bool>,
 ) -> (TokenUsage, Option<SessionLoc>) {
     let extra = format!("claude_scan|{with_loc}|{include_user_texts}");
-    if use_cache {
-        if let Ok(res) = cache::get_or_try_compute(path, &extra, || {
+    let res = if use_cache {
+        cache::get_or_try_compute(path, &extra, || {
             scan_session_uncached(path, with_loc, include_user_texts, cancel_check)
-        }) {
-            return res;
-        }
-    }
-    scan_session_uncached(path, with_loc, include_user_texts, cancel_check)
-        .unwrap_or_else(|_| (TokenUsage::default(), with_loc.then(SessionLoc::default)))
+        })
+    } else {
+        scan_session_uncached(path, with_loc, include_user_texts, cancel_check)
+    };
+    res.unwrap_or_else(|_| (TokenUsage::default(), with_loc.then(SessionLoc::default)))
 }
 
 fn scan_session_uncached(
@@ -705,7 +1080,7 @@ fn scan_session_uncached(
     let mut timings: HashMap<String, ResponseTiming> = HashMap::new();
     let mut cancelled = false;
 
-    iter_messages(path, true, |obj| {
+    iter_scan_messages(path, |obj| {
         if let Some(chk) = cancel_check {
             if chk() {
                 cancelled = true;

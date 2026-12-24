@@ -39,19 +39,19 @@ function insightTone(kind: string): {
 function reportKindLabel(k: string): string {
   switch (k) {
     case "dynamics":
-      return "相空间动力学";
+      return "收敛轨迹分析";
     case "convergence":
       return "会话收敛诊断";
     case "jev_cascade":
-      return "Jev 奇点尸检";
+      return "Jev 双阶段复核";
     case "weekly":
       return "周报润色";
     case "ambiguity":
-      return "术语歧义扫描";
+      return "术语歧义检测";
     case "lookup":
-      return "反向概念查词";
+      return "反向查词";
     default:
-      return k || "语义诊断";
+      return k || "语义分析";
   }
 }
 
@@ -112,9 +112,9 @@ export function InsightsPanel({
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">
-            {isAggregate ? "项目级系统性诊断洞察" : "本会话确定性指标洞察"}
+            {isAggregate ? "项目诊断建议" : "会话诊断建议"}
           </h3>
-          <Badge tone="neutral">纯离线规则引擎 · 零幻觉</Badge>
+          <Badge tone="neutral">本地规则分析</Badge>
         </div>
         {insights.length === 0 ? (
           <div style={{ color: "var(--fg-secondary)", fontSize: 12.5 }}>
@@ -825,11 +825,9 @@ export function SemanticsAndDynamicsPanel({
         }}
       >
         <div>
-          <h3 className="card-title">
-            语义收敛诊断与 Waddington 相空间动力学（显式授权外发）
-          </h3>
+          <h3 className="card-title">语义与收敛分析</h3>
           <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-            支持标准模型接口与 TypeSafe Jev 双通道概率引擎；每次运行均强制经过明文载荷审查窗，绝不污染实测指标。
+            支持自配大模型接口与 TypeSafe Jev 引擎；每次请求前均会展示明文数据供确认，不影响本地实测指标。
           </div>
         </div>
 
@@ -839,7 +837,7 @@ export function SemanticsAndDynamicsPanel({
             className="btn"
             onClick={() => setConfigOpen(true)}
           >
-            接口参数设置
+            接口设置
           </button>
           <button
             type="button"
@@ -848,7 +846,7 @@ export function SemanticsAndDynamicsPanel({
               setPendingTask("convergence");
             }}
           >
-            会话收敛性诊断
+            收敛诊断
           </button>
           <button
             type="button"
@@ -857,7 +855,7 @@ export function SemanticsAndDynamicsPanel({
               setPendingTask("dynamics");
             }}
           >
-            Waddington 相空间动力学
+            收敛轨迹分析
           </button>
           <button
             type="button"
@@ -866,7 +864,7 @@ export function SemanticsAndDynamicsPanel({
               setPendingTask("jev_cascade");
             }}
           >
-            Jev 双通道奇点尸检
+            Jev 双阶段复核
           </button>
         </div>
       </div>
@@ -884,11 +882,19 @@ export function SemanticsAndDynamicsPanel({
           gap: 8,
         }}
       >
-        <div className="tcer-num">
-          TypeSafe Jev 本地累计用量：{tsReq.toLocaleString()} 次外发请求 · 输入{" "}
-          {tsIn.toLocaleString()} / 输出 {tsOut.toLocaleString()} Token · 累计估算费用{" "}
-          <span style={{ color: "var(--metric-cost)" }}>
-            ${Number(tsCost || 0).toFixed(4)}
+        <div
+          className="tcer-num"
+          style={{ display: "flex", gap: 14, flexWrap: "wrap" }}
+        >
+          <span>TypeSafe Jev 本地累计：{tsReq.toLocaleString()} 次请求</span>
+          <span>
+            输入 {tsIn.toLocaleString()} / 输出 {tsOut.toLocaleString()} Token
+          </span>
+          <span>
+            估算费用{" "}
+            <span style={{ color: "var(--metric-cost)" }}>
+              ${Number(tsCost || 0).toFixed(4)}
+            </span>
           </span>
         </div>
         <button
@@ -915,7 +921,7 @@ export function SemanticsAndDynamicsPanel({
         <div className="card">
           <div className="card-header">
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <h3 className="card-title">深度语义与动力学诊断报告</h3>
+              <h3 className="card-title">分析报告</h3>
               {activeSaved && (
                 <Badge tone="orch">
                   {reportKindLabel(String(activeSaved.kind ?? ""))}
@@ -944,8 +950,8 @@ export function SemanticsAndDynamicsPanel({
         </div>
       ) : (
         <EmptyState
-          title="尚未运行语义或相空间动力学分析"
-          description="点击上方按钮发起分析（将先打开本地明文审查确认弹窗），或在下方加载历史已保存诊断归档。"
+          title="尚未运行语义或收敛分析"
+          description="点击上方按钮发起分析（发送前将先展示明文确认框），或在下方加载历史已保存报告。"
         />
       )}
 
@@ -959,13 +965,13 @@ export function SemanticsAndDynamicsPanel({
               borderBottom: "1px solid var(--border-subtle)",
             }}
           >
-            本地历史诊断归档 ({savedReports.length})
+            本地历史报告 ({savedReports.length})
           </div>
           <table className="data-table">
             <thead>
               <tr>
                 <th>生成时间</th>
-                <th>诊断类型</th>
+                <th>分析类型</th>
                 <th>项目 / 会话</th>
                 <th>推理模型</th>
                 <th>操作</th>
@@ -995,7 +1001,7 @@ export function SemanticsAndDynamicsPanel({
                     <td>
                       {String(r.project ?? "")}
                       {r.session_title || r.title
-                        ? ` · ${String(r.session_title ?? r.title)}`
+                        ? ` / ${String(r.session_title ?? r.title)}`
                         : ""}
                     </td>
                     <td className="tcer-mono">{String(r.model ?? "-")}</td>

@@ -19,7 +19,7 @@ use std::time::UNIX_EPOCH;
 
 const DISK_FORMAT_VERSION: u32 = 1;
 const DISK_MAX_BYTES: u64 = 1_500_000_000;
-const MAX_ENTRIES: usize = 4096;
+const MAX_ENTRIES: usize = 256;
 
 static DISK_ENABLED: AtomicBool = AtomicBool::new(true);
 static WRITES_SINCE_PRUNE: AtomicUsize = AtomicUsize::new(0);
@@ -214,7 +214,6 @@ fn disk_write<T: Serialize>(dir: &Path, dkey: &str, value: &T) {
     let wrote = (|| -> std::io::Result<()> {
         let mut fh = fs::File::create(&tmp)?;
         fh.write_all(&bytes)?;
-        fh.sync_data()?;
         drop(fh);
         fs::rename(&tmp, &target)?;
         Ok(())

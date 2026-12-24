@@ -129,11 +129,9 @@ export function RealProjectsView({
         }}
       >
         <div>
-          <h2 style={{ margin: 0, fontSize: 16 }}>
-            项目聚合总览（双平面去重合并账本）
-          </h2>
+          <h2 style={{ margin: 0, fontSize: 16 }}>项目聚合总览</h2>
           <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-            按规范化工作区路径聚合全部非空数据源：分别列示「原生执行物理总计」、「编排流控制覆盖与重叠扣除」以及「去重后真实项目总计」（比率恒按{" "}
+            按工作区目录合并各工具的会话数据，分别列出原生执行器总计、编排流重叠扣除与去重后项目总计（比率按{" "}
             <code>Σ分子 / Σ分母</code> 重算）。
           </div>
         </div>
@@ -179,9 +177,9 @@ export function RealProjectsView({
 
       <div className="kpi-grid">
         <KpiCard
-          label="活跃工程项目"
+          label="活跃项目"
           value={String(filtered.length)}
-          sub={`任务数 ${totalTasks} · 执行体数 ${totalExecs}`}
+          sub={`任务 ${totalTasks}，执行会话 ${totalExecs}`}
         />
         <KpiCard
           label="去重后总成本"
@@ -191,14 +189,14 @@ export function RealProjectsView({
         <KpiCard
           label="去重后总 Token"
           value={fmtTok(totalTok)}
-          sub="六大原生源 ∪ T3 未覆盖残差"
+          sub="合并所有原生源与 T3 未重叠部分"
         />
         <KpiCard
-          label="去重后总净增行数"
+          label="去重后净增行数"
           value={totalNet.toLocaleString()}
           sub={
             totalNet > 0 && totalCost > 0
-              ? `综合千行成本 $${(totalCost / (totalNet / 1000)).toFixed(2)}`
+              ? `千行成本 $${(totalCost / (totalNet / 1000)).toFixed(2)}`
               : "-"
           }
         />
@@ -206,7 +204,7 @@ export function RealProjectsView({
 
       {loading && rows.length === 0 ? (
         <div className="card" style={{ padding: 32, textAlign: "center" }}>
-          正在并行扫描本地六大原生执行源与 T3 编排流并进行跨平面对账…
+          正在扫描本地项目并核对跨工具重叠会话…
         </div>
       ) : filtered.length === 0 ? (
         <EmptyState
@@ -218,11 +216,11 @@ export function RealProjectsView({
           <table className="data-table">
             <thead>
               <tr>
-                <th>工程工作区</th>
-                <th>涉及来源</th>
-                <th className="num">任务 / 执行体</th>
-                <th className="num">原生平面成本</th>
-                <th className="num">编排流重叠扣除</th>
+                <th>项目目录</th>
+                <th>涉及工具</th>
+                <th className="num">任务 / 会话</th>
+                <th className="num">原生源成本</th>
+                <th className="num">重叠扣减</th>
                 <th className="num">去重总成本</th>
                 <th className="num">去重总 Token</th>
                 <th className="num">去重净增行</th>
@@ -325,22 +323,38 @@ export function RealProjectsView({
                               <div style={{ marginBottom: 6 }}>
                                 <PlaneBadge plane="native_harness" />
                               </div>
-                              <div className="tcer-num" style={{ fontSize: 12.5 }}>
-                                会话 {row.native_totals.n} · Token{" "}
-                                {fmtTok(row.native_totals.tokens)} · 成本 $
-                                {row.native_totals.cost.toFixed(2)} · 净增{" "}
-                                {row.native_totals.net} 行
+                              <div
+                                className="tcer-num"
+                                style={{
+                                  fontSize: 12.5,
+                                  display: "flex",
+                                  gap: 14,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <span>会话 {row.native_totals.n}</span>
+                                <span>Token {fmtTok(row.native_totals.tokens)}</span>
+                                <span>成本 ${row.native_totals.cost.toFixed(2)}</span>
+                                <span>净增 {row.native_totals.net} 行</span>
                               </div>
                             </div>
                             <div className="card">
                               <div style={{ marginBottom: 6 }}>
                                 <PlaneBadge plane="orchestration_flow" />
                               </div>
-                              <div className="tcer-num" style={{ fontSize: 12.5 }}>
-                                T3 任务 {row.orchestration.t3_tasks} · 原始{" "}
-                                {fmtTok(row.orchestration.raw_tokens)} · 重叠扣除{" "}
-                                {fmtTok(row.orchestration.dedupe_tokens)} · 独占残差{" "}
-                                {fmtTok(row.orchestration.residual_tokens)}
+                              <div
+                                className="tcer-num"
+                                style={{
+                                  fontSize: 12.5,
+                                  display: "flex",
+                                  gap: 14,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <span>T3 任务 {row.orchestration.t3_tasks}</span>
+                                <span>原始 {fmtTok(row.orchestration.raw_tokens)}</span>
+                                <span>扣减 {fmtTok(row.orchestration.dedupe_tokens)}</span>
+                                <span>未重叠 {fmtTok(row.orchestration.residual_tokens)}</span>
                               </div>
                             </div>
                           </div>

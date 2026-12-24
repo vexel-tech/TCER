@@ -155,6 +155,14 @@ async fn run_web_bridge(addr: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 4).clamp(2, 3))
+        .unwrap_or(2);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_threads)
+        .thread_name(|idx| format!("tcer-scan-{idx}"))
+        .build_global();
+
     if let Some(addr) = parse_web_bridge_arg() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

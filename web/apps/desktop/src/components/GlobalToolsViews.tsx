@@ -165,10 +165,21 @@ export function TermbaseView() {
         }}
       >
         <div>
-          <h2 style={{ margin: 0, fontSize: 16 }}>术语库与概念对齐工作台</h2>
-          <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-            本地文件：<span className="tcer-mono">{bundle?.path || "-"}</span> · 共{" "}
-            {bundle?.termbase.terms.length ?? 0} 个概念词条
+          <h2 style={{ margin: 0, fontSize: 16 }}>术语库管理</h2>
+          <div
+            style={{
+              fontSize: 12,
+              color: "var(--fg-secondary)",
+              marginTop: 3,
+              display: "flex",
+              gap: 14,
+              flexWrap: "wrap",
+            }}
+          >
+            <span>
+              本地文件：<span className="tcer-mono">{bundle?.path || "-"}</span>
+            </span>
+            <span>共 {bundle?.termbase.terms.length ?? 0} 个词条</span>
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
@@ -204,12 +215,12 @@ export function TermbaseView() {
       {/* Offline Term Scanner & Opt-in Jev Ambiguity / Reverse Lookup */}
       <div className="card">
         <div className="card-header">
-          <h3 className="card-title">文本术语命中扫描 · 歧义检测 · 反向查词</h3>
+          <h3 className="card-title">文本术语检测与反向查词</h3>
         </div>
         <textarea
           className="textarea"
           style={{ width: "100%", marginBottom: 8 }}
-          placeholder="粘贴需求描述、提问内容或设计文档片段：支持纯离线确定性术语识别，或通过 TypeSafe Jev 进行歧义检测与反向查词…"
+          placeholder="粘贴需求描述、提问内容或文档片段，检测已有术语、潜在歧义或按语义反向查词…"
           value={scanInput}
           onChange={(e) => {
             setScanInput(e.target.value);
@@ -223,7 +234,7 @@ export function TermbaseView() {
             disabled={!scanInput.trim()}
             onClick={handleOfflineScan}
           >
-            纯离线术语扫描
+            本地术语扫描
           </button>
           <button
             type="button"
@@ -589,12 +600,9 @@ export function ArtifactsView() {
         }}
       >
         <div>
-          <h2 style={{ margin: 0, fontSize: 16 }}>
-            项目外会话产物索引（架构规划稿 · 调研报告 · 多代理草稿）
-          </h2>
+          <h2 style={{ margin: 0, fontSize: 16 }}>会话产物浏览</h2>
           <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-            自动检索写入工程工作区之外的设计方案、审计报告、子代理草稿与协作材料（共{" "}
-            {items.length} 份）。
+            汇总写入代码仓库之外的设计方案、调研记录与子代理草稿（共 {items.length} 份）。
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
@@ -879,7 +887,7 @@ export function WeeklyView() {
             <KpiCard
               label="统计区间"
               value={`${bundle.aggregate.since} ~ ${bundle.aggregate.until}`}
-              sub={`${bundle.aggregate.title_label} · 活跃 ${bundle.aggregate.active_days} 天`}
+              sub={`${bundle.aggregate.title_label}，活跃 ${bundle.aggregate.active_days} 天`}
             />
             <KpiCard
               label="活跃会话 / 工作流"
@@ -1012,8 +1020,8 @@ export function DeleteModal({
                     : m === "physical"
                       ? `对齐官方范围直接删除: ${cnt}`
                       : m === "hidden"
-                        ? `TCER 隐藏 (T3 事件投影保护): ${cnt}`
-                        : `无官方途径・保留不删: ${cnt}`}
+                        ? `TCER 隐藏 (T3 数据库保护): ${cnt}`
+                        : `无官方途径（保留不删）: ${cnt}`}
                 </Badge>
               ))}
             </div>
@@ -1046,7 +1054,7 @@ export function DeleteModal({
                           className="tcer-mono"
                           style={{ fontSize: 11, color: "var(--fg-muted)" }}
                         >
-                          {item.identity.source} · {item.identity.key}
+                          [{item.identity.source}] {item.identity.key}
                         </div>
                       </td>
                       <td>
@@ -1086,7 +1094,7 @@ export function DeleteModal({
         {outcome && (
           <div className="card">
             <div style={{ fontWeight: 600, marginBottom: 6 }}>
-              执行结果：成功 {outcome.results.length} 项 · 失败{" "}
+              执行结果：成功 {outcome.results.length} 项，失败{" "}
               {outcome.errors.length} 项
             </div>
             {outcome.errors.map((e) => (
@@ -1178,7 +1186,7 @@ export function UploadModal({
     <Modal
       open={open}
       large
-      title="上传至 TCER 团队服务端（显式授权）"
+      title="上传至 TCER 团队服务端"
       onClose={onClose}
       footer={
         <>
@@ -1271,7 +1279,7 @@ export function UploadModal({
               checked={semanticConsent}
               onChange={(e) => setSemanticConsent(e.target.checked)}
             />
-            授权团队概念对齐语义分析（R1 红线：可随时撤回并级联擦除）
+            允许服务端进行团队概念词分析（可随时撤回并清除）
           </label>
         </div>
 
@@ -1283,7 +1291,7 @@ export function UploadModal({
 
         {preview && (
           <CodeBlock
-            title={`上传载荷明文预览 (${preview.project_name} · ${preview.session_count} 会话 · ${(
+            title={`上传数据明文预览 (${preview.project_name}，${preview.session_count} 会话，${(
               preview.payload_bytes / 1024
             ).toFixed(1)} KB)`}
             code={preview.payload_preview}
@@ -1340,7 +1348,7 @@ export function ExportModal({
               className="btn btn-primary"
               onClick={() => runExport("project", "html")}
             >
-              独立交互式 HTML 报告（与网格逐字节一致）
+              导出 HTML 报告
             </button>
             <button
               type="button"
@@ -1424,12 +1432,14 @@ export function UpdateModal({
           <div>正在查询最新稳定版发布记录…</div>
         ) : info ? (
           <>
-            <div>
-              当前版本：<strong className="tcer-mono">{info.current_version}</strong>
+            <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
+              <span>
+                当前版本：<strong className="tcer-mono">{info.current_version}</strong>
+              </span>
               {info.release && (
-                <>
-                  {" · "}远端最新：<strong className="tcer-mono">{info.release.tag}</strong>
-                </>
+                <span>
+                  远端最新：<strong className="tcer-mono">{info.release.tag}</strong>
+                </span>
               )}
             </div>
             {info.has_update ? (

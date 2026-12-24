@@ -10,6 +10,8 @@
     "build": "tsc --noEmit"
   },
   "dependencies": {
+    "@fontsource-variable/google-sans": "^5.3.5",
+    "@fontsource-variable/google-sans-code": "^5.3.3",
     "@tanstack/react-virtual": "^3.11.2",
     "lucide-react": "^0.469.0",
     "react": "^19.0.0",

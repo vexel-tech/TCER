@@ -315,13 +315,13 @@ pub fn source_display_label(source: &str) -> &'static str {
 
 fn source_subtitle(source: &str) -> &'static str {
     match source {
-        "claude" => "~/.claude · JSONL 精确回合与 1h 缓存分档",
-        "codex" => "~/.codex · 线程族去重与累积快照差分",
-        "opencode" => "opencode.db · SQLite 部件流与上下文回放",
-        "omp" => "~/.omp · 子代理目录折叠与快照回退",
-        "pi" => "~/.pi · 原生 Agent 推理与自报吞吐",
-        "antigravity" => "~/.gemini/antigravity* · 多根 SQLite + Protobuf 解码",
-        "t3" => "~/.t3/userdata/statev2.sqlite · 跨执行器编排流与原生对账",
+        "claude" => "~/.claude 本地会话目录",
+        "codex" => "~/.codex 本地会话目录",
+        "opencode" => "opencode.db 本地数据库",
+        "omp" => "~/.omp 本地会话目录",
+        "pi" => "~/.pi 本地会话目录",
+        "antigravity" => "~/.gemini/antigravity 本地数据库",
+        "t3" => "~/.t3/userdata/statev2.sqlite",
         _ => "",
     }
 }
@@ -333,9 +333,9 @@ pub fn compute_metering_badge(report: &SessionReport) -> MeteringBadgeDto {
     if total_tok == 0 && unattr == 0 && u.assistant_msgs > 0 && u.empty_usage_skipped > 0 {
         return MeteringBadgeDto {
             kind: "unmetered".to_string(),
-            label: "计量未知".to_string(),
+            label: "无用量记录".to_string(),
             detail: format!(
-                "共 {} 个 AI 回合未携带 Token 计量（已跳过 {} 条空计量记录），严格显示为「不适用」",
+                "共 {} 个回合未返回 Token 用量（跳过 {} 条空记录），对应指标显示为「不适用」",
                 u.assistant_msgs, u.empty_usage_skipped
             ),
         };
@@ -343,7 +343,7 @@ pub fn compute_metering_badge(report: &SessionReport) -> MeteringBadgeDto {
     if u.partial_usage_turns > 0 || unattr > 0 {
         let mut reasons = Vec::new();
         if u.partial_usage_turns > 0 {
-            reasons.push(format!("{} 个 partial 回合", u.partial_usage_turns));
+            reasons.push(format!("{} 个部分记录回合", u.partial_usage_turns));
         }
         if unattr > 0 {
             reasons.push(format!("{} 未归因 Token", unattr));
@@ -352,15 +352,15 @@ pub fn compute_metering_badge(report: &SessionReport) -> MeteringBadgeDto {
             kind: "lower_bound".to_string(),
             label: format!("≥${:.2} 下限", report.cost),
             detail: format!(
-                "成本与用量为已归因下限（含 {}），未归因部分绝不编入精确单价",
-                reasons.join(" · ")
+                "成本与用量为已归因下限（含 {}），未归因部分不计入模型单价",
+                reasons.join("，")
             ),
         };
     }
     MeteringBadgeDto {
         kind: "exact".to_string(),
-        label: "精确计量".to_string(),
-        detail: "全部计费回合均具备模型级精确 Token 归因".to_string(),
+        label: "完整计量".to_string(),
+        detail: "所有计费回合均具备模型级 Token 明细".to_string(),
     }
 }
 
@@ -400,8 +400,13 @@ pub fn wrap_report_envelope(
         Vec::new()
     };
     let metering_badge = compute_metering_badge(&report);
+    let mut wire_report = report;
+    wire_report.usage.tool_ops = Vec::new();
+    wire_report.usage.user_message_texts = Vec::new();
+    wire_report.usage.turn_net_locs = Vec::new();
+    wire_report.files_touched_details = None;
     ReportEnvelopeDto {
-        report,
+        report: wire_report,
         display_values,
         raw_values,
         insights,
@@ -691,6 +696,9 @@ pub fn analyze_project_inner(
         reconciliation_ledger,
     };
 
+    if let Ok(mut tr_guard) = state.loaded_transcript.lock() {
+        *tr_guard = None;
+    }
     let mut last_guard = state
         .last_analysis
         .lock()
@@ -875,8 +883,11 @@ pub fn load_session_transcript_inner(
         *guard = Some(arc_tr);
     }
 
+    let mut wire_tr = tr;
+    wire_tr.messages = Vec::new();
+
     Ok(TranscriptBundleDto {
-        transcript: tr,
+        transcript: wire_tr,
         turn_index,
         telemetries,
         file_changes,
@@ -1228,7 +1239,7 @@ pub fn prepare_llm_request_inner(
             );
             let endpoint_url = typesafe_client::evaluate_url(&cfg.typesafe_base_url);
             if cfg.typesafe_key.trim().is_empty() {
-                warnings.push("尚未配置 TypeSafe API Key，无法执行 Jev 双通道奇点尸检。".to_string());
+                warnings.push("尚未配置 TypeSafe API Key，无法执行 Jev 双阶段校验。".to_string());
             }
             let payload_json = serde_json::to_string_pretty(&json!({
                 "pass1_state": s1_state,
@@ -1246,7 +1257,7 @@ pub fn prepare_llm_request_inner(
                 scope_summary,
                 dialog_detail: detail,
                 estimated_tokens,
-                system_prompt: "TypeSafe System One (/v1/systemone) 两阶段概率态势评估（Pass 1 拓扑测绘 + Pass 2 奇点尸检）".to_string(),
+                system_prompt: "TypeSafe System One (/v1/systemone) 两阶段概率评估（阶段一状态评估 + 阶段二转折点复核）".to_string(),
                 user_payload: payload_json,
                 warnings,
             })

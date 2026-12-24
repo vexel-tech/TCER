@@ -207,10 +207,10 @@ export function App() {
             />
             <div>
               <div style={{ fontWeight: 700, fontSize: 16 }}>
-                TCER 团队效能与概念对齐中心
+                TCER 团队看板
               </div>
               <div style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-                团队效能计量与概念对齐精密观测台
+                团队效能统计与概念词库管理
               </div>
             </div>
           </div>
@@ -257,7 +257,7 @@ export function App() {
                 className="btn btn-primary"
                 style={{ padding: "8px 14px", marginTop: 4 }}
               >
-                登录观测台
+                登录
               </button>
             </form>
           )}
@@ -537,8 +537,9 @@ export function App() {
 
       <footer className="wb-statusbar">
         <div className="wb-status-group">
-          <span>TCER 团队观测台 · 聚合比率恒走 Σ分子 / Σ分母</span>
-          <span>概念对齐隐私红线 R1–R5 已启用</span>
+          <span>TCER 团队看板</span>
+          <span>聚合比率按 Σ分子 / Σ分母 计算</span>
+          <span>概念隐私保护 R1–R5 已启用</span>
         </div>
         <div className="wb-status-group">
           <span>登录身份：{authedUser.username}</span>

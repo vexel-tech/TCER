@@ -198,13 +198,13 @@ pub fn format_date_span(since_str: &str, until_str: &str) -> String {
     let w1 = d1.weekday().num_days_from_monday() as usize;
     let w2 = d2.weekday().num_days_from_monday() as usize;
     if days == 7 && w1 == 0 && w2 == 6 {
-        "周一至周日 · 7天".to_string()
+        "周一至周日，7天".to_string()
     } else if days == 5 && w1 == 0 && w2 == 4 {
-        "周一至周五 · 5天".to_string()
+        "周一至周五，5天".to_string()
     } else if days == 1 {
-        format!("{} · 1天", WEEKDAY_NAMES[w1])
+        format!("{}，1天", WEEKDAY_NAMES[w1])
     } else {
-        format!("{}至{} · {days}天", WEEKDAY_NAMES[w1], WEEKDAY_NAMES[w2])
+        format!("{}至{}，{days}天", WEEKDAY_NAMES[w1], WEEKDAY_NAMES[w2])
     }
 }
 
@@ -880,7 +880,7 @@ fn session_header(idx: usize, s: &SessionItem) -> String {
     }
     let short_sid: String = s.session_id.chars().take(8).collect();
     bits.push(format!("会话 {short_sid}"));
-    bits.join(" · ")
+    bits.join("，")
 }
 
 fn prompt_time_prefix(ts: Option<i64>, with_date: bool) -> String {
@@ -935,7 +935,7 @@ pub fn render_session_details(agg: &WeeklyAggregate) -> Vec<String> {
         if !ps.edited_files.is_empty() {
             meta.push(format!("编辑 {} 个文件", ps.edited_files.len()));
         }
-        lines.push(meta.join(" · "));
+        lines.push(meta.join("，"));
         lines.push(String::new());
         for (i, s) in ps.sessions.iter().enumerate() {
             lines.push(session_header(i + 1, s));
@@ -976,7 +976,7 @@ pub fn render_session_details(agg: &WeeklyAggregate) -> Vec<String> {
 fn overview_lines(agg: &WeeklyAggregate) -> Vec<String> {
     let mut lines = vec![
         format!(
-            "> {} 天有活动 · {} 个项目 · {} 个会话 · 你发出 {} 条提问",
+            "> 活跃 {} 天，涉及 {} 个项目，共 {} 个会话，发出 {} 条提问",
             agg.active_days,
             agg.project_summaries.len(),
             agg.total_sessions,
@@ -1011,7 +1011,7 @@ fn footer_lines(agg: &WeeklyAggregate) -> Vec<String> {
     let mut lines = vec![
         "---".to_string(),
         format!(
-            "本期数据：{} 个会话 · {} 条提问 · 净增 {} 行 · 成本 {}（详细指标见「指标看板」）",
+            "本期数据：{} 个会话，{} 条提问，净增 {} 行，成本 {}",
             agg.total_sessions,
             agg.total_prompts,
             fmt_signed_comma(agg.total_net_loc),
@@ -1181,12 +1181,12 @@ mod tests {
         let (s, u, _) = resolve_week_range("this_week", Some(fri), false);
         assert_eq!(s, "2026-09-26");
         assert_eq!(u, "2026-10-02");
-        assert_eq!(format_date_span(&s, &u), "周六至周五 · 7天");
+        assert_eq!(format_date_span(&s, &u), "周六至周五，7天");
 
         let (ws, wu, _) = resolve_week_range("this_week", Some(fri), true);
         assert_eq!(ws, "2026-09-28");
         assert_eq!(wu, "2026-10-02");
-        assert_eq!(format_date_span(&ws, &wu), "周一至周五 · 5天");
+        assert_eq!(format_date_span(&ws, &wu), "周一至周五，5天");
     }
 
     #[test]

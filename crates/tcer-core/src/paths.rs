@@ -585,36 +585,84 @@ pub fn scan_projects_status(refs: &[ProjectRef]) -> (BTreeSet<usize>, BTreeMap<u
     (empty, activity)
 }
 
-fn peek_claude_project_cwd(dir: &Path) -> Option<String> {
-    use std::io::{BufRead, BufReader};
-    let rd = fs::read_dir(dir).ok()?;
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if !fname.ends_with(".jsonl") || fname == "journal.jsonl" {
-            continue;
-        }
-        let Ok(f) = fs::File::open(&p) else {
-            continue;
-        };
-        let reader = BufReader::new(f);
-        for line in reader.lines().take(20).flatten() {
-            if !line.contains("\"cwd\"") {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                if let Some(c) = val.get("cwd").and_then(|v| v.as_str()).map(str::trim) {
-                    if !c.is_empty() {
-                        return Some(c.to_string());
+static PEEK_CWD_CACHE: Lazy<Mutex<HashMap<PathBuf, Option<String>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+fn extract_cwd_from_chunk(text: &str) -> Option<String> {
+    let mut search = text;
+    while let Some(pos) = search.find("\"cwd\"") {
+        let after_key = search[pos + 5..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            let val_start = after_colon.trim_start();
+            if val_start.starts_with('"') {
+                // Parse the JSON string literal accurately via serde_json
+                let mut end_idx = 1usize;
+                let bytes = val_start.as_bytes();
+                let mut escaped = false;
+                while end_idx < bytes.len() {
+                    let b = bytes[end_idx];
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        if let Ok(parsed) = serde_json::from_str::<String>(&val_start[..=end_idx]) {
+                            let trimmed = parsed.trim();
+                            if !trimmed.is_empty() {
+                                return Some(trimmed.to_string());
+                            }
+                        }
+                        break;
                     }
+                    end_idx += 1;
                 }
             }
         }
+        search = &search[pos + 5..];
     }
     None
+}
+
+fn peek_claude_project_cwd(dir: &Path) -> Option<String> {
+    use std::io::Read;
+    if let Ok(guard) = PEEK_CWD_CACHE.lock() {
+        if let Some(cached) = guard.get(dir) {
+            return cached.clone();
+        }
+    }
+    let mut found: Option<String> = None;
+    if let Ok(rd) = fs::read_dir(dir) {
+        let mut checked = 0usize;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !fname.ends_with(".jsonl") || fname == "journal.jsonl" {
+                continue;
+            }
+            let Ok(f) = fs::File::open(&p) else {
+                continue;
+            };
+            checked += 1;
+            let mut buf = Vec::with_capacity(16_384);
+            if f.take(16_384).read_to_end(&mut buf).is_ok() {
+                let chunk = String::from_utf8_lossy(&buf);
+                if let Some(cwd) = extract_cwd_from_chunk(&chunk) {
+                    found = Some(cwd);
+                    break;
+                }
+            }
+            if checked >= 2 {
+                break;
+            }
+        }
+    }
+    if let Ok(mut guard) = PEEK_CWD_CACHE.lock() {
+        guard.insert(dir.to_path_buf(), found.clone());
+    }
+    found
 }
 
 fn humanize_claude_slug(slug: &str) -> String {

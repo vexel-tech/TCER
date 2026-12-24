@@ -384,15 +384,15 @@ export function App() {
     const list: CommandItem[] = [
       {
         id: "nav-native",
-        group: "工作平面",
-        label: "切换至「原生执行平面」（六大直接执行器）",
+        group: "导航",
+        label: "切换至「原生执行」",
         shortcut: "1",
         onRun: () => setRoute("native"),
       },
       {
         id: "nav-orch",
-        group: "工作平面",
-        label: "切换至「编排流平面」（T3 Code 多执行器工作流）",
+        group: "导航",
+        label: "切换至「编排流」(T3 Code)",
         shortcut: "2",
         onRun: () => {
           setRoute("orchestration");
@@ -401,53 +401,53 @@ export function App() {
       },
       {
         id: "nav-rollup",
-        group: "全局分析",
-        label: "打开「项目聚合」（双平面去重总览）",
+        group: "导航",
+        label: "打开「项目汇总」",
         shortcut: "3",
         onRun: () => setRoute("rollup"),
       },
       {
         id: "nav-termbase",
-        group: "全局工具",
-        label: "打开「术语库与概念对齐工作台」",
+        group: "工具",
+        label: "打开「术语库」",
         onRun: () => setRoute("termbase"),
       },
       {
         id: "nav-artifacts",
-        group: "全局工具",
-        label: "打开「项目外会话产物索引」",
+        group: "工具",
+        label: "打开「会话产物」",
         onRun: () => setRoute("artifacts"),
       },
       {
         id: "nav-weekly",
-        group: "全局工具",
-        label: "打开「跨源工作回顾周报」",
+        group: "工具",
+        label: "打开「工作周报」",
         onRun: () => setRoute("weekly"),
       },
       {
         id: "act-export",
-        group: "导出与协作",
+        group: "导出与同步",
         label: "导出 HTML / CSV / JSON / Markdown 报告",
         onRun: () => setExportOpen(true),
       },
       {
         id: "act-upload",
-        group: "导出与协作",
-        label: "上传指标至 TCER 团队服务端",
+        group: "导出与同步",
+        label: "上传数据至团队服务端",
         onRun: () => setUploadOpen(true),
       },
       {
         id: "act-update",
         group: "系统",
-        label: "检查 GitHub Releases 版本更新",
+        label: "检查版本更新",
         onRun: () => setUpdateOpen(true),
       },
     ];
     for (const s of bootstrap?.native_sources ?? []) {
       list.push({
         id: `src-${s.id}`,
-        group: "原生执行器",
-        label: `切换原生源：${s.label}`,
+        group: "数据源",
+        label: `切换数据源：${s.label}`,
         hint: s.subtitle,
         onRun: () => {
           setRoute("native");
@@ -462,7 +462,7 @@ export function App() {
     return (
       <div style={{ padding: 40 }}>
         <EmptyState
-          title="TCER 桌面观测台启动提示"
+          title="TCER 启动提示"
           description={bootError}
         />
       </div>
@@ -480,7 +480,7 @@ export function App() {
           color: "var(--fg-secondary)",
         }}
       >
-        正在初始化 TCER 遥测内核与 89 项指标体系…
+        正在加载本地配置…
       </div>
     );
   }
@@ -492,21 +492,21 @@ export function App() {
   const stageTabs =
     route === "orchestration"
       ? ([
-          { id: "orchestration_dag", label: "编排流拓扑与跨源对账" },
-          { id: "overview", label: "6 组指标看板" },
-          { id: "models", label: "模型归因对比", badge: analysis?.models.length },
-          { id: "timeline", label: "时序与相关性" },
-          { id: "transcript", label: "工作流转录" },
-          { id: "insights", label: "离线洞察与建议" },
-          { id: "semantics", label: "语义与相空间动力学" },
+          { id: "orchestration_dag", label: "调用树与核对" },
+          { id: "overview", label: "指标详情" },
+          { id: "models", label: "模型对比", badge: analysis?.models.length },
+          { id: "timeline", label: "时序分析" },
+          { id: "transcript", label: "对话记录" },
+          { id: "insights", label: "诊断建议" },
+          { id: "semantics", label: "收敛分析" },
         ] as { id: StageTab; label: string; badge?: number }[])
       : ([
-          { id: "overview", label: "6 组指标看板" },
-          { id: "models", label: "模型归因对比", badge: analysis?.models.length },
-          { id: "timeline", label: "时序与相关性" },
-          { id: "transcript", label: "会话取证转录" },
-          { id: "insights", label: "离线洞察与建议" },
-          { id: "semantics", label: "语义与相空间动力学" },
+          { id: "overview", label: "指标详情" },
+          { id: "models", label: "模型对比", badge: analysis?.models.length },
+          { id: "timeline", label: "时序分析" },
+          { id: "transcript", label: "对话记录" },
+          { id: "insights", label: "诊断建议" },
+          { id: "semantics", label: "收敛分析" },
         ] as { id: StageTab; label: string; badge?: number }[]);
 
   return (
@@ -521,7 +521,7 @@ export function App() {
           <button
             type="button"
             className={`wb-activity-btn ${route === "native" ? "active" : ""}`}
-            title="平面一：原生执行器（Claude Code / Codex / OpenCode / Oh My Pi / Pi / Antigravity）"
+            title="原生执行器（Claude Code / Codex / OpenCode / Oh My Pi / Pi / Antigravity）"
             onClick={() => setRoute("native")}
           >
             <Terminal size={18} />
@@ -533,7 +533,7 @@ export function App() {
             className={`wb-activity-btn orch ${
               route === "orchestration" ? "active orch" : ""
             }`}
-            title="平面二：编排流（T3 Code 多执行器控制流与跨源对账）"
+            title="编排流（T3 Code 多执行器调用与本地会话核对）"
             onClick={() => {
               setRoute("orchestration");
               setStageTab("orchestration_dag");
@@ -546,7 +546,7 @@ export function App() {
           <button
             type="button"
             className={`wb-activity-btn ${route === "rollup" ? "active" : ""}`}
-            title="项目聚合：跨工具双平面去重总览"
+            title="项目聚合：跨工具去重总览"
             onClick={() => setRoute("rollup")}
           >
             <Layers size={18} />
@@ -558,7 +558,7 @@ export function App() {
           <button
             type="button"
             className={`wb-activity-btn ${route === "termbase" ? "active" : ""}`}
-            title="术语库与概念对齐工作台"
+            title="术语库管理"
             onClick={() => setRoute("termbase")}
           >
             <BookOpen size={18} />
@@ -568,7 +568,7 @@ export function App() {
           <button
             type="button"
             className={`wb-activity-btn ${route === "artifacts" ? "active" : ""}`}
-            title="项目外会话产物索引"
+            title="会话产物浏览"
             onClick={() => setRoute("artifacts")}
           >
             <Archive size={18} />
@@ -578,7 +578,7 @@ export function App() {
           <button
             type="button"
             className={`wb-activity-btn ${route === "weekly" ? "active" : ""}`}
-            title="跨源工作回顾周报"
+            title="工作周报汇总"
             onClick={() => setRoute("weekly")}
           >
             <Calendar size={18} />
@@ -590,7 +590,7 @@ export function App() {
           <button
             type="button"
             className="wb-activity-btn"
-            title="上传至团队服务端（显式授权）"
+            title="上传至团队服务端"
             onClick={() => setUploadOpen(true)}
           >
             <CloudUpload size={18} />
@@ -668,7 +668,7 @@ export function App() {
                       fontWeight: 600,
                     }}
                   >
-                    T3 Code · 元编排流投影
+                    T3 Code
                   </div>
                 )}
 
@@ -1136,7 +1136,7 @@ export function App() {
                                   fontWeight: 600,
                                 }}
                               >
-                                当前处于项目汇总视角，请选择一条具体会话以打开取证转录阅读器：
+                                当前为项目汇总视图，请选择一个会话查看对话记录与文件改动：
                               </div>
                               <div
                                 style={{
@@ -1161,11 +1161,18 @@ export function App() {
                                         s.report.meta.session_id ||
                                         `会话 #${idx + 1}`}
                                     </span>
-                                    <span className="tcer-num">
+                                    <span
+                                      className="tcer-num"
+                                      style={{
+                                        display: "inline-flex",
+                                        alignItems: "center",
+                                        gap: 12,
+                                      }}
+                                    >
                                       <span style={{ color: "var(--metric-cost)" }}>
                                         ${s.report.cost.toFixed(2)}
-                                      </span>{" "}
-                                      · 净增 {s.report.net_loc ?? 0} 行
+                                      </span>
+                                      <span>净增 {s.report.net_loc ?? 0} 行</span>
                                     </span>
                                   </button>
                                 ))}
@@ -1224,7 +1231,7 @@ export function App() {
         </main>
       </div>
 
-      {/* Zone 4: Precision Telemetry Status Bar */}
+      {/* Zone 4: Telemetry Status Bar */}
       <footer className="wb-statusbar">
         <div className="wb-status-group">
           <span
@@ -1236,28 +1243,36 @@ export function App() {
             }}
           >
             <ShieldCheck size={13} />
-            纯离线真值模式
+            离线模式
           </span>
           <span>
-            视角：{routeStatusLabel(route, analysis?.source_label, activeSourceLabel)}
+            {routeStatusLabel(route, analysis?.source_label, activeSourceLabel)}
           </span>
           {showExplorer && analysis && (
-            <span className="tcer-num">
-              当前项目：{analysis.project_ref?.display_name || analysis.project_hash} · 会话{" "}
-              {analysis.n_sessions} · 总成本{" "}
-              <span style={{ color: "var(--metric-cost)" }}>
-                ${analysis.aggregate.report.cost.toFixed(2)}
-              </span>{" "}
-              · 净增 {(analysis.aggregate.report.net_loc ?? 0).toLocaleString()} 行
-            </span>
+            <>
+              <span>
+                项目：{analysis.project_ref?.display_name || analysis.project_hash}
+              </span>
+              <span className="tcer-num">会话 {analysis.n_sessions}</span>
+              <span className="tcer-num">
+                成本{" "}
+                <span style={{ color: "var(--metric-cost)" }}>
+                  ${analysis.aggregate.report.cost.toFixed(2)}
+                </span>
+              </span>
+              <span className="tcer-num">
+                净增 {(analysis.aggregate.report.net_loc ?? 0).toLocaleString()} 行
+              </span>
+            </>
           )}
         </div>
 
         <div className="wb-status-group">
           {showExplorer && (
-            <span style={{ color: "var(--fg-muted)" }}>
-              Alt+↑↓ 切换会话 · Ctrl+K 命令
-            </span>
+            <>
+              <span style={{ color: "var(--fg-muted)" }}>Alt+↑↓ 切换会话</span>
+              <span style={{ color: "var(--fg-muted)" }}>Ctrl+K 命令</span>
+            </>
           )}
           {hiddenEntries.length > 0 && (
             <span>已隐藏记录 {hiddenEntries.length}</span>

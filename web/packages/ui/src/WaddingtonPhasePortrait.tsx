@@ -146,19 +146,19 @@ export function WaddingtonPhasePortrait({
     ctx.strokeRect(PAD_L, PAD_T, pW, pH);
 
     ctx.fillStyle = "rgba(125, 211, 252, 0.9)";
-    ctx.font = "600 11px Inter, sans-serif";
-    ctx.fillText("← 目标吸引子收敛谷 (ds → 0)", PAD_L + 10, PAD_T + 17);
+    ctx.font = '600 11px "Google Sans", "Google Sans Variable", sans-serif';
+    ctx.fillText("← 收敛区 (ds → 0)", PAD_L + 10, PAD_T + 17);
     ctx.fillStyle = "rgba(252, 165, 165, 0.9)";
-    ctx.fillText("亚稳态发散陷阱 (ds → 1) →", PAD_L + pW - 146, PAD_T + pH - 10);
+    ctx.fillText("发散区 (ds → 1) →", PAD_L + pW - 114, PAD_T + pH - 10);
 
     ctx.fillStyle = "#9aa3b2";
-    ctx.font = "11px Inter, sans-serif";
+    ctx.font = '11px "Google Sans", "Google Sans Variable", sans-serif';
     ctx.fillText("语义距离 ds (0.0 → 1.0)", PAD_L + pW / 2 - 56, LOGICAL_H - 10);
 
     ctx.save();
-    ctx.translate(16, PAD_T + pH / 2 + 34);
+    ctx.translate(16, PAD_T + pH / 2 + 26);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText("累计成本演化", 0, 0);
+    ctx.fillText("累计成本占比", 0, 0);
     ctx.restore();
 
     // Trajectory polyline + directional nodes
@@ -199,7 +199,7 @@ export function WaddingtonPhasePortrait({
         ctx.stroke();
 
         ctx.fillStyle = "#ffffff";
-        ctx.font = "600 10.5px JetBrains Mono, monospace";
+        ctx.font = '600 10.5px "Google Sans Code", "Google Sans Code Variable", monospace';
         ctx.fillText(`T${pt.turn}`, x + 8, y - 6);
       });
     }
@@ -239,12 +239,13 @@ export function WaddingtonPhasePortrait({
       : typeof dynamics?.damping_ratio === "number"
         ? (dynamics.damping_ratio as number)
         : null;
-  const verdictLabel =
+  const rawVerdict =
     typeof dynamics?.verdict_label === "string"
       ? (dynamics.verdict_label as string)
       : typeof dynamics?.damping_label === "string"
         ? (dynamics.damping_label as string)
         : null;
+  const verdictLabel = rawVerdict ? rawVerdict.replace(/\s*·\s*/g, " / ") : null;
   const caps =
     dynamics?.capabilities && typeof dynamics.capabilities === "object"
       ? (dynamics.capabilities as Record<string, unknown>)
@@ -254,17 +255,16 @@ export function WaddingtonPhasePortrait({
     <div className="card">
       <div className="card-header">
         <h3 className="card-title">
-          <span>Waddington 相空间势能地形与收敛轨迹</span>
+          <span>会话收敛轨迹</span>
           {verdictLabel && <Badge tone="success">{verdictLabel}</Badge>}
         </h3>
         {damping !== null && (
           <span className="tcer-num" style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-            控制论阻尼比 ζ = <strong style={{ color: "var(--fg-white)" }}>{damping.toFixed(2)}</strong>
+            阻尼比 ζ = <strong style={{ color: "var(--fg-white)" }}>{damping.toFixed(2)}</strong>
           </span>
         )}
       </div>
 
-      {/* 4-Capability Telemetry Chips Cabin */}
       {caps && (
         <div
           style={{
@@ -275,10 +275,10 @@ export function WaddingtonPhasePortrait({
           }}
         >
           {[
-            ["intent_entropy_reduction", "意图降熵"],
-            ["drift_sensitivity", "偏离敏锐"],
+            ["intent_entropy_reduction", "意图清晰度"],
+            ["drift_sensitivity", "偏离识别"],
             ["feedback_convergence", "反馈收敛"],
-            ["cognitive_balance", "认知平衡"],
+            ["cognitive_balance", "认知负荷"],
           ].map(([k, lbl]) => {
             const v = caps[k];
             if (v === undefined || v === null) return null;
@@ -352,8 +352,7 @@ export function WaddingtonPhasePortrait({
             }}
           >
             T{pt.turn}
-            {pt.user_turn ? ` (U${pt.user_turn})` : ""} · ds=
-            {(pt.ds ?? 0).toFixed(2)}
+            {pt.user_turn ? ` (U${pt.user_turn})` : ""} / {(pt.ds ?? 0).toFixed(2)}
           </button>
         ))}
       </div>
@@ -369,10 +368,30 @@ export function WaddingtonPhasePortrait({
             fontSize: 12.5,
           }}
         >
-          <div style={{ fontWeight: 600, marginBottom: 2 }}>
-            节点 T{active.turn} · 语义距离 ds = {(active.ds ?? 0).toFixed(2)}
-            {active.regime ? ` · 相态：${active.regime}` : ""}
-            {active.event ? ` · ${active.event}` : ""}
+          <div
+            style={{
+              fontWeight: 600,
+              marginBottom: 2,
+              display: "flex",
+              alignItems: "center",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <span>节点 T{active.turn}</span>
+            <span className="tcer-num" style={{ color: "var(--fg-secondary)", fontWeight: 500 }}>
+              语义距离 {(active.ds ?? 0).toFixed(2)}
+            </span>
+            {active.regime && (
+              <span style={{ color: "var(--fg-secondary)", fontWeight: 500 }}>
+                状态：{active.regime}
+              </span>
+            )}
+            {active.event && (
+              <span style={{ color: "var(--fg-primary)", fontWeight: 500 }}>
+                {active.event}
+              </span>
+            )}
           </div>
           {active.note && (
             <div style={{ color: "var(--fg-secondary)" }}>{active.note}</div>

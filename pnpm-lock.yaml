@@ -190,6 +190,12 @@ importers:
 
   web/apps/desktop:
     dependencies:
+      '@fontsource-variable/google-sans':
+        specifier: ^5.3.5
+        version: 5.3.5
+      '@fontsource-variable/google-sans-code':
+        specifier: ^5.3.3
+        version: 5.3.3
       '@tanstack/react-virtual':
         specifier: ^3.11.2
         version: 3.15.4(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -230,6 +236,12 @@ importers:
 
   web/apps/server:
     dependencies:
+      '@fontsource-variable/google-sans':
+        specifier: ^5.3.5
+        version: 5.3.5
+      '@fontsource-variable/google-sans-code':
+        specifier: ^5.3.3
+        version: 5.3.3
       '@tanstack/react-virtual':
         specifier: ^3.11.2
         version: 3.15.4(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -267,6 +279,12 @@ importers:
 
   web/packages/ui:
     dependencies:
+      '@fontsource-variable/google-sans':
+        specifier: ^5.3.5
+        version: 5.3.5
+      '@fontsource-variable/google-sans-code':
+        specifier: ^5.3.3
+        version: 5.3.3
       '@tanstack/react-virtual':
         specifier: ^3.11.2
         version: 3.15.4(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -530,6 +548,12 @@ packages:
     engines: {node: '>=18'}
     cpu: [x64]
     os: [win32]
+
+  '@fontsource-variable/google-sans-code@5.3.3':
+    resolution: {integrity: sha512-Rnik/UFEeH+T9MJKm8L7zMTJk2vzW9LMeAFi66VWLFZ77O6jiVc/+kxJ+nbQtPT7eqvQ3K4a0o4cvFQ9NAQBZw==}
+
+  '@fontsource-variable/google-sans@5.3.5':
+    resolution: {integrity: sha512-EmTDQunM1hdxW7CgFV+CDLw13e+qWyyTx0lC7jNHIZFHdMdd6r5HfufJQvw4BTukE+vb7qLb+ngQVrC4nhb6Kw==}
 
   '@jridgewell/gen-mapping@0.3.13':
     resolution: {integrity: sha512-2kkt/7niJ6MgEPxF0bYdQ6etZaA+fQvDcLKckhy1yIQOzaoKjBBjSj63/aLVjYE3qhRt5dvM+uUyfCg6UKCBbA==}
@@ -1120,6 +1144,10 @@ snapshots:
 
   '@esbuild/win32-x64@0.25.12':
     optional: true
+
+  '@fontsource-variable/google-sans-code@5.3.3': {}
+
+  '@fontsource-variable/google-sans@5.3.5': {}
 
   '@jridgewell/gen-mapping@0.3.13':
     dependencies:

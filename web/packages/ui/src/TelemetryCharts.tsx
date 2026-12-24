@@ -207,15 +207,18 @@ export function TurnTimelineChart({
         className="tcer-num"
         style={{
           marginTop: 8,
-          padding: "6px 11px",
+          padding: "0 11px",
           borderRadius: 6,
           background: "var(--bg-1)",
           border: "1px solid var(--border-subtle)",
           fontSize: 11.5,
-          minHeight: 31,
+          height: 32,
+          minHeight: 32,
+          maxHeight: 32,
           display: "flex",
           alignItems: "center",
-          flexWrap: "wrap",
+          whiteSpace: "nowrap",
+          overflow: "hidden",
           gap: 12,
           color: "var(--fg-secondary)",
         }}
@@ -226,7 +229,7 @@ export function TurnTimelineChart({
               回合 #{hovered.turn + 1}
             </strong>
             {hovered.user_turn !== null && (
-              <span>用户提问 U{hovered.user_turn}</span>
+              <span>提问 U{hovered.user_turn}</span>
             )}
             <span>模型：{hovered.model || "-"}</span>
             <span>非缓存输入：{compactNum(hovered.input_tokens)}</span>
@@ -240,13 +243,13 @@ export function TurnTimelineChart({
               <span>工具：{hovered.tool_calls} 次</span>
             )}
             {hovered.errors > 0 && (
-              <span style={{ color: "#fca5a5" }}>错误：{hovered.errors}</span>
+              <span style={{ color: "#fca5a5" }}>报错：{hovered.errors}</span>
             )}
           </>
         ) : (
           <span style={{ fontFamily: "var(--font-sans)", color: "var(--fg-muted)" }}>
-            悬停柱体检视单回合 Token 构成与耗时明细
-            {onSelectTurn ? "；点击柱体可一键跳转对应取证转录回合" : ""}
+            鼠标移至柱体查看单回合 Token 构成与耗时
+            {onSelectTurn ? "（点击可跳转至对应对话回合）" : ""}
           </span>
         )}
       </div>
@@ -308,8 +311,16 @@ export function SessionTrendChart({
     <div className="card">
       <div className="card-header">
         <h3 className="card-title">{title}</h3>
-        <span className="tcer-num" style={{ fontSize: 11.5, color: "var(--fg-secondary)" }}>
-          样本 {points.length} ·{" "}
+        <span
+          className="tcer-num"
+          style={{
+            fontSize: 11.5,
+            color: "var(--fg-secondary)",
+            display: "inline-flex",
+            gap: 10,
+          }}
+        >
+          <span>样本 {points.length}</span>
           <span style={{ color: "#eab308" }}>
             中位数 {compactNum(median)}
             {unit ? ` ${unit}` : ""}
@@ -407,23 +418,26 @@ export function SessionTrendChart({
         style={{
           marginTop: 6,
           fontSize: 11.5,
-          minHeight: 20,
+          height: 20,
+          lineHeight: "20px",
+          whiteSpace: "nowrap",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
           color: "var(--fg-secondary)",
         }}
       >
         {hover !== null && points[hover] ? (
           <>
-            <strong style={{ color: "var(--fg-white)" }}>
+            <strong style={{ color: "var(--fg-white)", marginRight: 10 }}>
               {points[hover].label || `#${hover + 1}`}
             </strong>
-            {" · "}
             {compactNum(points[hover].value)}
             {unit ? ` ${unit}` : ""}
             {points[hover].sub ? ` (${points[hover].sub})` : ""}
           </>
         ) : (
           <span style={{ fontFamily: "var(--font-sans)", color: "var(--fg-muted)" }}>
-            悬停柱体查看精确数值明细
+            鼠标移至柱体查看数值明细
           </span>
         )}
       </div>
@@ -853,21 +867,29 @@ export function BubbleScatterChart({
         style={{
           marginTop: 6,
           fontSize: 11.5,
-          minHeight: 20,
+          height: 20,
+          lineHeight: "20px",
+          whiteSpace: "nowrap",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
           color: "var(--fg-secondary)",
         }}
       >
         {hover !== null && points[hover] ? (
           <>
-            <strong style={{ color: "var(--fg-white)" }}>
+            <strong style={{ color: "var(--fg-white)", marginRight: 10 }}>
               {points[hover].label}
-            </strong>{" "}
-            · {xLabel} = {compactNum(points[hover].x)} · {yLabel} ={" "}
-            {compactNum(points[hover].y)}
+            </strong>
+            <span style={{ marginRight: 12 }}>
+              {xLabel}: {compactNum(points[hover].x)}
+            </span>
+            <span>
+              {yLabel}: {compactNum(points[hover].y)}
+            </span>
           </>
         ) : (
           <span style={{ fontFamily: "var(--font-sans)", color: "var(--fg-muted)" }}>
-            悬停气泡查看项目或会话精确坐标明细
+            鼠标移至气泡查看对应坐标数值
           </span>
         )}
       </div>

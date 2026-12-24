@@ -301,10 +301,10 @@ export function TranscriptReader({
                 >
                   执行结果 ({step.result.line_count} 行
                   {step.result.exit_code !== null
-                    ? ` · 退出码 ${step.result.exit_code}`
+                    ? `，退出码 ${step.result.exit_code}`
                     : ""}
                   {step.result.duration_ms !== null
-                    ? ` · ${(step.result.duration_ms / 1000).toFixed(1)}s`
+                    ? `，耗时 ${(step.result.duration_ms / 1000).toFixed(1)}s`
                     : ""}
                   )
                 </span>
@@ -695,10 +695,14 @@ export function TranscriptReader({
                           color: "#93c5fd",
                         }}
                       >
-                        <strong>
-                          用户提问 U{row.turn + 1}{" "}
-                          {turnObj.question.ts ? `· ${fmtTs(turnObj.question.ts)}` : ""}
-                        </strong>
+                        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                          <strong>用户提问 U{row.turn + 1}</strong>
+                          {turnObj.question.ts && (
+                            <span style={{ color: "var(--fg-muted)", fontWeight: 400 }}>
+                              {fmtTs(turnObj.question.ts)}
+                            </span>
+                          )}
+                        </div>
                         <div style={{ display: "flex", gap: 6 }}>
                           <CopyButton
                             text={turnObj.question.text}
@@ -857,15 +861,19 @@ export function TranscriptReader({
                           color: "var(--fg-secondary)",
                         }}
                       >
-                        <span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                           <strong>AI 回复</strong>
-                          {turnObj.final_reply.model
-                            ? ` · ${turnObj.final_reply.model}`
-                            : ""}
-                          {turnObj.final_reply.ts
-                            ? ` · ${fmtTs(turnObj.final_reply.ts)}`
-                            : ""}
-                        </span>
+                          {turnObj.final_reply.model && (
+                            <span className="tcer-mono" style={{ color: "var(--fg-muted)" }}>
+                              {turnObj.final_reply.model}
+                            </span>
+                          )}
+                          {turnObj.final_reply.ts && (
+                            <span style={{ color: "var(--fg-muted)" }}>
+                              {fmtTs(turnObj.final_reply.ts)}
+                            </span>
+                          )}
+                        </div>
                         <CopyButton
                           text={turnObj.final_reply.text}
                           label="复制回复"

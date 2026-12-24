@@ -759,7 +759,7 @@ export function ConceptsOrgView({ canReview }: { canReview: boolean }) {
               borderBottom: "1px solid var(--border-subtle)",
             }}
           >
-            跨成员高频新词发现池（似然比显著度 · ≥3 人使用才公开）
+            跨成员高频新词候选（按似然比显著度排序，至少 3 人使用才展示）
           </div>
           {candidates.length === 0 ? (
             <div style={{ padding: 16, color: "var(--fg-secondary)", fontSize: 12.5 }}>
@@ -951,9 +951,17 @@ export function ConceptsDiagView() {
         <Badge tone="orch">
           R3 聚合披露门禁：所有切片均满足 ≥ 5 名成员且绝不含个人排行
         </Badge>
-        <span className="tcer-num" style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-          已授权分析成员 {String(cov.analysed_persons ?? 0)} 人 · 授权会话{" "}
-          {String(cov.consented ?? 0)} 条
+        <span
+          className="tcer-num"
+          style={{
+            fontSize: 12,
+            color: "var(--fg-secondary)",
+            display: "inline-flex",
+            gap: 14,
+          }}
+        >
+          <span>已授权分析成员 {String(cov.analysed_persons ?? 0)} 人</span>
+          <span>授权会话 {String(cov.consented ?? 0)} 条</span>
         </span>
       </div>
 

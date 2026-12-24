@@ -58,10 +58,10 @@ pub fn open_reader(path: &Path) -> Option<Box<dyn BufRead>> {
         .map(|n| n.to_string_lossy().ends_with(".zst"))
         .unwrap_or(false);
     if is_zst {
-        let dec = zstd::stream::read::Decoder::new(file).ok()?;
-        Some(Box::new(BufReader::new(dec)))
+        let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(64 * 1024, file)).ok()?;
+        Some(Box::new(BufReader::with_capacity(64 * 1024, dec)))
     } else {
-        Some(Box::new(BufReader::new(file)))
+        Some(Box::new(BufReader::with_capacity(64 * 1024, file)))
     }
 }
 
@@ -73,9 +73,13 @@ where
     let Some(mut reader) = open_reader(path) else {
         return;
     };
-    let mut buf = Vec::with_capacity(4096);
+    let mut buf = Vec::with_capacity(8192);
     loop {
-        buf.clear();
+        if buf.capacity() > 131_072 {
+            buf = Vec::with_capacity(8192);
+        } else {
+            buf.clear();
+        }
         let Ok(n) = reader.read_until(b'\n', &mut buf) else {
             break;
         };

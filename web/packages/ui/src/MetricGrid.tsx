@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Badge, KpiCard } from "./primitives";
 import type {
   ConceptNote,
@@ -7,6 +7,103 @@ import type {
   MetricSchemaBundle,
   ModelRowDto,
 } from "./types";
+
+interface InspectedMetric {
+  groupId: string;
+  metric: MetricDef;
+}
+
+interface MetricInspectorHandle {
+  inspect: (next: InspectedMetric) => void;
+}
+
+const MetricInspectorBar = React.forwardRef<MetricInspectorHandle>(
+  function MetricInspectorBar(_props, ref) {
+    const [inspected, setInspected] = useState<InspectedMetric | null>(null);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        inspect: (next: InspectedMetric) => {
+          setInspected((prev) =>
+            prev?.metric.key === next.metric.key ? prev : next,
+          );
+        },
+      }),
+      [],
+    );
+
+    const flatTip = inspected
+      ? inspected.metric.tip.replace(/\s+/g, " ").trim()
+      : "";
+
+    return (
+      <div
+        className="metric-inspector-bar"
+        title={inspected ? inspected.metric.tip : undefined}
+      >
+        {inspected ? (
+          <div className="metric-inspector-content">
+            <div className="metric-inspector-head">
+              <Badge tone="neutral">{inspected.groupId}</Badge>
+              <strong style={{ color: "var(--fg-white)", fontSize: 12.5 }}>
+                {inspected.metric.name}
+              </strong>
+              {inspected.metric.unit && (
+                <span style={{ color: "var(--fg-muted)", fontSize: 11.5 }}>
+                  ({inspected.metric.unit})
+                </span>
+              )}
+              <Badge
+                tone={inspected.metric.level === "compound" ? "warn" : "native"}
+              >
+                {inspected.metric.level === "compound" ? "参考值" : "实测值"}
+              </Badge>
+            </div>
+            <div className="metric-inspector-tip">{flatTip}</div>
+          </div>
+        ) : (
+          <div className="metric-inspector-content">
+            <div className="metric-inspector-head">
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  color: "var(--fg-primary)",
+                  fontSize: 12,
+                }}
+              >
+                <span style={{ color: "var(--metric-basic)", fontSize: 10 }}>
+                  ●
+                </span>
+                白色数值为实测真值
+              </span>
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  color: "var(--fg-primary)",
+                  fontSize: 12,
+                  marginLeft: 12,
+                }}
+              >
+                <span style={{ color: "var(--metric-compound)", fontSize: 10 }}>
+                  ●
+                </span>
+                琥珀色数值含参考基准
+              </span>
+            </div>
+            <div className="metric-inspector-tip">
+              鼠标移至下方任意指标卡片可查看计算口径与详细说明
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  },
+);
 
 function buildMetricLookup(groups: MetricGroup[]): Record<string, MetricDef> {
   const map: Record<string, MetricDef> = {};
@@ -47,9 +144,9 @@ export function FeaturedKpiStrip({
         const isApprox = schema.approx_keys.includes(k);
         const sentimentLabel =
           def.sentiment === "up"
-            ? "↑ 越高越优"
+            ? "↑ 越高越好"
             : def.sentiment === "down"
-              ? "↓ 越低越优"
+              ? "↓ 越低越好"
               : undefined;
         return (
           <KpiCard
@@ -60,7 +157,7 @@ export function FeaturedKpiStrip({
             tip={`${def.tip}${def.unit ? `（单位：${def.unit}）` : ""}`}
             sub={[def.unit, sentimentLabel, isApprox ? "估算值" : undefined]
               .filter(Boolean)
-              .join(" · ")}
+              .join("   ")}
             badge={
               def.level === "compound" ? (
                 <Badge tone="warn" title="包含基准或拟合参数，仅供横向参考">
@@ -89,10 +186,7 @@ export function MetricGrid({
   const [hideEmpty, setHideEmpty] = useState<boolean>(false);
   const [showTips, setShowTips] = useState<boolean>(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const [inspected, setInspected] = useState<{
-    groupId: string;
-    metric: MetricDef;
-  } | null>(null);
+  const inspectorRef = useRef<MetricInspectorHandle | null>(null);
 
   const q = search.trim().toLowerCase();
   const approxSet = useMemo(() => new Set(schema.approx_keys), [schema.approx_keys]);
@@ -165,18 +259,15 @@ export function MetricGrid({
     const isApprox = approxSet.has(m.key);
     const sentimentText =
       m.sentiment === "up" ? "↑" : m.sentiment === "down" ? "↓" : "";
-    const isInspected = inspected?.metric.key === m.key;
 
     return (
       <div
         key={m.key}
-        className={`metric-cell ${isNa || isDash ? "metric-cell-dim" : ""} ${
-          isInspected ? "inspected" : ""
-        }`}
+        className={`metric-cell ${isNa || isDash ? "metric-cell-dim" : ""}`}
         style={{ cursor: onSelectMetric ? "pointer" : "default" }}
-        onMouseEnter={() => setInspected({ groupId, metric: m })}
+        onPointerEnter={() => inspectorRef.current?.inspect({ groupId, metric: m })}
         onClick={() => {
-          setInspected({ groupId, metric: m });
+          inspectorRef.current?.inspect({ groupId, metric: m });
           onSelectMetric?.(m);
         }}
       >
@@ -241,7 +332,6 @@ export function MetricGrid({
 
   return (
     <div>
-      {/* Single-Row Precision Toolbar */}
       <div
         style={{
           display: "flex",
@@ -286,12 +376,12 @@ export function MetricGrid({
             className={`btn btn-sm ${showTips ? "btn-orch" : ""}`}
             onClick={() => setShowTips((v) => !v)}
           >
-            {showTips ? "收起格内释义" : "展开释义"}
+            {showTips ? "收起说明" : "展开说明"}
           </button>
           <input
             type="search"
             className="input"
-            placeholder="搜索指标名或口径…"
+            placeholder="搜索指标名称或说明…"
             style={{ width: 185, padding: "4.5px 9px" }}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -299,59 +389,8 @@ export function MetricGrid({
         </div>
       </div>
 
-      {/* Live Hover Formula & Ground-Truth Legend Strip (Zero Layout Jump) */}
-      <div className="metric-inspector-bar">
-        {inspected ? (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              flexWrap: "wrap",
-              minWidth: 0,
-            }}
-          >
-            <Badge tone="neutral">{inspected.groupId}</Badge>
-            <strong style={{ color: "var(--fg-white)" }}>
-              {inspected.metric.name}
-            </strong>
-            {inspected.metric.unit && (
-              <span style={{ color: "var(--fg-muted)", fontSize: 11.5 }}>
-                ({inspected.metric.unit})
-              </span>
-            )}
-            <Badge
-              tone={inspected.metric.level === "compound" ? "warn" : "native"}
-            >
-              {inspected.metric.level === "compound"
-                ? "含基准参考"
-                : "实测基准真值"}
-            </Badge>
-            <span style={{ color: "var(--fg-secondary)" }}>
-              {inspected.metric.tip}
-            </span>
-          </div>
-        ) : (
-          <span style={{ color: "var(--fg-secondary)" }}>
-            <span style={{ color: "var(--metric-basic)", fontWeight: 700 }}>
-              ●
-            </span>{" "}
-            白色 = 纯实测基准真值{" "}
-            <span
-              style={{
-                color: "var(--metric-compound)",
-                fontWeight: 700,
-                marginLeft: 10,
-              }}
-            >
-              ●
-            </span>{" "}
-            琥珀黄 = 含基准或拟合参数参考 · 悬停任意指标可在此检视完整计算公式与口径说明
-          </span>
-        )}
-      </div>
+      <MetricInspectorBar ref={inspectorRef} />
 
-      {/* 6-Group Collapsible Accordion Cards */}
       <div className="metric-groups-stack">
         {filteredGroups.map((g) => {
           const isCollapsed = Boolean(collapsedGroups[g.id]);
@@ -510,8 +549,8 @@ export function ModelComparisonGrid({
                 <div style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
                   <div style={{ fontWeight: 600 }}>{mc.display_name}</div>
                   <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-                    {mc.session_count} 会话（独立 {mc.solo_session_count}）
-                    {mc.mixed_only ? " · 仅混用" : ""}
+                    {mc.session_count} 会话（独立 {mc.solo_session_count}
+                    {mc.mixed_only ? "，仅混用" : ""}）
                   </div>
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
