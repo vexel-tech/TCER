@@ -13,6 +13,45 @@ pub const EST_SPEED_MIN_DURATION_MS: i64 = 1000;
 pub const EST_LATENCY_MIN_MS: i64 = 100;
 pub const EST_LATENCY_MAX_MS: i64 = 60 * 60 * 1000;
 
+/// Architectural plane separating direct LLM execution harnesses from meta-orchestration flows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourcePlane {
+    /// Direct LLM execution agents (Claude Code, Codex, OpenCode, Oh My Pi, Pi, Antigravity).
+    NativeHarness,
+    /// Meta-orchestration control-plane workflows driving multiple native agents (T3 Code).
+    OrchestrationFlow,
+}
+
+pub const NATIVE_SOURCES: &[&str] = &[
+    "claude",
+    "codex",
+    "opencode",
+    "omp",
+    "pi",
+    "antigravity",
+];
+
+pub const ORCHESTRATION_SOURCES: &[&str] = &["t3"];
+
+pub const ALL_SOURCES: &[&str] = &[
+    "claude",
+    "codex",
+    "opencode",
+    "omp",
+    "pi",
+    "antigravity",
+    "t3",
+];
+
+pub fn source_plane(source: &str) -> SourcePlane {
+    if ORCHESTRATION_SOURCES.contains(&source) {
+        SourcePlane::OrchestrationFlow
+    } else {
+        SourcePlane::NativeHarness
+    }
+}
+
 /// A source-aware project entry shown by the GUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectRef {
@@ -28,6 +67,10 @@ pub struct ProjectRef {
 impl ProjectRef {
     pub fn name(&self) -> &str {
         &self.key
+    }
+
+    pub fn plane(&self) -> SourcePlane {
+        source_plane(&self.source)
     }
 }
 
@@ -651,7 +694,36 @@ pub struct OrchestrationUnit {
     pub native_ref: Option<NativeExecutionRef>,
 }
 
-/// Orchestration metadata attached to a root session report.
+/// Cross-source metering & LOC reconciliation entry linking an orchestration flow node
+/// to its underlying local native harness session (`claude` / `antigravity` / `codex`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExecutionReconciliation {
+    pub key: String,
+    pub native_id: String,
+    pub source: String,
+    /// `consistent` / `native_detailed` / `native_covering` / `divergent` / `native_missing` / `unavailable`
+    pub status: String,
+    pub note: String,
+    pub t3_tokens: i64,
+    pub native_tokens: i64,
+    pub t3_cost_usd: Option<f64>,
+    pub native_cost_usd: Option<f64>,
+    pub t3_loc_added: i64,
+    pub t3_loc_deleted: i64,
+    pub native_loc_added: i64,
+    pub native_loc_deleted: i64,
+    /// `consistent` / `divergent` / `unknown`
+    pub loc_status: String,
+    pub loc_overlap_added: i64,
+    pub loc_overlap_deleted: i64,
+    pub loc_matched_events: i64,
+    pub t3_user_msgs: i64,
+    pub native_user_msgs: i64,
+    pub user_msg_overlap: i64,
+    pub native_path: Option<PathBuf>,
+}
+
+/// Orchestration metadata attached to a root orchestration flow report.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OrchestrationInfo {
     pub provider_chain: Vec<String>,
@@ -659,7 +731,7 @@ pub struct OrchestrationInfo {
     pub native_refs: Vec<NativeExecutionRef>,
 }
 
-/// Lightweight metadata for a session file (for list views).
+/// Lightweight metadata for a session or orchestration flow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMeta {
     pub session_id: Option<String>,
@@ -680,6 +752,12 @@ pub struct SessionMeta {
     pub permission_profile: Option<String>,
     pub collaboration_mode: Option<String>,
     pub reasoning_effort: Option<String>,
+}
+
+impl SessionMeta {
+    pub fn plane(&self) -> SourcePlane {
+        source_plane(&self.source)
+    }
 }
 
 impl Default for SessionMeta {
@@ -707,7 +785,7 @@ impl Default for SessionMeta {
     }
 }
 
-/// A fully computed per-session (or project-aggregate) report.
+/// A fully computed per-session, per-flow, or project-aggregate report.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionReport {
     pub meta: SessionMeta,
@@ -739,7 +817,7 @@ pub struct SessionReport {
     pub killed_subagent_count: i64,
     pub subagent_names: Vec<String>,
     pub orchestration: Option<OrchestrationInfo>,
-    pub reconciliation: Vec<serde_json::Value>,
+    pub reconciliation: Vec<ExecutionReconciliation>,
     pub churn_ratio: Option<f64>,
     pub unseen_writes: i64,
     // --- timing metrics ---

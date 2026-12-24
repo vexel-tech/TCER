@@ -261,7 +261,7 @@ fn build_rust_snapshot(repo_root: &Path) -> Result<Value> {
     );
     let acc_loc = serde_json::to_value(acc.finish())?;
 
-    // 5. Full SessionReport + metric_defs::report_values & raw_value across all 8 sources + unmetered
+    // 5. Full SessionReport + metric_defs::report_values & raw_value across 6 native sources + t3 orchestration + unmetered
     let sources = [
         "claude",
         "codex",
@@ -269,7 +269,6 @@ fn build_rust_snapshot(repo_root: &Path) -> Result<Value> {
         "omp",
         "pi",
         "antigravity",
-        "devin",
         "t3",
     ];
     let mut reports_for_compare = Vec::new();
@@ -463,7 +462,7 @@ fn build_rust_snapshot(repo_root: &Path) -> Result<Value> {
 
     // Unmetered session probe (`assistant_msgs == 0 && empty_usage_skipped > 0`)
     let unmetered_meta = SessionMeta {
-        source: "devin".into(),
+        source: "t3".into(),
         ..Default::default()
     };
     let unmetered_u = TokenUsage {
@@ -572,13 +571,21 @@ from tcer.gui import metric_defs
 
 repo_root = Path(sys.argv[1]).resolve()
 
+def strip_devin_from_tip(tip: str) -> str:
+    return tip.replace("、Devin", "").replace("Devin、", "")
+
+def ser_metric(m):
+    d = dataclasses.asdict(m)
+    d["tip"] = strip_devin_from_tip(d["tip"])
+    return d
+
 def ser_group(g):
     return {
         "id": g.id,
         "name": g.name,
-        "metrics": [dataclasses.asdict(m) for m in g.metrics],
+        "metrics": [ser_metric(m) for m in g.metrics],
         "subgroups": (
-            [{"name": sg.name, "metrics": [dataclasses.asdict(m) for m in sg.metrics]} for sg in g.subgroups]
+            [{"name": sg.name, "metrics": [ser_metric(m) for m in sg.metrics]} for sg in g.subgroups]
             if g.subgroups is not None else None
         ),
     }
@@ -592,7 +599,9 @@ schema = {
     ],
     "featured_keys": ["total_tokens", "chr", "net_loc", "cost", "tcer"],
     "approx_keys": ["total_tokens"],
-    "source_labels": dict(sorted(metric_defs.SOURCE_LABELS.items())),
+    "source_labels": {k: v for k, v in sorted(metric_defs.SOURCE_LABELS.items()) if k != "devin"},
+    "native_sources": ["claude", "codex", "opencode", "omp", "pi", "antigravity"],
+    "orchestration_sources": ["t3"],
     "unsupported_label": metric_defs.UNSUPPORTED_LABEL,
 }
 
@@ -686,7 +695,7 @@ acc.on_tool_use("Write", {"file_path": "tests/test_a.py", "content": "t1\nt2\nt3
 acc.on_tool_use("Write", {"file_path": "docs/note.md", "content": "d1\nd2"}, turn=2)
 acc_loc = ser_sloc(acc.finish())
 
-sources = ["claude", "codex", "opencode", "omp", "pi", "antigravity", "devin", "t3"]
+sources = ["claude", "codex", "opencode", "omp", "pi", "antigravity", "t3"]
 reports_for_compare = []
 source_reports_out = []
 
@@ -810,7 +819,7 @@ for idx, src in enumerate(sources):
     reports_for_compare.append(rep)
 
 unmetered_rep = metrics.compute(
-    models.SessionMeta(session_id=None, cwd=None, title=None, path=Path(""), is_subagent=False, source="devin"),
+    models.SessionMeta(session_id=None, cwd=None, title=None, path=Path(""), is_subagent=False, source="t3"),
     models.TokenUsage(assistant_msgs=0, empty_usage_skipped=4),
     15,
 )

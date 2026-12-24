@@ -1,17 +1,25 @@
 /**
  * Strongly-typed data contracts mirrored 1:1 with Rust `tcer-core` (`models.rs`, `metrics.rs`, `metric_defs.rs`).
- * All metric formulas and formatted display strings originate from `tcer-core::metric_defs` SSOT.
+ *
+ * Two-Plane Architecture:
+ * - `NativeSource` (6 direct execution harnesses: Claude Code, Codex, OpenCode, Oh My Pi, Pi, Antigravity)
+ * - `OrchestrationSource` (Meta-orchestration control-plane workflows: T3 Code)
+ * Devin has been removed from local data sources.
  */
 
-export type DataSource =
+export type NativeSource =
   | "claude"
   | "codex"
   | "opencode"
   | "omp"
   | "pi"
-  | "antigravity"
-  | "devin"
-  | "t3";
+  | "antigravity";
+
+export type OrchestrationSource = "t3";
+
+export type DataSource = NativeSource | OrchestrationSource;
+
+export type SourcePlane = "native_harness" | "orchestration_flow";
 
 export interface MetricDef {
   key: string;
@@ -49,6 +57,8 @@ export interface MetricSchemaBundle {
   featured_keys: string[];
   approx_keys: string[];
   source_labels: Record<string, string>;
+  native_sources: NativeSource[];
+  orchestration_sources: OrchestrationSource[];
   unsupported_label: string;
 }
 
@@ -78,6 +88,76 @@ export interface TurnStat {
   errors: number;
   model: string;
   user_turn: number | null;
+}
+
+export interface NativeExecutionRef {
+  native_id: string;
+  driver: string;
+  strength: string;
+  kind: "thread" | "task" | string;
+  provider_instance_id: string;
+}
+
+export interface OrchestrationUnit {
+  unit_id: string;
+  title: string | null;
+  status: string;
+  origin: string;
+  provider_instance_id: string;
+  provider_key: string;
+  driver: string;
+  model: string;
+  depth: number;
+  started_at: number | null;
+  completed_at: number | null;
+  cost_usd: number | null;
+  input_tokens: number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens: number;
+  output_tokens: number;
+  assistant_turns: number;
+  partial_usage_turns: number;
+  empty_usage_skipped: number;
+  unattributed_input_tokens: number;
+  unattributed_output_tokens: number;
+  native_ref: NativeExecutionRef | null;
+}
+
+export interface OrchestrationInfo {
+  provider_chain: string[];
+  units: OrchestrationUnit[];
+  native_refs: NativeExecutionRef[];
+}
+
+export interface ExecutionReconciliation {
+  key: string;
+  native_id: string;
+  source: string;
+  status:
+    | "consistent"
+    | "native_detailed"
+    | "native_covering"
+    | "divergent"
+    | "native_missing"
+    | "unavailable"
+    | string;
+  note: string;
+  t3_tokens: number;
+  native_tokens: number;
+  t3_cost_usd: number | null;
+  native_cost_usd: number | null;
+  t3_loc_added: number;
+  t3_loc_deleted: number;
+  native_loc_added: number;
+  native_loc_deleted: number;
+  loc_status: "consistent" | "divergent" | "unknown";
+  loc_overlap_added: number;
+  loc_overlap_deleted: number;
+  loc_matched_events: number;
+  t3_user_msgs: number;
+  native_user_msgs: number;
+  user_msg_overlap: number;
+  native_path: string | null;
 }
 
 export interface SessionMeta {

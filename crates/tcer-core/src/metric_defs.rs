@@ -24,7 +24,6 @@ pub const SOURCE_LABELS: &[(&str, &str)] = &[
     ("omp", "Oh My Pi"),
     ("pi", "Pi"),
     ("antigravity", "Antigravity"),
-    ("devin", "Devin"),
     ("t3", "T3 Code"),
 ];
 
@@ -70,6 +69,8 @@ pub struct MetricSchemaBundle {
     pub featured_keys: Vec<String>,
     pub approx_keys: Vec<String>,
     pub source_labels: BTreeMap<String, String>,
+    pub native_sources: Vec<String>,
+    pub orchestration_sources: Vec<String>,
     pub unsupported_label: String,
 }
 
@@ -156,7 +157,6 @@ static SOURCE_SUPPORT_MAP: Lazy<HashMap<&'static str, HashSet<&'static str>>> = 
                 "omp",
                 "pi",
                 "antigravity",
-                "devin",
                 "t3",
             ]),
         ),
@@ -191,27 +191,25 @@ static SOURCE_SUPPORT_MAP: Lazy<HashMap<&'static str, HashSet<&'static str>>> = 
         ("unattributed_output", set(&["t3"])),
         ("context_window", set(&["codex"])),
         ("context_window_used", set(&["codex"])),
-        ("output_tps", set(&["omp", "pi", "devin"])),
+        ("output_tps", set(&["omp", "pi"])),
         (
             "est_output_tps",
-            set(&[
-                "claude", "codex", "opencode", "omp", "pi", "devin", "t3",
-            ]),
+            set(&["claude", "codex", "opencode", "omp", "pi", "t3"]),
         ),
-        ("latency", set(&["omp", "pi", "devin"])),
+        ("latency", set(&["omp", "pi"])),
         ("efficiency_decay", set(&["claude"])),
-        ("ttft", set(&["codex", "omp", "devin"])),
-        ("ttft_p95", set(&["codex", "omp", "devin"])),
+        ("ttft", set(&["codex", "omp"])),
+        ("ttft_p95", set(&["codex", "omp"])),
         ("rate_limit_peak", set(&["codex"])),
         ("patch_success", set(&["codex"])),
         ("aborted_tasks", set(&["codex", "omp", "pi"])),
-        ("active_duration", set(&["codex", "omp", "pi", "devin"])),
+        ("active_duration", set(&["codex", "omp", "pi"])),
         ("user_modified", set(&["claude"])),
         ("revert_events", set(&["opencode"])),
         ("hook_overhead", set(&["claude"])),
         (
             "slash_commands",
-            set(&["claude", "omp", "pi", "antigravity", "devin", "t3"]),
+            set(&["claude", "omp", "pi", "antigravity", "t3"]),
         ),
         ("plan_modes", set(&["claude", "omp"])),
         ("compaction_cost", set(&["claude", "omp", "pi"])),
@@ -227,15 +225,7 @@ static SOURCE_SUPPORT_MAP: Lazy<HashMap<&'static str, HashSet<&'static str>>> = 
         ),
         (
             "web_searches",
-            set(&[
-                "claude",
-                "codex",
-                "omp",
-                "pi",
-                "antigravity",
-                "devin",
-                "t3",
-            ]),
+            set(&["claude", "codex", "omp", "pi", "antigravity", "t3"]),
         ),
         (
             "image_inputs",
@@ -243,21 +233,15 @@ static SOURCE_SUPPORT_MAP: Lazy<HashMap<&'static str, HashSet<&'static str>>> = 
         ),
         (
             "cache_write",
-            set(&[
-                "claude", "codex", "opencode", "omp", "pi", "devin", "t3",
-            ]),
+            set(&["claude", "codex", "opencode", "omp", "pi", "t3"]),
         ),
         (
             "cache_write_ratio",
-            set(&[
-                "claude", "codex", "opencode", "omp", "pi", "devin", "t3",
-            ]),
+            set(&["claude", "codex", "opencode", "omp", "pi", "t3"]),
         ),
         (
             "cache_efficiency",
-            set(&[
-                "claude", "codex", "opencode", "omp", "pi", "devin", "t3",
-            ]),
+            set(&["claude", "codex", "opencode", "omp", "pi", "t3"]),
         ),
     ])
 });
@@ -600,6 +584,14 @@ pub fn schema_bundle() -> MetricSchemaBundle {
         source_labels: SOURCE_LABELS
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect(),
+        native_sources: crate::models::NATIVE_SOURCES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        orchestration_sources: crate::models::ORCHESTRATION_SOURCES
+            .iter()
+            .map(|s| (*s).to_string())
             .collect(),
         unsupported_label: UNSUPPORTED_LABEL.to_string(),
     }
