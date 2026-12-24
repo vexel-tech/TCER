@@ -7,8 +7,12 @@ import {
   CloudUpload,
   Command as CommandIcon,
   Download,
+  Flag,
+  Folder,
   GitBranch,
   Layers,
+  MessageSquare,
+  Pin,
   RefreshCw,
   ShieldCheck,
   Terminal,
@@ -32,8 +36,10 @@ import {
   TurnTimelineChart,
   type AnalyzedProjectDto,
   type CommandItem,
+  type ModelUsage,
   type ProjectEntryDto,
   type ProjectRef,
+  type ReportEnvelopeDto,
   type SessionMeta,
 } from "@tcer/ui";
 import {
@@ -100,11 +106,11 @@ function routeStatusLabel(
     case "rollup":
       return "项目聚合总览";
     case "termbase":
-      return "术语库工作台";
+      return "术语库管理";
     case "artifacts":
-      return "会话产物索引";
+      return "会话产物浏览";
     case "weekly":
-      return "跨源工作周报";
+      return "工作周报汇总";
   }
 }
 
@@ -121,6 +127,102 @@ function identityFromMeta(meta: SessionMeta, project: string): SessionIdentity {
   };
 }
 
+function sessionMarkKey(meta: SessionMeta): string {
+  const stem =
+    meta.path.split(/[/\\]/).pop()?.replace(/\.jsonl(\.zst)?$/, "") || "";
+  return `${meta.source}:${meta.session_id || stem || meta.path}`;
+}
+
+function fmtShortSessionTime(ms: number | null | undefined): string {
+  if (!ms || ms <= 0) return "-";
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "-";
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function fmtCompactDuration(
+  durMs: number | null | undefined,
+  startMs: number | null | undefined,
+  endMs: number | null | undefined,
+): string {
+  let ms = durMs && durMs > 0 ? durMs : 0;
+  if (!ms && startMs && endMs && endMs > startMs) {
+    ms = endMs - startMs;
+  }
+  if (ms <= 0) return "";
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = totalSec / 60;
+  if (totalMin < 60) return `${Math.round(totalMin)}m`;
+  return `${(totalMin / 60).toFixed(1)}h`;
+}
+
+function shortenModelName(raw: string): string {
+  if (!raw) return "";
+  const clean = raw.replace(/^models\//, "").trim();
+  const mClaude = /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)/i.exec(clean);
+  if (mClaude) {
+    const tier =
+      mClaude[1].charAt(0).toUpperCase() + mClaude[1].slice(1).toLowerCase();
+    return `${tier} ${mClaude[2]}.${mClaude[3]}`;
+  }
+  const mClaudeAlt = /^claude-(\d+)-(\d+)-(opus|sonnet|haiku)/i.exec(clean);
+  if (mClaudeAlt) {
+    const tier =
+      mClaudeAlt[3].charAt(0).toUpperCase() +
+      mClaudeAlt[3].slice(1).toLowerCase();
+    return `${tier} ${mClaudeAlt[1]}.${mClaudeAlt[2]}`;
+  }
+  return clean.length > 20 ? `${clean.slice(0, 19)}…` : clean;
+}
+
+function dominantModelLabel(
+  models: string[],
+  perModel: Record<string, ModelUsage>,
+): string {
+  const entries = Object.entries(perModel || {});
+  if (entries.length > 0) {
+    let best = entries[0][0];
+    let bestTok = -1;
+    for (const [k, u] of entries) {
+      const tok =
+        (u.input_tokens || 0) +
+        (u.cache_creation_input_tokens || 0) +
+        (u.cache_read_input_tokens || 0) +
+        (u.output_tokens || 0);
+      if (tok > bestTok) {
+        bestTok = tok;
+        best = k;
+      }
+    }
+    return shortenModelName(best);
+  }
+  return models && models.length > 0 ? shortenModelName(models[0]) : "";
+}
+
+function sessionCostText(sEnv: ReportEnvelopeDto): {
+  text: string;
+  muted: boolean;
+} {
+  if (sEnv.metering_badge.kind === "unmetered") {
+    return { text: "未计量", muted: true };
+  }
+  if (sEnv.metering_badge.kind === "lower_bound") {
+    return {
+      text: `≥ $${sEnv.report.cost.toFixed(2)}`,
+      muted: false,
+    };
+  }
+  return {
+    text: `$${sEnv.report.cost.toFixed(2)}`,
+    muted: sEnv.report.cost <= 0,
+  };
+}
+
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapBundleDto | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -133,13 +235,21 @@ export function App() {
   const [since, setSince] = useState<string>("");
   const [until, setUntil] = useState<string>("");
   const [hideEmptyProjects, setHideEmptyProjects] = useState<boolean>(true);
-  const [sidebarQuery, setSidebarQuery] = useState<string>("");
-  const [sidebarWidth, setSidebarWidth] = useState<number>(292);
+  const [projectQuery, setProjectQuery] = useState<string>("");
+  const [sessionQuery, setSessionQuery] = useState<string>("");
+  const [flagOnly, setFlagOnly] = useState<boolean>(false);
+  const [pinnedSessions, setPinnedSessions] = useState<string[]>([]);
+  const [flaggedSessions, setFlaggedSessions] = useState<string[]>([]);
+
+  const [sidebarWidth, setSidebarWidth] = useState<number>(296);
   const [resizingSidebar, setResizingSidebar] = useState<boolean>(false);
+  const [projectPaneRatio, setProjectPaneRatio] = useState<number>(0.38);
+  const [resizingSplit, setResizingSplit] = useState<boolean>(false);
 
   const [projects, setProjects] = useState<ProjectEntryDto[]>([]);
   const [loadingProjects, setLoadingProjects] = useState<boolean>(false);
   const [selectedRef, setSelectedRef] = useState<ProjectRef | null>(null);
+  const savedLastProjectRef = useRef<string | null>(null);
 
   const [analysis, setAnalysis] = useState<AnalyzedProjectDto | null>(null);
   const [analyzing, setAnalyzing] = useState<boolean>(false);
@@ -158,7 +268,10 @@ export function App() {
     projectRef: ProjectRef;
     sessionId: string;
   } | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const projectPaneRef = useRef<HTMLDivElement | null>(null);
+  const projectSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Modals
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -196,15 +309,32 @@ export function App() {
         if (b.native_sources.some((s) => s.id === savedSrc)) {
           setNativeSource(savedSrc);
         }
+        if (typeof b.ui_prefs.last_project === "string") {
+          savedLastProjectRef.current = b.ui_prefs.last_project;
+        }
+        if (Array.isArray(b.ui_prefs.pinned_sessions)) {
+          setPinnedSessions(
+            b.ui_prefs.pinned_sessions.map((x) => String(x)),
+          );
+        }
+        if (Array.isArray(b.ui_prefs.flagged_sessions)) {
+          setFlaggedSessions(
+            b.ui_prefs.flagged_sessions.map((x) => String(x)),
+          );
+        }
+        const savedRatio = Number(b.ui_prefs.sidebar_split_ratio);
+        if (Number.isFinite(savedRatio) && savedRatio >= 0.2 && savedRatio <= 0.75) {
+          setProjectPaneRatio(savedRatio);
+        }
       })
       .catch((err) => setBootError(String(err)));
   }, []);
 
-  // Draggable sidebar splitter
+  // Draggable horizontal sidebar width splitter
   useEffect(() => {
     if (!resizingSidebar) return;
     const onMove = (e: MouseEvent) => {
-      const next = Math.max(236, Math.min(440, e.clientX - 58));
+      const next = Math.max(240, Math.min(450, e.clientX - 58));
       setSidebarWidth(next);
     };
     const onUp = () => setResizingSidebar(false);
@@ -216,42 +346,30 @@ export function App() {
     };
   }, [resizingSidebar]);
 
-  // Global keyboard ergonomics: Ctrl+K Command Palette, Ctrl+F Search, Alt+Up/Down Session Stepping
+  // Draggable vertical splitter between Upper Project Pane and Lower Session Pane
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen((v) => !v);
-        return;
-      }
-      if (
-        showExplorer &&
-        (e.ctrlKey || e.metaKey) &&
-        e.key.toLowerCase() === "f"
-      ) {
-        if (document.activeElement?.tagName !== "INPUT") {
-          e.preventDefault();
-          searchInputRef.current?.focus();
-        }
-        return;
-      }
-      if (showExplorer && analysis && e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-        e.preventDefault();
-        const total = analysis.sessions.length;
-        if (total === 0) return;
-        setSelectedSessionIdx((prev) => {
-          if (e.key === "ArrowDown") {
-            if (prev === null) return 0;
-            return prev + 1 < total ? prev + 1 : null;
-          }
-          if (prev === null) return total - 1;
-          return prev - 1 >= 0 ? prev - 1 : null;
-        });
-      }
+    if (!resizingSplit) return;
+    let latestRatio = projectPaneRatio;
+    const onMove = (e: MouseEvent) => {
+      const box = splitContainerRef.current?.getBoundingClientRect();
+      if (!box || box.height <= 220) return;
+      const rel = (e.clientY - box.top) / box.height;
+      latestRatio = Math.max(0.2, Math.min(0.75, rel));
+      setProjectPaneRatio(latestRatio);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [showExplorer, analysis]);
+    const onUp = () => {
+      setResizingSplit(false);
+      desktopApi
+        .saveUiPrefs({ sidebar_split_ratio: Number(latestRatio.toFixed(3)) })
+        .catch(() => {});
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [resizingSplit]);
 
   // 2. Load project cards whenever active source changes in Plane 1 / Plane 2
   const refreshProjects = (srcOverride?: string, keepRef?: ProjectRef | null) => {
@@ -269,6 +387,19 @@ export function App() {
           );
           setSelectedRef(matched ? matched.project_ref : keepRef);
           return;
+        }
+        const savedUid = savedLastProjectRef.current;
+        if (savedUid) {
+          const restored = list.find(
+            (p) =>
+              p.has_sessions &&
+              (`${p.project_ref.source}:${p.project_ref.key}` === savedUid ||
+                p.project_ref.key === savedUid),
+          );
+          if (restored) {
+            setSelectedRef(restored.project_ref);
+            return;
+          }
         }
         const firstNonEmpty =
           list.find((p) => p.has_sessions) ?? list[0] ?? null;
@@ -357,22 +488,175 @@ export function App() {
     }
   };
 
+  const pinnedSet = useMemo(() => new Set(pinnedSessions), [pinnedSessions]);
+  const flaggedSet = useMemo(() => new Set(flaggedSessions), [flaggedSessions]);
+
+  const isSessionPinned = (meta: SessionMeta): boolean => {
+    const k = sessionMarkKey(meta);
+    return (
+      pinnedSet.has(k) ||
+      Boolean(meta.session_id && pinnedSet.has(meta.session_id))
+    );
+  };
+
+  const isSessionFlagged = (meta: SessionMeta): boolean => {
+    const k = sessionMarkKey(meta);
+    return (
+      flaggedSet.has(k) ||
+      Boolean(meta.session_id && flaggedSet.has(meta.session_id))
+    );
+  };
+
+  const togglePinSession = (meta: SessionMeta, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const k = sessionMarkKey(meta);
+    const sid = meta.session_id;
+    const currently = isSessionPinned(meta);
+    const next = currently
+      ? pinnedSessions.filter((x) => x !== k && x !== sid)
+      : [...pinnedSessions, k];
+    setPinnedSessions(next);
+    desktopApi.saveUiPrefs({ pinned_sessions: next }).catch(() => {});
+  };
+
+  const toggleFlagSession = (meta: SessionMeta, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const k = sessionMarkKey(meta);
+    const sid = meta.session_id;
+    const currently = isSessionFlagged(meta);
+    const next = currently
+      ? flaggedSessions.filter((x) => x !== k && x !== sid)
+      : [...flaggedSessions, k];
+    setFlaggedSessions(next);
+    desktopApi.saveUiPrefs({ flagged_sessions: next }).catch(() => {});
+  };
+
   const nonEmptyCount = useMemo(
     () => projects.filter((p) => p.has_sessions).length,
     [projects],
   );
 
   const filteredProjects = useMemo(() => {
-    const q = sidebarQuery.trim().toLowerCase();
+    const q = projectQuery.trim().toLowerCase();
     return projects.filter((p) => {
       if (hideEmptyProjects && !p.has_sessions) return false;
       if (!q) return true;
       return (
         p.project_ref.display_name.toLowerCase().includes(q) ||
-        p.project_ref.key.toLowerCase().includes(q)
+        p.project_ref.key.toLowerCase().includes(q) ||
+        (p.project_ref.cwd ?? "").toLowerCase().includes(q)
       );
     });
-  }, [projects, hideEmptyProjects, sidebarQuery]);
+  }, [projects, hideEmptyProjects, projectQuery]);
+
+  const visibleSessions = useMemo(() => {
+    if (!analysis) return [];
+    const q = sessionQuery.trim().toLowerCase();
+    const items = analysis.sessions
+      .map((env, origIdx) => ({
+        env,
+        origIdx,
+        pinned: isSessionPinned(env.report.meta),
+        flagged: isSessionFlagged(env.report.meta),
+      }))
+      .filter((item) => {
+        if (flagOnly && !item.flagged) return false;
+        if (!q) return true;
+        const m = item.env.report.meta;
+        const u = item.env.report.usage;
+        if ((m.title ?? "").toLowerCase().includes(q)) return true;
+        if ((m.session_id ?? "").toLowerCase().includes(q)) return true;
+        if (u.models.some((mod) => mod.toLowerCase().includes(q))) return true;
+        const orchUnits = item.env.report.orchestration?.units ?? [];
+        if (
+          orchUnits.some(
+            (ou) =>
+              (ou.title ?? "").toLowerCase().includes(q) ||
+              (ou.model ?? "").toLowerCase().includes(q) ||
+              (ou.provider_key ?? "").toLowerCase().includes(q) ||
+              (ou.provider_instance_id ?? "").toLowerCase().includes(q),
+          )
+        ) {
+          return true;
+        }
+        return false;
+      });
+    // Stable sort: pinned sessions first, preserving chronological analysis order within each group
+    return items.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  }, [analysis, sessionQuery, flagOnly, pinnedSet, flaggedSet]);
+
+  // Global keyboard ergonomics: Ctrl+K Command Palette, Ctrl+F Context Search, F5/Ctrl+R Refresh, Alt+Up/Down Session Stepping
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      if (
+        showExplorer &&
+        (e.key === "F5" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r"))
+      ) {
+        e.preventDefault();
+        refreshProjects(activeSource, selectedRef);
+        return;
+      }
+      if (
+        showExplorer &&
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "f"
+      ) {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (
+          activeEl &&
+          activeEl.tagName === "INPUT" &&
+          activeEl !== projectSearchInputRef.current &&
+          activeEl !== sessionSearchInputRef.current
+        ) {
+          return;
+        }
+        e.preventDefault();
+        if (
+          activeEl &&
+          projectPaneRef.current &&
+          projectPaneRef.current.contains(activeEl)
+        ) {
+          projectSearchInputRef.current?.focus();
+          projectSearchInputRef.current?.select();
+        } else {
+          sessionSearchInputRef.current?.focus();
+          sessionSearchInputRef.current?.select();
+        }
+        return;
+      }
+      if (
+        showExplorer &&
+        visibleSessions.length > 0 &&
+        e.altKey &&
+        (e.key === "ArrowDown" || e.key === "ArrowUp")
+      ) {
+        e.preventDefault();
+        setSelectedSessionIdx((prev) => {
+          const curPos =
+            prev === null
+              ? -1
+              : visibleSessions.findIndex((x) => x.origIdx === prev);
+          if (e.key === "ArrowDown") {
+            if (curPos < 0) return visibleSessions[0].origIdx;
+            return curPos + 1 < visibleSessions.length
+              ? visibleSessions[curPos + 1].origIdx
+              : null;
+          }
+          if (curPos < 0) {
+            return visibleSessions[visibleSessions.length - 1].origIdx;
+          }
+          return curPos - 1 >= 0 ? visibleSessions[curPos - 1].origIdx : null;
+        });
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showExplorer, visibleSessions, activeSource, selectedRef]);
 
   const activeEnvelope = useMemo(() => {
     if (!analysis) return null;
@@ -672,20 +956,7 @@ export function App() {
                   </div>
                 )}
 
-                <input
-                  ref={searchInputRef}
-                  type="search"
-                  className="input"
-                  placeholder={
-                    route === "orchestration"
-                      ? "搜索编排项目或工作区… (Ctrl+F)"
-                      : "搜索项目目录… (Ctrl+F)"
-                  }
-                  value={sidebarQuery}
-                  onChange={(e) => setSidebarQuery(e.target.value)}
-                />
-
-                {/* Clean Quick Date Filter Strip (replaces raw browser mm/dd/yyyy boxes) */}
+                {/* Clean Quick Date Filter Strip */}
                 <div className="pill-strip" title="按会话时间范围过滤">
                   {(
                     [
@@ -725,152 +996,385 @@ export function App() {
                 </label>
               </div>
 
-              {/* Project & Session Tree */}
-              <div className="wb-sidebar-list">
-                {loadingProjects ? (
-                  <div
-                    style={{
-                      padding: 16,
-                      fontSize: 12,
-                      color: "var(--fg-muted)",
-                    }}
-                  >
-                    正在扫描本地会话目录…
+              {/* Separated Two-Pane Split: Upper = Projects, Lower = Sessions */}
+              <div ref={splitContainerRef} className="wb-sidebar-split">
+                {/* Upper Pane: Projects */}
+                <div
+                  ref={projectPaneRef}
+                  className="wb-pane"
+                  style={{
+                    height: `${(projectPaneRatio * 100).toFixed(1)}%`,
+                    flexShrink: 0,
+                  }}
+                >
+                  <div className="wb-pane-header">
+                    <div className="wb-pane-title">
+                      <Folder size={13} style={{ color: "var(--fg-secondary)" }} />
+                      <span>项目</span>
+                      <span className="wb-pane-count tcer-num">
+                        {filteredProjects.length}
+                      </span>
+                    </div>
+                    <div className="wb-pane-tools">
+                      <input
+                        ref={projectSearchInputRef}
+                        type="search"
+                        className="wb-pane-search"
+                        placeholder="搜项目…"
+                        title="按项目名或路径过滤（Esc 清空）"
+                        value={projectQuery}
+                        onChange={(e) => setProjectQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape" && projectQuery) {
+                            e.stopPropagation();
+                            setProjectQuery("");
+                          }
+                        }}
+                      />
+                    </div>
                   </div>
-                ) : filteredProjects.length === 0 ? (
-                  <div
-                    style={{
-                      padding: 16,
-                      fontSize: 12,
-                      color: "var(--fg-muted)",
-                    }}
-                  >
-                    当前筛选条件下暂无非空项目。
+
+                  <div className="wb-pane-scroll">
+                    {loadingProjects ? (
+                      <div
+                        style={{
+                          padding: "14px 10px",
+                          fontSize: 12,
+                          color: "var(--fg-muted)",
+                        }}
+                      >
+                        正在扫描本地会话目录…
+                      </div>
+                    ) : filteredProjects.length === 0 ? (
+                      <div
+                        style={{
+                          padding: "14px 10px",
+                          fontSize: 12,
+                          color: "var(--fg-muted)",
+                        }}
+                      >
+                        当前筛选条件下暂无非空项目。
+                      </div>
+                    ) : (
+                      filteredProjects.map((entry) => {
+                        const isSelectedProj =
+                          selectedRef?.key === entry.project_ref.key &&
+                          selectedRef?.source === entry.project_ref.source;
+                        return (
+                          <button
+                            key={`${entry.project_ref.source}:${entry.project_ref.key}`}
+                            type="button"
+                            className={`tree-item ${
+                              isSelectedProj ? "active" : ""
+                            } ${route === "orchestration" ? "orch" : ""} ${
+                              !entry.has_sessions ? "empty" : ""
+                            }`}
+                            title={
+                              entry.project_ref.cwd
+                                ? `${entry.project_ref.display_name}\n${entry.project_ref.cwd}`
+                                : entry.project_ref.key
+                            }
+                            onClick={() => {
+                              if (isSelectedProj) {
+                                // Smart return: if in session view, clicking current project clears session selection without re-scanning
+                                if (selectedSessionIdx !== null) {
+                                  setSelectedSessionIdx(null);
+                                } else {
+                                  runAnalyze(entry.project_ref);
+                                }
+                              } else {
+                                setSelectedRef(entry.project_ref);
+                                const uid = `${entry.project_ref.source}:${entry.project_ref.key}`;
+                                savedLastProjectRef.current = uid;
+                                desktopApi
+                                  .saveUiPrefs({ last_project: uid })
+                                  .catch(() => {});
+                              }
+                            }}
+                          >
+                            <div
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                fontWeight: isSelectedProj ? 650 : 500,
+                              }}
+                            >
+                              {entry.project_ref.display_name}
+                            </div>
+                            {entry.latest_activity_ms && (
+                              <span
+                                className="tcer-num"
+                                style={{
+                                  fontSize: 10.5,
+                                  color: "var(--fg-muted)",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {new Date(
+                                  entry.latest_activity_ms,
+                                ).toLocaleDateString("zh-CN", {
+                                  month: "2-digit",
+                                  day: "2-digit",
+                                })}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
                   </div>
-                ) : (
-                  filteredProjects.map((entry) => {
-                    const isSelectedProj =
-                      selectedRef?.key === entry.project_ref.key &&
-                      selectedRef?.source === entry.project_ref.source;
-                    return (
-                      <div key={`${entry.project_ref.source}:${entry.project_ref.key}`}>
+                </div>
+
+                {/* Draggable Vertical Splitter between Project Pane and Session Pane */}
+                <div
+                  className={`wb-v-resizer ${resizingSplit ? "dragging" : ""}`}
+                  title="上下拖拽调节项目与会话列表高度（双击恢复默认比例）"
+                  onMouseDown={() => setResizingSplit(true)}
+                  onDoubleClick={() => {
+                    setProjectPaneRatio(0.38);
+                    desktopApi
+                      .saveUiPrefs({ sidebar_split_ratio: 0.38 })
+                      .catch(() => {});
+                  }}
+                />
+
+                {/* Lower Pane: Sessions / Orchestration Flows */}
+                <div className="wb-pane" style={{ flex: 1 }}>
+                  <div className="wb-pane-header">
+                    <div className="wb-pane-title">
+                      {route === "orchestration" ? (
+                        <GitBranch
+                          size={13}
+                          style={{ color: "var(--accent-orch-bright)" }}
+                        />
+                      ) : (
+                        <MessageSquare
+                          size={13}
+                          style={{ color: "var(--fg-secondary)" }}
+                        />
+                      )}
+                      <span>
+                        {route === "orchestration" ? "编排任务" : "会话"}
+                      </span>
+                      <span
+                        className="wb-pane-count tcer-num"
+                        title={
+                          analysis
+                            ? `可见 ${visibleSessions.length} / 共 ${analysis.n_sessions}`
+                            : "0"
+                        }
+                      >
+                        {analysis ? visibleSessions.length : 0}
+                      </span>
+                    </div>
+
+                    <div className="wb-pane-tools">
+                      {selectedSessionIdx !== null && (
                         <button
                           type="button"
-                          className={`tree-item ${
-                            isSelectedProj ? "active" : ""
-                          } ${route === "orchestration" ? "orch" : ""} ${
-                            !entry.has_sessions ? "empty" : ""
-                          }`}
-                          title={entry.project_ref.key}
-                          onClick={() => setSelectedRef(entry.project_ref)}
+                          className="btn btn-xs"
+                          title="取消选中单会话，返回项目全量汇总视角"
+                          onClick={() => setSelectedSessionIdx(null)}
                         >
-                          <div
-                            style={{
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                              fontWeight: isSelectedProj ? 650 : 500,
-                            }}
-                          >
-                            {entry.project_ref.display_name}
-                          </div>
-                          {entry.latest_activity_ms && (
-                            <span
-                              className="tcer-num"
-                              style={{ fontSize: 10.5, color: "var(--fg-muted)", flexShrink: 0 }}
-                            >
-                              {new Date(entry.latest_activity_ms).toLocaleDateString(
-                                "zh-CN",
-                                { month: "2-digit", day: "2-digit" },
-                              )}
-                            </span>
-                          )}
+                          回汇总
                         </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`wb-pane-icon-btn ${flagOnly ? "active" : ""}`}
+                        title={flagOnly ? "显示全部会话" : "只看红旗标记会话"}
+                        onClick={() => setFlagOnly((v) => !v)}
+                      >
+                        <Flag size={12} />
+                      </button>
+                      <input
+                        ref={sessionSearchInputRef}
+                        type="search"
+                        className="wb-pane-search"
+                        placeholder="搜会话… (Ctrl+F)"
+                        title="按标题、会话 ID 或模型过滤（Ctrl+F 聚焦，Esc 清空）"
+                        value={sessionQuery}
+                        onChange={(e) => setSessionQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape" && sessionQuery) {
+                            e.stopPropagation();
+                            setSessionQuery("");
+                          }
+                        }}
+                      />
+                    </div>
+                  </div>
 
-                        {/* Nested Session / Flow List under Active Project */}
-                        {isSelectedProj && analysis && (
+                  <div className="wb-pane-scroll">
+                    {analyzing && !analysis ? (
+                      <div
+                        style={{
+                          padding: "14px 10px",
+                          fontSize: 12,
+                          color: "var(--fg-muted)",
+                        }}
+                      >
+                        正在加载项目会话…
+                      </div>
+                    ) : !analysis ? (
+                      <div
+                        style={{
+                          padding: "14px 10px",
+                          fontSize: 12,
+                          color: "var(--fg-muted)",
+                        }}
+                      >
+                        请在上方选择一个项目。
+                      </div>
+                    ) : visibleSessions.length === 0 ? (
+                      <div
+                        style={{
+                          padding: "14px 10px",
+                          fontSize: 12,
+                          color: "var(--fg-muted)",
+                        }}
+                      >
+                        {analysis.n_sessions === 0
+                          ? "当前项目在所选时间范围内暂无会话。"
+                          : "没有匹配当前过滤条件的会话。"}
+                      </div>
+                    ) : (
+                      visibleSessions.map((item) => {
+                        const { env: sEnv, origIdx, pinned, flagged } = item;
+                        const rep = sEnv.report;
+                        const m = rep.meta;
+                        const u = rep.usage;
+                        const isSelected = selectedSessionIdx === origIdx;
+                        const title =
+                          m.title ||
+                          m.session_id?.slice(0, 12) ||
+                          `会话 #${origIdx + 1}`;
+                        const timeLabel = fmtShortSessionTime(
+                          u.ended_at ?? u.started_at,
+                        );
+                        const modelShort = dominantModelLabel(
+                          u.models,
+                          u.per_model,
+                        );
+                        const durShort = fmtCompactDuration(
+                          u.session_duration_ms,
+                          u.started_at,
+                          u.ended_at,
+                        );
+                        const costInfo = sessionCostText(sEnv);
+                        const netLoc = rep.net_loc ?? 0;
+                        const tipLines = [
+                          title,
+                          m.session_id ? `ID: ${m.session_id}` : "",
+                          u.models.length > 0
+                            ? `模型: ${u.models.join(", ")}`
+                            : "",
+                          `轮次: ${u.assistant_msgs}  提问: ${u.user_msgs}  净增: ${netLoc >= 0 ? `+${netLoc}` : netLoc} 行`,
+                          "单击选中（再次单击返回项目汇总），双击直接打开对话记录",
+                        ]
+                          .filter(Boolean)
+                          .join("\n");
+
+                        return (
                           <div
-                            style={{
-                              marginLeft: 10,
-                              paddingLeft: 8,
-                              borderLeft: "1px solid var(--border-subtle)",
-                              marginTop: 4,
-                              marginBottom: 8,
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: 2,
+                            key={`${m.path}-${m.session_id ?? origIdx}`}
+                            role="button"
+                            tabIndex={0}
+                            className={`session-card ${
+                              isSelected ? "active" : ""
+                            } ${route === "orchestration" ? "orch" : ""}`}
+                            title={tipLines}
+                            onClick={() =>
+                              setSelectedSessionIdx((prev) =>
+                                prev === origIdx ? null : origIdx,
+                              )
+                            }
+                            onDoubleClick={() => {
+                              setSelectedSessionIdx(origIdx);
+                              setStageTab("transcript");
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setSelectedSessionIdx((prev) =>
+                                  prev === origIdx ? null : origIdx,
+                                );
+                              }
                             }}
                           >
-                            <button
-                              type="button"
-                              className={`tree-item ${
-                                selectedSessionIdx === null ? "active" : ""
-                              } ${route === "orchestration" ? "orch" : ""}`}
-                              style={{ fontSize: 12, padding: "5px 8px" }}
-                              onClick={() => setSelectedSessionIdx(null)}
-                            >
-                              <span>
-                                ★ 项目汇总 ({analysis.n_sessions}{" "}
-                                {route === "orchestration" ? "条编排流" : "个会话"})
+                            <div className="session-card-row1">
+                              <span className="tcer-num">{timeLabel}</span>
+                              <span
+                                className={`session-card-marks ${
+                                  pinned || flagged ? "has-mark" : ""
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  className={`session-mark-btn ${
+                                    pinned ? "pinned" : ""
+                                  }`}
+                                  title={pinned ? "取消置顶" : "置顶该会话"}
+                                  onClick={(e) => togglePinSession(m, e)}
+                                >
+                                  <Pin size={11} />
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`session-mark-btn ${
+                                    flagged ? "flagged" : ""
+                                  }`}
+                                  title={flagged ? "取消红旗标记" : "标记红旗"}
+                                  onClick={(e) => toggleFlagSession(m, e)}
+                                >
+                                  <Flag size={11} />
+                                </button>
+                              </span>
+                            </div>
+
+                            <div className="session-card-title">{title}</div>
+
+                            <div className="session-card-row3">
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 7,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {modelShort && <span>{modelShort}</span>}
+                                {durShort && (
+                                  <span
+                                    className="tcer-num"
+                                    style={{ color: "var(--fg-muted)" }}
+                                  >
+                                    {durShort}
+                                  </span>
+                                )}
                               </span>
                               <span
                                 className="tcer-num"
                                 style={{
-                                  fontSize: 11,
-                                  color: "var(--metric-cost)",
+                                  color: costInfo.muted
+                                    ? "var(--fg-muted)"
+                                    : "var(--metric-cost)",
                                   fontWeight: 600,
+                                  flexShrink: 0,
                                 }}
                               >
-                                ${analysis.aggregate.report.cost.toFixed(2)}
+                                {costInfo.text}
                               </span>
-                            </button>
-
-                            {analysis.sessions.map((sEnv, idx) => {
-                              const m = sEnv.report.meta;
-                              const title =
-                                m.title ||
-                                m.session_id?.slice(0, 12) ||
-                                `#${idx + 1}`;
-                              return (
-                                <button
-                                  key={`${m.path}-${m.session_id ?? idx}`}
-                                  type="button"
-                                  className={`tree-item ${
-                                    selectedSessionIdx === idx ? "active" : ""
-                                  } ${route === "orchestration" ? "orch" : ""}`}
-                                  style={{ fontSize: 11.5, padding: "5px 8px" }}
-                                  onClick={() => setSelectedSessionIdx(idx)}
-                                >
-                                  <span
-                                    style={{
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                    title={title}
-                                  >
-                                    {title}
-                                  </span>
-                                  <span
-                                    className="tcer-num"
-                                    style={{
-                                      fontSize: 10.5,
-                                      color: "var(--metric-cost)",
-                                      opacity: 0.9,
-                                      flexShrink: 0,
-                                    }}
-                                  >
-                                    ${sEnv.report.cost.toFixed(2)}
-                                  </span>
-                                </button>
-                              );
-                            })}
+                            </div>
                           </div>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
               </div>
             </aside>
 
@@ -878,7 +1382,7 @@ export function App() {
               className={`wb-resizer ${resizingSidebar ? "dragging" : ""}`}
               title="拖拽调节侧栏宽度（双击恢复默认）"
               onMouseDown={() => setResizingSidebar(true)}
-              onDoubleClick={() => setSidebarWidth(292)}
+              onDoubleClick={() => setSidebarWidth(296)}
             />
           </>
         )}
@@ -903,10 +1407,31 @@ export function App() {
                         source={analysis.source}
                         label={analysis.source_label}
                       />
-                      <strong style={{ fontSize: 14 }}>
-                        {analysis.project_ref?.display_name ||
-                          analysis.project_hash}
-                      </strong>
+                      {selectedSessionIdx !== null ? (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          title="点击返回项目汇总视角"
+                          style={{
+                            border: "none",
+                            padding: "2px 6px",
+                            borderRadius: 5,
+                            fontSize: 14,
+                            fontWeight: 700,
+                            color: "var(--fg-primary)",
+                            cursor: "pointer",
+                          }}
+                          onClick={() => setSelectedSessionIdx(null)}
+                        >
+                          {analysis.project_ref?.display_name ||
+                            analysis.project_hash}
+                        </button>
+                      ) : (
+                        <strong style={{ fontSize: 14 }}>
+                          {analysis.project_ref?.display_name ||
+                            analysis.project_hash}
+                        </strong>
+                      )}
                       <span style={{ color: "var(--fg-muted)" }}>/</span>
                       <span style={{ color: "var(--fg-secondary)" }}>
                         {selectedSessionIdx === null
