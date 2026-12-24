@@ -1,0 +1,17 @@
+[package]
+name = "tcer-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TCER team telemetry & concept alignment HTTP server"
+
+[[bin]]
+name = "tcer-server"
+path = "src/main.rs"
+
+[dependencies]
+tcer-core = { path = "../tcer-core" }
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true

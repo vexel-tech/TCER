@@ -1,0 +1,17 @@
+[package]
+name = "tcer-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TCER closed-loop audit, 8-source coverage census, and Python differential oracle CLI"
+
+[[bin]]
+name = "tcer-audit"
+path = "src/main.rs"
+
+[dependencies]
+tcer-core = { path = "../tcer-core" }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

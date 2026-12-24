@@ -1,0 +1,9 @@
+{
+  "name": "@tcer/desktop",
+  "version": "3.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@tcer/ui": "workspace:*"
+  }
+}

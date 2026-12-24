@@ -1,0 +1,16 @@
+//! TCER Core — Token-to-Code Efficiency Ratio unified telemetry engine.
+//!
+//! Shared pure-Rust core powering the Tauri v2 desktop workbench (`tcer-desktop`),
+//! closed-loop/coverage/differential audit CLI (`tcer-audit`), and Axum team server
+//! (`tcer-server`).
+
+pub mod format;
+pub mod loc;
+pub mod metric_defs;
+pub mod metrics;
+pub mod models;
+pub mod parse_util;
+pub mod pricing;
+pub mod user_input;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

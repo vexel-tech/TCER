@@ -1,0 +1,19 @@
+[package]
+name = "tcer-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TCER Workbench 3.0 Tauri v2 desktop host"
+
+[lib]
+name = "tcer_desktop_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tcer"
+path = "src/main.rs"
+
+[dependencies]
+tcer-core = { path = "../tcer-core" }
+serde.workspace = true
+serde_json.workspace = true
