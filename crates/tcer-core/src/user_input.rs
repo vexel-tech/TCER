@@ -329,6 +329,10 @@ pub fn read_user_messages_timed(
             _ => Vec::new(),
         },
         "antigravity" => crate::readers::antigravity::read_user_messages_timed(p),
+        "t3" => match session_id {
+            Some(tid) if !tid.is_empty() => crate::readers::t3::read_user_messages_timed(p, tid),
+            _ => Vec::new(),
+        },
         _ => Vec::new(),
     }
 }

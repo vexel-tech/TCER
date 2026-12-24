@@ -701,8 +701,10 @@ pub struct ExecutionReconciliation {
     pub key: String,
     pub native_id: String,
     pub source: String,
-    /// `consistent` / `native_detailed` / `native_covering` / `divergent` / `native_missing` / `unavailable`
+    /// `consistent` / `native_detailed` / `native_covering` / `divergent` / `native_missing` / `native_authoritative`
     pub status: String,
+    pub t3_usage: Option<TokenUsage>,
+    pub native_usage: Option<TokenUsage>,
     pub note: String,
     pub t3_tokens: i64,
     pub native_tokens: i64,

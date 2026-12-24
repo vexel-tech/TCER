@@ -8,6 +8,7 @@ pub mod codex;
 pub mod omp;
 pub mod opencode;
 pub mod pi;
+pub mod t3;
 
 use crate::models::ProjectRef;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
@@ -168,15 +169,15 @@ pub fn parse_json_line_lossy(raw: &[u8]) -> Option<Value> {
     serde_json::from_str::<Value>(&lossy).ok()
 }
 
-// Temporary Step-2 stubs wired cleanly to `readers::t3` in Step 3.
+// Wired to `readers::t3` Orchestration Flow reader.
 pub(crate) fn t3_list_project_refs() -> Vec<ProjectRef> {
-    Vec::new()
+    t3::list_project_refs()
 }
 
-pub(crate) fn t3_has_sessions(_r: &ProjectRef) -> bool {
-    false
+pub(crate) fn t3_has_sessions(r: &ProjectRef) -> bool {
+    !t3::sessions_for_ref(r).is_empty()
 }
 
-pub(crate) fn t3_latest_activity_ms(_r: &ProjectRef) -> Option<i64> {
-    None
+pub(crate) fn t3_latest_activity_ms(r: &ProjectRef) -> Option<i64> {
+    t3::latest_activity_ms_for_ref(r)
 }

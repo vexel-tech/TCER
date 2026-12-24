@@ -1,18 +1,20 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use tcer_core::analyze::{self, AnalyzeOptions};
 use tcer_core::cache;
+use tcer_core::cross_source;
 use tcer_core::loc::{self, LocAccumulator};
 use tcer_core::metric_defs;
 use tcer_core::metrics::{self, ComputeOptions};
-use tcer_core::models::{SessionMeta, TokenUsage, ToolOp, TurnStat};
+use tcer_core::models::{NativeExecutionRef, SessionMeta, SourcePlane, TokenUsage, ToolOp, TurnStat};
 use tcer_core::paths;
 use tcer_core::pricing;
-use tcer_core::readers::{antigravity, claude, codex, omp, opencode, pi};
+use tcer_core::readers::{antigravity, claude, codex, omp, opencode, pi, t3};
 use tcer_core::user_input;
 
 #[derive(Parser, Debug)]
@@ -922,8 +924,10 @@ for k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "OPENCODE_DATA_DIR", "OPENCODE_DATA
     os.environ.pop(k, None)
 
 from tcer.core import (
+    analyze,
     antigravity_reader,
     codex_reader,
+    cross_source,
     file_cache,
     loc,
     models,
@@ -932,6 +936,7 @@ from tcer.core import (
     paths,
     pi_reader,
     reader,
+    t3_reader,
     user_input,
 )
 
@@ -939,6 +944,7 @@ file_cache.set_disk_enabled(False)
 file_cache.clear()
 paths.reset_claude_roots_cache()
 antigravity_reader.reset_summaries_cache()
+cross_source.clear_cache()
 
 ws_dir = sandbox / "work" / "TCER"
 ws_dir.mkdir(parents=True, exist_ok=True)
@@ -1271,6 +1277,198 @@ init_agy_conv(
     [gen_blob("gemini-3.1-pro", 9999, 9999, 0, 0, "rid_bak")],
     [(0, 15, 3, ts_meta(1735000030), b"")]
 )
+# Also add memory file under Claude project to test memory_files discovery in analyze_project!
+(c_proj / "memory").mkdir(parents=True, exist_ok=True)
+(c_proj / "memory" / "MEMORY.md").write_text("# Memory\n", encoding="utf-8")
+
+# 7. T3 Orchestration Flow fixture (~/.t3/userdata/statev2.sqlite)
+t3_dir = sandbox / ".t3" / "userdata"
+t3_dir.mkdir(parents=True, exist_ok=True)
+t3_db = t3_dir / "statev2.sqlite"
+with sqlite3.connect(t3_db) as con:
+    con.executescript("""
+        CREATE TABLE projection_projects (
+            project_id TEXT PRIMARY KEY,
+            title TEXT,
+            workspace_root TEXT,
+            deleted_at TEXT,
+            archived_at TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_threads (
+            thread_id TEXT PRIMARY KEY,
+            project_id TEXT,
+            title TEXT,
+            default_provider TEXT,
+            provider_instance_id TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            deleted_at TEXT,
+            payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_threads (
+            provider_thread_id TEXT PRIMARY KEY,
+            thread_id TEXT,
+            provider TEXT,
+            provider_instance_id TEXT,
+            first_run_ordinal INTEGER,
+            payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_sessions (
+            session_id TEXT PRIMARY KEY,
+            thread_id TEXT,
+            model TEXT,
+            updated_at TEXT,
+            payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_provider_turns (
+            provider_turn_id TEXT PRIMARY KEY,
+            thread_id TEXT,
+            provider_thread_id TEXT,
+            ordinal INTEGER,
+            status TEXT,
+            started_at TEXT,
+            completed_at TEXT,
+            payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_turn_items (
+            item_id TEXT PRIMARY KEY,
+            thread_id TEXT,
+            provider_turn_id TEXT,
+            ordinal INTEGER,
+            type TEXT,
+            status TEXT,
+            payload_json TEXT
+        );
+        CREATE TABLE orchestration_v2_projection_subagents (
+            subagent_id TEXT PRIMARY KEY,
+            thread_id TEXT,
+            run_id TEXT,
+            parent_node_id TEXT,
+            provider TEXT,
+            driver TEXT,
+            provider_instance_id TEXT,
+            child_thread_id TEXT,
+            origin TEXT,
+            status TEXT,
+            started_at TEXT,
+            completed_at TEXT,
+            payload_json TEXT
+        );
+    """)
+    con.execute("INSERT INTO projection_projects VALUES (?,?,?,?,?)",
+                ("p-tcer", "TCER Orchestration", ws_str, None, None))
+    # Root orchestration thread
+    con.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?,?)",
+                ("t3-root-1", "p-tcer", "T3 Multi-Agent Refactor", "claudeAgent", "claudeAgent_default",
+                 "2026-12-20T12:00:00Z", "2026-12-20T12:05:00Z", None,
+                 json.dumps({"modelSelection": {"model": "claude-opus-4-8"}})))
+    # Imported external thread decoy — MUST be skipped!
+    con.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?,?)",
+                ("import:claudeAgent:c-sess-1", "p-tcer", "Imported Copy", "claudeAgent", "claudeAgent",
+                 "2026-12-20T12:00:00Z", "2026-12-20T12:05:00Z", None, json.dumps({})))
+    # Delegated child thread (subagent) + grandchild thread
+    con.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?,?)",
+                ("t3-child-1", "p-tcer", "AGY Delegated Verifier", "antigravity", "antigravity",
+                 "2026-12-20T12:01:00Z", "2026-12-20T12:03:00Z", None,
+                 json.dumps({"lineage": {"relationshipToParent": "subagent"}, "modelSelection": {"model": "gemini-3.1-pro"}})))
+    con.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?,?)",
+                ("t3-grandchild-1", "p-tcer", "Internal Task Helper", "claudeAgent", "claudeAgent",
+                 "2026-12-20T12:02:00Z", "2026-12-20T12:02:30Z", None,
+                 json.dumps({"lineage": {"relationshipToParent": "subagent"}, "modelSelection": {"model": "claude-haiku-4-5"}})))
+
+    # Provider handoff segments on root: claudeAgent (native_detailed vs c-sess-1 main) -> missing strong ref
+    con.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?,?)",
+                ("pt-claude-1", "t3-root-1", "claudeAgent", "claudeAgent_default", 1,
+                 json.dumps({"providerInstanceId": "claudeAgent_default",
+                             "nativeThreadRef": {"nativeId": "c-sess-1", "driver": "claudeAgent", "strength": "strong"}})))
+    con.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?,?)",
+                ("pt-missing-2", "t3-root-1", "claudeAgent", "claudeAgent_default", 2,
+                 json.dumps({"providerInstanceId": "claudeAgent_default",
+                             "nativeThreadRef": {"nativeId": "missing-claude-id", "driver": "claudeAgent", "strength": "strong"}})))
+    # Provider thread on child pointing to local Antigravity root `agy-root` (native_covering + cid_w Write LOC overlap!)
+    con.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?,?,?,?,?)",
+                ("pt-agy-child", "t3-child-1", "antigravity", "antigravity", 1,
+                 json.dumps({"providerInstanceId": "antigravity",
+                             "nativeThreadRef": {"nativeId": "agy-root", "driver": "antigravity", "strength": "strong"}})))
+
+    # Subagent delegation edges: root -> child -> grandchild
+    con.execute("INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("sa-1", "t3-root-1", "run-1", "node-1", "antigravity", "antigravity", "antigravity",
+                 "t3-child-1", "delegate_task", "completed", "2026-12-20T12:01:00Z", "2026-12-20T12:03:00Z",
+                 json.dumps({"title": "AGY Delegated Verifier", "model": "gemini-3.1-pro"})))
+    con.execute("INSERT INTO orchestration_v2_projection_subagents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("sa-2", "t3-child-1", "run-2", "node-2", "claudeAgent", "claudeAgent", "claudeAgent",
+                 "t3-grandchild-1", "delegate_task", "completed", "2026-12-20T12:02:00Z", "2026-12-20T12:02:30Z",
+                 json.dumps({"nativeTaskRef": {"nativeId": "internal-task-9", "driver": "claudeAgent", "strength": "strong"}})))
+
+    # Provider turns:
+    # 1) Root pt-claude-1: matches c-sess-1 main file tokens (in=800+1800=2600 gross without cacheRead split -> native_detailed!, cw=200, out=350)
+    con.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES (?,?,?,?,?,?,?,?)",
+                ("turn-r1", "t3-root-1", "pt-claude-1", 1, "completed",
+                 "2026-12-20T12:00:01Z", "2026-12-20T12:00:20Z",
+                 json.dumps({"turnTokenUsage": {
+                     "usageStatus": "complete",
+                     "models": ["claude-opus-4-8"],
+                     "inputTokens": 2800,
+                     "cachedInputTokens": 0,
+                     "cacheCreationTokens": 200,
+                     "outputTokens": 350,
+                     "reasoningTokens": 50,
+                     "otherUsage": {"inputTokens": 45, "outputTokens": 15}
+                 }})))
+    # 2) Root pt-missing-2: unavailable turn (must increment empty_usage_skipped, never fabricate 0!)
+    con.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES (?,?,?,?,?,?,?,?)",
+                ("turn-r2", "t3-root-1", "pt-missing-2", 2, "completed",
+                 "2026-12-20T12:03:10Z", "2026-12-20T12:03:20Z",
+                 json.dumps({"turnTokenUsage": {"usageStatus": "unavailable"}})))
+    # 3) Child pt-agy-child: partial turn strictly covered by agy-root folded usage (native_covering!)
+    con.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES (?,?,?,?,?,?,?,?)",
+                ("turn-c1", "t3-child-1", "pt-agy-child", 1, "completed",
+                 "2026-12-20T12:01:02Z", "2026-12-20T12:02:50Z",
+                 json.dumps({"turnTokenUsage": {
+                     "usageStatus": "partial",
+                     "models": ["gemini-3.1-pro"],
+                     "inputTokens": 2000,
+                     "cachedInputTokens": 1000,
+                     "cacheCreationTokens": 0,
+                     "outputTokens": 250,
+                     "reasoningTokens": 40
+                 }})))
+
+    # Turn items:
+    hunk_diff = "--- a/docs/plan.md\n+++ b/docs/plan.md\n@@ -1,2 +1,3 @@\n keep\n---old-bullet\n+++new-bullet\n+extra\n"
+    agy_match_diff = "--- /dev/null\n+++ b/src/agy.rs\n@@ -0,0 +1,2 @@\n+pub fn agy() {}\n+pub fn two() {}\n"
+    items_data = [
+        ("it-1", "t3-root-1", "turn-r1", 1, "user_message", "completed",
+         {"text": "请重构核心模块", "createdBy": "user", "providerThreadId": "pt-claude-1", "startedAt": "2026-12-20T12:00:00.500Z"}),
+        ("it-2", "t3-root-1", "turn-r1", 2, "reasoning", "completed",
+         {"text": "thinking...", "startedAt": "2026-12-20T12:00:02Z", "completedAt": "2026-12-20T12:00:03Z"}),
+        ("it-3", "t3-root-1", "turn-r1", 3, "dynamic_tool", "completed",
+         {"toolName": "firecrawl.scrape", "toolSource": {"key": "mcp:firecrawl"}, "input": {"url": "https://example.com"}, "output": "ok", "startedAt": "2026-12-20T12:00:03Z", "completedAt": "2026-12-20T12:00:04Z"}),
+        ("it-4", "t3-root-1", "turn-r1", 4, "dynamic_tool", "completed",
+         {"toolName": "called delegate-task from t3-code", "input": {"target": "agy"}, "output": "spawned", "startedAt": "2026-12-20T12:00:04Z", "completedAt": "2026-12-20T12:00:05Z"}),
+        ("it-5", "t3-root-1", "turn-r1", 5, "command_execution", "completed",
+         {"input": "cargo test", "exitCode": 1, "output": "test failed", "startedAt": "2026-12-20T12:00:05Z", "completedAt": "2026-12-20T12:00:06Z"}),
+        ("it-6", "t3-root-1", "turn-r1", 6, "file_change", "completed",
+         {"fileName": "docs/plan.md", "diffStr": hunk_diff, "startedAt": "2026-12-20T12:00:06Z", "completedAt": "2026-12-20T12:00:07Z"}),
+        ("it-7", "t3-root-1", "turn-r1", 7, "file_change", "failed",
+         {"fileName": "docs/ignored.md", "diffStr": hunk_diff}),
+        ("it-8", "t3-root-1", "turn-r1", 8, "assistant_message", "completed",
+         {"text": "编排完成", "startedAt": "2026-12-20T12:00:08Z", "completedAt": "2026-12-20T12:00:10Z"}),
+        # Child agent-dispatched prompt (createdBy='agent' -> must NOT count as human user_msgs!)
+        ("it-c1", "t3-child-1", "turn-c1", 1, "user_message", "completed",
+         {"text": "Delegated instructions from orchestrator", "createdBy": "agent", "startedAt": "2026-12-20T12:01:01Z"}),
+        # Child human follow-up matching agy-root prompt timestamp (1735000001000 ms = 2024-12-24T00:26:41Z)
+        ("it-c2", "t3-child-1", "turn-c1", 2, "user_message", "completed",
+         {"text": "构建 Antigravity 解析器", "createdBy": "user", "startedAt": "2024-12-24T00:26:41.500Z"}),
+        # Child file_change carrying strong nativeItemRef "cid_w" matching Antigravity's write_to_file!
+        ("it-c3", "t3-child-1", "turn-c1", 3, "file_change", "completed",
+         {"fileName": "src/agy.rs", "diffStr": agy_match_diff,
+          "nativeItemRef": {"nativeId": "cid_w", "strength": "strong"}}),
+    ]
+    for iid, tid, ptid, ord_i, itype, st, pl in items_data:
+        con.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?,?,?,?,?,?,?)",
+                    (iid, tid, ptid, ord_i, itype, st, json.dumps(pl, ensure_ascii=False)))
 
 def ser_usage(u):
     d = dataclasses.asdict(u)
@@ -1309,7 +1507,86 @@ def ser_ref(r):
         "latest_activity_ms": paths.project_latest_activity_ms(r),
     }
 
-all_refs = [r for r in paths.list_project_refs("all") if r.source not in ("devin", "t3")]
+def ser_recon(rc):
+    return {
+        "key": rc.key,
+        "native_id": rc.native_id,
+        "source": rc.source,
+        "status": rc.status,
+        "note": rc.note,
+        "t3_loc_added": rc.t3_loc_added,
+        "t3_loc_deleted": rc.t3_loc_deleted,
+        "native_loc_added": rc.native_loc_added,
+        "native_loc_deleted": rc.native_loc_deleted,
+        "loc_status": rc.loc_status,
+        "loc_overlap_added": rc.loc_overlap_added,
+        "loc_overlap_deleted": rc.loc_overlap_deleted,
+        "loc_matched_events": rc.loc_matched_events,
+        "t3_user_msgs": rc.t3_user_msgs,
+        "native_user_msgs": rc.native_user_msgs,
+        "user_msg_overlap": rc.user_msg_overlap,
+    }
+
+def ser_orch(oi):
+    if oi is None:
+        return None
+    return {
+        "provider_chain": list(oi.provider_chain),
+        "native_refs": [dataclasses.asdict(r) for r in oi.native_refs],
+        "units": [dataclasses.asdict(u) for u in oi.units],
+    }
+
+def ser_report_summary(rep):
+    return {
+        "session_id": rep.meta.session_id,
+        "source": rep.meta.source,
+        "cwd": rep.meta.cwd,
+        "title": rep.meta.title,
+        "total_tokens": rep.usage.total,
+        "cost": rep.cost,
+        "net_loc": rep.net_loc,
+        "code_added": rep.code_added,
+        "code_deleted": rep.code_deleted,
+        "code_reworked": rep.code_reworked,
+        "tcer": rep.tcer,
+        "cpe": rep.cpe,
+        "chr": rep.chr,
+        "score": rep.score,
+        "task_type": rep.task_type,
+        "subagent_count": rep.subagent_count,
+        "killed_subagent_count": rep.killed_subagent_count,
+        "subagent_names": list(rep.subagent_names),
+        "subagent_density": rep.subagent_density,
+        "unseen_writes": rep.unseen_writes,
+        "high_churn_file_count": rep.high_churn_file_count,
+        "first_pass_file_ratio": rep.first_pass_file_ratio,
+        "memory_files": rep.memory_files,
+        "orchestration": ser_orch(rep.orchestration),
+        "reconciliation": [ser_recon(x) for x in (rep.reconciliation or ())],
+    }
+
+def ser_analysis(pa):
+    return {
+        "project_hash": pa.project_hash,
+        "source": pa.source,
+        "code_dir": str(pa.code_dir) if pa.code_dir is not None else None,
+        "n_sessions": pa.n_sessions,
+        "n_subagents": pa.n_subagents,
+        "n_killed_subagents": pa.n_killed_subagents,
+        "reports": [ser_report_summary(r) for r in pa.reports],
+        "aggregate": ser_report_summary(pa.aggregate),
+        "hotspots": analyze.file_hotspots(pa.reports),
+        "model_switches": analyze.model_switch_stats(pa.reports),
+        "tool_profile": {
+            "skills": [list(x) for x in analyze.tool_profile(pa.reports)["skills"]],
+            "agents": [list(x) for x in analyze.tool_profile(pa.reports)["agents"]],
+            "mcp": [list(x) for x in analyze.tool_profile(pa.reports)["mcp"]],
+            "skills_sessions": analyze.tool_profile(pa.reports)["skills_sessions"],
+            "mcp_sessions": analyze.tool_profile(pa.reports)["mcp_sessions"],
+        },
+    }
+
+all_refs = [r for r in paths.list_project_refs("all") if r.source != "devin"]
 
 # Claude folded check (main + subagent)
 cu_main, cl_main = reader.scan_session(c_main, with_loc=True, include_user_texts=True, use_cache=False)
@@ -1322,8 +1599,27 @@ agy_db = agy_root / "conversations" / "agy-root.db"
 agy_u_ind = antigravity_reader.aggregate_usage(agy_db)
 agy_l_ind, agy_sig_ind = antigravity_reader.session_loc_full(agy_db)
 
+# T3 orchestration & cross-source reconciliation
+t3_orch = t3_reader.orchestration_info(t3_db, "t3-root-1")
+t3_recon = cross_source.reconcile_orchestration(t3_db, "t3-root-1", t3_orch)
+t3_ledger = cross_source.reconciliation_ledger(t3_recon)
+present_set = {("claude", "c-sess-1"), ("antigravity", "agy-root")}
+t3_adj = cross_source.dedupe_adjustments(t3_recon, present_set)
+
+analyzed_by_ref = {}
+for r in all_refs:
+    pa = analyze.analyze_project(r.key, source=r.source, project_ref=r, task_type="auto")
+    analyzed_by_ref[f"{r.source}:{r.key}"] = ser_analysis(pa)
+
+real_proj_groups = [
+    {"key": g.key, "display": g.display, "refs": [f"{x.source}:{x.key}" for x in g.refs]}
+    for g in analyze.real_projects(all_refs)
+]
+
 out = {
     "project_refs": [ser_ref(r) for r in all_refs],
+    "real_projects": real_proj_groups,
+    "analyzed": dict(sorted(analyzed_by_ref.items())),
     "claude": {
         "meta": ser_meta(reader.read_session_meta(c_main)),
         "main_usage": ser_usage(cu_main),
@@ -1380,6 +1676,32 @@ out = {
         "user_msgs": [[t, ts] for t, ts in user_input.read_user_messages_timed("antigravity", agy_db)],
         "convo": antigravity_reader.read_conversation(agy_db),
     },
+    "t3": {
+        "sessions": t3_reader.sessions_for_project("t3::p-tcer"),
+        "meta": ser_meta(t3_reader.read_session_meta(t3_db, "t3-root-1")),
+        "usage": ser_usage(t3_reader.aggregate_usage(t3_db, "t3-root-1")),
+        "loc": ser_sloc(t3_reader.session_loc_full(t3_db, "t3-root-1")),
+        "has_loc": t3_reader.has_loc_signal(t3_db, "t3-root-1"),
+        "subagents_of": t3_reader.subagents_of(t3_db, "t3-root-1"),
+        "user_msgs": [[t, ts] for t, ts in user_input.read_user_messages_timed("t3", t3_db, "t3-root-1")],
+        "convo": t3_reader.read_conversation(t3_db, "t3-root-1"),
+        "orch": ser_orch(t3_orch),
+        "link_summary": list(cross_source.orchestration_link_summary(t3_orch)),
+        "recon": [ser_recon(x) for x in t3_recon],
+        "ledger": t3_ledger,
+        "dedupe": {
+            "usage": ser_usage(t3_adj["usage"]),
+            "cost_usd": t3_adj["cost_usd"],
+            "keys": t3_adj["keys"],
+            "loc_added": t3_adj["loc_added"],
+            "loc_deleted": t3_adj["loc_deleted"],
+            "loc_net": t3_adj["loc_net"],
+            "loc_keys": t3_adj["loc_keys"],
+            "user_msg_overlap": t3_adj["user_msg_overlap"],
+            "skipped_absent_native": t3_adj["skipped_absent_native"],
+            "loc_skipped_absent_native": t3_adj["loc_skipped_absent_native"],
+        },
+    },
 }
 print(json.dumps(out, ensure_ascii=False))
 "####;
@@ -1391,11 +1713,63 @@ impl Drop for TempSandboxGuard {
     }
 }
 
+fn ser_rust_recon(rc: &tcer_core::models::ExecutionReconciliation) -> Value {
+    json!({
+        "key": rc.key,
+        "native_id": rc.native_id,
+        "source": rc.source,
+        "status": rc.status,
+        "note": rc.note,
+        "t3_loc_added": rc.t3_loc_added,
+        "t3_loc_deleted": rc.t3_loc_deleted,
+        "native_loc_added": rc.native_loc_added,
+        "native_loc_deleted": rc.native_loc_deleted,
+        "loc_status": rc.loc_status,
+        "loc_overlap_added": rc.loc_overlap_added,
+        "loc_overlap_deleted": rc.loc_overlap_deleted,
+        "loc_matched_events": rc.loc_matched_events,
+        "t3_user_msgs": rc.t3_user_msgs,
+        "native_user_msgs": rc.native_user_msgs,
+        "user_msg_overlap": rc.user_msg_overlap,
+    })
+}
+
+fn ser_rust_report_summary(rep: &tcer_core::models::SessionReport) -> Value {
+    json!({
+        "session_id": rep.meta.session_id,
+        "source": rep.meta.source,
+        "cwd": rep.meta.cwd,
+        "title": rep.meta.title,
+        "total_tokens": rep.usage.total(),
+        "cost": rep.cost,
+        "net_loc": rep.net_loc,
+        "code_added": rep.code_added,
+        "code_deleted": rep.code_deleted,
+        "code_reworked": rep.code_reworked,
+        "tcer": rep.tcer,
+        "cpe": rep.cpe,
+        "chr": rep.chr,
+        "score": rep.score,
+        "task_type": rep.task_type,
+        "subagent_count": rep.subagent_count,
+        "killed_subagent_count": rep.killed_subagent_count,
+        "subagent_names": rep.subagent_names,
+        "subagent_density": rep.subagent_density,
+        "unseen_writes": rep.unseen_writes,
+        "high_churn_file_count": rep.high_churn_file_count,
+        "first_pass_file_ratio": rep.first_pass_file_ratio,
+        "memory_files": rep.memory_files,
+        "orchestration": rep.orchestration,
+        "reconciliation": rep.reconciliation.iter().map(ser_rust_recon).collect::<Vec<_>>(),
+    })
+}
+
 fn build_rust_readers_snapshot(sandbox: &Path) -> Result<Value> {
     cache::set_disk_enabled(false);
     cache::clear();
     paths::reset_claude_roots_cache();
     antigravity::reset_summaries_cache();
+    cross_source::clear_cache();
 
     let ws_dir = sandbox.join("work").join("TCER");
     let ws_str = ws_dir.to_string_lossy().into_owned();
@@ -1432,25 +1806,105 @@ fn build_rust_readers_snapshot(sandbox: &Path) -> Result<Value> {
         .join("antigravity-cli")
         .join("conversations")
         .join("agy-root.db");
+    let t3_db = sandbox.join(".t3").join("userdata").join("statev2.sqlite");
 
-    let all_refs: Vec<Value> = paths::list_project_refs("native")
-        .into_iter()
+    let raw_refs = paths::list_project_refs("all");
+    let all_refs: Vec<Value> = raw_refs
+        .iter()
         .map(|r| {
-            let has = paths::project_has_sessions(&r);
-            let act = paths::project_latest_activity_ms(&r);
+            let has = paths::project_has_sessions(r);
+            let act = paths::project_latest_activity_ms(r);
             json!({
                 "source": r.source,
                 "key": r.key,
                 "display_name": r.display_name,
                 "cwd": r.cwd,
-                "path": r.path.map(|p| p.to_string_lossy().into_owned()),
+                "path": r.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 "session_paths": r.session_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-                "config_root": r.config_root.map(|p| p.to_string_lossy().into_owned()),
+                "config_root": r.config_root.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 "has_sessions": has,
                 "latest_activity_ms": act,
             })
         })
         .collect();
+
+    let real_proj_groups: Vec<Value> = analyze::real_projects(&raw_refs)
+        .into_iter()
+        .map(|g| {
+            json!({
+                "key": g.key,
+                "display": g.display,
+                "refs": g.refs.iter().map(|x| format!("{}:{}", x.source, x.key)).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+
+    let mut analyzed_by_ref: BTreeMap<String, Value> = BTreeMap::new();
+    for r in &raw_refs {
+        let pa = analyze::analyze_project(
+            &r.key,
+            &AnalyzeOptions {
+                source: &r.source,
+                project_ref: Some(r),
+                task_type: Some("auto"),
+                ..AnalyzeOptions::default()
+            },
+        )?;
+        let tp = analyze::tool_profile(&pa.reports);
+        analyzed_by_ref.insert(
+            format!("{}:{}", r.source, r.key),
+            json!({
+                "project_hash": pa.project_hash,
+                "source": pa.source,
+                "code_dir": pa.code_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "n_sessions": pa.n_sessions,
+                "n_subagents": pa.n_subagents,
+                "n_killed_subagents": pa.n_killed_subagents,
+                "reports": pa.reports.iter().map(ser_rust_report_summary).collect::<Vec<_>>(),
+                "aggregate": ser_rust_report_summary(&pa.aggregate),
+                "hotspots": analyze::file_hotspots(&pa.reports, 20),
+                "model_switches": analyze::model_switch_stats(&pa.reports),
+                "tool_profile": {
+                    "skills": tp.skills,
+                    "agents": tp.agents,
+                    "mcp": tp.mcp,
+                    "skills_sessions": tp.skills_sessions,
+                    "mcp_sessions": tp.mcp_sessions,
+                },
+            }),
+        );
+    }
+
+    // Verify Two-Plane `real_projects_scan` ledger invariants AND Codex nativeThreadRef resolution!
+    let (rp_rows, rp_errs) = analyze::real_projects_scan(&raw_refs, None, None, None, None)?;
+    assert_eq!(rp_errs, 0, "real_projects_scan should encounter 0 errors");
+    let main_rp = rp_rows
+        .iter()
+        .find(|row| row.refs.iter().any(|rr| rr.source == "t3"))
+        .expect("RealProject containing T3 orchestration flow");
+    assert!(
+        main_rp
+            .refs
+            .iter()
+            .any(|rr| rr.source == "t3" && rr.plane == SourcePlane::OrchestrationFlow),
+        "T3 ref must be classified on SourcePlane::OrchestrationFlow"
+    );
+    assert!(
+        main_rp.native_totals.tokens > 0 && main_rp.orchestration.dedupe_tokens > 0,
+        "Two-plane aggregation must separate Native Execution Totals and deduct proven T3/Claude token overlap"
+    );
+    let codex_link = cross_source::resolve_native_ref(Some(&NativeExecutionRef {
+        native_id: "cx-main-uuid".to_string(),
+        driver: "codex".to_string(),
+        strength: "strong".to_string(),
+        kind: "thread".to_string(),
+        provider_instance_id: "codex".to_string(),
+    }))
+    .expect("Codex NativeLink");
+    assert!(
+        codex_link.exists && codex_link.path.as_deref() == Some(cx_new.as_path()),
+        "Cross-source index must resolve strong Codex nativeThreadRef to winning resume rollout"
+    );
 
     let (cu_main, cl_main_opt) = claude::scan_session(&c_main, true, true, false, None);
     let cl_main = cl_main_opt.unwrap_or_default();
@@ -1494,8 +1948,20 @@ fn build_rust_readers_snapshot(sandbox: &Path) -> Result<Value> {
         .map(|(k, (p, a, d))| (k, json!([p, a, d])))
         .collect();
 
+    let t3_orch = t3::orchestration_info(&t3_db, "t3-root-1");
+    let t3_recon = cross_source::reconcile_orchestration(&t3_db, "t3-root-1", &t3_orch);
+    let t3_ledger = cross_source::reconciliation_ledger(&t3_recon);
+    let present_set: HashSet<(String, String)> = HashSet::from([
+        ("claude".to_string(), "c-sess-1".to_string()),
+        ("antigravity".to_string(), "agy-root".to_string()),
+    ]);
+    let t3_adj = cross_source::dedupe_adjustments(&t3_recon, &present_set);
+    let (ls_strong, ls_found, ls_internal) = cross_source::orchestration_link_summary(&t3_orch);
+
     Ok(json!({
         "project_refs": all_refs,
+        "real_projects": real_proj_groups,
+        "analyzed": analyzed_by_ref,
         "claude": {
             "meta": claude::read_session_meta(&c_main),
             "main_usage": cu_main,
@@ -1554,6 +2020,32 @@ fn build_rust_readers_snapshot(sandbox: &Path) -> Result<Value> {
             "write_events": write_events,
             "user_msgs": user_input::read_user_messages_timed("antigravity", Some(&agy_db), None),
             "convo": antigravity::read_conversation(&agy_db),
+        },
+        "t3": {
+            "sessions": t3::sessions_for_project("t3::p-tcer"),
+            "meta": t3::read_session_meta(&t3_db, "t3-root-1"),
+            "usage": t3::aggregate_usage(&t3_db, "t3-root-1"),
+            "loc": t3::session_loc_full(&t3_db, "t3-root-1"),
+            "has_loc": t3::has_loc_signal(&t3_db, "t3-root-1"),
+            "subagents_of": t3::subagents_of(&t3_db, "t3-root-1"),
+            "user_msgs": user_input::read_user_messages_timed("t3", Some(&t3_db), Some("t3-root-1")),
+            "convo": t3::read_conversation(&t3_db, "t3-root-1"),
+            "orch": t3_orch,
+            "link_summary": [ls_strong, ls_found, ls_internal],
+            "recon": t3_recon.iter().map(ser_rust_recon).collect::<Vec<_>>(),
+            "ledger": t3_ledger,
+            "dedupe": {
+                "usage": t3_adj.usage,
+                "cost_usd": t3_adj.cost_usd,
+                "keys": t3_adj.keys,
+                "loc_added": t3_adj.loc_added,
+                "loc_deleted": t3_adj.loc_deleted,
+                "loc_net": t3_adj.loc_net,
+                "loc_keys": t3_adj.loc_keys,
+                "user_msg_overlap": t3_adj.user_msg_overlap,
+                "skipped_absent_native": t3_adj.skipped_absent_native,
+                "loc_skipped_absent_native": t3_adj.loc_skipped_absent_native,
+            },
         },
     }))
 }
