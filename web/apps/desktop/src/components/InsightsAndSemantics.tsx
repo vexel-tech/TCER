@@ -152,7 +152,6 @@ export function InsightsPanel({
                   >
                     <Badge tone={t.tone}>{t.label}</Badge>
                     <span
-                      className="tcer-mono"
                       style={{ fontSize: 11, color: "var(--fg-muted)" }}
                     >
                       {ins.metric}

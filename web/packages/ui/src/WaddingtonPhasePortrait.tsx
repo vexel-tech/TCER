@@ -92,6 +92,20 @@ export function WaddingtonPhasePortrait({
       .filter((x): x is PhaseTrajectoryPoint => x !== null);
   }, [dynamics]);
 
+  const [fontTick, setFontTick] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      document.fonts.ready.then(() => {
+        if (alive) setFontTick((t) => t + 1);
+      });
+    }
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -146,13 +160,13 @@ export function WaddingtonPhasePortrait({
     ctx.strokeRect(PAD_L, PAD_T, pW, pH);
 
     ctx.fillStyle = "rgba(125, 211, 252, 0.9)";
-    ctx.font = '600 11px "Google Sans", "Google Sans Variable", sans-serif';
+    ctx.font = '600 11px "Google Sans", sans-serif';
     ctx.fillText("← 收敛区 (ds → 0)", PAD_L + 10, PAD_T + 17);
     ctx.fillStyle = "rgba(252, 165, 165, 0.9)";
     ctx.fillText("发散区 (ds → 1) →", PAD_L + pW - 114, PAD_T + pH - 10);
 
     ctx.fillStyle = "#9aa3b2";
-    ctx.font = '11px "Google Sans", "Google Sans Variable", sans-serif';
+    ctx.font = '11px "Google Sans", sans-serif';
     ctx.fillText("语义距离 ds (0.0 → 1.0)", PAD_L + pW / 2 - 56, LOGICAL_H - 10);
 
     ctx.save();
@@ -199,11 +213,11 @@ export function WaddingtonPhasePortrait({
         ctx.stroke();
 
         ctx.fillStyle = "#ffffff";
-        ctx.font = '600 10.5px "Google Sans Code", "Google Sans Code Variable", monospace';
+        ctx.font = '600 10.5px "Google Sans", sans-serif';
         ctx.fillText(`T${pt.turn}`, x + 8, y - 6);
       });
     }
-  }, [trajectory, selectedIdx, hoverIdx]);
+  }, [trajectory, selectedIdx, hoverIdx, fontTick]);
 
   if (trajectory.length === 0) {
     return null;

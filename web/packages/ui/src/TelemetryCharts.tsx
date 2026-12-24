@@ -116,7 +116,8 @@ export function TurnTimelineChart({
                 textAnchor="end"
                 fill="#687282"
                 fontSize={10}
-                fontFamily="var(--font-mono)"
+                fontFamily="var(--font-sans)"
+                style={{ fontVariantNumeric: "tabular-nums" }}
               >
                 {compactNum(Math.round(maxTok * frac))}
               </text>
@@ -193,7 +194,8 @@ export function TurnTimelineChart({
                   textAnchor="middle"
                   fill="#8b95a5"
                   fontSize={10}
-                  fontFamily="var(--font-mono)"
+                  fontFamily="var(--font-sans)"
+                style={{ fontVariantNumeric: "tabular-nums" }}
                 >
                   #{t.turn + 1}
                 </text>
@@ -348,7 +350,8 @@ export function SessionTrendChart({
                 textAnchor="end"
                 fill="#687282"
                 fontSize={10}
-                fontFamily="var(--font-mono)"
+                fontFamily="var(--font-sans)"
+                style={{ fontVariantNumeric: "tabular-nums" }}
               >
                 {compactNum(maxV * frac)}
               </text>
@@ -787,7 +790,8 @@ export function BubbleScatterChart({
                 textAnchor="end"
                 fill="#687282"
                 fontSize={10}
-                fontFamily="var(--font-mono)"
+                fontFamily="var(--font-sans)"
+                style={{ fontVariantNumeric: "tabular-nums" }}
               >
                 {compactNum(minY + (maxY - minY) * f)}
               </text>
@@ -797,7 +801,8 @@ export function BubbleScatterChart({
                 textAnchor="middle"
                 fill="#687282"
                 fontSize={9.5}
-                fontFamily="var(--font-mono)"
+                fontFamily="var(--font-sans)"
+                style={{ fontVariantNumeric: "tabular-nums" }}
               >
                 {compactNum(minX + (maxX - minX) * f)}
               </text>
