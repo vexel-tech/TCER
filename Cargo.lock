@@ -1425,11 +1425,22 @@ dependencies = [
 name = "tcer-server"
 version = "3.0.0-alpha.1"
 dependencies = [
+ "anyhow",
  "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "once_cell",
+ "regex",
+ "reqwest",
+ "ring",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tcer-core",
  "tokio",
+ "url",
 ]
 
 [[package]]
