@@ -5,11 +5,82 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
+use tcer_core::pricing;
 
+use crate::analysis::quantile;
 use crate::db::{CommonFilters, Db, UploadRow, agg_metrics, model_display, round_n};
 
 pub const DAY: i64 = 86_400;
 const MIN_SESSIONS_FOR_FLAG: i64 = 5;
+
+fn metric_quantiles<F>(rows: &[UploadRow], extract: F, decimals: u32) -> Value
+where
+    F: Fn(&UploadRow) -> Option<f64>,
+{
+    let mut vals: Vec<f64> = rows
+        .iter()
+        .filter_map(&extract)
+        .filter(|x| x.is_finite())
+        .collect();
+    if vals.len() < 2 {
+        let single = vals.first().map(|&v| round_n(v, decimals));
+        return json!({
+            "n": vals.len(),
+            "p25": single,
+            "p50": single,
+            "p75": single,
+            "p90": single,
+        });
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    json!({
+        "n": vals.len(),
+        "p25": round_n(quantile(&vals, 0.25), decimals),
+        "p50": round_n(quantile(&vals, 0.50), decimals),
+        "p75": round_n(quantile(&vals, 0.75), decimals),
+        "p90": round_n(quantile(&vals, 0.90), decimals),
+    })
+}
+
+fn counterfactual_cache_economics(rows: &[UploadRow]) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
+    let mut actual_sum = 0.0;
+    let mut uncached_sum = 0.0;
+    let mut counted = 0usize;
+
+    for r in rows {
+        let Some(actual) = r.cost_usd.filter(|x| x.is_finite() && *x >= 0.0) else {
+            continue;
+        };
+        let inp = r.input_tokens.unwrap_or(0).max(0) as f64;
+        let cw = r.cache_write_tokens.unwrap_or(0).max(0) as f64;
+        let cr = r.cache_read_tokens.unwrap_or(0).max(0) as f64;
+        let out = r.output_tokens.unwrap_or(0).max(0) as f64;
+        if (inp + cw + cr + out) <= 0.0 {
+            continue;
+        }
+        let rates = pricing::resolve(Some(&r.c_model));
+        let uncached = ((inp + cw + cr) * rates.input + out * rates.output) / 1_000_000.0;
+        actual_sum += actual;
+        uncached_sum += uncached;
+        counted += 1;
+    }
+
+    if counted == 0 {
+        return (None, None, None, None);
+    }
+    let saved = uncached_sum - actual_sum;
+    let pct = if uncached_sum > 1e-9 {
+        Some(round_n((saved / uncached_sum) * 100.0, 2))
+    } else {
+        None
+    };
+    (
+        Some(round_n(saved, 4)),
+        Some(round_n(uncached_sum, 4)),
+        Some(round_n(actual_sum, 4)),
+        pct,
+    )
+}
 
 pub fn resolve_window(
     rows_all: &[UploadRow],
@@ -117,11 +188,20 @@ pub fn executive(db: &Db, filters: &CommonFilters) -> rusqlite::Result<Value> {
         "sessions": delta_kpi(&a["sessions"], as_opt_f64(&a, "sessions"), as_opt_f64(&b, "sessions")),
     });
 
+    let (saved_usd, uncached_cost_usd, actual_cost_usd, savings_pct) =
+        counterfactual_cache_economics(&cur);
+
     let cache = json!({
         "chr": a["chr"],
         "cache_read_tokens": a["cache_read_tokens"],
         "cache_write_tokens": a["cache_write_tokens"],
         "input_tokens": a["input_tokens"],
+        "output_tokens": a["output_tokens"],
+        "total_tokens": a["total_tokens"],
+        "saved_usd": saved_usd,
+        "uncached_cost_usd": uncached_cost_usd,
+        "actual_cost_usd": actual_cost_usd,
+        "savings_pct": savings_pct,
     });
 
     let mut by_project: BTreeMap<String, Vec<UploadRow>> = BTreeMap::new();
@@ -148,6 +228,9 @@ pub fn executive(db: &Db, filters: &CommonFilters) -> rusqlite::Result<Value> {
             "net_loc": m["net_loc"],
             "cpe": m["cpe"],
             "tcer": m["tcer"],
+            "chr": m["chr"],
+            "churn_ratio": m["churn_ratio"],
+            "total_tokens": m["total_tokens"],
             "score": m["score"],
             "tier": m["tier"],
             "sessions": m["sessions"],
@@ -160,7 +243,40 @@ pub fn executive(db: &Db, filters: &CommonFilters) -> rusqlite::Result<Value> {
         cy.partial_cmp(&cx).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let trend = daily_rollup(&cur, &["cost_usd", "net_loc", "cpe"]);
+    let trend = daily_rollup(
+        &cur,
+        &[
+            "cost_usd",
+            "net_loc",
+            "cpe",
+            "tcer",
+            "sessions",
+            "total_tokens",
+            "chr",
+        ],
+    );
+
+    let distributions = json!({
+        "cost_usd": metric_quantiles(&cur, |r| r.cost_usd, 3),
+        "net_loc": metric_quantiles(&cur, |r| r.net_loc.map(|v| v as f64), 0),
+        "tcer": metric_quantiles(&cur, |r| r.tcer, 2),
+        "cpe": metric_quantiles(
+            &cur,
+            |r| {
+                r.cpe.or_else(|| {
+                    let c = r.cost_usd?;
+                    let n = r.net_loc?;
+                    if n > 0 {
+                        Some(c / ((n as f64) / 1000.0))
+                    } else {
+                        None
+                    }
+                })
+            },
+            2,
+        ),
+        "chr": metric_quantiles(&cur, |r| r.chr, 4),
+    });
 
     Ok(json!({
         "window": {
@@ -172,6 +288,7 @@ pub fn executive(db: &Db, filters: &CommonFilters) -> rusqlite::Result<Value> {
         "cache": cache,
         "projects": projects_roi,
         "trend": trend,
+        "distributions": distributions,
         "coverage": {
             "people": people.len(),
             "projects": proj_names.len(),
@@ -214,8 +331,8 @@ pub fn engineering(db: &Db, filters: &CommonFilters) -> rusqlite::Result<Value> 
         "read_before_write": delta_kpi(&a["read_before_write"], as_opt_f64(&a, "read_before_write"), as_opt_f64(&b, "read_before_write")),
     });
 
-    let quality_trend = daily_rollup(&cur, &["churn_ratio", "tool_error_rate", "score"]);
-    let adoption_trend = daily_rollup(&cur, &["sessions", "net_loc"]);
+    let quality_trend = daily_rollup(&cur, &["churn_ratio", "tool_error_rate", "score", "read_before_write"]);
+    let adoption_trend = daily_rollup(&cur, &["sessions", "net_loc", "cost_usd"]);
 
     let people = matrix(&cur, |r| &r.c_person, "person");
     let projects_health = matrix(&cur, |r| &r.c_project, "project");
@@ -249,6 +366,13 @@ pub fn engineering(db: &Db, filters: &CommonFilters) -> rusqlite::Result<Value> 
     });
 
     let weak = weak_spots(&people, &projects_health, &a);
+    let distributions = json!({
+        "tcer": metric_quantiles(&cur, |r| r.tcer, 2),
+        "churn_ratio": metric_quantiles(&cur, |r| r.churn_ratio, 4),
+        "tool_error_rate": metric_quantiles(&cur, |r| r.tool_error_rate, 4),
+        "read_before_write": metric_quantiles(&cur, |r| r.read_before_write, 4),
+        "chr": metric_quantiles(&cur, |r| r.chr, 4),
+    });
 
     Ok(json!({
         "window": {
@@ -263,6 +387,7 @@ pub fn engineering(db: &Db, filters: &CommonFilters) -> rusqlite::Result<Value> 
         "projects": projects_health,
         "models": models_out,
         "weak_spots": weak,
+        "distributions": distributions,
     }))
 }
 
@@ -283,6 +408,7 @@ where
         obj.insert(label_field.to_string(), json!(name));
         for k in [
             "sessions",
+            "total_tokens",
             "score",
             "tier",
             "tcer",

@@ -1209,6 +1209,21 @@ input[type="checkbox"]:checked::before {
   font-feature-settings: "tnum" 1;
 }
 
+.data-table td.metric-val-compound,
+.data-table th.metric-val-compound {
+  color: var(--metric-compound);
+}
+
+.data-table td.metric-val-cost,
+.data-table th.metric-val-cost {
+  color: var(--metric-cost);
+}
+
+.data-table td.metric-val-basic,
+.data-table th.metric-val-basic {
+  color: var(--metric-basic);
+}
+
 /* Sidebar Project & Session Items with 3px Left State Rail */
 .tree-item {
   position: relative;
@@ -2490,3 +2505,228 @@ input[type="checkbox"]:checked::before {
   color: var(--fg-white);
   border-color: var(--border-strong);
 }
+
+/* ==========================================================================
+   Wave 2: Adaptive Diff Gutters, Intra-Line Highlights, Model Frontier & Forensics
+   ========================================================================== */
+
+.tcer-gutter-num {
+  min-width: 38px;
+  padding-right: 8px;
+  text-align: right;
+}
+
+.tcer-gutter-sign {
+  min-width: 20px;
+  width: 20px;
+  padding-right: 4px;
+  text-align: center;
+  font-weight: 600;
+}
+
+.diff-word-add {
+  background: rgba(34, 197, 94, 0.34);
+  color: #ecfdf5;
+  border-radius: 2.5px;
+  padding: 0 1.5px;
+}
+
+.diff-word-del {
+  background: rgba(239, 68, 68, 0.36);
+  color: #fef2f2;
+  border-radius: 2.5px;
+  padding: 0 1.5px;
+}
+
+.diff-fold-banner {
+  padding: 4px 12px;
+  margin: 2px 0;
+  background: rgba(59, 130, 246, 0.08);
+  border-top: 1px dashed rgba(96, 165, 250, 0.22);
+  border-bottom: 1px dashed rgba(96, 165, 250, 0.22);
+  color: #93c5fd;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  text-align: center;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.diff-fold-banner:hover {
+  background: rgba(59, 130, 246, 0.16);
+  color: #ffffff;
+}
+
+/* MetricGrid G1 Model Chips */
+.metric-models-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.metric-model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--fg-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1.35;
+}
+
+/* Helicone Model Economics Workbench & VALUE_BEST (#D0B344) */
+.model-econ-row {
+  display: grid;
+  grid-template-columns: minmax(175px, 224px) minmax(110px, 1fr) minmax(124px, 156px);
+  align-items: center;
+  gap: 14px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.018);
+  border: 1px solid transparent;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.model-econ-row:hover {
+  background: var(--bg-tile-hover);
+  border-color: var(--border-subtle);
+}
+
+.model-econ-row.is-active-session {
+  background: rgba(59, 130, 246, 0.09);
+  border-color: rgba(59, 130, 246, 0.3);
+}
+
+.model-cell-best {
+  color: #d0b344 !important;
+  font-weight: 650;
+}
+
+.model-cell-inner {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  min-width: 56px;
+}
+
+.model-cell-val-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.model-best-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #d0b344;
+  box-shadow: 0 0 6px rgba(208, 179, 68, 0.65);
+  flex-shrink: 0;
+}
+
+.model-cell-microbar {
+  width: 52px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.model-cell-microbar > div {
+  height: 100%;
+  border-radius: 999px;
+}
+
+/* Single-Session Forensics & T3 Origin Strip */
+.obs-forensics-strip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.obs-t3-origin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3.5px 8px;
+  border-radius: 7px;
+  background: rgba(6, 182, 212, 0.11);
+  border: 1px solid rgba(6, 182, 212, 0.32);
+  font-size: 11.5px;
+  color: #a5f3fc;
+}
+
+.obs-t3-origin-pill strong {
+  color: var(--fg-white);
+  font-weight: 600;
+  margin-left: 3px;
+}
+
+/* Cohort Auxiliary Footer (Scale & Workflow Discipline) */
+.cohort-aux-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.075);
+  color: var(--fg-secondary);
+  font-size: 11px;
+}
+
+.cohort-aux-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cohort-aux-lbl {
+  color: var(--fg-muted);
+  font-size: 10.5px;
+  font-weight: 550;
+}
+
+.cohort-mini-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-tile);
+  color: var(--fg-secondary);
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.cohort-mini-pill:hover {
+  background: var(--bg-tile-hover);
+  color: var(--fg-white);
+}
+
+.cohort-mini-pill.active {
+  background: var(--bg-active);
+  border-color: rgba(59, 130, 246, 0.45);
+  color: var(--fg-white);
+}
+
+.cohort-mini-pill strong {
+  color: var(--fg-primary);
+}
+
+.waterfall-reconcile-row td {
+  background: rgba(6, 182, 212, 0.045);
+  border-top: 1px dashed rgba(255, 255, 255, 0.11);
+}
+

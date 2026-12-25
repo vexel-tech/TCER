@@ -1074,3 +1074,294 @@ pub fn subtract_usage(base: &TokenUsage, sub: &TokenUsage) -> TokenUsage {
     }
     out
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T3OriginLink {
+    pub t3_project_key: String,
+    pub t3_project_name: String,
+    pub t3_thread_id: String,
+    pub t3_title: Option<String>,
+    pub unit_id: Option<String>,
+    pub unit_title: Option<String>,
+    pub source: String,
+    pub native_id: String,
+    pub db_path: String,
+}
+
+pub fn reverse_t3_links_for_db(db_path: &Path) -> BTreeMap<(String, String), T3OriginLink> {
+    if !db_path.is_file() {
+        return BTreeMap::new();
+    }
+    let wal = cache::sqlite_wal_signature(db_path);
+    let extra = format!("t3_reverse_links|wal:{wal:?}");
+    cache::get_or_compute(db_path, &extra, || build_reverse_t3_links_uncached(db_path))
+}
+
+fn build_reverse_t3_links_uncached(db_path: &Path) -> BTreeMap<(String, String), T3OriginLink> {
+    let mut out = BTreeMap::new();
+    let Ok(con) = t3::connect_ro(db_path) else {
+        return out;
+    };
+    if !t3::has_table(&con, t3::T3_THREADS) {
+        return out;
+    }
+    let has_projects = t3::has_table(&con, t3::T3_PROJECTS);
+    let thread_sql = if has_projects {
+        format!(
+            "select t.thread_id, t.project_id, t.title, p.title \
+             from {} t left join {} p on p.project_id = t.project_id \
+             where t.deleted_at is null and t.thread_id not like 'import:%'",
+            t3::T3_THREADS,
+            t3::T3_PROJECTS
+        )
+    } else {
+        format!(
+            "select thread_id, project_id, title, null \
+             from {} where deleted_at is null and thread_id not like 'import:%'",
+            t3::T3_THREADS
+        )
+    };
+    let mut threads: HashMap<String, (String, Option<String>, Option<String>)> = HashMap::new();
+    if let Ok(mut stmt) = con.prepare(&thread_sql) {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        }) {
+            for (tid, pid, t_title, p_title) in rows.flatten() {
+                threads.insert(
+                    tid,
+                    (
+                        pid,
+                        t_title.filter(|s| !s.is_empty()),
+                        p_title.filter(|s| !s.is_empty()),
+                    ),
+                );
+            }
+        }
+    }
+
+    let mut parent_map: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut raw_links: Vec<(String, String, String)> = Vec::new();
+    if t3::has_table(&con, t3::T3_SUBAGENTS) {
+        let sub_sql = format!(
+            "select thread_id, child_thread_id, provider_instance_id, provider, driver, payload_json \
+             from {} where child_thread_id is not null",
+            t3::T3_SUBAGENTS
+        );
+        if let Ok(mut stmt) = con.prepare(&sub_sql) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                    t3::parse_json_col(row.get_ref(5)?),
+                ))
+            }) {
+                for (parent_tid, child_tid, p_inst, prov, drv, pl) in rows.flatten() {
+                    if !parent_tid.is_empty() && !child_tid.is_empty() {
+                        let edge_title = pl
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        parent_map.insert(child_tid.clone(), (parent_tid, edge_title));
+                    }
+                    if let Some(nref) = pl.get("nativeThreadRef").and_then(|v| v.as_object()) {
+                        let strength = nref
+                            .get("strength")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("strong");
+                        let nid = nref
+                            .get("nativeId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if strength.eq_ignore_ascii_case("strong") && !nid.is_empty() {
+                            let inst_cand = [
+                                p_inst.as_str(),
+                                pl.get("providerInstanceId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(""),
+                                nref.get("driver").and_then(|v| v.as_str()).unwrap_or(""),
+                                prov.as_str(),
+                                drv.as_str(),
+                            ]
+                            .into_iter()
+                            .find(|s| !s.is_empty())
+                            .unwrap_or("");
+                            let src = t3::provider_key(Some(inst_cand));
+                            if !src.is_empty() && !child_tid.is_empty() {
+                                raw_links.push((child_tid, src, nid.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if t3::has_table(&con, t3::T3_PTHREADS) {
+        let pt_sql = format!(
+            "select thread_id, provider_instance_id, payload_json from {}",
+            t3::T3_PTHREADS
+        );
+        if let Ok(mut stmt) = con.prepare(&pt_sql) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    t3::parse_json_col(row.get_ref(2)?),
+                ))
+            }) {
+                for (tid, p_inst, pl) in rows.flatten() {
+                    let Some(nref) = pl.get("nativeThreadRef").and_then(|v| v.as_object()) else {
+                        continue;
+                    };
+                    let strength = nref
+                        .get("strength")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !strength.eq_ignore_ascii_case("strong") {
+                        continue;
+                    }
+                    let nid = nref
+                        .get("nativeId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if nid.is_empty() {
+                        continue;
+                    }
+                    let inst_cand = [
+                        p_inst.as_str(),
+                        pl.get("providerInstanceId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(""),
+                        nref.get("driver").and_then(|v| v.as_str()).unwrap_or(""),
+                    ]
+                    .into_iter()
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("");
+                    let src = t3::provider_key(Some(inst_cand));
+                    if !src.is_empty() {
+                        raw_links.push((tid, src, nid.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    drop(con);
+
+    let db_str = db_path.to_string_lossy().into_owned();
+    for (tid, src, nid) in raw_links {
+        let mut root_tid = tid.clone();
+        let mut first_edge_title: Option<String> = None;
+        for hop in 0..32 {
+            if let Some((parent, etitle)) = parent_map.get(&root_tid) {
+                if hop == 0 {
+                    first_edge_title = etitle.clone();
+                }
+                root_tid = parent.clone();
+            } else {
+                break;
+            }
+        }
+        let Some((project_id, root_title, proj_title)) = threads.get(&root_tid) else {
+            continue;
+        };
+        if project_id.is_empty() {
+            continue;
+        }
+        let (unit_id, unit_title) = if root_tid != tid {
+            let child_t = first_edge_title
+                .or_else(|| threads.get(&tid).and_then(|(_, tt, _)| tt.clone()));
+            (Some(tid), child_t)
+        } else {
+            (None, None)
+        };
+        out.entry((src.clone(), nid.clone()))
+            .or_insert_with(|| T3OriginLink {
+                t3_project_key: format!("t3::{project_id}"),
+                t3_project_name: proj_title
+                    .clone()
+                    .unwrap_or_else(|| format!("T3 ({project_id})")),
+                t3_thread_id: root_tid,
+                t3_title: root_title.clone(),
+                unit_id,
+                unit_title,
+                source: src,
+                native_id: nid,
+                db_path: db_str.clone(),
+            });
+    }
+    out
+}
+
+pub fn resolve_t3_origin(source: &str, native_id: &str) -> Option<T3OriginLink> {
+    let trimmed_id = native_id.trim();
+    if trimmed_id.is_empty() || source.eq_ignore_ascii_case("t3") {
+        return None;
+    }
+    let norm_src = t3::provider_key(Some(source));
+    if norm_src.is_empty() {
+        return None;
+    }
+    let db = crate::paths::t3_state_db()?;
+    reverse_t3_links_for_db(&db)
+        .get(&(norm_src, trimmed_id.to_string()))
+        .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn test_reverse_t3_origin_resolves_root_and_delegated_subagent() {
+        let tmp_db = std::env::temp_dir().join(format!(
+            "tcer_t3_reverse_test_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp_db);
+        {
+            let con = Connection::open(&tmp_db).expect("open temp sqlite");
+            con.execute_batch(
+                "create table projection_projects (project_id text primary key, title text, workspace_root text, deleted_at text, archived_at text);
+                 create table orchestration_v2_projection_threads (thread_id text primary key, project_id text, title text, deleted_at text, payload_json text);
+                 create table orchestration_v2_projection_subagents (subagent_id text primary key, thread_id text, child_thread_id text, provider_instance_id text, provider text, driver text, payload_json text);
+                 create table orchestration_v2_projection_provider_threads (provider_thread_id text primary key, thread_id text, provider_instance_id text, payload_json text);
+                 insert into projection_projects values ('proj-1', 'TCER', '/work/TCER', null, null);
+                 insert into orchestration_v2_projection_threads values ('t3-root', 'proj-1', '双平面重构工作流', null, '{}');
+                 insert into orchestration_v2_projection_threads values ('t3-child', 'proj-1', '子任务验证', null, '{\"lineage\":{\"relationshipToParent\":\"subagent\"}}');
+                 insert into orchestration_v2_projection_subagents values ('sub-1', 't3-root', 't3-child', 'codex', 'codex', 'codex', '{\"title\":\"Codex 回归验证\"}');
+                 insert into orchestration_v2_projection_provider_threads values ('pt-1', 't3-root', 'claudeAgent_default', '{\"nativeThreadRef\":{\"nativeId\":\"c-sess-root\",\"strength\":\"strong\",\"driver\":\"claude\"}}');
+                 insert into orchestration_v2_projection_provider_threads values ('pt-2', 't3-child', 'codex', '{\"nativeThreadRef\":{\"nativeId\":\"cx-uuid-1\",\"strength\":\"strong\",\"driver\":\"codex\"}}');",
+            )
+            .expect("seed schema");
+        }
+
+        let map = reverse_t3_links_for_db(&tmp_db);
+        let root_hit = map
+            .get(&("claude".to_string(), "c-sess-root".to_string()))
+            .expect("root claude link");
+        assert_eq!(root_hit.t3_project_key, "t3::proj-1");
+        assert_eq!(root_hit.t3_thread_id, "t3-root");
+        assert_eq!(root_hit.unit_id, None);
+
+        let sub_hit = map
+            .get(&("codex".to_string(), "cx-uuid-1".to_string()))
+            .expect("delegated codex link");
+        assert_eq!(sub_hit.t3_thread_id, "t3-root");
+        assert_eq!(sub_hit.unit_id.as_deref(), Some("t3-child"));
+        assert_eq!(sub_hit.unit_title.as_deref(), Some("Codex 回归验证"));
+
+        let _ = fs::remove_file(&tmp_db);
+    }
+}

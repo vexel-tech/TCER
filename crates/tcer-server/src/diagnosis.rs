@@ -21,7 +21,6 @@ const ADOPTION_DROP_REL: f64 = 0.25;
 const ENTITY_WORSE_REL: f64 = 0.20;
 const CONCENTRATION: f64 = 0.60;
 const MIN_SESSIONS: i64 = 5;
-const BAD_TIERS: &[&str] = &["待改进", "低效"];
 
 const DOMAIN_SPECS: &[(&str, &str)] = &[
     ("cost", "成本与 ROI"),
@@ -262,21 +261,19 @@ where
         return Vec::new();
     }
 
+    let t_tcer = opt_f64(team, "tcer");
     let t_churn = opt_f64(team, "churn_ratio");
     let t_err = opt_f64(team, "tool_error_rate");
     let mut out = Vec::new();
 
     for m in &mat {
         let name = m.get(label_field).and_then(|v| v.as_str()).unwrap_or("");
-        let tier = m.get("tier").and_then(|v| v.as_str()).unwrap_or("");
-        let score = opt_f64(m, "score");
         let sessions = m.get("sessions").and_then(|v| v.as_i64()).unwrap_or(0);
-        let is_bad_tier = BAD_TIERS.contains(&tier);
 
         let mut reasons = Vec::new();
-        if is_bad_tier {
-            if let Some(sc) = score {
-                reasons.push(format!("综合分 {sc:.1}（{tier}）"));
+        if let (Some(tt), Some(mt)) = (t_tcer, opt_f64(m, "tcer")) {
+            if tt > 0.0 && mt < tt * (1.0 - ENTITY_WORSE_REL) {
+                reasons.push(format!("TCER {mt:.1} vs 团队 {tt:.1}"));
             }
         }
         if let (Some(tc), Some(mc)) = (t_churn, opt_f64(m, "churn_ratio")) {
@@ -296,14 +293,14 @@ where
         if reasons.is_empty() {
             continue;
         }
-        let sev = if is_bad_tier && reasons.len() >= 2 {
+        let sev = if reasons.len() >= 2 {
             "high"
         } else {
             "medium"
         };
         let action = if domain == "people" {
             format!(
-                "和 {name} 一起看一个高返工会话，定位是方案习惯还是工具用法问题；把团队里综合分高的成员的做法沉淀成上手清单。"
+                "和 {name} 一起看一个高返工会话，定位是方案拆解习惯还是工具用法问题；把团队内低返工、高产出成员的做法沉淀成上手清单。"
             )
         } else {
             format!(
@@ -314,39 +311,43 @@ where
             domain,
             sev,
             format!("{noun}「{name}」是当前短板"),
-            vec![format!("{}（{sessions} 会话）", reasons.join(" · "))],
+            vec![format!("{}（{sessions} 会话）", reasons.join("，"))],
             action,
             Some(name),
-            Some("score"),
+            Some("tcer"),
         ));
     }
 
     if out.is_empty() {
-        let scored: Vec<&Value> = mat.iter().filter(|m| opt_f64(m, "score").is_some()).collect();
-        if scored.len() >= 2 {
-            let worst = scored
+        let measured: Vec<&Value> = mat.iter().filter(|m| opt_f64(m, "tcer").is_some()).collect();
+        if measured.len() >= 2 {
+            let worst = measured
                 .iter()
                 .min_by(|a, b| {
-                    opt_f64(a, "score")
+                    opt_f64(a, "tcer")
                         .unwrap()
-                        .partial_cmp(&opt_f64(b, "score").unwrap())
+                        .partial_cmp(&opt_f64(b, "tcer").unwrap())
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .copied()
                 .unwrap();
-            let best = scored
+            let best = measured
                 .iter()
                 .max_by(|a, b| {
-                    opt_f64(a, "score")
+                    opt_f64(a, "tcer")
                         .unwrap()
-                        .partial_cmp(&opt_f64(b, "score").unwrap())
+                        .partial_cmp(&opt_f64(b, "tcer").unwrap())
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .copied()
                 .unwrap();
-            let w_score = opt_f64(worst, "score").unwrap_or(0.0);
-            let b_score = opt_f64(best, "score").unwrap_or(0.0);
-            let gap = b_score - w_score;
+            let w_tcer = opt_f64(worst, "tcer").unwrap_or(0.0);
+            let b_tcer = opt_f64(best, "tcer").unwrap_or(0.0);
+            let rel_gap = if b_tcer > 0.0 {
+                ((b_tcer - w_tcer) / b_tcer).max(0.0)
+            } else {
+                0.0
+            };
             let name = worst
                 .get(label_field)
                 .and_then(|v| v.as_str())
@@ -354,28 +355,29 @@ where
             let best_name = best.get(label_field).and_then(|v| v.as_str()).unwrap_or("");
             let sessions = worst.get("sessions").and_then(|v| v.as_i64()).unwrap_or(0);
 
-            let action = if gap < 5.0 {
-                format!("整体都在健康区间，无需干预；若想拉齐，可让 {best_name} 与 {name} 结对一次。")
+            let action = if rel_gap < 0.15 {
+                format!("整体都在健康区间，无需干预；若想拉齐，可让 {best_name} 与 {name} 结对交流一次。")
             } else {
-                format!("差距已有 {gap:.1} 分，值得关注 {name} 的返工与工具用法。")
+                format!(
+                    "单位 Token 产出较队内前列低 {:.0}%，值得关注 {name} 的上下文复用、返工率与工具用法。",
+                    rel_gap * 100.0
+                )
             };
             out.push(finding(
                 domain,
                 "low",
                 format!("{noun}「{name}」相对靠后（非告警）"),
                 vec![
+                    format!("TCER {w_tcer:.1}，队内靠后；前列 {best_name} {b_tcer:.1}"),
                     format!(
-                        "综合分 {w_score:.1}，队内最低；最高 {best_name} {b_score:.1}，差 {gap:.1} 分"
-                    ),
-                    format!(
-                        "返工率 {} · 错误率 {}（{sessions} 会话）",
+                        "返工率 {}，错误率 {}（{sessions} 会话）",
                         pct(opt_f64(worst, "churn_ratio")),
                         pct(opt_f64(worst, "tool_error_rate"))
                     ),
                 ],
                 action,
                 Some(name),
-                Some("score"),
+                Some("tcer"),
             ));
         }
     }
@@ -420,7 +422,7 @@ fn adoption_rules(cur_rows: &[UploadRow], team: &Value, prev: &Value) -> Vec<Val
                     "low",
                     format!("使用高度集中在 {top_name}（{} 会话）", pct(Some(share))),
                     vec![format!("{top_name} 贡献了 {top_cnt}/{total} 个会话")],
-                    "单点依赖：经验没有扩散到团队。让 TA 带一次分享，或结对把用法传出传出去。".to_string(),
+                    "单点依赖：经验没有扩散到团队。让 TA 带一次分享，或结对把用法传出去。".to_string(),
                     Some(top_name),
                     Some("sessions"),
                 ));

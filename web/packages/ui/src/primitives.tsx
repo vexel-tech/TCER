@@ -1,5 +1,10 @@
-import React, { useState } from "react";
-import { SourceIcon, sourceDisplayName } from "./BrandIcons";
+import React, { useEffect, useState } from "react";
+import { Check } from "lucide-react";
+import {
+  SourceIcon,
+  formatProviderLabel,
+  normalizeSourceId,
+} from "./BrandIcons";
 import type { MeteringBadgeDto, SourcePlane } from "./types";
 
 export interface BadgeProps {
@@ -70,18 +75,29 @@ export function SourceBadge({
   label?: string;
   iconOnly?: boolean;
 }) {
-  const text = label || sourceDisplayName(source, iconKey);
+  const { sourceKey, resolvedIconKey } = normalizeSourceId(source, iconKey);
+  const text = label || formatProviderLabel(source, resolvedIconKey);
   if (iconOnly) {
     return (
       <span className="source-icon-chip" title={text}>
-        <SourceIcon source={source} iconKey={iconKey} size={15} title={text} />
+        <SourceIcon
+          source={source}
+          iconKey={resolvedIconKey}
+          size={15}
+          title={text}
+        />
       </span>
     );
   }
-  const isOrch = source === "t3";
+  const isOrch = sourceKey === "t3";
   return (
     <Badge tone={isOrch ? "orch" : "native"} title={text}>
-      <SourceIcon source={source} iconKey={iconKey} size={13} title={text} />
+      <SourceIcon
+        source={source}
+        iconKey={resolvedIconKey}
+        size={13}
+        title={text}
+      />
       <span>{text}</span>
     </Badge>
   );
@@ -90,7 +106,7 @@ export function SourceBadge({
 export function CopyButton({
   text,
   label = "复制",
-  copiedLabel = "✓ 已复制",
+  copiedLabel = "已复制",
   className = "btn btn-sm",
 }: {
   text: string;
@@ -129,7 +145,14 @@ export function CopyButton({
       }
       onClick={handleCopy}
     >
-      {copied ? copiedLabel : label}
+      {copied ? (
+        <>
+          <Check size={12} />
+          <span>{copiedLabel}</span>
+        </>
+      ) : (
+        label
+      )}
     </button>
   );
 }
@@ -335,6 +358,18 @@ export function Modal({
   footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -366,6 +401,18 @@ export function Drawer({
   onClose: () => void;
   children: React.ReactNode;
 }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
     <div className="drawer-backdrop" onClick={onClose}>
@@ -382,10 +429,87 @@ export function Drawer({
   );
 }
 
+function MarkdownCodeFence({
+  lang,
+  codeLines,
+}: {
+  lang: string;
+  codeLines: string[];
+}) {
+  const shouldFold = codeLines.length > 60;
+  const [expanded, setExpanded] = useState(!shouldFold);
+  const rawCode = codeLines.join("\n");
+  const visibleLines = expanded ? codeLines : codeLines.slice(0, 45);
+
+  return (
+    <div className="diff-box" style={{ margin: "10px 0" }}>
+      <div className="diff-toolbar">
+        <span className="tcer-num">
+          {lang ? `${lang} (${codeLines.length} 行)` : `代码片段 (${codeLines.length} 行)`}
+        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {shouldFold && (
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? "收起预览" : `展开全部 ${codeLines.length} 行`}
+            </button>
+          )}
+          <CopyButton text={rawCode} label="复制代码" className="btn btn-sm" />
+        </div>
+      </div>
+      <div className="diff-scroll" style={{ padding: "8px 0" }}>
+        {visibleLines.map((cl, ci) => (
+          <div key={ci} className="diff-row">
+            <span className="tcer-gutter">{ci + 1}</span>
+            <span className="diff-code">{cl}</span>
+          </div>
+        ))}
+        {!expanded && shouldFold && (
+          <div
+            className="diff-fold-banner"
+            onClick={() => setExpanded(true)}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setExpanded(true);
+              }
+            }}
+          >
+            已折叠剩余 {codeLines.length - visibleLines.length} 行，点击展开完整代码
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function splitMarkdownTableRow(line: string): string[] {
+  const trimmed = line.trim();
+  const inner = trimmed
+    .replace(/^\|/, "")
+    .replace(/\|$/, "");
+  return inner.split("|").map((cell) => cell.trim());
+}
+
+function isMarkdownTableSeparator(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|") && !trimmed.includes("-")) return false;
+  const cells = splitMarkdownTableRow(trimmed);
+  return (
+    cells.length >= 2 &&
+    cells.every((c) => /^:?-{2,}:?$/.test(c))
+  );
+}
+
 /**
  * Pure-React zero-XSS Markdown renderer supporting headings, fenced code blocks
- * (with non-selectable line numbers & copy button), bullet/numbered lists,
- * blockquotes, bold text, and inline code spans.
+ * (with non-selectable line numbers, copy button & >60-line folding), GFM tables,
+ * bullet & numbered lists, horizontal rules, blockquotes, bold/italic text, and inline code.
  */
 export function MarkdownBlock({ text }: { text: string }) {
   if (!text) return null;
@@ -394,7 +518,9 @@ export function MarkdownBlock({ text }: { text: string }) {
   let i = 0;
 
   const renderInline = (line: string): React.ReactNode[] => {
-    const parts = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+    const parts = line.split(
+      /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(https?:\/\/[^\s)]+\))/g,
+    );
     return parts.map((part, idx) => {
       if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
         return <code key={idx}>{part.slice(1, -1)}</code>;
@@ -402,12 +528,28 @@ export function MarkdownBlock({ text }: { text: string }) {
       if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
         return <strong key={idx}>{part.slice(2, -2)}</strong>;
       }
+      const linkMatch = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(part);
+      if (linkMatch) {
+        return (
+          <a
+            key={idx}
+            href={linkMatch[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ color: "var(--accent-native-bright)", textDecoration: "underline" }}
+          >
+            {linkMatch[1]}
+          </a>
+        );
+      }
       return <React.Fragment key={idx}>{part}</React.Fragment>;
     });
   };
 
   while (i < lines.length) {
     const ln = lines[i];
+
+    // 1. Fenced Code Block
     if (ln.trimStart().startsWith("```")) {
       const lang = ln.trim().slice(3).trim();
       const codeLines: string[] = [];
@@ -417,26 +559,109 @@ export function MarkdownBlock({ text }: { text: string }) {
         i++;
       }
       i++; // skip closing fence
-      const rawCode = codeLines.join("\n");
       elements.push(
-        <div key={`code-${i}`} className="diff-box" style={{ margin: "10px 0" }}>
-          <div className="diff-toolbar">
-            <span>{lang || "代码片段"}</span>
-            <CopyButton text={rawCode} label="复制代码" className="btn btn-sm" />
-          </div>
-          <div className="diff-scroll" style={{ padding: "8px 0" }}>
-            {codeLines.map((cl, ci) => (
-              <div key={ci} className="diff-row">
-                <span className="tcer-gutter">{ci + 1}</span>
-                <span className="diff-code">{cl}</span>
-              </div>
-            ))}
-          </div>
+        <MarkdownCodeFence
+          key={`code-${i}`}
+          lang={lang}
+          codeLines={codeLines}
+        />,
+      );
+      continue;
+    }
+
+    // 2. Horizontal Rule
+    if (/^\s*(?:---|\*\*\*|___)\s*$/.test(ln)) {
+      elements.push(
+        <hr
+          key={`hr-${i}`}
+          style={{
+            border: "none",
+            borderTop: "1px solid var(--border-subtle)",
+            margin: "12px 0",
+          }}
+        />,
+      );
+      i++;
+      continue;
+    }
+
+    // 3. GFM Markdown Table
+    if (
+      ln.includes("|") &&
+      i + 1 < lines.length &&
+      isMarkdownTableSeparator(lines[i + 1])
+    ) {
+      const headers = splitMarkdownTableRow(ln);
+      const sepCells = splitMarkdownTableRow(lines[i + 1]);
+      const aligns = sepCells.map((c) => {
+        if (c.startsWith(":") && c.endsWith(":")) return "center" as const;
+        if (c.endsWith(":")) return "right" as const;
+        return "left" as const;
+      });
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (
+        i < lines.length &&
+        lines[i].trim().includes("|") &&
+        lines[i].trim() !== ""
+      ) {
+        bodyRows.push(splitMarkdownTableRow(lines[i]));
+        i++;
+      }
+      elements.push(
+        <div
+          key={`tbl-${i}`}
+          className="data-table-wrap"
+          style={{ margin: "10px 0" }}
+        >
+          <table className="data-table" style={{ fontSize: 12 }}>
+            <thead>
+              <tr>
+                {headers.map((h, hi) => (
+                  <th
+                    key={hi}
+                    className={aligns[hi] === "right" ? "num" : undefined}
+                    style={
+                      aligns[hi] === "center" ? { textAlign: "center" } : undefined
+                    }
+                  >
+                    {renderInline(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {bodyRows.map((row, ri) => (
+                <tr key={ri}>
+                  {headers.map((_, ci) => {
+                    const cell = row[ci] ?? "";
+                    const isRight =
+                      aligns[ci] === "right" ||
+                      /^[$+-]?[\d,.]+[%KMBkmb]?$/.test(cell.trim());
+                    return (
+                      <td
+                        key={ci}
+                        className={isRight ? "num" : undefined}
+                        style={
+                          aligns[ci] === "center"
+                            ? { textAlign: "center" }
+                            : undefined
+                        }
+                      >
+                        {renderInline(cell)}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>,
       );
       continue;
     }
 
+    // 4. Headings
     const hMatch = /^(#{1,4})\s+(.*)$/.exec(ln);
     if (hMatch) {
       const level = hMatch[1].length;
@@ -449,14 +674,21 @@ export function MarkdownBlock({ text }: { text: string }) {
       continue;
     }
 
-    if (ln.trimStart().startsWith("> ")) {
-      elements.push(
-        <blockquote key={i}>{renderInline(ln.trimStart().slice(2))}</blockquote>,
-      );
-      i++;
+    // 5. Blockquotes (group consecutive `>` lines)
+    if (ln.trimStart().startsWith(">")) {
+      const quoteLines: React.ReactNode[] = [];
+      while (i < lines.length && lines[i].trimStart().startsWith(">")) {
+        const qText = lines[i].trimStart().replace(/^>\s?/, "");
+        quoteLines.push(
+          <div key={i}>{renderInline(qText)}</div>,
+        );
+        i++;
+      }
+      elements.push(<blockquote key={`bq-${i}`}>{quoteLines}</blockquote>);
       continue;
     }
 
+    // 6. Unordered Lists
     if (/^\s*[-*+]\s+/.test(ln)) {
       const items: React.ReactNode[] = [];
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
@@ -465,6 +697,18 @@ export function MarkdownBlock({ text }: { text: string }) {
         i++;
       }
       elements.push(<ul key={`ul-${i}`}>{items}</ul>);
+      continue;
+    }
+
+    // 7. Ordered Lists (`1. `, `2. `)
+    if (/^\s*\d+\.\s+/.test(ln)) {
+      const items: React.ReactNode[] = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const cleaned = lines[i].replace(/^\s*\d+\.\s+/, "");
+        items.push(<li key={i}>{renderInline(cleaned)}</li>);
+        i++;
+      }
+      elements.push(<ol key={`ol-${i}`}>{items}</ol>);
       continue;
     }
 

@@ -1,12 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Archive,
+  ArrowLeft,
   BookOpen,
   Calendar,
   CloudUpload,
   Command as CommandIcon,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   Flag,
@@ -25,13 +27,17 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  ActivityRhythmStrip,
   Badge,
+  BubbleScatterChart,
   CommandPalette,
   CorrelationMatrixChart,
+  Drawer,
   EmptyState,
   ErrorBoundary,
   MeteringBadge,
   ModelComparisonGrid,
+  MultiSeriesLineChart,
   ObservatoryOverview,
   SegmentedTabs,
   SessionTrendChart,
@@ -39,11 +45,14 @@ import {
   SourceIcon,
   TurnTimelineChart,
   VendorIcon,
+  compactTelemetryNum,
   dominantModelId,
   shortenModelId,
   sourceDisplayName,
   type AnalyzedProjectDto,
   type CommandItem,
+  type CrossSourceModelRow,
+  type ModelTransitionDto,
   type ProjectEntryDto,
   type ProjectRef,
   type ReportEnvelopeDto,
@@ -92,6 +101,13 @@ type StageTab =
 
 type QuickRange = "all" | "today" | "7d" | "30d";
 
+interface T3OriginLinkLike {
+  t3_project_key?: string;
+  t3_thread_id?: string;
+  t3_title?: string | null;
+  unit_id?: string | null;
+}
+
 function isoDateDaysAgo(daysAgo: number): string {
   const d = new Date(Date.now() - daysAgo * 86_400_000);
   const yyyy = d.getFullYear();
@@ -111,6 +127,111 @@ function sameProjectRef(
 ): boolean {
   if (!a || !b) return false;
   return projectRefUid(a) === projectRefUid(b);
+}
+
+function normPathKey(p: string | null | undefined): string {
+  return (p || "")
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "")
+    .toLowerCase();
+}
+
+function parseProjectDisplay(
+  ref: ProjectRef | null | undefined,
+  iconKey?: string,
+): {
+  baseName: string;
+  parentHint: string | null;
+  rootBadge: string | null;
+} {
+  if (!ref) {
+    return { baseName: "-", parentHint: null, rootBadge: null };
+  }
+  const rawDisplay = (ref.display_name || ref.cwd || ref.key || "").trim();
+  const pathCandidate = (ref.cwd || rawDisplay).replace(/\\/g, "/");
+  const segs = pathCandidate.split("/").filter(Boolean);
+  const dispSegs = rawDisplay.replace(/\\/g, "/").split("/").filter(Boolean);
+
+  const baseName =
+    dispSegs.length > 0
+      ? dispSegs[dispSegs.length - 1]
+      : segs.length > 0
+        ? segs[segs.length - 1]
+        : rawDisplay || ref.key;
+
+  let parentHint: string | null = null;
+  if (dispSegs.length >= 2) {
+    parentHint = dispSegs[dispSegs.length - 2];
+  } else if (segs.length >= 2) {
+    const cand = segs[segs.length - 2];
+    if (
+      cand &&
+      !["home", "users", "work", "root", "tmp"].includes(cand.toLowerCase())
+    ) {
+      parentHint = cand;
+    }
+  }
+
+  let rootBadge: string | null = null;
+  if (ref.config_root) {
+    const cfgSegs = ref.config_root
+      .replace(/\\/g, "/")
+      .split("/")
+      .filter(Boolean);
+    const cfgBase = cfgSegs[cfgSegs.length - 1] || "";
+    if (
+      iconKey === "ccswitch" ||
+      (ref.source === "claude" &&
+        cfgBase &&
+        cfgBase.toLowerCase() !== ".claude")
+    ) {
+      rootBadge = cfgBase || "自定义根";
+    }
+  } else if (iconKey === "ccswitch") {
+    rootBadge = "自定义根";
+  }
+
+  return { baseName, parentHint, rootBadge };
+}
+
+function prettyShortModel(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const s = shortenModelId(raw);
+  const clean = raw.replace(/^models\//i, "").trim();
+  if (s && s !== clean && !s.endsWith("…")) return s;
+  const mGpt =
+    /^(gpt)-(\d+(?:\.\d+)?)(?:-(codex|mini|nano|pro|astra|sol|terra|luna))?/i.exec(
+      clean,
+    );
+  if (mGpt) {
+    const suf = mGpt[3]
+      ? ` ${mGpt[3].charAt(0).toUpperCase()}${mGpt[3].slice(1).toLowerCase()}`
+      : "";
+    return `GPT-${mGpt[2]}${suf}`;
+  }
+  const mGem =
+    /^gemini-(\d+(?:\.\d+)?)-(pro|flash|ultra|helium|carbon|argon)(?:-lite)?/i.exec(
+      clean,
+    );
+  if (mGem) {
+    const tier =
+      mGem[2].charAt(0).toUpperCase() + mGem[2].slice(1).toLowerCase();
+    const lite = /flash-lite/i.test(clean) ? " Lite" : "";
+    return `Gemini ${mGem[1]} ${tier}${lite}`;
+  }
+  const mDs =
+    /^deepseek-(v?\d+(?:\.\d+)?|r1|v3|coder|chat)(?:-(pro|flash|reasoner))?/i.exec(
+      clean,
+    );
+  if (mDs) {
+    const v = mDs[1].toUpperCase();
+    const suf = mDs[2]
+      ? ` ${mDs[2].charAt(0).toUpperCase()}${mDs[2].slice(1).toLowerCase()}`
+      : "";
+    return `DeepSeek ${v}${suf}`;
+  }
+  return s || clean;
 }
 
 function identityFromMeta(meta: SessionMeta, project: string): SessionIdentity {
@@ -141,6 +262,15 @@ function fmtShortSessionTime(ms: number | null | undefined): string {
   const hh = String(d.getHours()).padStart(2, "0");
   const mi = String(d.getMinutes()).padStart(2, "0");
   return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function fmtAxisDateLabel(ms: number | null | undefined, seq: number): string {
+  if (!ms || ms <= 0) return `#${seq + 1}`;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return `#${seq + 1}`;
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${mm}/${dd}`;
 }
 
 function fmtCompactDuration(
@@ -179,12 +309,27 @@ function sessionCostText(sEnv: ReportEnvelopeDto): {
   };
 }
 
+function extractT3Origin(
+  env: ReportEnvelopeDto | null | undefined,
+): T3OriginLinkLike | null {
+  if (!env) return null;
+  const candidate = (env as unknown as { t3_origin?: T3OriginLinkLike | null })
+    .t3_origin;
+  if (
+    candidate &&
+    (candidate.t3_thread_id || candidate.t3_project_key || candidate.unit_id)
+  ) {
+    return candidate;
+  }
+  return null;
+}
+
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapBundleDto | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
 
   const [route, setRoute] = useState<ActivityRoute>("native");
-  // Default to "native" (全部原生来源) so projects across all tools appear together with brand icons!
+  // Default to "native" (全部原生来源) so projects across all tools appear together with brand icons
   const [nativeSource, setNativeSource] = useState<string>("native");
   const [orchSource] = useState<string>("t3");
 
@@ -225,16 +370,32 @@ export function App() {
     projectRef: ProjectRef;
     sessionId: string;
   } | null>(null);
+
+  // Pending reverse jump from Native Harness session (`t3_origin`) -> Orchestration Flow DAG
+  const pendingT3JumpRef = useRef<{
+    t3ProjectKey: string;
+    t3ThreadId: string;
+    unitId: string;
+    cwdHint: string | null;
+  } | null>(null);
+
+  // Pending jump from All-Projects Rollup -> Workbench project
+  const pendingRollupProjectRef = useRef<{
+    source: string;
+    keyOrCwd: string;
+  } | null>(null);
+
   const projectPaneRef = useRef<HTMLDivElement | null>(null);
   const projectSearchInputRef = useRef<HTMLInputElement | null>(null);
   const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
-  // Modals
+  // Modals & Drawers
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
+  const [hiddenDrawerOpen, setHiddenDrawerOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{
     open: boolean;
     wholeProject: boolean;
@@ -242,18 +403,17 @@ export function App() {
   }>({ open: false, wholeProject: false, identities: [] });
   const [hiddenEntries, setHiddenEntries] = useState<HiddenEntry[]>([]);
 
-  const activeSource =
-    route === "orchestration" ? orchSource : nativeSource;
+  const activeSource = route === "orchestration" ? orchSource : nativeSource;
   const showExplorer = route === "native" || route === "orchestration";
 
-  const applyQuickRange = (r: QuickRange) => {
+  const applyQuickRange = useCallback((r: QuickRange) => {
     setQuickRange(r);
     setUntil("");
     if (r === "all") setSince("");
     else if (r === "today") setSince(isoDateDaysAgo(0));
     else if (r === "7d") setSince(isoDateDaysAgo(7));
     else if (r === "30d") setSince(isoDateDaysAgo(30));
-  };
+  }, []);
 
   // 1. Bootstrap initial SSOT schema & local preferences (100% offline)
   useEffect(() => {
@@ -274,14 +434,10 @@ export function App() {
           savedLastProjectRef.current = b.ui_prefs.last_project;
         }
         if (Array.isArray(b.ui_prefs.pinned_sessions)) {
-          setPinnedSessions(
-            b.ui_prefs.pinned_sessions.map((x) => String(x)),
-          );
+          setPinnedSessions(b.ui_prefs.pinned_sessions.map((x) => String(x)));
         }
         if (Array.isArray(b.ui_prefs.flagged_sessions)) {
-          setFlaggedSessions(
-            b.ui_prefs.flagged_sessions.map((x) => String(x)),
-          );
+          setFlaggedSessions(b.ui_prefs.flagged_sessions.map((x) => String(x)));
         }
         const savedRatio = Number(b.ui_prefs.sidebar_split_ratio);
         if (
@@ -334,47 +490,88 @@ export function App() {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [resizingSplit]);
+  }, [resizingSplit, projectPaneRatio]);
 
   // 2. Load project cards whenever active source changes in Plane 1 / Plane 2
-  const refreshProjects = (
-    srcOverride?: string,
-    keepRef?: ProjectRef | null,
-  ) => {
-    const src = srcOverride ?? activeSource;
-    setLoadingProjects(true);
-    desktopApi
-      .listProjects(src)
-      .then((list) => {
-        setProjects(list);
-        if (keepRef) {
-          const matched = list.find((p) =>
-            sameProjectRef(p.project_ref, keepRef),
-          );
-          setSelectedRef(matched ? matched.project_ref : keepRef);
-          return;
-        }
-        const savedUid = savedLastProjectRef.current;
-        if (savedUid) {
-          const restored = list.find(
-            (p) =>
-              p.has_sessions &&
-              (projectRefUid(p.project_ref) === savedUid ||
-                `${p.project_ref.source}:${p.project_ref.key}` === savedUid ||
-                p.project_ref.key === savedUid),
-          );
-          if (restored) {
-            setSelectedRef(restored.project_ref);
+  const refreshProjects = useCallback(
+    (srcOverride?: string, keepRef?: ProjectRef | null) => {
+      const src = srcOverride ?? activeSource;
+      setLoadingProjects(true);
+      desktopApi
+        .listProjects(src)
+        .then((list) => {
+          setProjects(list);
+
+          // Check pending reverse T3 jump
+          const pendingT3 = pendingT3JumpRef.current;
+          if (pendingT3 && src === "t3") {
+            const wantCwd = normPathKey(pendingT3.cwdHint);
+            const matchedT3 =
+              list.find(
+                (p) =>
+                  (pendingT3.t3ProjectKey &&
+                    p.project_ref.key === pendingT3.t3ProjectKey) ||
+                  (wantCwd && normPathKey(p.project_ref.cwd) === wantCwd),
+              ) ??
+              list.find((p) => p.has_sessions) ??
+              list[0] ??
+              null;
+            if (matchedT3) {
+              setSelectedRef(matchedT3.project_ref);
+              return;
+            }
+          }
+
+          // Check pending Rollup -> Project jump
+          const pendingRollup = pendingRollupProjectRef.current;
+          if (pendingRollup) {
+            const wantNorm = normPathKey(pendingRollup.keyOrCwd);
+            const hit = list.find(
+              (p) =>
+                (pendingRollup.source === "all" ||
+                  pendingRollup.source === "native" ||
+                  p.project_ref.source === pendingRollup.source) &&
+                (normPathKey(p.project_ref.cwd) === wantNorm ||
+                  normPathKey(p.project_ref.key) === wantNorm ||
+                  normPathKey(p.project_ref.display_name) === wantNorm),
+            );
+            pendingRollupProjectRef.current = null;
+            if (hit) {
+              setSelectedRef(hit.project_ref);
+              return;
+            }
+          }
+
+          if (keepRef) {
+            const matched = list.find((p) =>
+              sameProjectRef(p.project_ref, keepRef),
+            );
+            setSelectedRef(matched ? matched.project_ref : keepRef);
             return;
           }
-        }
-        const firstNonEmpty =
-          list.find((p) => p.has_sessions) ?? list[0] ?? null;
-        setSelectedRef(firstNonEmpty ? firstNonEmpty.project_ref : null);
-      })
-      .catch((err) => setAnalyzeError(String(err)))
-      .finally(() => setLoadingProjects(false));
-  };
+          const savedUid = savedLastProjectRef.current;
+          if (savedUid) {
+            const restored = list.find(
+              (p) =>
+                p.has_sessions &&
+                (projectRefUid(p.project_ref) === savedUid ||
+                  `${p.project_ref.source}:${p.project_ref.key}` === savedUid ||
+                  p.project_ref.key === savedUid),
+            );
+            if (restored) {
+              setSelectedRef(restored.project_ref);
+              return;
+            }
+          }
+          const firstNonEmpty =
+            list.find((p) => p.has_sessions) ?? list[0] ?? null;
+          setSelectedRef(firstNonEmpty ? firstNonEmpty.project_ref : null);
+        })
+        .catch((err) => setAnalyzeError(String(err)))
+        .finally(() => setLoadingProjects(false));
+    },
+    [activeSource],
+  );
 
   useEffect(() => {
     if (!bootstrap) return;
@@ -390,52 +587,83 @@ export function App() {
         refreshProjects(activeSource);
       }
     }
-  }, [bootstrap !== null, route, activeSource]);
+  }, [bootstrap !== null, route, activeSource, refreshProjects]);
 
   // 3. Run Rust parallel project analysis when selectedRef or date range changes
-  const runAnalyze = (refToRun: ProjectRef | null) => {
-    if (!refToRun) {
-      setAnalysis(null);
-      return;
-    }
-    setAnalyzing(true);
-    setAnalyzeError(null);
-    desktopApi
-      .analyzeProject(refToRun, since || undefined, until || undefined)
-      .then((res) => {
-        setAnalysis(res);
-        const pending = pendingJumpRef.current;
-        if (pending && pending.source === res.source) {
-          const hitIdx = res.sessions.findIndex(
-            (s) =>
-              s.report.meta.session_id === pending.sessionId ||
-              s.report.meta.path.includes(pending.sessionId),
-          );
-          pendingJumpRef.current = null;
-          if (hitIdx >= 0) {
-            setSelectedSessionIdx(hitIdx);
-            setStageTab("transcript");
+  const runAnalyze = useCallback(
+    (refToRun: ProjectRef | null) => {
+      if (!refToRun) {
+        setAnalysis(null);
+        return;
+      }
+      setAnalyzing(true);
+      setAnalyzeError(null);
+      desktopApi
+        .analyzeProject(refToRun, since || undefined, until || undefined)
+        .then((res) => {
+          setAnalysis(res);
+
+          // Forward jump: T3 -> Native session
+          const pending = pendingJumpRef.current;
+          if (pending && pending.source === res.source) {
+            const hitIdx = res.sessions.findIndex(
+              (s) =>
+                s.report.meta.session_id === pending.sessionId ||
+                s.report.meta.path.includes(pending.sessionId),
+            );
+            pendingJumpRef.current = null;
+            if (hitIdx >= 0) {
+              setSelectedSessionIdx(hitIdx);
+              setStageTab("transcript");
+              return;
+            }
+          }
+
+          // Reverse jump: Native (`t3_origin`) -> T3 workflow DAG
+          const pendingT3 = pendingT3JumpRef.current;
+          if (pendingT3 && res.source === "t3") {
+            const hitIdx = res.sessions.findIndex((s) => {
+              if (
+                pendingT3.t3ThreadId &&
+                s.report.meta.session_id === pendingT3.t3ThreadId
+              ) {
+                return true;
+              }
+              if (pendingT3.unitId) {
+                return Boolean(
+                  s.report.orchestration?.units.some(
+                    (u) => u.unit_id === pendingT3.unitId,
+                  ),
+                );
+              }
+              return false;
+            });
+            pendingT3JumpRef.current = null;
+            setSelectedSessionIdx(hitIdx >= 0 ? hitIdx : null);
+            setStageTab("orchestration_dag");
             return;
           }
-        }
-        setSelectedSessionIdx(null);
-        if (res.plane === "orchestration_flow" && stageTab === "overview") {
-          setStageTab("orchestration_dag");
-        } else if (
-          res.plane === "native_harness" &&
-          stageTab === "orchestration_dag"
-        ) {
-          setStageTab("overview");
-        }
-      })
-      .catch((err) => {
-        const msg = String(err);
-        if (!msg.includes("cancelled")) {
-          setAnalyzeError(msg);
-        }
-      })
-      .finally(() => setAnalyzing(false));
-  };
+
+          setSelectedSessionIdx(null);
+          if (res.plane === "orchestration_flow" && stageTab === "overview") {
+            setStageTab("orchestration_dag");
+          } else if (
+            res.plane === "native_harness" &&
+            stageTab === "orchestration_dag"
+          ) {
+            setStageTab("overview");
+          }
+        })
+        .catch((err) => {
+          const msg = String(err);
+          if (!msg.includes("cancelled")) {
+            setAnalyzeError(msg);
+          }
+        })
+        .finally(() => setAnalyzing(false));
+    },
+    [since, until, stageTab],
+  );
 
   useEffect(() => {
     if (selectedRef && (route === "native" || route === "orchestration")) {
@@ -443,41 +671,113 @@ export function App() {
     }
   }, [selectedRef, since, until]);
 
-  const handleJumpToNative = (target: NativeSessionTargetDto) => {
-    if (!target.found || !target.project_ref) return;
-    pendingJumpRef.current = {
-      source: target.source,
-      projectRef: target.project_ref,
-      sessionId: target.session_id,
-    };
-    const canKeepAll = nativeSource === "native";
-    const nextSrc = canKeepAll ? "native" : target.source;
-    const sameRouteAndSource = route === "native" && nativeSource === nextSrc;
-    setNativeSource(nextSrc);
-    setRoute("native");
-    if (sameRouteAndSource) {
-      refreshProjects(nextSrc, target.project_ref);
-    }
-  };
+  const handleJumpToNative = useCallback(
+    (target: NativeSessionTargetDto) => {
+      if (!target.found || !target.project_ref) return;
+      pendingJumpRef.current = {
+        source: target.source,
+        projectRef: target.project_ref,
+        sessionId: target.session_id,
+      };
+      const canKeepAll = nativeSource === "native";
+      const nextSrc = canKeepAll ? "native" : target.source;
+      const sameRouteAndSource = route === "native" && nativeSource === nextSrc;
+      setNativeSource(nextSrc);
+      setRoute("native");
+      if (sameRouteAndSource) {
+        refreshProjects(nextSrc, target.project_ref);
+      }
+    },
+    [nativeSource, route, refreshProjects],
+  );
+
+  const handleJumpToT3Origin = useCallback(
+    (origin: T3OriginLinkLike) => {
+      pendingT3JumpRef.current = {
+        t3ProjectKey: origin.t3_project_key || "",
+        t3ThreadId: origin.t3_thread_id || "",
+        unitId: origin.unit_id || "",
+        cwdHint: analysis?.code_dir || selectedRef?.cwd || null,
+      };
+      setStageTab("orchestration_dag");
+      if (route === "orchestration") {
+        refreshProjects("t3");
+      } else {
+        setRoute("orchestration");
+      }
+    },
+    [analysis?.code_dir, selectedRef?.cwd, route, refreshProjects],
+  );
+
+  const handleOpenProjectFromRollup = useCallback(
+    (source: string, keyOrCwd: string) => {
+      const cleanSrc = (source || "native").toLowerCase();
+      pendingRollupProjectRef.current = { source: cleanSrc, keyOrCwd };
+      if (cleanSrc === "t3") {
+        setStageTab("orchestration_dag");
+        setRoute("orchestration");
+      } else {
+        setNativeSource("native");
+        setStageTab("overview");
+        setRoute("native");
+      }
+    },
+    [],
+  );
+
+  const jumpToTranscriptTurn = useCallback(
+    (
+      env: ReportEnvelopeDto,
+      turnOrApiIdx: number,
+      isZeroBasedUserTurn = false,
+    ) => {
+      let targetUserTurn = Math.max(0, turnOrApiIdx);
+      if (!isZeroBasedUserTurn) {
+        const hitStat = env.report.usage.turn_stats.find(
+          (ts) => ts.turn === turnOrApiIdx,
+        );
+        if (
+          hitStat &&
+          hitStat.user_turn !== null &&
+          hitStat.user_turn !== undefined &&
+          hitStat.user_turn > 0
+        ) {
+          targetUserTurn = hitStat.user_turn - 1;
+        }
+      }
+      setJumpTurn(null);
+      window.requestAnimationFrame(() => {
+        setJumpTurn(targetUserTurn);
+      });
+      setStageTab("transcript");
+    },
+    [],
+  );
 
   const pinnedSet = useMemo(() => new Set(pinnedSessions), [pinnedSessions]);
   const flaggedSet = useMemo(() => new Set(flaggedSessions), [flaggedSessions]);
 
-  const isSessionPinned = (meta: SessionMeta): boolean => {
-    const k = sessionMarkKey(meta);
-    return (
-      pinnedSet.has(k) ||
-      Boolean(meta.session_id && pinnedSet.has(meta.session_id))
-    );
-  };
+  const isSessionPinned = useCallback(
+    (meta: SessionMeta): boolean => {
+      const k = sessionMarkKey(meta);
+      return (
+        pinnedSet.has(k) ||
+        Boolean(meta.session_id && pinnedSet.has(meta.session_id))
+      );
+    },
+    [pinnedSet],
+  );
 
-  const isSessionFlagged = (meta: SessionMeta): boolean => {
-    const k = sessionMarkKey(meta);
-    return (
-      flaggedSet.has(k) ||
-      Boolean(meta.session_id && flaggedSet.has(meta.session_id))
-    );
-  };
+  const isSessionFlagged = useCallback(
+    (meta: SessionMeta): boolean => {
+      const k = sessionMarkKey(meta);
+      return (
+        flaggedSet.has(k) ||
+        Boolean(meta.session_id && flaggedSet.has(meta.session_id))
+      );
+    },
+    [flaggedSet],
+  );
 
   const togglePinSession = (meta: SessionMeta, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -517,7 +817,8 @@ export function App() {
         p.project_ref.display_name.toLowerCase().includes(q) ||
         p.project_ref.key.toLowerCase().includes(q) ||
         p.source_label.toLowerCase().includes(q) ||
-        (p.project_ref.cwd ?? "").toLowerCase().includes(q)
+        (p.project_ref.cwd ?? "").toLowerCase().includes(q) ||
+        (p.project_ref.config_root ?? "").toLowerCase().includes(q)
       );
     });
   }, [projects, hideEmptyProjects, projectQuery]);
@@ -555,7 +856,51 @@ export function App() {
         return false;
       });
     return items.sort((a, b) => Number(b.pinned) - Number(a.pinned));
-  }, [analysis, sessionQuery, flagOnly, pinnedSet, flaggedSet]);
+  }, [analysis, sessionQuery, flagOnly, isSessionPinned, isSessionFlagged]);
+
+  // Chronologically sorted sessions for Project-Level Timeline Evolution (`origIdx` preserved!)
+  const chronoSessions = useMemo(() => {
+    if (!analysis) return [];
+    const mapped = analysis.sessions.map((env, origIdx) => {
+      const u = env.report.usage;
+      const ts = u.started_at ?? u.ended_at ?? 0;
+      const totTok =
+        u.input_tokens +
+        u.cache_creation_input_tokens +
+        u.cache_read_input_tokens +
+        u.output_tokens;
+      const hasAnomaly =
+        (env.economics?.anomaly_flags?.length ?? 0) > 0 ||
+        (env.report.tool_error_rate ?? 0) > 0.15 ||
+        (env.report.churn_ratio ?? 0) > 0.35;
+      const title =
+        env.report.meta.title ||
+        env.report.meta.session_id?.slice(0, 12) ||
+        `会话 #${origIdx + 1}`;
+      return {
+        env,
+        origIdx,
+        ts,
+        totTok,
+        hasAnomaly,
+        title,
+      };
+    });
+    return mapped.sort((a, b) =>
+      a.ts === b.ts ? a.origIdx - b.origIdx : a.ts - b.ts,
+    );
+  }, [analysis]);
+
+  const validTcerChronoSessions = useMemo(
+    () =>
+      chronoSessions.filter(
+        (c) =>
+          c.env.report.tcer !== null &&
+          Number.isFinite(c.env.report.tcer) &&
+          (c.env.report.tcer ?? -1) >= 0,
+      ),
+    [chronoSessions],
+  );
 
   // Global keyboard ergonomics: Ctrl+K Command Palette, Ctrl+F Context Search, F5/Ctrl+R Refresh, Alt+Up/Down Session Stepping
   useEffect(() => {
@@ -629,7 +974,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [showExplorer, visibleSessions, activeSource, selectedRef]);
+  }, [showExplorer, visibleSessions, activeSource, selectedRef, refreshProjects]);
 
   const activeEnvelope = useMemo(() => {
     if (!analysis) return null;
@@ -637,12 +982,91 @@ export function App() {
     return analysis.sessions[selectedSessionIdx] ?? analysis.aggregate;
   }, [analysis, selectedSessionIdx]);
 
+  const activeT3Origin = useMemo(
+    () => (selectedSessionIdx !== null ? extractT3Origin(activeEnvelope) : null),
+    [selectedSessionIdx, activeEnvelope],
+  );
+
+  const isOrchView =
+    route === "orchestration" || analysis?.plane === "orchestration_flow";
+
+  const stageTabs = useMemo(
+    () =>
+      isOrchView
+        ? ([
+            { id: "orchestration_dag", label: "编排树" },
+            { id: "overview", label: "概览" },
+            { id: "models", label: "模型", badge: analysis?.models.length },
+            { id: "timeline", label: "趋势" },
+            { id: "transcript", label: "对话" },
+            { id: "insights", label: "诊断" },
+            { id: "semantics", label: "收敛" },
+          ] as { id: StageTab; label: string; badge?: number }[])
+        : ([
+            { id: "overview", label: "概览" },
+            { id: "models", label: "模型", badge: analysis?.models.length },
+            { id: "timeline", label: "趋势" },
+            { id: "transcript", label: "对话" },
+            { id: "insights", label: "诊断" },
+            { id: "semantics", label: "收敛" },
+          ] as { id: StageTab; label: string; badge?: number }[]),
+    [isOrchView, analysis?.models.length],
+  );
+
+  // Enriched Dynamic CommandPalette items: Workbench Tabs, Active Sessions, Loaded Projects, Sources & Global Tools
   const commands: CommandItem[] = useMemo(() => {
-    const list: CommandItem[] = [
+    const list: CommandItem[] = [];
+
+    // 1. Current Stage Tabs & Context Navigation
+    if (analysis) {
+      if (selectedSessionIdx !== null) {
+        list.push({
+          id: "ctx-back-aggregate",
+          group: "当前工作区",
+          label: "返回项目全量汇总视角",
+          hint: analysis.project_ref?.display_name || analysis.project_hash,
+          onRun: () => setSelectedSessionIdx(null),
+        });
+      }
+      if (activeT3Origin) {
+        list.push({
+          id: "ctx-jump-t3-origin",
+          group: "当前工作区",
+          label: "跳转关联的 T3 编排源工作流",
+          hint:
+            activeT3Origin.t3_title ||
+            activeT3Origin.t3_thread_id ||
+            "T3 Code",
+          onRun: () => handleJumpToT3Origin(activeT3Origin),
+        });
+      }
+      for (const tab of stageTabs) {
+        list.push({
+          id: `tab-${tab.id}`,
+          group: "视图页签",
+          label: `切换视图：${tab.label}`,
+          hint: stageTab === tab.id ? "当前页签" : undefined,
+          onRun: () => {
+            if (!showExplorer) {
+              setRoute(
+                analysis.plane === "orchestration_flow"
+                  ? "orchestration"
+                  : "native",
+              );
+            }
+            setStageTab(tab.id);
+          },
+        });
+      }
+    }
+
+    // 2. Global Navigation & Tools
+    list.push(
       {
         id: "src-native-all",
         group: "数据源",
         label: "切换数据源：全部原生来源",
+        shortcut: "1",
         onRun: () => {
           setRoute("native");
           setNativeSource("native");
@@ -662,7 +1086,7 @@ export function App() {
       {
         id: "nav-rollup",
         group: "导航",
-        label: "打开「项目聚合」",
+        label: "打开「项目聚合」跨平面总览",
         shortcut: "3",
         onRun: () => setRoute("rollup"),
       },
@@ -685,6 +1109,13 @@ export function App() {
         onRun: () => setRoute("weekly"),
       },
       {
+        id: "act-refresh",
+        group: "系统",
+        label: "刷新本地项目与会话目录",
+        shortcut: "F5",
+        onRun: () => refreshProjects(activeSource, selectedRef),
+      },
+      {
         id: "act-export",
         group: "导出与同步",
         label: "导出 HTML / CSV / JSON / Markdown 报告",
@@ -702,7 +1133,25 @@ export function App() {
         label: "检查版本更新",
         onRun: () => setUpdateOpen(true),
       },
-    ];
+    );
+
+    // 3. Quick Time Ranges
+    for (const [rid, rlabel] of [
+      ["all", "全部时间"],
+      ["today", "今天"],
+      ["7d", "最近 7 天"],
+      ["30d", "最近 30 天"],
+    ] as [QuickRange, string][]) {
+      list.push({
+        id: `range-${rid}`,
+        group: "时间筛选",
+        label: `时间范围：${rlabel}`,
+        hint: quickRange === rid ? "当前生效" : undefined,
+        onRun: () => applyQuickRange(rid),
+      });
+    }
+
+    // 4. Individual Native Sources
     for (const s of bootstrap?.native_sources ?? []) {
       list.push({
         id: `src-${s.id}`,
@@ -716,8 +1165,92 @@ export function App() {
         },
       });
     }
+
+    // 5. Loaded Projects
+    for (const entry of projects.filter((p) => p.has_sessions)) {
+      const parsed = parseProjectDisplay(entry.project_ref, entry.icon_key);
+      const srcName = sourceDisplayName(
+        entry.project_ref.source,
+        entry.icon_key,
+      );
+      const uid = projectRefUid(entry.project_ref);
+      list.push({
+        id: `proj-${uid}`,
+        group: "项目切换",
+        label: parsed.rootBadge
+          ? `${parsed.baseName} (${parsed.rootBadge})`
+          : parsed.baseName,
+        hint: srcName,
+        keywords: `${entry.project_ref.display_name} ${entry.project_ref.cwd ?? ""} ${entry.project_ref.key} ${srcName}`,
+        icon: (
+          <SourceIcon
+            source={entry.project_ref.source}
+            iconKey={entry.icon_key}
+            size={14}
+          />
+        ),
+        onRun: () => {
+          const targetRoute: ActivityRoute =
+            entry.plane === "orchestration_flow" ? "orchestration" : "native";
+          if (route !== targetRoute) {
+            setRoute(targetRoute);
+          }
+          setSelectedRef(entry.project_ref);
+          savedLastProjectRef.current = uid;
+          desktopApi.saveUiPrefs({ last_project: uid }).catch(() => {});
+        },
+      });
+    }
+
+    // 6. Current Project's Sessions
+    if (analysis) {
+      analysis.sessions.forEach((sEnv, origIdx) => {
+        const m = sEnv.report.meta;
+        const u = sEnv.report.usage;
+        const dom = dominantModelId(u.models, u.per_model);
+        const shortMdl = prettyShortModel(dom);
+        const costTxt = sessionCostText(sEnv).text;
+        const title =
+          m.title || m.session_id?.slice(0, 12) || `会话 #${origIdx + 1}`;
+        list.push({
+          id: `sess-${origIdx}-${m.session_id ?? origIdx}`,
+          group: "当前会话",
+          label: title,
+          hint: [shortMdl, costTxt].filter(Boolean).join("  "),
+          keywords: `${title} ${m.session_id ?? ""} ${u.models.join(" ")}`,
+          icon: dom ? <VendorIcon model={dom} size={14} /> : undefined,
+          onRun: () => {
+            if (!showExplorer) {
+              setRoute(
+                analysis.plane === "orchestration_flow"
+                  ? "orchestration"
+                  : "native",
+              );
+            }
+            setSelectedSessionIdx(origIdx);
+          },
+        });
+      });
+    }
+
     return list;
-  }, [bootstrap]);
+  }, [
+    bootstrap,
+    analysis,
+    selectedSessionIdx,
+    activeT3Origin,
+    handleJumpToT3Origin,
+    stageTabs,
+    stageTab,
+    showExplorer,
+    refreshProjects,
+    activeSource,
+    selectedRef,
+    quickRange,
+    applyQuickRange,
+    projects,
+    route,
+  ]);
 
   if (bootError) {
     return (
@@ -743,34 +1276,36 @@ export function App() {
     );
   }
 
-  const isOrchView =
-    route === "orchestration" || analysis?.plane === "orchestration_flow";
+  const activeParsedProj = analysis
+    ? parseProjectDisplay(analysis.project_ref, analysis.icon_key)
+    : null;
 
-  const stageTabs = isOrchView
-    ? ([
-        { id: "orchestration_dag", label: "编排树" },
-        { id: "overview", label: "概览" },
-        { id: "models", label: "模型", badge: analysis?.models.length },
-        { id: "timeline", label: "趋势" },
-        { id: "transcript", label: "对话" },
-        { id: "insights", label: "诊断" },
-        { id: "semantics", label: "收敛" },
-      ] as { id: StageTab; label: string; badge?: number }[])
-    : ([
-        { id: "overview", label: "概览" },
-        { id: "models", label: "模型", badge: analysis?.models.length },
-        { id: "timeline", label: "趋势" },
-        { id: "transcript", label: "对话" },
-        { id: "insights", label: "诊断" },
-        { id: "semantics", label: "收敛" },
-      ] as { id: StageTab; label: string; badge?: number }[]);
+  const statusDomModel = activeEnvelope
+    ? dominantModelId(
+        activeEnvelope.report.usage.models,
+        activeEnvelope.report.usage.per_model,
+      )
+    : "";
+  const statusNetLoc = activeEnvelope?.report.net_loc ?? null;
+  const statusCostInfo = activeEnvelope
+    ? sessionCostText(activeEnvelope)
+    : null;
+
+  const analyticsTransitions = (
+    analysis?.analytics as unknown as {
+      model_transitions?: ModelTransitionDto[];
+    }
+  )?.model_transitions;
 
   return (
     <div className="wb-shell">
       <div className="wb-body">
         {/* Zone 1: Left Activity Bar */}
         <aside className="wb-activity-bar">
-          <div className="wb-activity-logo" title={`TCER v${bootstrap.version}`}>
+          <div
+            className="wb-activity-logo"
+            title={`TCER v${bootstrap.version}`}
+          >
             <img src="/assets/tcer_logo_64.png" alt="TCER" />
           </div>
 
@@ -1035,7 +1570,10 @@ export function App() {
                     </div>
                   </div>
 
-                  <div className="wb-pane-scroll">
+                  <div
+                    className="wb-pane-scroll"
+                    style={{ paddingBottom: 14 }}
+                  >
                     {loadingProjects ? (
                       <div
                         style={{
@@ -1066,11 +1604,17 @@ export function App() {
                           entry.project_ref.source,
                           entry.icon_key,
                         );
+                        const parsed = parseProjectDisplay(
+                          entry.project_ref,
+                          entry.icon_key,
+                        );
                         const fullTip = [
-                          `${entry.project_ref.display_name} [${srcTip}]`,
+                          `${parsed.baseName} [${srcTip}]`,
+                          entry.project_ref.display_name !== parsed.baseName
+                            ? `标识：${entry.project_ref.display_name}`
+                            : "",
                           entry.project_ref.cwd || entry.project_ref.key,
-                          entry.project_ref.config_root &&
-                          entry.icon_key === "ccswitch"
+                          entry.project_ref.config_root
                             ? `配置根：${entry.project_ref.config_root}`
                             : "",
                         ]
@@ -1108,7 +1652,7 @@ export function App() {
                               style={{
                                 display: "flex",
                                 alignItems: "center",
-                                gap: 8,
+                                gap: 7,
                                 minWidth: 0,
                                 overflow: "hidden",
                               }}
@@ -1127,8 +1671,38 @@ export function App() {
                                   fontWeight: isSelectedProj ? 650 : 500,
                                 }}
                               >
-                                {entry.project_ref.display_name}
+                                {parsed.baseName}
                               </span>
+                              {parsed.parentHint &&
+                                parsed.parentHint !== parsed.baseName && (
+                                  <span
+                                    style={{
+                                      fontSize: 10.5,
+                                      color: "var(--fg-muted)",
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                      maxWidth: 72,
+                                    }}
+                                  >
+                                    {parsed.parentHint}
+                                  </span>
+                                )}
+                              {parsed.rootBadge && (
+                                <span
+                                  className="tcer-mono"
+                                  style={{
+                                    fontSize: 10,
+                                    padding: "0 5px",
+                                    borderRadius: 4,
+                                    background: "rgba(6, 182, 212, 0.14)",
+                                    color: "#67e8f9",
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {parsed.rootBadge}
+                                </span>
+                              )}
                             </div>
                             {entry.latest_activity_ms && (
                               <span
@@ -1232,7 +1806,11 @@ export function App() {
                     </div>
                   </div>
 
-                  <div className="wb-pane-scroll">
+                  {/* Bottom scroll padding (`paddingBottom: 20`) prevents bottom session card clipping */}
+                  <div
+                    className="wb-pane-scroll"
+                    style={{ paddingBottom: 20 }}
+                  >
                     {analyzing && !analysis ? (
                       <div
                         style={{
@@ -1259,11 +1837,26 @@ export function App() {
                           padding: "14px 10px",
                           fontSize: 12,
                           color: "var(--fg-muted)",
+                          display: "flex",
+                          flexDirection: "column",
+                          alignItems: "flex-start",
+                          gap: 8,
                         }}
                       >
-                        {analysis.n_sessions === 0
-                          ? "所选范围内无会话"
-                          : "无匹配会话"}
+                        <span>
+                          {analysis.n_sessions === 0
+                            ? "所选时间范围内无会话"
+                            : "无匹配会话"}
+                        </span>
+                        {analysis.n_sessions === 0 && quickRange !== "all" && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => applyQuickRange("all")}
+                          >
+                            显示全部时间会话
+                          </button>
+                        )}
                       </div>
                     ) : (
                       visibleSessions.map((item) => {
@@ -1283,7 +1876,7 @@ export function App() {
                           u.models,
                           u.per_model,
                         );
-                        const modelShort = shortenModelId(domRawModel);
+                        const modelShort = prettyShortModel(domRawModel);
                         const durShort = fmtCompactDuration(
                           u.session_duration_ms,
                           u.started_at,
@@ -1291,13 +1884,23 @@ export function App() {
                         );
                         const costInfo = sessionCostText(sEnv);
                         const netLoc = rep.net_loc ?? 0;
+                        const sT3Origin = extractT3Origin(sEnv);
                         const tipLines = [
                           title,
                           m.session_id ? `ID: ${m.session_id}` : "",
                           u.models.length > 0
                             ? `模型: ${u.models.join(", ")}`
                             : "",
-                          `轮次: ${u.assistant_msgs}  提问: ${u.user_msgs}  净增: ${netLoc >= 0 ? `+${netLoc}` : netLoc} 行`,
+                          `轮次: ${u.assistant_msgs}  提问: ${u.user_msgs}  净增: ${
+                            netLoc >= 0 ? `+${netLoc}` : netLoc
+                          } 行`,
+                          sT3Origin
+                            ? `T3 编排源: ${
+                                sT3Origin.t3_title ||
+                                sT3Origin.t3_thread_id ||
+                                "已关联"
+                              }`
+                            : "",
                           "单击查看指标（再次单击返回项目汇总），双击阅读对话",
                         ]
                           .filter(Boolean)
@@ -1331,7 +1934,28 @@ export function App() {
                             }}
                           >
                             <div className="session-card-row1">
-                              <span className="tcer-num">{timeLabel}</span>
+                              <span
+                                className="tcer-num"
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 5,
+                                }}
+                              >
+                                <span>{timeLabel}</span>
+                                {sT3Origin && (
+                                  <span
+                                    title="该原生会话由 T3 Code 编排委派触发"
+                                    style={{
+                                      color: "#22d3ee",
+                                      fontSize: 10,
+                                      fontWeight: 600,
+                                    }}
+                                  >
+                                    T3
+                                  </span>
+                                )}
+                              </span>
                               <span
                                 className={`session-card-marks ${
                                   pinned || flagged ? "has-mark" : ""
@@ -1440,7 +2064,10 @@ export function App() {
                         label={
                           analysis.code_dir
                             ? `${sourceDisplayName(analysis.source, analysis.icon_key)}\n${analysis.code_dir}`
-                            : sourceDisplayName(analysis.source, analysis.icon_key)
+                            : sourceDisplayName(
+                                analysis.source,
+                                analysis.icon_key,
+                              )
                         }
                         iconOnly
                       />
@@ -1461,14 +2088,28 @@ export function App() {
                           }}
                           onClick={() => setSelectedSessionIdx(null)}
                         >
-                          {analysis.project_ref?.display_name ||
-                            analysis.project_hash}
+                          {activeParsedProj?.baseName || analysis.project_hash}
                         </button>
                       ) : (
                         <strong style={{ fontSize: 14, flexShrink: 0 }}>
-                          {analysis.project_ref?.display_name ||
-                            analysis.project_hash}
+                          {activeParsedProj?.baseName || analysis.project_hash}
                         </strong>
+                      )}
+
+                      {activeParsedProj?.rootBadge && (
+                        <span
+                          className="tcer-mono"
+                          style={{
+                            fontSize: 10.5,
+                            padding: "1px 6px",
+                            borderRadius: 4,
+                            background: "rgba(6, 182, 212, 0.14)",
+                            color: "#67e8f9",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {activeParsedProj.rootBadge}
+                        </span>
                       )}
 
                       <span style={{ color: "var(--fg-muted)" }}>/</span>
@@ -1500,6 +2141,33 @@ export function App() {
                         compact
                       />
 
+                      {!isOrchView && activeT3Origin && (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title={`该会话由 T3 Code 编排流发起（${
+                            activeT3Origin.t3_title ||
+                            activeT3Origin.t3_thread_id ||
+                            "点击跳转编排树"
+                          }）`}
+                          onClick={() => handleJumpToT3Origin(activeT3Origin)}
+                          style={{
+                            padding: "1px 8px",
+                            height: 22,
+                            fontSize: 11,
+                            gap: 4,
+                            borderColor: "rgba(6, 182, 212, 0.38)",
+                            background: "rgba(6, 182, 212, 0.13)",
+                            color: "#67e8f9",
+                            flexShrink: 0,
+                          }}
+                        >
+                          <SourceIcon source="t3" size={11} />
+                          <span>T3 编排源</span>
+                          <ExternalLink size={10} />
+                        </button>
+                      )}
+
                       {analysis.n_subagents > 0 && (
                         <Badge
                           tone="neutral"
@@ -1510,7 +2178,9 @@ export function App() {
                           }`}
                         >
                           <GitFork size={11} />
-                          <span className="tcer-num">{analysis.n_subagents}</span>
+                          <span className="tcer-num">
+                            {analysis.n_subagents}
+                          </span>
                         </Badge>
                       )}
                     </>
@@ -1539,7 +2209,9 @@ export function App() {
                   )}
 
                   {analysis && (
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 6 }}
+                    >
                       <button
                         type="button"
                         className="icon-btn"
@@ -1633,6 +2305,8 @@ export function App() {
                         <OrchestrationFlowBoard
                           project={analysis}
                           activeEnvelope={activeEnvelope}
+                          selectedSessionIdx={selectedSessionIdx}
+                          onSelectSession={(idx) => setSelectedSessionIdx(idx)}
                           onJumpToNative={handleJumpToNative}
                         />
                       )}
@@ -1650,12 +2324,14 @@ export function App() {
                           }}
                           onJumpTurn={(t) => {
                             if (selectedSessionIdx !== null) {
-                              setJumpTurn(t);
-                              setStageTab("transcript");
+                              jumpToTranscriptTurn(activeEnvelope, t);
                             }
                           }}
                           onOpenModels={() => setStageTab("models")}
                           onOpenInsights={() => setStageTab("insights")}
+                          onJumpT3Origin={(origin) =>
+                            handleJumpToT3Origin(origin)
+                          }
                         />
                       )}
 
@@ -1663,6 +2339,16 @@ export function App() {
                         <ModelComparisonGrid
                           schema={bootstrap.schema}
                           models={analysis.models}
+                          modelSwitchStats={analysis.model_switch_stats}
+                          modelTransitions={analyticsTransitions}
+                          crossSourceModels={
+                            analysis.cross_source_models as CrossSourceModelRow[]
+                          }
+                          activeSessionModels={
+                            selectedSessionIdx !== null
+                              ? activeEnvelope.report.usage.models
+                              : undefined
+                          }
                         />
                       )}
 
@@ -1674,59 +2360,256 @@ export function App() {
                             gap: 16,
                           }}
                         >
-                          <TurnTimelineChart
-                            turns={activeEnvelope.report.usage.turn_stats}
-                            compactionTurns={
-                              activeEnvelope.report.usage.compaction_turns
-                            }
-                            onSelectTurn={(t) => {
-                              if (selectedSessionIdx !== null) {
-                                setJumpTurn(t);
-                                setStageTab("transcript");
-                              }
-                            }}
-                          />
+                          {selectedSessionIdx === null ? (
+                            /* Project Aggregate Timeline: Chronological Cost & TCER Evolution + Scatter Quadrant + Correlation + Activity Rhythm */
+                            <>
+                              <div
+                                style={{
+                                  display: "grid",
+                                  gridTemplateColumns:
+                                    "repeat(auto-fit, minmax(380px, 1fr))",
+                                  gap: 14,
+                                }}
+                              >
+                                <SessionTrendChart
+                                  title="各会话成本演进"
+                                  unit="USD"
+                                  color="#f59e0b"
+                                  points={chronoSessions.map((c, seqIdx) => ({
+                                    label: fmtAxisDateLabel(c.ts, seqIdx),
+                                    title: c.title,
+                                    value: c.env.report.cost,
+                                    sub: `${fmtShortSessionTime(c.ts)}  净增 ${
+                                      c.env.report.net_loc ?? 0
+                                    } 行`,
+                                    marker: c.hasAnomaly ? "error" : null,
+                                  }))}
+                                  onSelectIndex={(chartIdx) => {
+                                    const hit = chronoSessions[chartIdx];
+                                    if (hit) {
+                                      setSelectedSessionIdx(hit.origIdx);
+                                    }
+                                  }}
+                                />
 
-                          <div
-                            style={{
-                              display: "grid",
-                              gridTemplateColumns:
-                                "repeat(auto-fit, minmax(380px, 1fr))",
-                              gap: 14,
-                            }}
-                          >
-                            <SessionTrendChart
-                              title="各会话 TCER 走势"
-                              unit="行/MT"
-                              color="#3b82f6"
-                              points={analysis.sessions
-                                .map((s, idx) => ({
-                                  idx,
-                                  label:
-                                    s.report.meta.title?.slice(0, 10) ||
-                                    `#${idx + 1}`,
-                                  value: s.report.tcer ?? -1,
-                                  sub: `$${s.report.cost.toFixed(2)}`,
-                                }))
-                                .filter((p) => p.value >= 0)}
-                              onSelectIndex={(i) => setSelectedSessionIdx(i)}
-                            />
-                            <SessionTrendChart
-                              title="各会话成本走势"
-                              unit="USD"
-                              color="#f59e0b"
-                              points={analysis.sessions.map((s, idx) => ({
-                                label:
-                                  s.report.meta.title?.slice(0, 10) ||
-                                  `#${idx + 1}`,
-                                value: s.report.cost,
-                                sub: `净增 ${s.report.net_loc ?? 0} 行`,
-                              }))}
-                              onSelectIndex={(i) => setSelectedSessionIdx(i)}
-                            />
-                          </div>
+                                <SessionTrendChart
+                                  title="各会话 TCER 效率演进"
+                                  unit="行/MT"
+                                  color="#eab308"
+                                  points={validTcerChronoSessions.map(
+                                    (c, seqIdx) => ({
+                                      label: fmtAxisDateLabel(c.ts, seqIdx),
+                                      title: c.title,
+                                      value: c.env.report.tcer ?? 0,
+                                      sub: `$${c.env.report.cost.toFixed(
+                                        2,
+                                      )}  净增 ${c.env.report.net_loc ?? 0} 行`,
+                                      marker: c.hasAnomaly ? "error" : null,
+                                    }),
+                                  )}
+                                  onSelectIndex={(chartIdx) => {
+                                    const hit =
+                                      validTcerChronoSessions[chartIdx];
+                                    if (hit) {
+                                      setSelectedSessionIdx(hit.origIdx);
+                                    }
+                                  }}
+                                />
+                              </div>
 
-                          <CorrelationMatrixChart sessions={analysis.sessions} />
+                              <BubbleScatterChart
+                                title="成本 vs TCER 投入产出象限（气泡大小 = 总 Token，点击定位会话）"
+                                xLabel="成本 ($)"
+                                yLabel="TCER (行/MT)"
+                                points={validTcerChronoSessions.map((c) => ({
+                                  x: c.env.report.cost,
+                                  y: c.env.report.tcer ?? 0,
+                                  tokens: c.totTok,
+                                  anomaly: c.hasAnomaly,
+                                  label: c.title,
+                                  sub: `${fmtShortSessionTime(c.ts)}  净增 ${
+                                    c.env.report.net_loc ?? 0
+                                  } 行`,
+                                }))}
+                                onSelectPoint={(ptIdx) => {
+                                  const hit = validTcerChronoSessions[ptIdx];
+                                  if (hit) {
+                                    setSelectedSessionIdx(hit.origIdx);
+                                  }
+                                }}
+                              />
+
+                              <CorrelationMatrixChart
+                                sessions={analysis.sessions}
+                                onSelectSession={(origIdx) =>
+                                  setSelectedSessionIdx(origIdx)
+                                }
+                              />
+
+                              <ActivityRhythmStrip
+                                overview={analysis.activity_overview}
+                                sessions={analysis.sessions}
+                                title="项目活动节律与产出规模分布"
+                              />
+                            </>
+                          ) : (
+                            /* Single-Session Timeline: Turn-by-Turn Token Stack + Compaction Flags + Click-to-Transcript */
+                            <>
+                              <div
+                                className="card"
+                                style={{
+                                  padding: "10px 14px",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 10,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 10,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => setSelectedSessionIdx(null)}
+                                  >
+                                    <ArrowLeft size={12} />
+                                    <span>返回项目全量趋势</span>
+                                  </button>
+                                  <span
+                                    style={{
+                                      fontSize: 12.5,
+                                      fontWeight: 600,
+                                      color: "var(--fg-primary)",
+                                    }}
+                                  >
+                                    {activeEnvelope.report.meta.title ||
+                                      activeEnvelope.report.meta.session_id ||
+                                      `会话 #${selectedSessionIdx + 1}`}
+                                  </span>
+                                  {statusDomModel && (
+                                    <span
+                                      style={{
+                                        display: "inline-flex",
+                                        alignItems: "center",
+                                        gap: 5,
+                                        fontSize: 11.5,
+                                        color: "var(--fg-secondary)",
+                                      }}
+                                    >
+                                      <VendorIcon
+                                        model={statusDomModel}
+                                        size={13}
+                                      />
+                                      <span>
+                                        {prettyShortModel(statusDomModel)}
+                                      </span>
+                                    </span>
+                                  )}
+                                  <span
+                                    className="tcer-num"
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--fg-muted)",
+                                    }}
+                                  >
+                                    共{" "}
+                                    {
+                                      activeEnvelope.report.usage.turn_stats
+                                        .length
+                                    }{" "}
+                                    个请求回合（点击任意柱体直达对应对话回合）
+                                  </span>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  onClick={() => setStageTab("transcript")}
+                                >
+                                  <MessageSquare size={12} />
+                                  <span>阅读完整对话</span>
+                                </button>
+                              </div>
+
+                              <TurnTimelineChart
+                                turns={activeEnvelope.report.usage.turn_stats}
+                                compactionTurns={
+                                  activeEnvelope.report.usage.compaction_turns
+                                }
+                                onSelectTurn={(t) => {
+                                  jumpToTranscriptTurn(activeEnvelope, t);
+                                }}
+                              />
+
+                              {activeEnvelope.report.usage.turn_stats.length >=
+                                2 && (
+                                <MultiSeriesLineChart
+                                  title="逐回合上下文窗口负载与输出演进"
+                                  points={activeEnvelope.report.usage.turn_stats.map(
+                                    (ts) => {
+                                      const promptTok =
+                                        ts.cache_read +
+                                        ts.cache_write +
+                                        ts.input_tokens;
+                                      const isComp =
+                                        activeEnvelope.report.usage.compaction_turns.includes(
+                                          ts.turn,
+                                        );
+                                      return {
+                                        xLabel: `#${ts.turn + 1}`,
+                                        title: `请求回合 #${ts.turn + 1}${
+                                          ts.user_turn !== null
+                                            ? ` (U${ts.user_turn})`
+                                            : ""
+                                        }`,
+                                        subtitle: ts.model
+                                          ? prettyShortModel(ts.model)
+                                          : undefined,
+                                        y1: promptTok,
+                                        y2: ts.output_tokens,
+                                        marker: isComp
+                                          ? "compaction"
+                                          : ts.errors > 0
+                                            ? "error"
+                                            : null,
+                                      };
+                                    },
+                                  )}
+                                  primary={{
+                                    label: "上下文输入总量",
+                                    color: "#3b82f6",
+                                    unit: "tok",
+                                    format: compactTelemetryNum,
+                                  }}
+                                  secondary={{
+                                    label: "单轮生成输出",
+                                    color: "#38bdf8",
+                                    unit: "tok",
+                                    format: compactTelemetryNum,
+                                  }}
+                                  onSelectIndex={(idx) => {
+                                    const hit =
+                                      activeEnvelope.report.usage.turn_stats[
+                                        idx
+                                      ];
+                                    if (hit) {
+                                      jumpToTranscriptTurn(
+                                        activeEnvelope,
+                                        hit.turn,
+                                      );
+                                    }
+                                  }}
+                                />
+                              )}
+                            </>
+                          )}
                         </div>
                       )}
 
@@ -1763,7 +2646,8 @@ export function App() {
                                       type="button"
                                       className="tree-item"
                                       style={{
-                                        border: "1px solid var(--border-subtle)",
+                                        border:
+                                          "1px solid var(--border-subtle)",
                                         padding: "8px 12px",
                                       }}
                                       onClick={() => setSelectedSessionIdx(idx)}
@@ -1777,7 +2661,9 @@ export function App() {
                                           overflow: "hidden",
                                         }}
                                       >
-                                        {dm && <VendorIcon model={dm} size={14} />}
+                                        {dm && (
+                                          <VendorIcon model={dm} size={14} />
+                                        )}
                                         <span
                                           style={{
                                             overflow: "hidden",
@@ -1802,10 +2688,17 @@ export function App() {
                                         <span
                                           style={{ color: "var(--metric-cost)" }}
                                         >
-                                          ${s.report.cost.toFixed(2)}
+                                          {sessionCostText(s).text}
                                         </span>
-                                        <span style={{ color: "var(--fg-secondary)" }}>
-                                          {s.report.net_loc ?? 0} 行
+                                        <span
+                                          style={{
+                                            color: "var(--fg-secondary)",
+                                          }}
+                                        >
+                                          {(s.report.net_loc ?? 0) >= 0
+                                            ? `+${s.report.net_loc ?? 0}`
+                                            : s.report.net_loc}{" "}
+                                          行
                                         </span>
                                       </span>
                                     </button>
@@ -1829,6 +2722,7 @@ export function App() {
                           project={analysis}
                           activeEnvelope={activeEnvelope}
                           isAggregate={selectedSessionIdx === null}
+                          schema={bootstrap.schema}
                         />
                       )}
 
@@ -1838,10 +2732,15 @@ export function App() {
                           initialLlmPrefs={bootstrap.llm_prefs}
                           initialTypesafeUsage={bootstrap.typesafe_usage}
                           initialTypesafeCost={bootstrap.typesafe_cost_usd}
+                          project={analysis}
+                          activeEnvelope={activeEnvelope}
                           onSelectTurn={(t) => {
                             if (selectedSessionIdx !== null) {
-                              setJumpTurn(Math.max(0, t - 1));
-                              setStageTab("transcript");
+                              jumpToTranscriptTurn(
+                                activeEnvelope,
+                                Math.max(0, t - 1),
+                                true,
+                              );
                             }
                           }}
                         />
@@ -1855,7 +2754,12 @@ export function App() {
             <div className="wb-stage">
               <ErrorBoundary resetKey={route}>
                 {route === "rollup" && (
-                  <RealProjectsView since={since} until={until} />
+                  <RealProjectsView
+                    since={since}
+                    until={until}
+                    onOpenProject={handleOpenProjectFromRollup}
+                    onClearDateFilter={() => applyQuickRange("all")}
+                  />
                 )}
                 {route === "termbase" && <TermbaseView />}
                 {route === "artifacts" && <ArtifactsView />}
@@ -1866,21 +2770,36 @@ export function App() {
         </main>
       </div>
 
-      {/* Zone 4: Minimal Icon-First Status Bar */}
+      {/* Zone 4: Enriched Observatory Status Bar */}
       <footer className="wb-statusbar">
         <div className="wb-status-group">
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              color: "#86efac",
-            }}
-            title="纯离线本地日志回放计算，零后台联网"
-          >
-            <ShieldCheck size={13} />
-          </span>
+          {analyzing ? (
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                color: "#60a5fa",
+              }}
+              title="正在并行回放分析本地会话日志"
+            >
+              <RefreshCw size={12} />
+              <span>正在分析…</span>
+            </span>
+          ) : (
+            <span
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                color: "#86efac",
+              }}
+              title="纯离线本地日志回放计算，零后台联网"
+            >
+              <ShieldCheck size={13} />
+            </span>
+          )}
 
-          {showExplorer && analysis ? (
+          {showExplorer && analysis && activeEnvelope ? (
             <>
               <span
                 style={{
@@ -1896,18 +2815,82 @@ export function App() {
                   size={12}
                 />
                 <span>
-                  {analysis.project_ref?.display_name || analysis.project_hash}
+                  {activeParsedProj?.baseName || analysis.project_hash}
                 </span>
               </span>
+
               <span className="tcer-num" style={{ color: "var(--fg-muted)" }}>
-                {analysis.n_sessions} 会话
+                {selectedSessionIdx === null
+                  ? `${analysis.n_sessions} 会话`
+                  : `会话 ${selectedSessionIdx + 1}/${analysis.n_sessions}`}
               </span>
-              <span
-                className="tcer-num"
-                style={{ color: "var(--metric-cost)" }}
-              >
-                ${analysis.aggregate.report.cost.toFixed(2)}
-              </span>
+
+              {statusDomModel && (
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    color: "var(--fg-secondary)",
+                  }}
+                  title={statusDomModel}
+                >
+                  <VendorIcon model={statusDomModel} size={12} />
+                  <span>{prettyShortModel(statusDomModel)}</span>
+                </span>
+              )}
+
+              {statusNetLoc !== null && (
+                <span
+                  className="tcer-num"
+                  style={{
+                    color:
+                      statusNetLoc > 0
+                        ? "#86efac"
+                        : statusNetLoc < 0
+                          ? "#fca5a5"
+                          : "var(--fg-muted)",
+                  }}
+                  title="代码净增行数"
+                >
+                  {statusNetLoc >= 0
+                    ? `+${statusNetLoc.toLocaleString()}`
+                    : statusNetLoc.toLocaleString()}{" "}
+                  行
+                </span>
+              )}
+
+              {statusCostInfo && (
+                <span
+                  className="tcer-num"
+                  style={{
+                    color: statusCostInfo.muted
+                      ? "var(--fg-muted)"
+                      : "var(--metric-cost)",
+                    fontWeight: 600,
+                  }}
+                >
+                  {statusCostInfo.text}
+                </span>
+              )}
+
+              {quickRange !== "all" && (
+                <button
+                  type="button"
+                  className="btn-ghost tcer-num"
+                  title="点击清除时间过滤，恢复全部时间"
+                  style={{
+                    border: "none",
+                    padding: "0 6px",
+                    fontSize: 11,
+                    color: "#93c5fd",
+                    cursor: "pointer",
+                  }}
+                  onClick={() => applyQuickRange("all")}
+                >
+                  筛选: {since} 起 ×
+                </button>
+              )}
             </>
           ) : (
             <span style={{ color: "var(--fg-muted)" }}>
@@ -1916,9 +2899,9 @@ export function App() {
                 : route === "termbase"
                   ? "术语库"
                   : route === "artifacts"
-                    ? "产物"
+                    ? "会话产物"
                     : route === "weekly"
-                      ? "周报"
+                      ? "工作周报"
                       : ""}
             </span>
           )}
@@ -1926,12 +2909,21 @@ export function App() {
 
         <div className="wb-status-group">
           {hiddenEntries.length > 0 && (
-            <span
-              className="tcer-num"
-              title={`本地已隐藏 ${hiddenEntries.length} 条记录`}
+            <button
+              type="button"
+              className="btn-ghost tcer-num"
+              title={`本地已隐藏 ${hiddenEntries.length} 条编排记录，点击查看与恢复`}
+              style={{
+                border: "none",
+                padding: "0 6px",
+                fontSize: 11.5,
+                color: "var(--fg-secondary)",
+                cursor: "pointer",
+              }}
+              onClick={() => setHiddenDrawerOpen(true)}
             >
               隐藏 {hiddenEntries.length}
-            </span>
+            </button>
           )}
           <span
             style={{
@@ -1970,8 +2962,7 @@ export function App() {
             }}
             onClick={() => setUpdateOpen(true)}
           >
-            <Activity size={12} />
-            v{bootstrap.version}
+            <Activity size={12} />v{bootstrap.version}
           </button>
         </div>
       </footer>
@@ -2012,6 +3003,74 @@ export function App() {
           setHiddenEntries(nextHidden);
         }}
       />
+
+      {/* Hidden T3 Entries Restore Drawer */}
+      <Drawer
+        open={hiddenDrawerOpen}
+        title={`已隐藏记录管理 (${hiddenEntries.length})`}
+        onClose={() => setHiddenDrawerOpen(false)}
+      >
+        {hiddenEntries.length === 0 ? (
+          <EmptyState title="当前没有已隐藏的记录" />
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+              T3 事件溯源库不支持单条物理删除，以下记录仅在本地 TCER 视图中隐藏，随时可恢复显示。
+            </div>
+            <div className="data-table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>来源</th>
+                    <th>标题 / 标识</th>
+                    <th>所属项目</th>
+                    <th className="num">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {hiddenEntries.map((h) => (
+                    <tr key={`${h.source}:${h.key}`}>
+                      <td>
+                        <SourceBadge source={h.source} />
+                      </td>
+                      <td>
+                        <div style={{ fontWeight: 500 }}>
+                          {h.title || h.key}
+                        </div>
+                        <div
+                          className="tcer-mono"
+                          style={{ fontSize: 11, color: "var(--fg-muted)" }}
+                        >
+                          {h.key}
+                        </div>
+                      </td>
+                      <td>{h.project || "-"}</td>
+                      <td className="num">
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          onClick={() => {
+                            desktopApi
+                              .unhideSession(h.source, h.key)
+                              .then((next) => {
+                                setHiddenEntries(next);
+                                refreshProjects(activeSource, selectedRef);
+                                if (selectedRef) runAnalyze(selectedRef);
+                              })
+                              .catch(() => {});
+                          }}
+                        >
+                          恢复显示
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </Drawer>
     </div>
   );
 }

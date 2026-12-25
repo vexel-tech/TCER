@@ -35,9 +35,91 @@ const VENDOR_ICON_DATA: Record<string, string> = {
   antigravity: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAADCUlEQVR4nIVTXWxURRT+zszeXXa3dMuypbRQSjF2qy3UmjQYX6AJQRMtUhLjDz74IjHxzY1EkgVZNPEHGsIDjwZ9MjExtewD0URDSIUCgkjRoNJIU5K2LG3Zu3t7d/fOnWNmaZtaHzzJZObL+b6Zb86ZIawIZhAR+Pr1TZb7R6g3fld4ao0a3vr2mMcAEcDL+WI5yGQe4S9GetbdmU6c88rhL6UTPr3hUt1X5ZefbjS5Eys0Yjmwj6TMEZwvRwfmVGzHTLF+Lu/V+doL7xJu+KQ5PXXo0L8c0+Kib7BPZvuz/seX+7tdNzCsZyMP1k4H1OZ7nn5s0kHzjNNQW6o8L7/78WK2v1/2DQ76RhdY3KBzbSdlkUWulNhf9GKR+coa8YCj0glVUKkp+H4pJxJi9lUAF19U6r8OTJy+8br101Ty2kO34XE335gPFlarRAGqNW/rpD0daSlOTsbsuWe7hk65iwUVRpjiVHX+/l5357SzuS1nt5fm3DaZU0kxIZKBP8Nbg6O13ep2XXfrnaZtXYZ79qUhsXSF4cwrAhjQ9+eTO7xKfchxm2wuxaPSr4mw8RhURU11BT8Qj8bV7E4AIz9vW0cYWujCZdGjzewUm3rdwkbPn2+s9f2aWV/hTFnj86IIzNy34onxSLO6G9nSa7gfHnumWkQCM4GIW8782hB0EyMo1zeTZ40KiT23UzRhSE8e5/URjW+jhJ6YRs7yePs3h8V4Os1CbM9clYbE8xt2qkp8vVaW4wNvGHFLZiJoxu/v0ZTysN9h2HkLCTtEu6s1kxBi0T4q0ReIV62Cxqmxg/Rbx4G/rPEPmitmdLzF1o00jfkan7kSssDYy8x0RUJX27jpRPkpkPW10DRT4+jnbglRxGGYX7Hw7pnSadBQHCEq4zwB7Uzou/k+XRBPHHUiJMU+Ypoi4J1bR6Vd1SyJq6C6Hn2XXEk4oIEJ1niz/VOOUctJtxeQXcKzfvj7II3iGAscoUfXWhkLuY5PuAsarxHhF7Qdf9hkXCwR/i8WOFsGONrxEbf+A3/3VYRwYfX/AAAAAElFTkSuQmCC",
 };
 
+export function normalizeSourceId(
+  raw?: string | null,
+  iconKey?: string,
+): { sourceKey: string; resolvedIconKey?: string } {
+  const s = String(raw || "").trim();
+  const lower = s.toLowerCase();
+  const ik = iconKey?.trim().toLowerCase();
+
+  if (
+    ik === "ccswitch" ||
+    lower === "ccswitch" ||
+    lower === "cc-switch" ||
+    lower.includes(".zclaude")
+  ) {
+    return { sourceKey: "claude", resolvedIconKey: "ccswitch" };
+  }
+  if (!lower) {
+    return { sourceKey: "", resolvedIconKey: iconKey };
+  }
+  if (lower === "all" || lower === "native") {
+    return { sourceKey: lower, resolvedIconKey: iconKey };
+  }
+  if (
+    lower === "claude" ||
+    lower.startsWith("claude") ||
+    lower.includes("claudeagent") ||
+    lower.includes("anthropic")
+  ) {
+    return { sourceKey: "claude", resolvedIconKey: iconKey };
+  }
+  if (
+    lower === "codex" ||
+    lower.startsWith("codex") ||
+    lower.includes("codexcli") ||
+    lower.startsWith("openai")
+  ) {
+    return { sourceKey: "codex", resolvedIconKey: iconKey };
+  }
+  if (
+    lower === "antigravity" ||
+    lower.startsWith("antigravity") ||
+    lower === "agy" ||
+    lower.startsWith("agy_") ||
+    lower.startsWith("agy-") ||
+    lower.includes("jetski")
+  ) {
+    return { sourceKey: "antigravity", resolvedIconKey: iconKey };
+  }
+  if (lower === "opencode" || lower.startsWith("opencode")) {
+    return { sourceKey: "opencode", resolvedIconKey: iconKey };
+  }
+  if (
+    lower === "omp" ||
+    lower.startsWith("omp_") ||
+    lower.startsWith("omp-") ||
+    lower.includes("oh-my-pi") ||
+    lower.includes("oh_my_pi")
+  ) {
+    return { sourceKey: "omp", resolvedIconKey: iconKey };
+  }
+  if (
+    lower === "pi" ||
+    lower === "pi-cli" ||
+    lower === "pi_cli" ||
+    lower.startsWith("pi_") ||
+    lower.startsWith("pi-")
+  ) {
+    return { sourceKey: "pi", resolvedIconKey: iconKey };
+  }
+  if (lower === "t3" || lower.startsWith("t3_") || lower.startsWith("t3-") || lower === "t3code") {
+    return { sourceKey: "t3", resolvedIconKey: iconKey };
+  }
+  if (lower.startsWith("devin") || lower.includes("cognition")) {
+    return { sourceKey: "devin", resolvedIconKey: "cognition" };
+  }
+  if (lower.startsWith("grok") || lower === "xai") {
+    return { sourceKey: "grok", resolvedIconKey: "grok" };
+  }
+  return { sourceKey: lower, resolvedIconKey: iconKey };
+}
+
 export function sourceDisplayName(source: string, iconKey?: string): string {
-  if (iconKey === "ccswitch") return "Claude Code (自定义配置根)";
-  switch (source) {
+  const { sourceKey, resolvedIconKey } = normalizeSourceId(source, iconKey);
+  if (resolvedIconKey === "ccswitch") return "Claude Code (自定义配置根)";
+  switch (sourceKey) {
     case "all":
     case "native":
       return "全部来源";
@@ -55,25 +137,72 @@ export function sourceDisplayName(source: string, iconKey?: string): string {
       return "Antigravity";
     case "t3":
       return "T3 Code";
+    case "devin":
+      return "Devin";
+    case "grok":
+      return "Grok";
     default:
       return source || "未知来源";
   }
+}
+
+export function formatProviderLabel(
+  providerOrDriver?: string | null,
+  iconKey?: string,
+): string {
+  if (!providerOrDriver) return "未知执行器";
+  const raw = String(providerOrDriver).trim();
+  if (!raw) return "未知执行器";
+  const { sourceKey, resolvedIconKey } = normalizeSourceId(raw, iconKey);
+  const base = sourceDisplayName(sourceKey, resolvedIconKey);
+  if (base !== raw && base !== "未知来源") {
+    const zMatch = /\((\.[^)]+)\)/.exec(raw);
+    if (zMatch && resolvedIconKey === "ccswitch") {
+      return `Claude Code (${zMatch[1]})`;
+    }
+    return base;
+  }
+  return raw;
 }
 
 export function vendorIconKey(modelOrVendor?: string | null): string | null {
   if (!modelOrVendor) return null;
   const s = String(modelOrVendor).toLowerCase().trim();
   if (!s) return null;
-  if (s.includes("swe") || s.includes("cognition") || s.includes("compactor") || s.includes("devin")) {
+  if (
+    s.includes("swe") ||
+    s.includes("cognition") ||
+    s.includes("compactor") ||
+    s.includes("devin")
+  ) {
     return "cognition";
   }
-  if (s.includes("claude") || s.includes("anthropic") || s.includes("sonnet") || s.includes("opus") || s.includes("haiku")) {
+  if (
+    s.includes("claude") ||
+    s.includes("anthropic") ||
+    s.includes("sonnet") ||
+    s.includes("opus") ||
+    s.includes("haiku") ||
+    s.includes("fable")
+  ) {
     return "claude";
   }
-  if (s.includes("gpt") || s.includes("openai") || s.includes("o1") || s.includes("o3") || s.includes("o4") || s.includes("codex")) {
+  if (
+    s.includes("gpt") ||
+    s.includes("openai") ||
+    s.includes("codex") ||
+    s.includes("astra") ||
+    /(?:^|[/-])o[134](?:$|[-_])/.test(s)
+  ) {
     return "openai";
   }
-  if (s.includes("gemini") || s.includes("google")) {
+  if (
+    s.includes("gemini") ||
+    s.includes("google") ||
+    s.includes("helium") ||
+    s.includes("carbon") ||
+    s.includes("argon")
+  ) {
     return "gemini";
   }
   if (s.includes("deepseek")) {
@@ -82,7 +211,12 @@ export function vendorIconKey(modelOrVendor?: string | null): string | null {
   if (s.includes("zhipu") || s.includes("glm") || s.includes("chatglm")) {
     return "zhipu";
   }
-  if (s.includes("qwen") || s.includes("alibaba") || s.includes("aliyun") || s.includes("qwq")) {
+  if (
+    s.includes("qwen") ||
+    s.includes("alibaba") ||
+    s.includes("aliyun") ||
+    s.includes("qwq")
+  ) {
     return "qwen";
   }
   if (s.includes("meta") || s.includes("llama")) {
@@ -97,13 +231,22 @@ export function vendorIconKey(modelOrVendor?: string | null): string | null {
   if (s.includes("minimax") || s.includes("abab")) {
     return "minimax";
   }
-  if (s.includes("doubao") || s.includes("bytedance") || s.includes("volcengine")) {
+  if (
+    s.includes("doubao") ||
+    s.includes("bytedance") ||
+    s.includes("volcengine")
+  ) {
     return "doubao";
   }
   if (s.includes("grok") || s.includes("xai")) {
     return "grok";
   }
-  if (s.includes("hunyuan") || s.includes("tencent") || s.includes("hy3") || s.includes("hy4")) {
+  if (
+    s.includes("hunyuan") ||
+    s.includes("tencent") ||
+    s.includes("hy3") ||
+    s.includes("hy4")
+  ) {
     return "hunyuan";
   }
   if (s.includes("stepfun") || s.includes("step")) {
@@ -151,23 +294,118 @@ export function dominantModelId(
   return models && models.length > 0 ? models[0] : "";
 }
 
+function capWord(w: string): string {
+  if (!w) return "";
+  const lw = w.toLowerCase();
+  if (lw === "gpt") return "GPT";
+  if (lw === "glm") return "GLM";
+  if (lw === "qwq") return "QwQ";
+  if (lw === "r1" || lw === "r2" || /^v\d/.test(lw)) return w.toUpperCase();
+  if (/^\d+[bmk]$/i.test(w)) return w.toUpperCase();
+  return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+}
+
 export function shortenModelId(raw: string): string {
   if (!raw) return "";
-  const clean = raw.replace(/^models\//, "").trim();
-  const mClaude = /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)/i.exec(clean);
+  const stripped = raw
+    .trim()
+    .replace(/^(?:models|anthropic|openai|google|deepseek|qwen|xai|moonshot|zhipu)\//i, "")
+    .replace(/-(?:20\d{2}-\d{2}-\d{2}|20\d{6})$/i, "")
+    .replace(/-(?:preview(?:-\d{2}-\d{2})?|latest|exp(?:-\d{4})?)$/i, "");
+
+  // 1. Anthropic Claude (claude-sonnet-4-6 / claude-3-5-sonnet / claude-fable-5-2)
+  const mClaude = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:[-.](\d+))?/i.exec(
+    stripped,
+  );
   if (mClaude) {
-    const tier =
-      mClaude[1].charAt(0).toUpperCase() + mClaude[1].slice(1).toLowerCase();
-    return `${tier} ${mClaude[2]}.${mClaude[3]}`;
+    const tier = capWord(mClaude[1]);
+    return mClaude[3]
+      ? `${tier} ${mClaude[2]}.${mClaude[3]}`
+      : `${tier} ${mClaude[2]}`;
   }
-  const mClaudeAlt = /^claude-(\d+)-(\d+)-(opus|sonnet|haiku)/i.exec(clean);
+  const mClaudeAlt = /^claude-(\d+)[-.](\d+)-(opus|sonnet|haiku|fable)/i.exec(
+    stripped,
+  );
   if (mClaudeAlt) {
-    const tier =
-      mClaudeAlt[3].charAt(0).toUpperCase() +
-      mClaudeAlt[3].slice(1).toLowerCase();
-    return `${tier} ${mClaudeAlt[1]}.${mClaudeAlt[2]}`;
+    return `${capWord(mClaudeAlt[3])} ${mClaudeAlt[1]}.${mClaudeAlt[2]}`;
   }
-  return clean.length > 20 ? `${clean.slice(0, 19)}…` : clean;
+
+  // 2. OpenAI GPT & o-series (gpt-5.2-codex -> GPT-5.2 Codex, gpt-6.3-astra -> GPT-6.3 Astra, gpt-4o-mini -> GPT-4o Mini)
+  const mGpt = /^gpt-([\d.]+o?)(?:-(.+))?$/i.exec(stripped);
+  if (mGpt) {
+    const ver = mGpt[1];
+    const rest = mGpt[2]
+      ? mGpt[2]
+          .split(/[-_]+/)
+          .filter(Boolean)
+          .map(capWord)
+          .join(" ")
+      : "";
+    return rest ? `GPT-${ver} ${rest}` : `GPT-${ver}`;
+  }
+  if (/^o[134](?:-(?:mini|pro|high|codex))?$/i.test(stripped)) {
+    return stripped.toLowerCase();
+  }
+  if (/^codex-/i.test(stripped)) {
+    const rest = stripped
+      .slice(6)
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map(capWord)
+      .join(" ");
+    return `Codex ${rest}`.trim();
+  }
+
+  // 3. Google Gemini (gemini-3.1-pro -> Gemini 3.1 Pro, gemini-4-helium -> Gemini 4 Helium)
+  const mGemini = /^gemini-(.+)$/i.exec(stripped);
+  if (mGemini) {
+    const rest = mGemini[1]
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map(capWord)
+      .join(" ");
+    return `Gemini ${rest}`;
+  }
+
+  // 4. DeepSeek (deepseek-reasoner -> DeepSeek R1, deepseek-v4.1-flash -> DeepSeek V4.1 Flash)
+  const mDs = /^deepseek-(.+)$/i.exec(stripped);
+  if (mDs) {
+    const tail = mDs[1].toLowerCase();
+    if (tail === "reasoner") return "DeepSeek R1";
+    const rest = mDs[1]
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map(capWord)
+      .join(" ");
+    return `DeepSeek ${rest}`;
+  }
+
+  // 5. Qwen / Grok / Kimi / GLM
+  const mQwen = /^(qwen[\d.]*)-(.+)$/i.exec(stripped);
+  if (mQwen) {
+    const head = `Qwen${mQwen[1].slice(4)}`;
+    const rest = mQwen[2]
+      .replace(/-plus$/i, "+")
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map((w) => (w.endsWith("+") ? `${capWord(w.slice(0, -1))}+` : capWord(w)))
+      .join(" ");
+    return `${head} ${rest}`;
+  }
+  const mGrok = /^grok-(.+)$/i.exec(stripped);
+  if (mGrok) {
+    return `Grok ${mGrok[1].split(/[-_]+/).map(capWord).join(" ")}`;
+  }
+  const mGlm = /^glm-(.+)$/i.exec(stripped);
+  if (mGlm) {
+    return `GLM-${mGlm[1]}`;
+  }
+  const mKimi = /^kimi-(.+)$/i.exec(stripped);
+  if (mKimi) {
+    return `Kimi ${mKimi[1].split(/[-_]+/).map(capWord).join(" ")}`;
+  }
+
+  return stripped.length > 22 ? `${stripped.slice(0, 21)}…` : stripped;
 }
 
 export function SourceIcon({
@@ -183,9 +421,14 @@ export function SourceIcon({
   title?: string;
   className?: string;
 }) {
-  const key = iconKey && SOURCE_ICON_DATA[iconKey] ? iconKey : source;
-  const uri = SOURCE_ICON_DATA[key];
-  const tip = title ?? sourceDisplayName(source, iconKey);
+  const { sourceKey, resolvedIconKey } = normalizeSourceId(source, iconKey);
+  const uri =
+    (resolvedIconKey && SOURCE_ICON_DATA[resolvedIconKey]) ||
+    SOURCE_ICON_DATA[sourceKey] ||
+    (resolvedIconKey && VENDOR_ICON_DATA[resolvedIconKey]) ||
+    VENDOR_ICON_DATA[sourceKey] ||
+    (vendorIconKey(source) ? VENDOR_ICON_DATA[vendorIconKey(source)!] : undefined);
+  const tip = title ?? formatProviderLabel(source, iconKey);
   if (!uri) {
     return (
       <span
@@ -193,7 +436,7 @@ export function SourceIcon({
         style={{ width: size, height: size, fontSize: Math.max(9, size - 6) }}
         title={tip}
       >
-        {(source || "?").slice(0, 2).toUpperCase()}
+        {(sourceKey || source || "?").slice(0, 2).toUpperCase()}
       </span>
     );
   }
@@ -216,17 +459,28 @@ export function VendorIcon({
   size = 15,
   title,
   className = "",
+  showFallback = false,
 }: {
   model?: string | null;
   size?: number;
   title?: string;
   className?: string;
+  showFallback?: boolean;
 }) {
   const key = vendorIconKey(model);
   const uri = key ? VENDOR_ICON_DATA[key] : undefined;
   const tip = title ?? (model || undefined);
   if (!uri) {
-    return null;
+    if (!showFallback || !model) return null;
+    return (
+      <span
+        className={`brand-icon-fallback ${className}`.trim()}
+        style={{ width: size, height: size, fontSize: Math.max(8, size - 6) }}
+        title={tip}
+      >
+        {String(model).trim().slice(0, 2).toUpperCase()}
+      </span>
+    );
   }
   return (
     <img

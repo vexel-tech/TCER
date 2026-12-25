@@ -23,11 +23,11 @@ use serde_json::{Map, Value, json};
 use tauri::State;
 
 use tcer_core::analyze::{
-    self, AnalyzeOptions, CrossSourceModelRow, FileHotspot, ModelSwitchStats, ProjectAnalysis,
-    RealProjectSummaryRow, ToolProfile,
+    self, AnalyzeOptions, CrossSourceModelRow, FileHotspot, ModelSwitchStats, ModelTransitionRow,
+    ProjectAnalysis, RealProjectSummaryRow, ToolProfile,
 };
 use tcer_core::artifacts::{self, Artifact};
-use tcer_core::cross_source::{self, ReconciliationLedger};
+use tcer_core::cross_source::{self, ReconciliationLedger, T3OriginLink};
 use tcer_core::delete::{self, DeleteError, DeleteResult, SessionIdentity};
 use tcer_core::export;
 use tcer_core::hidden_store::{self, HiddenEntry};
@@ -38,9 +38,12 @@ use tcer_core::insights::{
 use tcer_core::llm_client;
 use tcer_core::llm_prompts;
 use tcer_core::metric_defs::{self, MetricSchemaBundle};
-use tcer_core::metrics::{self, ModelComparison};
+use tcer_core::metrics::{
+    self, ModelComparison, SessionForensics, ToolReliabilityRow, WorkflowDisciplineCounts,
+};
 use tcer_core::models::{
-    NATIVE_SOURCES, ORCHESTRATION_SOURCES, ProjectRef, SessionReport, SourcePlane, source_plane,
+    NATIVE_SOURCES, NativeExecutionRef, ORCHESTRATION_SOURCES, ProjectRef, SessionReport,
+    SourcePlane, source_plane,
 };
 use tcer_core::paths;
 use tcer_core::prefs;
@@ -129,12 +132,54 @@ pub struct EconomicsSummaryDto {
     pub uncached_cost_usd: f64,
     pub cache_net_savings_usd: f64,
     pub cache_savings_pct: Option<f64>,
+    #[serde(default)]
+    pub cache_1h_premium_usd: f64,
+    #[serde(default)]
+    pub subagent_or_untracked_cost_usd: f64,
     pub cost_per_prompt_usd: Option<f64>,
     pub tokens_per_net_loc: Option<f64>,
     pub turn_costs_usd: Vec<f64>,
     pub inferred_task_category: String,
     pub size_bucket: String,
     pub anomaly_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SubagentBreakdownDto {
+    pub main_tokens: i64,
+    pub subagent_tokens: i64,
+    pub subagent_token_share_pct: f64,
+    pub main_cost_usd: f64,
+    pub subagent_cost_usd: f64,
+    pub subagent_cost_share_pct: f64,
+    pub subagent_chr: Option<f64>,
+    pub subagent_count: i64,
+    pub killed_subagent_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DriverShareDto {
+    pub driver: String,
+    pub unit_count: usize,
+    pub tokens: i64,
+    pub cost_usd: f64,
+    pub token_share_pct: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OrchestrationAnalyticsDto {
+    pub parent_by_unit: BTreeMap<String, String>,
+    pub max_depth: i64,
+    pub root_direct_tokens: i64,
+    pub delegated_tokens: i64,
+    pub delegated_token_share_pct: f64,
+    pub root_direct_cost_usd: f64,
+    pub delegated_cost_usd: f64,
+    pub parallel_speedup_ratio: Option<f64>,
+    pub driver_shares: Vec<DriverShareDto>,
+    pub metered_tokens: i64,
+    pub unattributed_tokens: i64,
+    pub unattributed_share_pct: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -177,7 +222,15 @@ pub struct ProjectAnalyticsDto {
     pub task_cohorts: Vec<CohortRowDto>,
     pub scale_cohorts: Vec<CohortRowDto>,
     pub health_cohorts: Vec<CohortRowDto>,
+    #[serde(default)]
+    pub subagent_cohorts: Vec<CohortRowDto>,
     pub anomaly_session_count: usize,
+    #[serde(default)]
+    pub model_transitions: Vec<ModelTransitionRow>,
+    #[serde(default)]
+    pub tool_reliability: Vec<ToolReliabilityRow>,
+    #[serde(default)]
+    pub workflow_funnel: WorkflowDisciplineCounts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,6 +241,14 @@ pub struct ReportEnvelopeDto {
     pub insights: Vec<Insight>,
     pub metering_badge: MeteringBadgeDto,
     pub economics: EconomicsSummaryDto,
+    #[serde(default)]
+    pub forensics: SessionForensics,
+    #[serde(default)]
+    pub subagent_breakdown: Option<SubagentBreakdownDto>,
+    #[serde(default)]
+    pub t3_origin: Option<T3OriginLink>,
+    #[serde(default)]
+    pub orchestration_analytics: Option<OrchestrationAnalyticsDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +256,22 @@ pub struct ModelRowDto {
     pub comparison: ModelComparison,
     pub display_values: BTreeMap<String, String>,
     pub raw_values: BTreeMap<String, Option<f64>>,
+    pub vendor: String,
+    pub canonical_key: Option<String>,
+    pub pricing_note: Option<String>,
+    pub is_default_fallback: bool,
+    pub rates: pricing::Rates,
+    pub uncached_cost_usd: f64,
+    pub cache_net_savings_usd: f64,
+    pub cache_savings_pct: Option<f64>,
+    pub effective_cost_per_mt: Option<f64>,
+    pub cache_1h_share_pct: Option<f64>,
+    pub turn_count: i64,
+    pub mixed_session_count: i64,
+    pub turn_tool_calls: i64,
+    pub turn_tool_errors: i64,
+    pub turn_tool_error_rate: Option<f64>,
+    pub authoritative_output_tps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +344,12 @@ pub struct WeeklyBundleDto {
     pub aggregate: WeeklyAggregate,
     pub offline_markdown: String,
     pub session_details: Vec<String>,
+    #[serde(default)]
+    pub dedupe_tokens: i64,
+    #[serde(default)]
+    pub dedupe_cost: f64,
+    #[serde(default)]
+    pub dedupe_net_loc: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -528,18 +611,74 @@ pub fn compute_economics_summary(
         None
     };
 
-    let turn_costs_usd = if include_turn_costs {
+    let cache_1h_premium_usd = if !u.per_model.is_empty() {
+        u.per_model
+            .iter()
+            .filter(|(mid, _)| !mid.is_empty() && mid.as_str() != "<synthetic>")
+            .map(|(mid, mu)| {
+                let r = pricing::resolve(Some(mid));
+                let cw1h = mu
+                    .cache_write_1h_tokens
+                    .min(mu.cache_creation_input_tokens)
+                    .max(0);
+                ((cw1h as f64) * r.cache_write * metrics::CACHE_1H_PREMIUM) / 1_000_000.0
+            })
+            .sum::<f64>()
+    } else if u.cache_write_1h_tokens > 0 {
+        let r = if let Some(fm) = fallback_model {
+            pricing::resolve(Some(fm))
+        } else {
+            pricing::default_pricing()
+        };
+        let cw1h = u
+            .cache_write_1h_tokens
+            .min(u.cache_creation_input_tokens)
+            .max(0);
+        ((cw1h as f64) * r.cache_write * metrics::CACHE_1H_PREMIUM) / 1_000_000.0
+    } else {
+        0.0
+    };
+
+    let session_ratio_1h = if u.cache_creation_input_tokens > 0 && u.cache_write_1h_tokens > 0 {
+        ((u.cache_write_1h_tokens as f64) / (u.cache_creation_input_tokens as f64)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let model_ratio_1h = |mid: &str| -> f64 {
+        if mid.is_empty() || mid == "<synthetic>" {
+            return session_ratio_1h;
+        }
+        let norm = pricing::normalize(mid);
+        let mu_opt = u
+            .per_model
+            .get(mid)
+            .or_else(|| u.per_model.get(&norm));
+        if let Some(mu) = mu_opt {
+            if mu.cache_creation_input_tokens > 0 && mu.cache_write_1h_tokens > 0 {
+                return ((mu.cache_write_1h_tokens as f64)
+                    / (mu.cache_creation_input_tokens as f64))
+                    .clamp(0.0, 1.0);
+            }
+            return 0.0;
+        }
+        session_ratio_1h
+    };
+
+    let turn_costs_usd: Vec<f64> = if include_turn_costs {
         u.turn_stats
             .iter()
             .map(|t| {
-                let r = if !t.model.is_empty() && t.model != "<synthetic>" {
-                    pricing::resolve(Some(&t.model))
-                } else if let Some(fm) = fallback_model {
-                    pricing::resolve(Some(fm))
+                let eff_model = if !t.model.is_empty() && t.model != "<synthetic>" {
+                    Some(t.model.as_str())
                 } else {
-                    pricing::default_pricing()
+                    fallback_model
                 };
-                metrics::cost_from_model_usage(
+                let r = match eff_model {
+                    Some(m) => pricing::resolve(Some(m)),
+                    None => pricing::default_pricing(),
+                };
+                let base_cost = metrics::cost_from_model_usage(
                     &tcer_core::models::ModelUsage {
                         input_tokens: t.input_tokens,
                         cache_creation_input_tokens: t.cache_write,
@@ -548,11 +687,27 @@ pub fn compute_economics_summary(
                         cache_write_1h_tokens: 0,
                     },
                     r,
-                )
+                );
+                let ratio_1h = eff_model.map_or(session_ratio_1h, model_ratio_1h);
+                let prem_1h = if t.cache_write > 0 && ratio_1h > 0.0 {
+                    ((t.cache_write as f64) * ratio_1h * r.cache_write * metrics::CACHE_1H_PREMIUM)
+                        / 1_000_000.0
+                } else {
+                    0.0
+                };
+                base_cost + prem_1h
             })
             .collect()
     } else {
         Vec::new()
+    };
+
+    let subagent_or_untracked_cost_usd = if include_turn_costs && !turn_costs_usd.is_empty() {
+        let turn_sum: f64 = turn_costs_usd.iter().sum();
+        let diff = report.cost - turn_sum;
+        if diff > 1e-6 { diff } else { 0.0 }
+    } else {
+        0.0
     };
 
     let inferred_task_category = report
@@ -570,7 +725,7 @@ pub fn compute_economics_summary(
                 doc_net_loc: report.doc_net_loc,
                 tool_error_rate: report.tool_error_rate,
                 bash_ratio: report.bash_ratio,
-                web_search_count: None,
+                web_search_count: Some(u.web_search_count),
             })
         });
 
@@ -603,6 +758,8 @@ pub fn compute_economics_summary(
         uncached_cost_usd,
         cache_net_savings_usd,
         cache_savings_pct,
+        cache_1h_premium_usd,
+        subagent_or_untracked_cost_usd,
         cost_per_prompt_usd,
         tokens_per_net_loc,
         turn_costs_usd,
@@ -896,6 +1053,53 @@ pub fn compute_project_analytics(sessions: &[ReportEnvelopeDto]) -> ProjectAnaly
         ));
     }
 
+    let solo_agent_group: Vec<&ReportEnvelopeDto> = sessions
+        .iter()
+        .filter(|s| s.report.subagent_count <= 0 && s.report.killed_subagent_count <= 0)
+        .collect();
+    let subagent_group: Vec<&ReportEnvelopeDto> = sessions
+        .iter()
+        .filter(|s| s.report.subagent_count > 0 || s.report.killed_subagent_count > 0)
+        .collect();
+    let pos_loc_sub = solo_agent_group
+        .iter()
+        .map(|s| s.report.net_loc.unwrap_or(0))
+        .sum::<i64>()
+        .max(0)
+        + subagent_group
+            .iter()
+            .map(|s| s.report.net_loc.unwrap_or(0))
+            .sum::<i64>()
+            .max(0);
+    let mut subagent_cohorts = Vec::new();
+    if !solo_agent_group.is_empty() {
+        subagent_cohorts.push(build_cohort_row(
+            "solo_agent",
+            "单代理执行",
+            &solo_agent_group,
+            project_total_cost,
+            pos_loc_sub,
+        ));
+    }
+    if !subagent_group.is_empty() {
+        subagent_cohorts.push(build_cohort_row(
+            "subagent_assisted",
+            "多代理协同",
+            &subagent_group,
+            project_total_cost,
+            pos_loc_sub,
+        ));
+    }
+
+    let raw_reports: Vec<SessionReport> = sessions.iter().map(|s| s.report.clone()).collect();
+    let model_transitions = analyze::model_transitions(&raw_reports);
+    let tool_reliability = metrics::aggregate_tool_reliability(&raw_reports);
+    let wf_refs: Vec<&WorkflowDisciplineCounts> = sessions
+        .iter()
+        .map(|s| &s.forensics.workflow_discipline)
+        .collect();
+    let workflow_funnel = metrics::aggregate_workflow_discipline(&wf_refs);
+
     ProjectAnalyticsDto {
         distributions,
         recent_vs_prior_cost_pct,
@@ -904,8 +1108,281 @@ pub fn compute_project_analytics(sessions: &[ReportEnvelopeDto]) -> ProjectAnaly
         task_cohorts,
         scale_cohorts,
         health_cohorts,
+        subagent_cohorts,
         anomaly_session_count,
+        model_transitions,
+        tool_reliability,
+        workflow_funnel,
     }
+}
+
+fn compute_subagent_breakdown(report: &SessionReport) -> Option<SubagentBreakdownDto> {
+    if report.subagent_count <= 0 && report.killed_subagent_count <= 0 {
+        return None;
+    }
+    let total_tok = report.usage.total();
+    let main_u_opt = if report.meta.path.exists() {
+        match report.meta.source.as_str() {
+            "claude" | "" => {
+                Some(tcer_core::readers::claude::scan_session(&report.meta.path, true, false, true, None).0)
+            }
+            "codex" => Some(tcer_core::cache::get_or_compute(
+                &report.meta.path,
+                "codex_main_only",
+                || tcer_core::readers::codex::aggregate_single(&report.meta.path),
+            )),
+            "omp" | "pi" => Some(tcer_core::cache::get_or_compute(
+                &report.meta.path,
+                "omp_main_only",
+                || tcer_core::readers::omp::aggregate_single(&report.meta.path, false),
+            )),
+            "antigravity" => Some(tcer_core::cache::get_or_compute(
+                &report.meta.path,
+                "agy_main_only",
+                || tcer_core::readers::antigravity::aggregate_single(&report.meta.path),
+            )),
+            "opencode" => report.meta.session_id.as_deref().and_then(|sid| {
+                tcer_core::readers::opencode::aggregate_single(&report.meta.path, sid, false)
+            }),
+            "t3" => report.meta.session_id.as_deref().and_then(|sid| {
+                tcer_core::readers::t3::direct_usage_cached(&report.meta.path, sid, false)
+            }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(main_u) = main_u_opt {
+        let main_tokens = main_u.total().min(total_tok).max(0);
+        let subagent_tokens = (total_tok - main_tokens).max(0);
+        let main_cost_usd = metrics::cost_usd(&main_u, None).min(report.cost).max(0.0);
+        let subagent_cost_usd = (report.cost - main_cost_usd).max(0.0);
+        let subagent_token_share_pct = if total_tok > 0 {
+            ((subagent_tokens as f64) / (total_tok as f64)) * 100.0
+        } else {
+            0.0
+        };
+        let subagent_cost_share_pct = if report.cost > 1e-9 {
+            (subagent_cost_usd / report.cost) * 100.0
+        } else {
+            0.0
+        };
+        let sub_in = (report.usage.total_input() - main_u.total_input()).max(0);
+        let sub_cr =
+            (report.usage.cache_read_input_tokens - main_u.cache_read_input_tokens).max(0);
+        let subagent_chr = if sub_in > 0 {
+            Some(((sub_cr as f64) / (sub_in as f64)) * 100.0)
+        } else {
+            None
+        };
+        return Some(SubagentBreakdownDto {
+            main_tokens,
+            subagent_tokens,
+            subagent_token_share_pct,
+            main_cost_usd,
+            subagent_cost_usd,
+            subagent_cost_share_pct,
+            subagent_chr,
+            subagent_count: report.subagent_count,
+            killed_subagent_count: report.killed_subagent_count,
+        });
+    }
+
+    if let Some(ref orch) = report.orchestration {
+        let sub_tok: i64 = orch
+            .units
+            .iter()
+            .map(|u| {
+                u.input_tokens
+                    + u.cache_creation_input_tokens
+                    + u.cache_read_input_tokens
+                    + u.output_tokens
+            })
+            .sum::<i64>()
+            .min(total_tok);
+        let main_tok = (total_tok - sub_tok).max(0);
+        let sub_cost: f64 = orch
+            .units
+            .iter()
+            .filter_map(|u| u.cost_usd)
+            .sum::<f64>()
+            .min(report.cost);
+        let main_cost = (report.cost - sub_cost).max(0.0);
+        return Some(SubagentBreakdownDto {
+            main_tokens: main_tok,
+            subagent_tokens: sub_tok,
+            subagent_token_share_pct: if total_tok > 0 {
+                ((sub_tok as f64) / (total_tok as f64)) * 100.0
+            } else {
+                0.0
+            },
+            main_cost_usd: main_cost,
+            subagent_cost_usd: sub_cost,
+            subagent_cost_share_pct: if report.cost > 1e-9 {
+                (sub_cost / report.cost) * 100.0
+            } else {
+                0.0
+            },
+            subagent_chr: None,
+            subagent_count: report.subagent_count,
+            killed_subagent_count: report.killed_subagent_count,
+        });
+    }
+    None
+}
+
+fn compute_orchestration_analytics(report: &SessionReport) -> Option<OrchestrationAnalyticsDto> {
+    let orch = report.orchestration.as_ref()?;
+    let root_id = report
+        .meta
+        .session_id
+        .clone()
+        .unwrap_or_else(|| "root".to_string());
+    let mut parent_by_unit: BTreeMap<String, String> = BTreeMap::new();
+    let mut depth_stack: HashMap<i64, String> = HashMap::new();
+    let mut max_depth = 0i64;
+    let mut delegated_tokens = 0i64;
+    let mut delegated_cost_usd = 0.0f64;
+    let mut sum_unit_dur_ms = 0i64;
+    let mut min_start: Option<i64> = report.usage.started_at;
+    let mut max_end: Option<i64> = report.usage.ended_at;
+    let mut by_driver: BTreeMap<String, (usize, i64, f64)> = BTreeMap::new();
+
+    for unit in &orch.units {
+        let d = unit.depth.max(1);
+        max_depth = max_depth.max(d);
+        let parent = if d <= 1 {
+            root_id.clone()
+        } else {
+            depth_stack
+                .get(&(d - 1))
+                .cloned()
+                .unwrap_or_else(|| root_id.clone())
+        };
+        parent_by_unit.insert(unit.unit_id.clone(), parent);
+        depth_stack.insert(d, unit.unit_id.clone());
+
+        let utok = unit.input_tokens
+            + unit.cache_creation_input_tokens
+            + unit.cache_read_input_tokens
+            + unit.output_tokens;
+        let ucost = unit.cost_usd.unwrap_or(0.0);
+        delegated_tokens += utok;
+        delegated_cost_usd += ucost;
+
+        if let (Some(s), Some(e)) = (unit.started_at, unit.completed_at) {
+            if e >= s {
+                sum_unit_dur_ms += e - s;
+            }
+            min_start = Some(min_start.map_or(s, |cur| cur.min(s)));
+            max_end = Some(max_end.map_or(e, |cur| cur.max(e)));
+        }
+
+        let raw_drv = if !unit.provider_key.is_empty() {
+            unit.provider_key.as_str()
+        } else if !unit.provider_instance_id.is_empty() {
+            unit.provider_instance_id.as_str()
+        } else {
+            unit.driver.as_str()
+        };
+        let norm_drv = {
+            let k = tcer_core::readers::t3::provider_key(Some(raw_drv));
+            if k.is_empty() {
+                "unknown".to_string()
+            } else {
+                k
+            }
+        };
+        let slot = by_driver.entry(norm_drv).or_insert((0, 0, 0.0));
+        slot.0 += 1;
+        slot.1 += utok;
+        slot.2 += ucost;
+    }
+
+    let total_tok = report.usage.total();
+    let clamped_del_tok = delegated_tokens.min(total_tok).max(0);
+    let root_direct_tokens = (total_tok - clamped_del_tok).max(0);
+    let delegated_token_share_pct = if total_tok > 0 {
+        ((clamped_del_tok as f64) / (total_tok as f64)) * 100.0
+    } else {
+        0.0
+    };
+    let clamped_del_cost = delegated_cost_usd.min(report.cost).max(0.0);
+    let root_direct_cost_usd = (report.cost - clamped_del_cost).max(0.0);
+
+    let parallel_speedup_ratio = match (min_start, max_end) {
+        (Some(s), Some(e)) if e > s && sum_unit_dur_ms > 0 => {
+            Some((sum_unit_dur_ms as f64) / ((e - s) as f64))
+        }
+        _ => None,
+    };
+
+    let mut driver_shares: Vec<DriverShareDto> = by_driver
+        .into_iter()
+        .map(|(driver, (unit_count, tokens, cost_usd))| DriverShareDto {
+            driver,
+            unit_count,
+            tokens,
+            cost_usd,
+            token_share_pct: if total_tok > 0 {
+                ((tokens as f64) / (total_tok as f64)) * 100.0
+            } else {
+                0.0
+            },
+        })
+        .collect();
+    driver_shares.sort_by(|a, b| {
+        b.tokens
+            .cmp(&a.tokens)
+            .then_with(|| a.driver.cmp(&b.driver))
+    });
+
+    let unattributed_tokens =
+        report.usage.unattributed_input_tokens + report.usage.unattributed_output_tokens;
+    let grand = total_tok + unattributed_tokens;
+    let unattributed_share_pct = if grand > 0 {
+        ((unattributed_tokens as f64) / (grand as f64)) * 100.0
+    } else {
+        0.0
+    };
+
+    Some(OrchestrationAnalyticsDto {
+        parent_by_unit,
+        max_depth,
+        root_direct_tokens,
+        delegated_tokens: clamped_del_tok,
+        delegated_token_share_pct,
+        root_direct_cost_usd,
+        delegated_cost_usd: clamped_del_cost,
+        parallel_speedup_ratio,
+        driver_shares,
+        metered_tokens: total_tok,
+        unattributed_tokens,
+        unattributed_share_pct,
+    })
+}
+
+fn resolve_report_t3_origin(report: &SessionReport) -> Option<T3OriginLink> {
+    if report.meta.source == "t3" {
+        return None;
+    }
+    let src = if report.meta.source.is_empty() {
+        "claude"
+    } else {
+        report.meta.source.as_str()
+    };
+    if let Some(sid) = report.meta.session_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(hit) = cross_source::resolve_t3_origin(src, sid) {
+            return Some(hit);
+        }
+    }
+    if let Some(stem) = report.meta.path.file_stem().and_then(|s| s.to_str()) {
+        if !stem.is_empty() {
+            return cross_source::resolve_t3_origin(src, stem);
+        }
+    }
+    None
 }
 
 pub fn wrap_report_envelope(
@@ -945,6 +1422,19 @@ pub fn wrap_report_envelope(
     };
     let metering_badge = compute_metering_badge(&report);
     let economics = compute_economics_summary(&report, include_session_insights);
+    let forensics = metrics::compute_session_forensics(&report.usage);
+    let subagent_breakdown = if include_session_insights {
+        compute_subagent_breakdown(&report)
+    } else {
+        None
+    };
+    let t3_origin = if include_session_insights {
+        resolve_report_t3_origin(&report)
+    } else {
+        None
+    };
+    let orchestration_analytics = compute_orchestration_analytics(&report);
+
     let mut wire_report = report;
     wire_report.usage.tool_ops = Vec::new();
     wire_report.usage.user_message_texts = Vec::new();
@@ -963,10 +1453,22 @@ pub fn wrap_report_envelope(
         insights,
         metering_badge,
         economics,
+        forensics,
+        subagent_breakdown,
+        t3_origin,
+        orchestration_analytics,
     }
 }
 
 pub fn wrap_model_row(mc: ModelComparison, schema: &MetricSchemaBundle) -> ModelRowDto {
+    wrap_model_row_with_reports(mc, schema, &[])
+}
+
+pub fn wrap_model_row_with_reports(
+    mc: ModelComparison,
+    schema: &MetricSchemaBundle,
+    reports: &[SessionReport],
+) -> ModelRowDto {
     let mut display_values = BTreeMap::new();
     let mut raw_values = BTreeMap::new();
     for g in &schema.model_groups {
@@ -983,10 +1485,106 @@ pub fn wrap_model_row(mc: ModelComparison, schema: &MetricSchemaBundle) -> Model
             }
         }
     }
+
+    let mid = mc.model_id.as_str();
+    let vendor = pricing::vendor(Some(mid)).to_string();
+    let canonical_key = pricing::table_key(Some(mid)).map(str::to_string);
+    let pricing_note = pricing::note_for(Some(mid)).map(str::to_string);
+    let is_default_fallback = !pricing::is_table_priced(Some(mid));
+    let rates = pricing::resolve(Some(mid));
+
+    let prompt_all = mc.input_tokens + mc.cache_creation_tokens + mc.cache_read_tokens;
+    let uncached_cost_usd =
+        ((prompt_all as f64) * rates.input + (mc.output_tokens as f64) * rates.output)
+            / 1_000_000.0;
+    let total_tok = mc.total_tokens();
+    let cache_net_savings_usd = if total_tok > 0 && uncached_cost_usd > 0.0 {
+        uncached_cost_usd - mc.cost
+    } else {
+        0.0
+    };
+    let cache_savings_pct = if uncached_cost_usd > 1e-9 {
+        Some((cache_net_savings_usd / uncached_cost_usd) * 100.0)
+    } else {
+        None
+    };
+    let effective_cost_per_mt = if total_tok > 0 {
+        Some(mc.cost / ((total_tok as f64) / 1_000_000.0))
+    } else {
+        None
+    };
+    let cache_1h_share_pct = if mc.cache_creation_tokens > 0 {
+        Some(((mc.cache_write_1h_tokens as f64) / (mc.cache_creation_tokens as f64)) * 100.0)
+    } else {
+        None
+    };
+
+    let target_norm = pricing::normalize(mid);
+    let mut turn_count = 0i64;
+    let mut turn_tool_calls = 0i64;
+    let mut turn_tool_errors = 0i64;
+    let mut tps_out_sum = 0i64;
+    let mut tps_dur_ms_sum = 0i64;
+    for r in reports {
+        let single_match = r.usage.models.len() == 1
+            && r.usage
+                .models
+                .iter()
+                .next()
+                .is_some_and(|m| pricing::normalize(m) == target_norm);
+        let auth_tps_source = matches!(r.meta.source.as_str(), "omp" | "pi");
+        for t in &r.usage.turn_stats {
+            let matches_turn = if !t.model.is_empty() && t.model != "<synthetic>" {
+                pricing::normalize(&t.model) == target_norm || t.model == mid
+            } else {
+                single_match
+            };
+            if !matches_turn {
+                continue;
+            }
+            turn_count += 1;
+            turn_tool_calls += t.tool_calls;
+            turn_tool_errors += t.errors;
+            if auth_tps_source {
+                if let Some(d) = t.duration_ms.filter(|&d| d >= 1000 && t.output_tokens >= 200) {
+                    tps_out_sum += t.output_tokens;
+                    tps_dur_ms_sum += d;
+                }
+            }
+        }
+    }
+    let mixed_session_count = (mc.session_count - mc.solo_session_count).max(0);
+    let turn_tool_error_rate = if turn_tool_calls > 0 {
+        Some((turn_tool_errors as f64) / (turn_tool_calls as f64))
+    } else {
+        None
+    };
+    let authoritative_output_tps = if tps_dur_ms_sum > 0 {
+        Some((tps_out_sum as f64) / ((tps_dur_ms_sum as f64) / 1000.0))
+    } else {
+        None
+    };
+
     ModelRowDto {
         comparison: mc,
         display_values,
         raw_values,
+        vendor,
+        canonical_key,
+        pricing_note,
+        is_default_fallback,
+        rates,
+        uncached_cost_usd,
+        cache_net_savings_usd,
+        cache_savings_pct,
+        effective_cost_per_mt,
+        cache_1h_share_pct,
+        turn_count,
+        mixed_session_count,
+        turn_tool_calls,
+        turn_tool_errors,
+        turn_tool_error_rate,
+        authoritative_output_tps,
     }
 }
 
@@ -1218,7 +1816,7 @@ pub fn analyze_project_inner(
     let schema = metric_defs::schema_bundle();
     let models = metrics::compare_models(&analysis.reports)
         .into_iter()
-        .map(|mc| wrap_model_row(mc, &schema))
+        .map(|mc| wrap_model_row_with_reports(mc, &schema, &analysis.reports))
         .collect();
     let cross_source_models = analyze::cross_source_models(&analysis.reports);
     let file_hotspots = analyze::file_hotspots(&analysis.reports, 30);
@@ -1344,54 +1942,138 @@ pub fn resolve_native_session_inner(
     native_id: &str,
     native_path: Option<String>,
 ) -> NativeSessionTargetDto {
-    let src = source.trim().to_lowercase();
+    let raw_trimmed = source.trim();
+    let src = {
+        let mapped = tcer_core::readers::t3::provider_key(Some(raw_trimmed));
+        if mapped.is_empty() {
+            raw_trimmed.to_lowercase()
+        } else {
+            mapped
+        }
+    };
     let label = source_display_label(&src).to_string();
     let refs = paths::list_project_refs(&src);
-    let want_path = native_path.as_deref().filter(|s| !s.is_empty());
+    let trimmed_id = native_id.trim();
+
+    let resolved_from_core: Option<String> = if native_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none()
+        && !trimmed_id.is_empty()
+        && src != "t3"
+    {
+        let probe = NativeExecutionRef {
+            native_id: trimmed_id.to_string(),
+            driver: src.clone(),
+            strength: "strong".to_string(),
+            kind: "thread".to_string(),
+            provider_instance_id: src.clone(),
+        };
+        cross_source::resolve_native_ref(Some(&probe))
+            .and_then(|loc| loc.path)
+            .map(|p| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+
+    let effective_path = native_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(resolved_from_core.as_deref());
 
     for r in refs {
-        // Match by explicit native_path first if present
-        if let Some(wp) = want_path {
+        // Match by explicit or cross_source-resolved path first if present
+        if let Some(wp) = effective_path {
             let wp_buf = PathBuf::from(wp);
             if r.session_paths.iter().any(|p| p == &wp_buf)
-                || r.path.as_ref().is_some_and(|p| wp_buf.starts_with(p))
+                || r.path.as_ref().is_some_and(|p| p == &wp_buf || wp_buf.starts_with(p))
             {
+                if src == "opencode" && !trimmed_id.is_empty() {
+                    if !tcer_core::readers::opencode::sessions_for_ref(&r)
+                        .iter()
+                        .any(|s| s == trimmed_id)
+                    {
+                        continue;
+                    }
+                }
+                if src == "t3" && !trimmed_id.is_empty() {
+                    if !tcer_core::readers::t3::sessions_for_ref(&r)
+                        .iter()
+                        .any(|s| s == trimmed_id)
+                    {
+                        continue;
+                    }
+                }
                 return NativeSessionTargetDto {
                     found: true,
                     source: src,
                     source_label: label,
                     project_ref: Some(r),
-                    session_id: native_id.to_string(),
+                    session_id: trimmed_id.to_string(),
                     session_path: Some(wp.to_string()),
-                    note: "已匹配本地原生执行会话路径".to_string(),
+                    note: "已匹配本地执行会话路径".to_string(),
                 };
             }
         }
-        // Match by session filename / stem containing `native_id`
-        if !native_id.is_empty() {
+        // Match by session filename / stem / SQLite session row containing `native_id`
+        if !trimmed_id.is_empty() {
+            if src == "opencode"
+                && tcer_core::readers::opencode::sessions_for_ref(&r)
+                    .iter()
+                    .any(|s| s == trimmed_id)
+            {
+                let db_p = r.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                return NativeSessionTargetDto {
+                    found: true,
+                    source: src,
+                    source_label: label,
+                    project_ref: Some(r),
+                    session_id: trimmed_id.to_string(),
+                    session_path: db_p,
+                    note: "已在 OpenCode 数据库定位会话".to_string(),
+                };
+            }
+            if src == "t3"
+                && tcer_core::readers::t3::sessions_for_ref(&r)
+                    .iter()
+                    .any(|s| s == trimmed_id)
+            {
+                let db_p = r.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                return NativeSessionTargetDto {
+                    found: true,
+                    source: src,
+                    source_label: label,
+                    project_ref: Some(r),
+                    session_id: trimmed_id.to_string(),
+                    session_path: db_p,
+                    note: "已在 T3 编排数据库定位工作流".to_string(),
+                };
+            }
             for sp in &r.session_paths {
                 let s = sp.to_string_lossy();
-                if s.contains(native_id) {
+                if s.contains(trimmed_id) {
                     return NativeSessionTargetDto {
                         found: true,
                         source: src,
                         source_label: label,
                         project_ref: Some(r.clone()),
-                        session_id: native_id.to_string(),
+                        session_id: trimmed_id.to_string(),
                         session_path: Some(s.into_owned()),
                         note: "已按原生线程 ID 定位会话文件".to_string(),
                     };
                 }
             }
             if let Some(ref dir) = r.path {
-                let cand_jsonl = dir.join(format!("{native_id}.jsonl"));
+                let cand_jsonl = dir.join(format!("{trimmed_id}.jsonl"));
                 if cand_jsonl.is_file() {
                     return NativeSessionTargetDto {
                         found: true,
                         source: src,
                         source_label: label,
                         project_ref: Some(r.clone()),
-                        session_id: native_id.to_string(),
+                        session_id: trimmed_id.to_string(),
                         session_path: Some(cand_jsonl.to_string_lossy().into_owned()),
                         note: "已在项目目录定位原生会话文件".to_string(),
                     };
@@ -1405,8 +2087,8 @@ pub fn resolve_native_session_inner(
         source: src,
         source_label: label,
         project_ref: None,
-        session_id: native_id.to_string(),
-        session_path: native_path,
+        session_id: trimmed_id.to_string(),
+        session_path: native_path.or(resolved_from_core),
         note: "本地未找到对应的原生执行器会话文件（可能已被清理或位于其他数据目录）".to_string(),
     }
 }
@@ -2542,10 +3224,16 @@ pub async fn collect_weekly_cmd(
             let mut guard = st.cached_weekly.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Some(agg.clone());
         }
+        let dedupe_tokens = agg.dedupe_tokens;
+        let dedupe_cost = agg.dedupe_cost;
+        let dedupe_net_loc = agg.dedupe_net_loc;
         Ok(WeeklyBundleDto {
             aggregate: agg,
             offline_markdown,
             session_details,
+            dedupe_tokens,
+            dedupe_cost,
+            dedupe_net_loc,
         })
     })
     .await
@@ -3391,10 +4079,16 @@ pub fn dispatch_web_bridge_rpc(
                     .unwrap_or_else(|e| e.into_inner());
                 *guard = Some(agg.clone());
             }
+            let dedupe_tokens = agg.dedupe_tokens;
+            let dedupe_cost = agg.dedupe_cost;
+            let dedupe_net_loc = agg.dedupe_net_loc;
             to_val(WeeklyBundleDto {
                 aggregate: agg,
                 offline_markdown,
                 session_details,
+                dedupe_tokens,
+                dedupe_cost,
+                dedupe_net_loc,
             })
         }
         "export_report_cmd" => {
@@ -3994,5 +4688,111 @@ mod tests {
         let sum_cohort_cost: f64 = analytics.task_cohorts.iter().map(|c| c.total_cost).sum();
         let total_cost = s1.report.cost + s2.report.cost + s3.report.cost + s4.report.cost;
         assert!((sum_cohort_cost - total_cost).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_1h_cache_turn_cost_conservation_forensics_and_model_roi() {
+        use tcer_core::models::{ToolOp, TurnStat};
+        let schema = metric_defs::schema_bundle();
+        let mut u = TokenUsage {
+            input_tokens: 4_000,
+            cache_creation_input_tokens: 100_000,
+            cache_write_1h_tokens: 100_000,
+            cache_read_input_tokens: 200_000,
+            output_tokens: 6_000,
+            assistant_msgs: 2,
+            user_msgs: 1,
+            compaction_count: 1,
+            compaction_turns: vec![1],
+            tool_ops: vec![
+                ToolOp::new(0, "Read", "src/lib.rs"),
+                ToolOp::new(0, "Edit", "src/lib.rs"),
+                ToolOp::new(1, "Edit", "src/blind.rs"),
+                ToolOp::new(1, "Bash", ""),
+            ],
+            turn_stats: vec![
+                TurnStat {
+                    turn: 0,
+                    ts: Some(1_000_000),
+                    input_tokens: 2_000,
+                    cache_write: 20_000,
+                    cache_read: 160_000,
+                    output_tokens: 3_000,
+                    duration_ms: Some(1200),
+                    tool_calls: 2,
+                    errors: 0,
+                    model: "claude-opus-4-6".into(),
+                    user_turn: Some(1),
+                },
+                TurnStat {
+                    turn: 1,
+                    ts: Some(1_050_000),
+                    input_tokens: 2_000,
+                    cache_write: 80_000,
+                    cache_read: 40_000,
+                    output_tokens: 3_000,
+                    duration_ms: Some(1400),
+                    tool_calls: 2,
+                    errors: 1,
+                    model: "claude-opus-4-6".into(),
+                    user_turn: Some(1),
+                },
+            ],
+            ..Default::default()
+        };
+        u.models.insert("claude-opus-4-6".into());
+        u.bucket("claude-opus-4-6")
+            .add(4_000, 100_000, 200_000, 6_000, 100_000);
+        u.tool_calls.insert("Read".into(), 1);
+        u.tool_calls.insert("Edit".into(), 2);
+        u.tool_calls.insert("Bash".into(), 1);
+        u.tool_errors_by_tool.insert("Bash".into(), 1);
+
+        let rep = metrics::compute(
+            SessionMeta {
+                source: "claude".into(),
+                session_id: Some("opus-1h".into()),
+                ..Default::default()
+            },
+            u,
+            Some(80),
+            &metrics::ComputeOptions {
+                code_added: Some(90),
+                code_deleted: Some(10),
+                ..Default::default()
+            },
+        );
+        let env = wrap_report_envelope(rep.clone(), &schema, true);
+        let sum_turn_costs: f64 = env.economics.turn_costs_usd.iter().sum();
+        assert!(
+            env.economics.cache_1h_premium_usd > 0.30,
+            "1h cache premium must be tracked"
+        );
+        assert!(
+            (sum_turn_costs - env.report.cost).abs() < 1e-9,
+            "turn_costs_usd must conserve 100% of report.cost including 1h premium: {sum_turn_costs} vs {}",
+            env.report.cost
+        );
+        assert_eq!(env.forensics.cache_invalidations.len(), 1);
+        assert_eq!(env.forensics.cache_invalidations[0].cause, "compaction");
+        assert_eq!(env.forensics.workflow_discipline.read_first_files, 1);
+        assert_eq!(env.forensics.workflow_discipline.write_edit_files, 2);
+        assert_eq!(
+            env.forensics.workflow_discipline.blind_touched_files,
+            vec!["src/blind.rs".to_string()]
+        );
+
+        let mcs = metrics::compare_models(&[rep.clone()]);
+        assert_eq!(mcs.len(), 1);
+        let mrow = wrap_model_row_with_reports(mcs.into_iter().next().unwrap(), &schema, &[rep]);
+        assert_eq!(mrow.vendor, "Anthropic");
+        assert_eq!(mrow.turn_count, 2);
+        assert_eq!(mrow.turn_tool_calls, 4);
+        assert_eq!(mrow.turn_tool_errors, 1);
+        assert!((mrow.cache_1h_share_pct.unwrap_or(0.0) - 100.0).abs() < 1e-9);
+
+        let nav = resolve_native_session_inner("claudeAgent_default", "nonexistent-uuid-xyz", None);
+        assert_eq!(nav.source, "claude");
+        assert_eq!(nav.source_label, "Claude Code");
     }
 }

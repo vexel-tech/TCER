@@ -852,6 +852,9 @@ impl Db {
                 .unwrap_or_else(|| format!("#{}", r.id));
             let source = normalize_display_source(r.source.as_deref(), None);
 
+            let has_transcript = r.raw_json.contains("\"conversation\"")
+                || r.raw_json.contains("\"transcript\"");
+
             out.push(json!({
                 "id": r.id,
                 "session_id": r.session_id,
@@ -859,15 +862,21 @@ impl Db {
                 "person": r.c_person,
                 "project": r.c_project,
                 "model": model_display(&r.c_model),
+                "raw_model": r.c_model,
                 "source": source,
                 "ts": r.ts,
                 "tcer": r.tcer,
+                "chr": r.chr,
+                "churn_ratio": r.churn_ratio,
+                "tool_error_rate": r.tool_error_rate,
+                "assistant_turns": r.assistant_turns,
                 "score": r.score,
                 "tier": r.tier,
                 "net_loc": r.net_loc,
                 "total_tokens": r.total_tokens,
                 "cost_usd": r.cost_usd,
                 "aggregate_only": r.kind == "aggregate",
+                "has_transcript": has_transcript,
                 "visibility": visibility,
                 "is_owner": is_owner,
             }));

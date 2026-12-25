@@ -1,10 +1,82 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
+import { FileCode2 } from "lucide-react";
 import { CopyButton } from "./primitives";
 import type { DiffLine } from "./types";
 
 function diffKind(ln: DiffLine): string {
   const k = ln.type || ln.line_type || ln.kind || "context";
   return k === "ctx" ? "context" : k;
+}
+
+interface IntraLineParts {
+  prefix: string;
+  changed: string;
+  suffix: string;
+}
+
+/**
+ * Computes longest-common-prefix & longest-common-suffix intra-line diff slices
+ * for paired `-` and `+` lines so fine-grained token/identifier edits pop visually.
+ */
+function computeIntraLinePair(
+  oldText: string,
+  newText: string,
+): [IntraLineParts, IntraLineParts] | null {
+  if (!oldText || !newText || oldText === newText) return null;
+  if (oldText.length > 600 || newText.length > 600) return null;
+
+  const minLen = Math.min(oldText.length, newText.length);
+  let p = 0;
+  while (p < minLen && oldText.charCodeAt(p) === newText.charCodeAt(p)) {
+    p++;
+  }
+
+  let s = 0;
+  while (
+    s < minLen - p &&
+    oldText.charCodeAt(oldText.length - 1 - s) ===
+      newText.charCodeAt(newText.length - 1 - s)
+  ) {
+    s++;
+  }
+
+  // Snap inward to identifier boundaries so partial token splits ("MIS"+"SING" vs "FI"+"XED") stay whole words
+  const isWordChar = (ch: string) => /[A-Za-z0-9_$]/.test(ch);
+  while (
+    p > 0 &&
+    isWordChar(oldText[p - 1]) &&
+    ((p < oldText.length && isWordChar(oldText[p])) ||
+      (p < newText.length && isWordChar(newText[p])))
+  ) {
+    p--;
+  }
+  while (
+    s > 0 &&
+    isWordChar(oldText[oldText.length - s]) &&
+    ((oldText.length - s - 1 >= p && isWordChar(oldText[oldText.length - s - 1])) ||
+      (newText.length - s - 1 >= p && isWordChar(newText[newText.length - s - 1])))
+  ) {
+    s--;
+  }
+
+  const shared = p + s;
+  const maxLen = Math.max(oldText.length, newText.length);
+  if (shared < 3 || shared / maxLen < 0.2) {
+    return null;
+  }
+
+  return [
+    {
+      prefix: oldText.slice(0, p),
+      changed: oldText.slice(p, oldText.length - s),
+      suffix: s > 0 ? oldText.slice(oldText.length - s) : "",
+    },
+    {
+      prefix: newText.slice(0, p),
+      changed: newText.slice(p, newText.length - s),
+      suffix: s > 0 ? newText.slice(newText.length - s) : "",
+    },
+  ];
 }
 
 /**
@@ -75,11 +147,59 @@ export function DiffViewer({
   rawDiff?: string;
   newCode?: string;
 }) {
+  const [expandedGaps, setExpandedGaps] = useState<Record<number, boolean>>({});
+
   const parsed = useMemo(() => {
     if (lines && lines.length > 0) return lines;
     if (rawDiff) return parseUnifiedDiffClient(rawDiff);
     return [];
   }, [lines, rawDiff]);
+
+  const hasLineNumbers = useMemo(
+    () =>
+      parsed.some(
+        (ln) =>
+          (ln.old_no !== null && ln.old_no !== undefined) ||
+          (ln.new_no !== null && ln.new_no !== undefined) ||
+          (ln.old_lineno !== null && ln.old_lineno !== undefined) ||
+          (ln.new_lineno !== null && ln.new_lineno !== undefined),
+      ),
+    [parsed],
+  );
+
+  // Precompute intra-line word/token highlights for adjacent del -> add blocks
+  const intraMap = useMemo(() => {
+    const map = new Map<number, IntraLineParts>();
+    let i = 0;
+    while (i < parsed.length) {
+      if (diffKind(parsed[i]) !== "del") {
+        i++;
+        continue;
+      }
+      const delStart = i;
+      while (i < parsed.length && diffKind(parsed[i]) === "del") i++;
+      const delEnd = i;
+      const addStart = i;
+      while (i < parsed.length && diffKind(parsed[i]) === "add") i++;
+      const addEnd = i;
+
+      const delCount = delEnd - delStart;
+      const addCount = addEnd - addStart;
+      if (delCount > 0 && delCount === addCount && delCount <= 16) {
+        for (let k = 0; k < delCount; k++) {
+          const pair = computeIntraLinePair(
+            parsed[delStart + k].text,
+            parsed[addStart + k].text,
+          );
+          if (pair) {
+            map.set(delStart + k, pair[0]);
+            map.set(addStart + k, pair[1]);
+          }
+        }
+      }
+    }
+    return map;
+  }, [parsed]);
 
   const extractedNew = useMemo(() => {
     if (newCode !== undefined && newCode.length > 0) return newCode;
@@ -103,19 +223,71 @@ export function DiffViewer({
     return { added, deleted };
   }, [parsed]);
 
+  // Group long unchanged context streaks (> 12 lines) into collapsible folds
+  const renderItems = useMemo(() => {
+    const out: (
+      | { kind: "line"; idx: number; ln: DiffLine }
+      | { kind: "context_fold"; startIdx: number; lines: { idx: number; ln: DiffLine }[] }
+    )[] = [];
+    let i = 0;
+    while (i < parsed.length) {
+      if (diffKind(parsed[i]) === "context") {
+        const runStart = i;
+        while (i < parsed.length && diffKind(parsed[i]) === "context") {
+          i++;
+        }
+        const runLen = i - runStart;
+        if (runLen > 14 && !expandedGaps[runStart]) {
+          for (let j = runStart; j < runStart + 3; j++) {
+            out.push({ kind: "line", idx: j, ln: parsed[j] });
+          }
+          const hidden: { idx: number; ln: DiffLine }[] = [];
+          for (let j = runStart + 3; j < i - 3; j++) {
+            hidden.push({ idx: j, ln: parsed[j] });
+          }
+          out.push({ kind: "context_fold", startIdx: runStart, lines: hidden });
+          for (let j = i - 3; j < i; j++) {
+            out.push({ kind: "line", idx: j, ln: parsed[j] });
+          }
+          continue;
+        }
+        for (let j = runStart; j < i; j++) {
+          out.push({ kind: "line", idx: j, ln: parsed[j] });
+        }
+        continue;
+      }
+      out.push({ kind: "line", idx: i, ln: parsed[i] });
+      i++;
+    }
+    return out;
+  }, [parsed, expandedGaps]);
+
   return (
     <div className="diff-box">
       <div className="diff-toolbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          {title && <span className="tcer-mono">{title}</span>}
-          <span className="tcer-num" style={{ color: "#86efac" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+          <FileCode2 size={13} style={{ color: "var(--fg-muted)", flexShrink: 0 }} />
+          {title && (
+            <span
+              className="tcer-mono"
+              style={{
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+              title={title}
+            >
+              {title}
+            </span>
+          )}
+          <span className="tcer-num" style={{ color: "#86efac", fontWeight: 600 }}>
             +{stats.added}
           </span>
-          <span className="tcer-num" style={{ color: "#fca5a5" }}>
+          <span className="tcer-num" style={{ color: "#fca5a5", fontWeight: 600 }}>
             -{stats.deleted}
           </span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
           {extractedNew && (
             <CopyButton text={extractedNew} label="复制新代码" className="btn btn-sm" />
           )}
@@ -125,14 +297,41 @@ export function DiffViewer({
         </div>
       </div>
       <div className="diff-scroll">
-        {parsed.map((ln, idx) => {
+        {renderItems.map((item) => {
+          if (item.kind === "context_fold") {
+            return (
+              <div
+                key={`fold-${item.startIdx}`}
+                className="diff-fold-banner"
+                role="button"
+                tabIndex={0}
+                onClick={() =>
+                  setExpandedGaps((prev) => ({ ...prev, [item.startIdx]: true }))
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setExpandedGaps((prev) => ({ ...prev, [item.startIdx]: true }));
+                  }
+                }}
+              >
+                展开 {item.lines.length} 行未改动上下文
+              </div>
+            );
+          }
+
+          const { idx, ln } = item;
           const k = diffKind(ln);
           if (k === "gap") {
             return (
               <div key={idx} className="diff-row diff-row-hunk">
-                <span className="tcer-gutter">⋯</span>
-                <span className="tcer-gutter">⋯</span>
-                <span className="tcer-gutter" style={{ minWidth: 18 }} />
+                {hasLineNumbers && (
+                  <>
+                    <span className="tcer-gutter tcer-gutter-num">⋯</span>
+                    <span className="tcer-gutter tcer-gutter-num">⋯</span>
+                  </>
+                )}
+                <span className="tcer-gutter tcer-gutter-sign" />
                 <span className="diff-code">⋯</span>
               </div>
             );
@@ -140,13 +339,18 @@ export function DiffViewer({
           if (k === "file") {
             return (
               <div key={idx} className="diff-row diff-row-hunk">
-                <span className="tcer-gutter" />
-                <span className="tcer-gutter" />
-                <span className="tcer-gutter" style={{ minWidth: 18 }} />
+                {hasLineNumbers && (
+                  <>
+                    <span className="tcer-gutter tcer-gutter-num" />
+                    <span className="tcer-gutter tcer-gutter-num" />
+                  </>
+                )}
+                <span className="tcer-gutter tcer-gutter-sign" />
                 <span className="diff-code">{ln.path || ln.text}</span>
               </div>
             );
           }
+
           const oldNo = ln.old_no ?? ln.old_lineno ?? "";
           const newNo = ln.new_no ?? ln.new_lineno ?? "";
           const rowClass =
@@ -158,17 +362,40 @@ export function DiffViewer({
                   ? "diff-row diff-row-hunk"
                   : "diff-row";
           const prefix = k === "add" ? "+" : k === "del" ? "-" : " ";
+          const intra = intraMap.get(idx);
+
           return (
             <div key={idx} className={rowClass}>
-              <span className="tcer-gutter">{oldNo}</span>
-              <span className="tcer-gutter">{newNo}</span>
-              <span
-                className="tcer-gutter"
-                style={{ minWidth: 18, paddingRight: 4, textAlign: "center" }}
-              >
+              {hasLineNumbers && (
+                <>
+                  <span className="tcer-gutter tcer-gutter-num tcer-num">
+                    {oldNo}
+                  </span>
+                  <span className="tcer-gutter tcer-gutter-num tcer-num">
+                    {newNo}
+                  </span>
+                </>
+              )}
+              <span className="tcer-gutter tcer-gutter-sign">
                 {k === "hunk" || k === "meta" ? "" : prefix}
               </span>
-              <span className="diff-code">{ln.text}</span>
+              <span className="diff-code">
+                {intra ? (
+                  <>
+                    {intra.prefix}
+                    <span
+                      className={
+                        k === "add" ? "diff-word-add" : "diff-word-del"
+                      }
+                    >
+                      {intra.changed}
+                    </span>
+                    {intra.suffix}
+                  </>
+                ) : (
+                  ln.text
+                )}
+              </span>
             </div>
           );
         })}
@@ -186,20 +413,56 @@ export function CodeBlock({
   code: string;
   maxHeight?: number;
 }) {
-  const lines = useMemo(() => (code || "").replace(/\r\n/g, "\n").split("\n"), [code]);
+  const lines = useMemo(
+    () => (code || "").replace(/\r\n/g, "\n").split("\n"),
+    [code],
+  );
+  const shouldFold = lines.length > 100;
+  const [expanded, setExpanded] = useState(!shouldFold);
+  const visible = expanded ? lines : lines.slice(0, 60);
+
   return (
     <div className="diff-box">
       <div className="diff-toolbar">
-        <span>{title || `${lines.length} 行`}</span>
-        <CopyButton text={code || ""} label="复制全文" className="btn btn-sm" />
+        <span className="tcer-num">{title || `${lines.length} 行`}</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {shouldFold && (
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? "收起预览" : `展开全部 (${lines.length} 行)`}
+            </button>
+          )}
+          <CopyButton text={code || ""} label="复制全文" className="btn btn-sm" />
+        </div>
       </div>
       <div className="diff-scroll" style={{ maxHeight, padding: "6px 0" }}>
-        {lines.map((ln, idx) => (
+        {visible.map((ln, idx) => (
           <div key={idx} className="diff-row">
-            <span className="tcer-gutter">{idx + 1}</span>
+            <span className="tcer-gutter tcer-gutter-num tcer-num">
+              {idx + 1}
+            </span>
             <span className="diff-code">{ln}</span>
           </div>
         ))}
+        {!expanded && shouldFold && (
+          <div
+            className="diff-fold-banner"
+            role="button"
+            tabIndex={0}
+            onClick={() => setExpanded(true)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                setExpanded(true);
+              }
+            }}
+          >
+            已折叠剩余 {lines.length - visible.length} 行，点击展开全部输出
+          </div>
+        )}
       </div>
     </div>
   );

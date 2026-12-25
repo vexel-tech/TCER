@@ -370,6 +370,10 @@ export interface ActivityOverview {
   task_type_dist: [string, number][];
   top_tools: [string, number][];
   peak_hours?: [number, number][];
+  time_of_day?: [string, number][];
+  size_dist?: [string, number][];
+  total_net_loc?: number;
+  total_tool_calls?: number;
 }
 
 export interface FileHotspot {
@@ -386,6 +390,25 @@ export interface ModelSwitchStats {
   switch_count: number;
   delegations: number;
   escalations: number;
+}
+
+export interface CrossSourceModelCell {
+  source: string;
+  n: number;
+  tcer: number | null;
+  cpe: number | null;
+  pbar: number | null;
+  chr: number | null;
+  score?: number | null;
+  net_loc: number | null;
+  tools_per_100loc: number | null;
+}
+
+export interface CrossSourceModelRow {
+  model: string;
+  label: string;
+  tokens: number;
+  sources: CrossSourceModelCell[];
 }
 
 export interface ToolProfile {
@@ -412,6 +435,131 @@ export interface EconomicsSummaryDto {
   inferred_task_category: string;
   size_bucket: string;
   anomaly_flags: string[];
+}
+
+export interface CacheInvalidationEventDto {
+  turn: number;
+  cause?: "compaction" | "model_switch" | "ttl_idle_expiry" | "prefix_mutation" | string;
+  root_cause?: string;
+  cache_write_tokens?: number;
+  prev_cache_read_tokens?: number;
+  penalty_usd?: number;
+  idle_gap_ms?: number | null;
+  model?: string;
+}
+
+export interface SegmentStatDto {
+  index?: number;
+  label?: string;
+  start_turn?: number;
+  end_turn?: number;
+  tokens: number;
+  added: number;
+  deleted: number;
+  compactions?: number;
+  tcer?: number | null;
+}
+
+export interface CompactionImpactDto {
+  turn: number;
+  pre_prompt_tokens?: number;
+  post_prompt_tokens?: number;
+  shrink_pct?: number | null;
+  rebuild_cost_usd?: number;
+  pre_tcer?: number | null;
+  post_tcer?: number | null;
+}
+
+export interface RetrySpanDto {
+  start_turn: number;
+  end_turn: number;
+  tool: string;
+  path?: string;
+  run_len: number;
+}
+
+export interface ToolReliabilityRowDto {
+  tool: string;
+  calls: number;
+  errors: number;
+  error_rate?: number | null;
+}
+
+export interface WorkflowDisciplineDto {
+  retry_spans?: RetrySpanDto[];
+  read_first_files?: number;
+  write_edit_files?: number;
+  blind_touched_files?: string[];
+  searches_with_edit?: number;
+  total_searches?: number;
+  edits_with_verify?: number;
+  total_edits?: number;
+  edit_calls?: number;
+  write_calls?: number;
+  tool_reliability?: ToolReliabilityRowDto[];
+}
+
+export interface SessionForensicsDto {
+  cache_invalidations?: CacheInvalidationEventDto[];
+  segments?: SegmentStatDto[];
+  compaction_impacts?: CompactionImpactDto[];
+  workflow?: WorkflowDisciplineDto;
+  retry_spans?: RetrySpanDto[];
+}
+
+export interface SubagentBreakdownDto {
+  main_tokens: number;
+  subagent_tokens: number;
+  subagent_token_share_pct?: number;
+  main_cost_usd: number;
+  subagent_cost_usd: number;
+  subagent_cost_share_pct?: number;
+  subagent_count?: number;
+  killed_subagent_count?: number;
+}
+
+export interface T3OriginLinkDto {
+  t3_project_key: string;
+  t3_thread_id: string;
+  t3_title?: string | null;
+  unit_id?: string | null;
+}
+
+export interface OrchestrationDriverShareDto {
+  driver: string;
+  tokens: number;
+  cost_usd?: number | null;
+  unit_count?: number;
+  share_pct?: number;
+}
+
+export interface OrchestrationAnalyticsDto {
+  parent_unit_ids?: Record<string, string | null>;
+  root_direct_tokens?: number;
+  delegated_tokens?: number;
+  parallel_speedup_ratio?: number | null;
+  wall_span_ms?: number | null;
+  sum_unit_duration_ms?: number | null;
+  driver_shares?: OrchestrationDriverShareDto[];
+  exact_tokens?: number;
+  unattributed_tokens?: number;
+  exact_share_pct?: number | null;
+}
+
+export interface ModelRatesDto {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+}
+
+export interface ModelTransitionDto {
+  from_model: string;
+  from_label?: string;
+  to_model: string;
+  to_label?: string;
+  count: number;
+  kind?: "delegation" | "escalation" | "lateral" | string;
 }
 
 export interface DistributionStatsDto {
@@ -452,6 +600,10 @@ export interface ProjectAnalyticsDto {
   scale_cohorts: CohortRowDto[];
   health_cohorts: CohortRowDto[];
   anomaly_session_count: number;
+  model_transitions?: ModelTransitionDto[];
+  tool_reliability?: ToolReliabilityRowDto[];
+  subagent_cohorts?: CohortRowDto[];
+  workflow_funnel?: WorkflowDisciplineDto;
 }
 
 export interface ReportEnvelopeDto {
@@ -461,12 +613,32 @@ export interface ReportEnvelopeDto {
   insights: Insight[];
   metering_badge: MeteringBadgeDto;
   economics?: EconomicsSummaryDto;
+  forensics?: SessionForensicsDto | null;
+  subagent_breakdown?: SubagentBreakdownDto | null;
+  t3_origin?: T3OriginLinkDto | null;
+  orchestration_analytics?: OrchestrationAnalyticsDto | null;
 }
 
 export interface ModelRowDto {
   comparison: ModelComparison;
   display_values: Record<string, string>;
   raw_values: Record<string, number | null>;
+  vendor?: string;
+  canonical_key?: string | null;
+  pricing_note?: string | null;
+  is_default_fallback?: boolean;
+  rates?: ModelRatesDto;
+  uncached_cost_usd?: number;
+  cache_net_savings_usd?: number;
+  cache_savings_pct?: number | null;
+  effective_cost_per_mt?: number | null;
+  cache_1h_share_pct?: number | null;
+  turn_count?: number;
+  mixed_session_count?: number;
+  turn_tool_calls?: number;
+  turn_tool_errors?: number;
+  turn_tool_error_rate?: number | null;
+  authoritative_output_tps?: number | null;
 }
 
 export interface AnalyzedProjectDto {
@@ -483,7 +655,7 @@ export interface AnalyzedProjectDto {
   aggregate: ReportEnvelopeDto;
   sessions: ReportEnvelopeDto[];
   models: ModelRowDto[];
-  cross_source_models: unknown[];
+  cross_source_models: CrossSourceModelRow[];
   file_hotspots: FileHotspot[];
   model_switch_stats: ModelSwitchStats;
   tool_profile: ToolProfile;
@@ -507,6 +679,8 @@ export interface PlaneAggregateMetrics {
   tcer: number | null;
   cpe: number | null;
   chr: number | null;
+  cache_read_tokens?: number;
+  total_input_tokens?: number;
 }
 
 export interface OrchestrationPlaneSummary {
@@ -549,6 +723,8 @@ export interface RealProjectTotals {
   dedupe_loc: number;
   dedupe_loc_linked: number;
   dedupe_user_msgs: number;
+  cache_read_tokens?: number;
+  total_input_tokens?: number;
 }
 
 export interface RealProjectRefRow {
@@ -757,15 +933,27 @@ export interface TurnIndexEntry {
 
 export interface TurnTelemetry {
   turn_index: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
   total_tokens?: number;
   tokens?: number;
   cost_usd: number | null;
+  cost_share?: number;
+  token_share?: number;
   added?: number;
   removed?: number;
   added_lines?: number;
   removed_lines?: number;
+  files_changed?: number;
+  atomic_steps?: number;
   has_code_change?: boolean;
   is_hotspot?: boolean;
+  has_context_shift?: boolean;
+  compaction_count?: number;
+  is_deep_turn?: boolean;
+  is_severe_abort?: boolean;
   duration_ms?: number | null;
   failures?: number;
   model: string | null;
@@ -778,6 +966,8 @@ export interface FileChangeEntry {
   added: number;
   removed: number;
   edit_count?: number;
+  first_turn?: number;
+  first_step_id?: string;
   turn_indices?: number[];
   turns?: number[];
 }

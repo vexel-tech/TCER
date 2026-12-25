@@ -93,24 +93,63 @@ pub struct FileHotspot {
     pub last_touched: Option<i64>,
 }
 
+fn is_hotspot_mutation_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Write"
+            | "Edit"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "apply_patch"
+            | "write"
+            | "edit"
+            | "ast_edit"
+            | "replace"
+            | "search_replace"
+    )
+}
+
 pub fn file_hotspots(reports: &[SessionReport], top_n: usize) -> Vec<FileHotspot> {
     let mut order: Vec<String> = Vec::new();
     let mut seen_order: HashSet<String> = HashSet::new();
     let mut info: HashMap<String, FileHotspot> = HashMap::new();
     for r in reports {
-        let Some(ftd) = &r.files_touched_details else {
-            continue;
-        };
+        let mut session_edits: BTreeMap<String, i64> = BTreeMap::new();
         for op in &r.usage.tool_ops {
-            if !op.path.is_empty() && ftd.contains_key(&op.path) && seen_order.insert(op.path.clone()) {
-                order.push(op.path.clone());
+            if !op.path.is_empty() && is_hotspot_mutation_tool(&op.tool) {
+                if seen_order.insert(op.path.clone()) {
+                    order.push(op.path.clone());
+                }
+                *session_edits.entry(op.path.clone()).or_insert(0) += 1;
             }
         }
-        let ts = r.usage.started_at;
-        for (fp, &ops) in ftd {
-            if seen_order.insert(fp.clone()) {
-                order.push(fp.clone());
+        if let Some(hcd) = &r.high_churn_details {
+            for (fp, &cnt) in hcd {
+                if seen_order.insert(fp.clone()) {
+                    order.push(fp.clone());
+                }
+                let entry = session_edits.entry(fp.clone()).or_insert(0);
+                *entry = (*entry).max(cnt);
             }
+        }
+        if session_edits.is_empty()
+            && r.usage.tool_ops.is_empty()
+            && (r.code_added.unwrap_or(0) > 0 || r.code_deleted.unwrap_or(0) > 0)
+        {
+            if let Some(ftd) = &r.files_touched_details {
+                for (fp, &ops) in ftd {
+                    if seen_order.insert(fp.clone()) {
+                        order.push(fp.clone());
+                    }
+                    session_edits.insert(fp.clone(), ops);
+                }
+            }
+        }
+        if session_edits.is_empty() {
+            continue;
+        }
+        let ts = r.usage.started_at;
+        for (fp, ops) in session_edits {
             let entry = info.entry(fp.clone()).or_insert_with(|| FileHotspot {
                 path: fp.clone(),
                 sessions: 0,
@@ -122,7 +161,7 @@ pub fn file_hotspots(reports: &[SessionReport], top_n: usize) -> Vec<FileHotspot
             entry.ops += ops;
             if r.high_churn_details
                 .as_ref()
-                .is_some_and(|m| m.contains_key(fp))
+                .is_some_and(|m| m.contains_key(&fp))
             {
                 entry.churn_sessions += 1;
             }
@@ -154,6 +193,80 @@ pub struct ModelSwitchStats {
     pub switch_count: usize,
     pub delegations: usize,
     pub escalations: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTransitionRow {
+    pub from_model: String,
+    pub from_label: String,
+    pub to_model: String,
+    pub to_label: String,
+    pub count: usize,
+    /// `"delegation"` | `"escalation"` | `"lateral"`
+    pub kind: String,
+}
+
+pub fn model_transitions(reports: &[SessionReport]) -> Vec<ModelTransitionRow> {
+    let mut pair_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for r in reports {
+        let mut uniq: Vec<String> = Vec::new();
+        for t in &r.usage.turn_stats {
+            if t.model.is_empty() {
+                continue;
+            }
+            let norm = {
+                let n = pricing::normalize(&t.model);
+                if n.is_empty() {
+                    t.model.clone()
+                } else {
+                    n
+                }
+            };
+            if uniq.last() != Some(&norm) {
+                uniq.push(norm);
+            }
+        }
+        for pair in uniq.windows(2) {
+            *pair_counts
+                .entry((pair[0].clone(), pair[1].clone()))
+                .or_insert(0) += 1;
+        }
+    }
+    let mut rows: Vec<ModelTransitionRow> = pair_counts
+        .into_iter()
+        .map(|((a, b), count)| {
+            let kind = if pricing::table_key(Some(&a)).is_some()
+                && pricing::table_key(Some(&b)).is_some()
+            {
+                let pa = pricing::resolve(Some(&a)).output;
+                let pb = pricing::resolve(Some(&b)).output;
+                if (pa - pb).abs() < f64::EPSILON {
+                    "lateral"
+                } else if pb < pa {
+                    "delegation"
+                } else {
+                    "escalation"
+                }
+            } else {
+                "lateral"
+            };
+            ModelTransitionRow {
+                from_label: pricing::label(Some(&a)),
+                to_label: pricing::label(Some(&b)),
+                from_model: a,
+                to_model: b,
+                count,
+                kind: kind.to_string(),
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.from_model.cmp(&b.from_model))
+            .then_with(|| a.to_model.cmp(&b.to_model))
+    });
+    rows
 }
 
 pub fn model_switch_stats(reports: &[SessionReport]) -> ModelSwitchStats {
@@ -579,6 +692,10 @@ pub struct PlaneAggregateMetrics {
     pub requests: i64,
     pub user_msgs: i64,
     pub tokens: i64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub total_input_tokens: i64,
     pub cost: f64,
     pub net: i64,
     pub tcer: Option<f64>,
@@ -615,6 +732,10 @@ pub struct RealProjectTotals {
     pub linked_visible_executions: usize,
     pub t3_only_executions: usize,
     pub tokens: i64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub total_input_tokens: i64,
     pub cost: f64,
     pub net: i64,
     pub requests: i64,
@@ -893,6 +1014,8 @@ pub fn real_projects_scan(
         orch.t3_only_executions = tot.t3_only_executions;
 
         let denom_in = sum_inp + sum_cw + sum_cr;
+        tot.cache_read_tokens = sum_cr;
+        tot.total_input_tokens = denom_in;
         tot.chr = if denom_in != 0 {
             Some((sum_cr as f64) / (denom_in as f64))
         } else {
@@ -910,6 +1033,8 @@ pub fn real_projects_scan(
         };
 
         let nat_denom = nat_inp + nat_cw + nat_cr;
+        native_tot.cache_read_tokens = nat_cr;
+        native_tot.total_input_tokens = nat_denom;
         native_tot.chr = if nat_denom != 0 {
             Some((nat_cr as f64) / (nat_denom as f64))
         } else {
@@ -2230,4 +2355,63 @@ fn analyze_t3_project(
         plane: SourcePlane::OrchestrationFlow,
         project_ref: Some(pref),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ToolOp, TurnStat};
+
+    #[test]
+    fn test_file_hotspots_excludes_readonly_and_model_transitions() {
+        let mut u = TokenUsage {
+            started_at: Some(1_760_000_000_000),
+            tool_ops: vec![
+                ToolOp::new(0, "Read", "crates/tcer-core/src/metric_defs.rs"),
+                ToolOp::new(1, "Read", "crates/tcer-core/src/metric_defs.rs"),
+                ToolOp::new(2, "Edit", "crates/tcer-core/src/analyze.rs"),
+                ToolOp::new(3, "Edit", "crates/tcer-core/src/analyze.rs"),
+                ToolOp::new(4, "Write", "crates/tcer-core/src/new_mod.rs"),
+            ],
+            turn_stats: vec![
+                TurnStat {
+                    turn: 0,
+                    model: "claude-opus-4-6".into(),
+                    ..Default::default()
+                },
+                TurnStat {
+                    turn: 1,
+                    model: "claude-haiku-4-5".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        u.tool_calls.insert("Read".into(), 2);
+        u.tool_calls.insert("Edit".into(), 2);
+        u.tool_calls.insert("Write".into(), 1);
+        let rep = metrics::compute(
+            SessionMeta::default(),
+            u,
+            Some(30),
+            &ComputeOptions {
+                code_added: Some(35),
+                code_deleted: Some(5),
+                ..Default::default()
+            },
+        );
+        let hot = file_hotspots(&[rep.clone()], 10);
+        assert!(
+            hot.iter().all(|h| !h.path.contains("metric_defs.rs")),
+            "read-only files must not appear in edit hotspots"
+        );
+        assert_eq!(hot.len(), 2);
+        assert_eq!(hot[0].path, "crates/tcer-core/src/analyze.rs");
+        assert_eq!(hot[0].ops, 2);
+
+        let trans = model_transitions(&[rep]);
+        assert_eq!(trans.len(), 1);
+        assert_eq!(trans[0].kind, "delegation");
+        assert_eq!(trans[0].count, 1);
+    }
 }

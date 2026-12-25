@@ -117,32 +117,94 @@ export interface NativeSessionTargetDto {
   note: string;
 }
 
+export interface WeeklySessionItemDto {
+  session_id: string;
+  source: string;
+  project: string;
+  datetime_str: string;
+  date_str: string;
+  net_loc: number;
+  added?: number;
+  deleted?: number;
+  rework?: number;
+  cost: number;
+  tokens: number;
+  models?: string[];
+  duration_min?: number;
+  prompts?: string[];
+  prompt_times?: (number | null)[];
+  trivial_prompts?: number;
+  prompts_outside?: number;
+  edited_files?: string[];
+  active_dates?: string[];
+  end_str?: string;
+  outside_range?: boolean;
+  cwd?: string | null;
+  tool_errors?: number;
+  corrections?: number;
+}
+
+export interface WeeklyProjectSummaryDto {
+  name: string;
+  source?: string;
+  cwd: string | null;
+  sources: string[];
+  sessions?: WeeklySessionItemDto[];
+  session_count?: number;
+  prompt_count?: number;
+  total_prompts?: number;
+  tokens?: number;
+  total_tokens?: number;
+  cost?: number;
+  total_cost?: number;
+  net_loc?: number;
+  total_net_loc?: number;
+  total_added?: number;
+  total_deleted?: number;
+  total_rework?: number;
+  total_duration_hours?: number;
+  models?: string[];
+  edited_files?: string[];
+  active_dates?: string[];
+}
+
 export interface WeeklyAggregate {
   since: string;
   until: string;
   title_label: string;
   total_sessions: number;
+  skipped_sessions?: number;
+  skipped_examples?: string[];
   total_prompts: number;
+  total_trivial_prompts?: number;
+  total_prompts_outside?: number;
+  undated_prompts?: number;
   active_days: number;
   total_tokens: number;
   total_cost: number;
   total_net_loc: number;
-  project_summaries: {
-    name: string;
-    cwd: string | null;
-    sources: string[];
-    session_count: number;
-    prompt_count: number;
-    tokens: number;
-    cost: number;
-    net_loc: number;
-  }[];
+  total_added?: number;
+  total_deleted?: number;
+  total_rework?: number;
+  total_tool_errors?: number;
+  total_corrections?: number;
+  cross_range_sessions?: number;
+  source_counts?: Record<string, number>;
+  model_counts?: Record<string, number>;
+  day_index?: Record<string, string[]>;
+  dedupe_tokens?: number;
+  dedupe_cost?: number;
+  dedupe_net_loc?: number;
+  project_summaries: WeeklyProjectSummaryDto[];
 }
 
 export interface WeeklyBundleDto {
   aggregate: WeeklyAggregate;
   offline_markdown: string;
   session_details: string[];
+  dedupe_tokens?: number;
+  dedupe_cost?: number;
+  dedupe_net_loc?: number;
 }
 
 export interface ExportResultDto {

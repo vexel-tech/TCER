@@ -162,6 +162,18 @@ pub fn resolve_week_range(
             let label = if workday_only { "上周工作日" } else { "上周" };
             (s.clone(), u.clone(), format!("{label} ({s} ~ {u})"))
         }
+        "biweekly" | "two_weeks" => {
+            let last_sat = this_saturday - Duration::days(7);
+            let start = if workday_only {
+                last_sat + Duration::days(2)
+            } else {
+                last_sat
+            };
+            let span = if workday_only { 12 } else { 14 };
+            let (s, u) = fmt_range(start, span);
+            let label = if workday_only { "近两周工作日" } else { "近两周" };
+            (s.clone(), u.clone(), format!("{label} ({s} ~ {u})"))
+        }
         "workdays" => {
             let last_monday = this_saturday - Duration::days(5);
             let (s, u) = fmt_range(last_monday, 5);
@@ -228,9 +240,12 @@ pub fn one_line(text: &str, max_chars: usize) -> String {
 }
 
 fn md_safe(text: &str) -> String {
-    text.replace('`', "'")
-        .replace("**", "")
-        .replace('*', "×")
+    let cleaned = if text.contains("```") || text.matches('`').count() % 2 != 0 {
+        text.replace('`', "'")
+    } else {
+        text.to_string()
+    };
+    cleaned.replace("**", "").replace('*', "×")
 }
 
 fn path_basename(p: &str) -> &str {
@@ -433,6 +448,14 @@ pub struct WeeklyAggregate {
     pub model_counts: BTreeMap<String, usize>,
     pub project_summaries: Vec<ProjectSummary>,
     pub day_index: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub dedupe_tokens: i64,
+    #[serde(default)]
+    pub dedupe_cost: f64,
+    #[serde(default)]
+    pub dedupe_net_loc: i64,
+    #[serde(default)]
+    pub dedupe_linked_executions: usize,
 }
 
 fn range_ms(since: &str, until: &str) -> (i64, i64) {
@@ -543,6 +566,7 @@ pub fn collect_weekly_data(
     };
 
     let mut items: Vec<SessionItem> = Vec::new();
+    let mut t3_recons: Vec<(usize, Vec<crate::models::ExecutionReconciliation>)> = Vec::new();
     let mut skipped: Vec<SessionItem> = Vec::new();
     let total_proj = projs.len();
 
@@ -654,6 +678,9 @@ pub fn collect_weekly_data(
                 corrections: u.correction_msg_count,
             };
             if item.is_substantive() {
+                if src == "t3" && !r.reconciliation.is_empty() {
+                    t3_recons.push((items.len(), r.reconciliation.clone()));
+                }
                 items.push(item);
             } else {
                 skipped.push(item);
@@ -661,8 +688,43 @@ pub fn collect_weekly_data(
         }
     }
 
+    // Two-Plane exact overlap deduplication (`AGENTS.md` #46): deduct proven T3/Native overlap
+    // when both the T3 orchestration workflow and its linked native session are counted in `items`.
+    let mut dedupe_tokens = 0i64;
+    let mut dedupe_cost = 0.0f64;
+    let mut dedupe_net_loc = 0i64;
+    let mut dedupe_linked_executions = 0usize;
+    if !t3_recons.is_empty() {
+        let present_native: HashSet<(String, String)> = items
+            .iter()
+            .filter(|s| s.source != "t3" && !s.session_id.is_empty())
+            .map(|s| (s.source.clone(), s.session_id.clone()))
+            .collect();
+        for (idx, recons) in t3_recons {
+            let adj = crate::cross_source::dedupe_adjustments(&recons, &present_native);
+            if !adj.keys.is_empty() || !adj.loc_keys.is_empty() {
+                let dup_tok = adj.usage.total();
+                let slot = &mut items[idx];
+                slot.tokens = (slot.tokens - dup_tok).max(0);
+                slot.cost = (slot.cost - adj.cost_usd).max(0.0);
+                slot.added = (slot.added - adj.loc_added).max(0);
+                slot.deleted = (slot.deleted - adj.loc_deleted).max(0);
+                slot.net_loc -= adj.loc_net;
+                dedupe_tokens += dup_tok;
+                dedupe_cost += adj.cost_usd;
+                dedupe_net_loc += adj.loc_net;
+                dedupe_linked_executions += adj.keys.len();
+            }
+        }
+    }
+
     items.sort_by(|a, b| a.datetime_str.cmp(&b.datetime_str));
-    aggregate_weekly(since, until, items, skipped)
+    let mut agg = aggregate_weekly(since, until, items, skipped);
+    agg.dedupe_tokens = dedupe_tokens;
+    agg.dedupe_cost = dedupe_cost;
+    agg.dedupe_net_loc = dedupe_net_loc;
+    agg.dedupe_linked_executions = dedupe_linked_executions;
+    agg
 }
 
 fn aggregate_weekly(
@@ -848,6 +910,19 @@ fn fmt_signed_comma(n: i64) -> String {
     format!("{sign}{abs_str}")
 }
 
+fn format_short_session_id(sid: &str) -> String {
+    let chars: Vec<char> = sid.chars().collect();
+    if chars.len() <= 16 {
+        return sid.to_string();
+    }
+    if chars[..8].iter().all(|c| c.is_ascii_hexdigit()) {
+        return chars[..8].iter().collect();
+    }
+    let head: String = chars[..8].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 fn session_header(idx: usize, s: &SessionItem) -> String {
     let start_hm = s.datetime_str.get(11..16).unwrap_or("");
     let mut head = format!("{} {start_hm}", short_date(&s.date_str));
@@ -878,7 +953,7 @@ fn session_header(idx: usize, s: &SessionItem) -> String {
     if s.outside_range {
         bits.push("跨周期".to_string());
     }
-    let short_sid: String = s.session_id.chars().take(8).collect();
+    let short_sid = format_short_session_id(&s.session_id);
     bits.push(format!("会话 {short_sid}"));
     bits.join("，")
 }
@@ -1045,6 +1120,13 @@ fn footer_lines(agg: &WeeklyAggregate) -> Vec<String> {
             agg.undated_prompts
         ));
     }
+    if agg.dedupe_tokens > 0 || agg.dedupe_cost > 0.0 {
+        lines.push(format!(
+            "注：双平面同源对账已自动扣减 T3 编排流与本地原生会话重叠计量（{} Token，成本 {}）。",
+            crate::format::fmt_int(Some(agg.dedupe_tokens)),
+            crate::format::fmt_money(Some(agg.dedupe_cost))
+        ));
+    }
     lines.push("「编辑过」统计的是编辑类工具调用涉及的文件（含失败的尝试）。".to_string());
     lines
 }
@@ -1187,6 +1269,11 @@ mod tests {
         assert_eq!(ws, "2026-09-28");
         assert_eq!(wu, "2026-10-02");
         assert_eq!(format_date_span(&ws, &wu), "周一至周五，5天");
+
+        let (bs, bu, _) = resolve_week_range("biweekly", Some(fri), false);
+        assert_eq!(bs, "2026-09-19");
+        assert_eq!(bu, "2026-10-02");
+        assert_eq!(format_date_span(&bs, &bu), "周六至周五，14天");
     }
 
     #[test]
@@ -1195,5 +1282,19 @@ mod tests {
         assert!(is_trivial_prompt("好的。"));
         assert!(is_trivial_prompt("嗯"));
         assert!(!is_trivial_prompt("请重构 tcer-core 的审计引擎"));
+    }
+
+    #[test]
+    fn test_short_session_id_and_inline_backticks() {
+        assert_eq!(format_short_session_id("c-sess-01"), "c-sess-01");
+        assert_eq!(format_short_session_id("c-sess-12"), "c-sess-12");
+        assert_eq!(
+            format_short_session_id("86382a5c-de42-0af3-67f5-dd1cf682dbc4"),
+            "86382a5c"
+        );
+        assert_eq!(
+            md_safe("请检查 `Cargo.toml` 的依赖"),
+            "请检查 `Cargo.toml` 的依赖"
+        );
     }
 }

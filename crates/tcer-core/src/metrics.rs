@@ -2441,6 +2441,454 @@ pub fn compute_swarm_synergy(traj: &[Value]) -> SwarmSynergy {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Additive Turn-Level Forensics, Cache Invalidation & Workflow Discipline
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CacheInvalidationDiagnostic {
+    pub turn: i64,
+    /// `"compaction"` | `"model_switch"` | `"ttl_idle_expiry"` | `"prefix_mutation"`
+    pub cause: String,
+    pub cache_write_tokens: i64,
+    pub prev_cache_read_tokens: i64,
+    pub idle_gap_ms: Option<i64>,
+    pub penalty_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompactionImpactDiagnostic {
+    pub turn: i64,
+    pub pre_prompt_tokens: Option<i64>,
+    pub post_prompt_tokens: Option<i64>,
+    pub shrink_pct: Option<f64>,
+    pub rebuild_cost_usd: f64,
+    pub pre_tcer: Option<f64>,
+    pub post_tcer: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetrySpanDiagnostic {
+    pub start_turn: i64,
+    pub end_turn: i64,
+    pub tool: String,
+    pub path: String,
+    pub run_len: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolReliabilityRow {
+    pub tool: String,
+    pub calls: i64,
+    pub errors: i64,
+    pub error_rate: f64,
+    pub error_share_pct: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowDisciplineCounts {
+    pub read_first_files: i64,
+    pub write_edit_files: i64,
+    pub blind_touched_files: Vec<String>,
+    pub searches_with_edit: i64,
+    pub total_searches: i64,
+    pub edits_with_verify: i64,
+    pub total_edits: i64,
+    pub edit_calls: i64,
+    pub write_calls: i64,
+    pub read_truncations: i64,
+    pub user_modified_count: i64,
+    pub revert_events: i64,
+    pub correction_msg_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionForensics {
+    pub segments: Vec<SegmentStat>,
+    pub cache_invalidations: Vec<CacheInvalidationDiagnostic>,
+    pub total_invalidation_penalty_usd: f64,
+    pub compaction_impacts: Vec<CompactionImpactDiagnostic>,
+    pub retry_spans: Vec<RetrySpanDiagnostic>,
+    pub tool_reliability: Vec<ToolReliabilityRow>,
+    pub workflow_discipline: WorkflowDisciplineCounts,
+}
+
+fn build_tool_reliability_map(
+    calls_map: &BTreeMap<String, i64>,
+    errs_map: &BTreeMap<String, i64>,
+) -> Vec<ToolReliabilityRow> {
+    let total_errors: i64 = errs_map.values().sum();
+    let mut all_tools: BTreeSet<&str> = BTreeSet::new();
+    for k in calls_map.keys() {
+        all_tools.insert(k.as_str());
+    }
+    for k in errs_map.keys() {
+        all_tools.insert(k.as_str());
+    }
+    let mut rows: Vec<ToolReliabilityRow> = all_tools
+        .into_iter()
+        .filter_map(|tool| {
+            let calls = calls_map.get(tool).copied().unwrap_or(0);
+            let errors = errs_map.get(tool).copied().unwrap_or(0);
+            if calls <= 0 && errors <= 0 {
+                return None;
+            }
+            let denom = calls.max(errors);
+            let error_rate = if denom > 0 {
+                (errors as f64) / (denom as f64)
+            } else {
+                0.0
+            };
+            let error_share_pct = if total_errors > 0 && errors > 0 {
+                ((errors as f64) / (total_errors as f64)) * 100.0
+            } else {
+                0.0
+            };
+            Some(ToolReliabilityRow {
+                tool: tool.to_string(),
+                calls,
+                errors,
+                error_rate,
+                error_share_pct,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.errors
+            .cmp(&a.errors)
+            .then_with(|| b.calls.cmp(&a.calls))
+            .then_with(|| a.tool.cmp(&b.tool))
+    });
+    rows
+}
+
+pub fn aggregate_tool_reliability(reports: &[SessionReport]) -> Vec<ToolReliabilityRow> {
+    let mut calls: BTreeMap<String, i64> = BTreeMap::new();
+    let mut errs: BTreeMap<String, i64> = BTreeMap::new();
+    for r in reports {
+        for (k, &v) in &r.usage.tool_calls {
+            *calls.entry(k.clone()).or_insert(0) += v;
+        }
+        for (k, &v) in &r.usage.tool_errors_by_tool {
+            *errs.entry(k.clone()).or_insert(0) += v;
+        }
+    }
+    build_tool_reliability_map(&calls, &errs)
+}
+
+pub fn aggregate_workflow_discipline(
+    items: &[&WorkflowDisciplineCounts],
+) -> WorkflowDisciplineCounts {
+    let mut out = WorkflowDisciplineCounts::default();
+    let mut seen_blind: HashSet<String> = HashSet::new();
+    for w in items {
+        out.read_first_files += w.read_first_files;
+        out.write_edit_files += w.write_edit_files;
+        out.searches_with_edit += w.searches_with_edit;
+        out.total_searches += w.total_searches;
+        out.edits_with_verify += w.edits_with_verify;
+        out.total_edits += w.total_edits;
+        out.edit_calls += w.edit_calls;
+        out.write_calls += w.write_calls;
+        out.read_truncations += w.read_truncations;
+        out.user_modified_count += w.user_modified_count;
+        out.revert_events += w.revert_events;
+        out.correction_msg_count += w.correction_msg_count;
+        for fp in &w.blind_touched_files {
+            if out.blind_touched_files.len() < 12 && seen_blind.insert(fp.clone()) {
+                out.blind_touched_files.push(fp.clone());
+            }
+        }
+    }
+    out
+}
+
+pub fn compute_session_forensics(u: &TokenUsage) -> SessionForensics {
+    let segments = segment_metrics(u, 3).segments;
+    let fallback_model = if u.models.len() == 1 {
+        u.models.iter().next().map(String::as_str)
+    } else {
+        None
+    };
+
+    let resolve_turn_rates = |model: &str| -> Rates {
+        if !model.is_empty() && model != "<synthetic>" {
+            pricing::resolve(Some(model))
+        } else if let Some(fm) = fallback_model {
+            pricing::resolve(Some(fm))
+        } else {
+            pricing::default_pricing()
+        }
+    };
+
+    let mut stats: Vec<&crate::models::TurnStat> = u.turn_stats.iter().collect();
+    stats.sort_by_key(|t| t.turn);
+    let comp_set: HashSet<i64> = u.compaction_turns.iter().copied().collect();
+    let ttl_threshold_ms: i64 = if u.cache_write_1h_tokens > 0
+        && u.cache_write_1h_tokens * 2 >= u.cache_creation_input_tokens.max(1)
+    {
+        3_600_000
+    } else {
+        300_000
+    };
+
+    let mut cache_invalidations = Vec::new();
+    let mut total_invalidation_penalty_usd = 0.0;
+    for pair in stats.windows(2) {
+        let prev = pair[0];
+        let cur = pair[1];
+        if cur.cache_write > prev.cache_write * 2
+            && cur.cache_write >= 2_000
+            && cur.cache_read < prev.cache_read
+        {
+            let idle_gap_ms = match (prev.ts, cur.ts) {
+                (Some(a), Some(b)) if b >= a => Some(b - a),
+                _ => None,
+            };
+            let cause = if comp_set.contains(&cur.turn) || comp_set.contains(&prev.turn) {
+                "compaction"
+            } else if !cur.model.is_empty()
+                && !prev.model.is_empty()
+                && pricing::normalize(&cur.model) != pricing::normalize(&prev.model)
+            {
+                "model_switch"
+            } else if idle_gap_ms.is_some_and(|gap| gap > ttl_threshold_ms) {
+                "ttl_idle_expiry"
+            } else {
+                "prefix_mutation"
+            };
+            let rates = resolve_turn_rates(&cur.model);
+            let cw_rate_delta = (rates.cache_write - rates.cache_read).max(0.0);
+            let penalty_usd = ((cur.cache_write as f64) * cw_rate_delta) / 1_000_000.0;
+            total_invalidation_penalty_usd += penalty_usd;
+            cache_invalidations.push(CacheInvalidationDiagnostic {
+                turn: cur.turn,
+                cause: cause.to_string(),
+                cache_write_tokens: cur.cache_write,
+                prev_cache_read_tokens: prev.cache_read,
+                idle_gap_ms,
+                penalty_usd,
+            });
+        }
+    }
+
+    let mut loc_by_turn: HashMap<i64, i64> = HashMap::new();
+    for &(turn, added, deleted) in &u.turn_net_locs {
+        *loc_by_turn.entry(turn).or_insert(0) += added - deleted;
+    }
+    let has_turn_locs = !u.turn_net_locs.is_empty();
+
+    let mut compaction_impacts = Vec::new();
+    for &ct in &u.compaction_turns {
+        let pos_opt = stats.iter().position(|t| t.turn >= ct);
+        let (pre_prompt_tokens, post_prompt_tokens, rebuild_cost_usd) = match pos_opt {
+            Some(pos) => {
+                let cur = stats[pos];
+                let post = cur.input_tokens + cur.cache_write + cur.cache_read;
+                let pre = if pos > 0 {
+                    let p = stats[pos - 1];
+                    Some(p.input_tokens + p.cache_write + p.cache_read)
+                } else {
+                    None
+                };
+                let rates = resolve_turn_rates(&cur.model);
+                let rebuild = ((cur.cache_write as f64) * rates.cache_write) / 1_000_000.0;
+                (pre, Some(post), rebuild)
+            }
+            None => (None, None, 0.0),
+        };
+        let shrink_pct = match (pre_prompt_tokens, post_prompt_tokens) {
+            (Some(pre), Some(post)) if pre > 0 && pre > post => {
+                Some(((pre - post) as f64 / (pre as f64)) * 100.0)
+            }
+            _ => None,
+        };
+        let (pre_tcer, post_tcer) = if has_turn_locs {
+            if let Some(pos) = pos_opt {
+                let pre_slice = &stats[pos.saturating_sub(3)..pos];
+                let end_post = (pos + 3).min(stats.len());
+                let post_slice = &stats[pos..end_post];
+                let calc_window_tcer = |sl: &[&crate::models::TurnStat]| -> Option<f64> {
+                    if sl.is_empty() {
+                        return None;
+                    }
+                    let tok: i64 = sl
+                        .iter()
+                        .map(|t| t.input_tokens + t.cache_write + t.cache_read + t.output_tokens)
+                        .sum();
+                    if tok <= 0 {
+                        return None;
+                    }
+                    let net: i64 = sl
+                        .iter()
+                        .map(|t| loc_by_turn.get(&t.turn).copied().unwrap_or(0))
+                        .sum();
+                    Some((net as f64) / ((tok as f64) / 1_000_000.0))
+                };
+                (calc_window_tcer(pre_slice), calc_window_tcer(post_slice))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        compaction_impacts.push(CompactionImpactDiagnostic {
+            turn: ct,
+            pre_prompt_tokens,
+            post_prompt_tokens,
+            shrink_pct,
+            rebuild_cost_usd,
+            pre_tcer,
+            post_tcer,
+        });
+    }
+
+    // Retry spans with tool + path attribution (consecutive identical `(tool, path)` runs >= 3)
+    let mut retry_spans = Vec::new();
+    let ops = &u.tool_ops;
+    let mut idx = 0usize;
+    while idx < ops.len() {
+        let base = &ops[idx];
+        let mut end = idx + 1;
+        while end < ops.len() && ops[end].tool == base.tool && ops[end].path == base.path {
+            end += 1;
+        }
+        let run_len = (end - idx) as i64;
+        if run_len >= 3 {
+            retry_spans.push(RetrySpanDiagnostic {
+                start_turn: base.turn,
+                end_turn: ops[end - 1].turn,
+                tool: base.tool.clone(),
+                path: base.path.clone(),
+                run_len,
+            });
+        }
+        idx = end;
+    }
+
+    // Exact Simpson-summable workflow discipline numerators & denominators
+    let mut first_op_by_file: BTreeMap<String, String> = BTreeMap::new();
+    let mut search_turns: Vec<i64> = Vec::new();
+    let mut edit_turns: Vec<i64> = Vec::new();
+    let mut verify_turns: Vec<i64> = Vec::new();
+    let mut edit_calls = 0i64;
+    let mut write_calls = 0i64;
+
+    for op in ops {
+        let t = op.tool.as_str();
+        if !op.path.is_empty() && is_file_op_tool(t) {
+            first_op_by_file
+                .entry(op.path.clone())
+                .or_insert_with(|| op.tool.clone());
+        }
+        if is_search_op_tool(t) {
+            search_turns.push(op.turn);
+        }
+        if is_edit_mutation_tool(t) {
+            edit_turns.push(op.turn);
+        }
+        if is_bash_verify_tool(t) {
+            verify_turns.push(op.turn);
+        }
+        if matches!(t, "Edit" | "MultiEdit" | "NotebookEdit" | "edit" | "ast_edit" | "apply_patch") {
+            edit_calls += 1;
+        } else if matches!(t, "Write" | "write") {
+            write_calls += 1;
+        }
+    }
+
+    let mut read_first_files = 0i64;
+    let mut write_edit_files = 0i64;
+    let mut blind_touched_files = Vec::new();
+    let mut edited_set: HashSet<&str> = HashSet::new();
+    for op in ops {
+        if !op.path.is_empty() && is_edit_mutation_tool(&op.tool) {
+            edited_set.insert(op.path.as_str());
+        }
+    }
+    for (fp, first_tool) in &first_op_by_file {
+        if edited_set.contains(fp.as_str()) {
+            write_edit_files += 1;
+            if is_read_op_tool(first_tool) {
+                read_first_files += 1;
+            } else if blind_touched_files.len() < 8 {
+                blind_touched_files.push(fp.clone());
+            }
+        }
+    }
+
+    let total_searches = search_turns.len() as i64;
+    let searches_with_edit = search_turns
+        .iter()
+        .filter(|&&st| edit_turns.iter().any(|&et| et >= st && et <= st + 3))
+        .count() as i64;
+
+    let total_edits = edit_turns.len() as i64;
+    let edits_with_verify = edit_turns
+        .iter()
+        .filter(|&&et| verify_turns.iter().any(|&vt| vt >= et && vt <= et + 3))
+        .count() as i64;
+
+    let tool_reliability = build_tool_reliability_map(&u.tool_calls, &u.tool_errors_by_tool);
+    let workflow_discipline = WorkflowDisciplineCounts {
+        read_first_files,
+        write_edit_files,
+        blind_touched_files,
+        searches_with_edit,
+        total_searches,
+        edits_with_verify,
+        total_edits,
+        edit_calls,
+        write_calls,
+        read_truncations: u.read_truncation_count,
+        user_modified_count: u.user_modified_count,
+        revert_events: u.revert_events,
+        correction_msg_count: u.correction_msg_count,
+    };
+
+    SessionForensics {
+        segments,
+        cache_invalidations,
+        total_invalidation_penalty_usd,
+        compaction_impacts,
+        retry_spans,
+        tool_reliability,
+        workflow_discipline,
+    }
+}
+
+fn is_read_op_tool(tool: &str) -> bool {
+    matches!(tool, "Read" | "NotebookRead" | "read" | "view_file" | "read_file")
+}
+
+fn is_search_op_tool(tool: &str) -> bool {
+    matches!(tool, "Grep" | "Glob" | "grep" | "glob" | "search" | "find")
+}
+
+fn is_edit_mutation_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Write"
+            | "Edit"
+            | "MultiEdit"
+            | "NotebookEdit"
+            | "apply_patch"
+            | "write"
+            | "edit"
+            | "ast_edit"
+            | "replace"
+            | "search_replace"
+    )
+}
+
+fn is_file_op_tool(tool: &str) -> bool {
+    is_read_op_tool(tool) || is_edit_mutation_tool(tool)
+}
+
+fn is_bash_verify_tool(tool: &str) -> bool {
+    matches!(tool, "Bash" | "bash" | "eval" | "ssh" | "run_command")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

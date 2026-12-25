@@ -88,6 +88,39 @@ export function onUnauthorized(cb: () => void): void {
   onUnauthorizedCb = cb;
 }
 
+export function localizeServerError(raw: string, status?: number): string {
+  const clean = String(raw || "")
+    .replace(/^Error:\s*/i, "")
+    .trim();
+  const lower = clean.toLowerCase();
+  if (lower === "invalid credentials") {
+    return "账号或密码错误，请重新输入";
+  }
+  if (lower === "unauthorized") {
+    return "登录会话已失效或权限不足，请重新登录";
+  }
+  if (lower === "username and password required") {
+    return "请输入账号与密码";
+  }
+  if (lower === "not found") {
+    return "请求的资源不存在";
+  }
+  if (lower === "invalid or too-large body") {
+    return "请求载荷格式无效或超出大小上限";
+  }
+  if (
+    lower.includes("failed to fetch") ||
+    lower.includes("networkerror") ||
+    lower.includes("load failed")
+  ) {
+    return "无法连接团队服务端，请检查网络连接或服务状态";
+  }
+  if (!clean) {
+    return status ? `请求失败 (${status})` : "请求失败";
+  }
+  return clean;
+}
+
 async function req<T = Record<string, unknown>>(
   path: string,
   init?: RequestInit,
@@ -104,7 +137,14 @@ async function req<T = Record<string, unknown>>(
     headers["Content-Type"] = "application/json; charset=utf-8";
   }
 
-  const resp = await fetch(path, { ...init, headers });
+  let resp: Response;
+  try {
+    resp = await fetch(path, { ...init, headers });
+  } catch (err) {
+    throw new Error(
+      localizeServerError(err instanceof Error ? err.message : String(err)),
+    );
+  }
   if (resp.status === 401) {
     if (!path.startsWith("/api/login")) {
       setStoredToken(null);
@@ -113,10 +153,9 @@ async function req<T = Record<string, unknown>>(
   }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    const errMsg =
-      (data && typeof data.error === "string" && data.error) ||
-      `请求失败 (${resp.status})`;
-    throw new Error(errMsg);
+    const rawErr =
+      (data && typeof data.error === "string" && data.error) || "";
+    throw new Error(localizeServerError(rawErr, resp.status));
   }
   return data as T;
 }
@@ -161,6 +200,10 @@ export const serverApi = {
     ),
   sessionDetail: (id: number) =>
     req<Record<string, unknown>>(`/api/session?id=${id}`),
+  groupSummary: (f: GlobalFilters, project: string) =>
+    req<Record<string, unknown>>(
+      `/api/group-summary${buildFilterParams(f, { project })}`,
+    ),
   setVisibility: (payload: {
     id?: number;
     project?: string;
@@ -183,8 +226,7 @@ export const serverApi = {
     req<{
       tokens: {
         id: number;
-        label: string;
-        prefix: string;
+        label: string | null;
         created_at: number;
         last_used_at: number | null;
       }[];
@@ -224,14 +266,18 @@ export const serverApi = {
     req<{ proposals: Record<string, unknown>[]; can_review: boolean }>(
       `/api/concepts/proposals?status=${status}`,
     ),
-  conceptsDisputes: () =>
-    req<{ disputes: Record<string, unknown>[] }>("/api/concepts/disputes"),
+  conceptsDisputes: (status?: string) =>
+    req<{ disputes: Record<string, unknown>[] }>(
+      `/api/concepts/disputes${
+        status ? `?status=${encodeURIComponent(status)}` : ""
+      }`,
+    ),
   conceptsContext: (project: string, mode: string, slugs?: string) =>
     req<Record<string, unknown>>(
       `/api/concepts/context?project=${encodeURIComponent(
         project,
       )}&mode=${encodeURIComponent(mode)}${
-        slugs ? `&slugs=${encodeURIComponent(slugs)}` : ""
+        slugs ? `&slugs=${encodeURURIComponentSafe(slugs)}` : ""
       }`,
     ),
   conceptsInterventions: (project?: string) =>
@@ -251,9 +297,15 @@ export const serverApi = {
   conceptsStatus: () => req<Record<string, unknown>>("/api/concepts/status"),
   conceptsRoles: () =>
     req<{
-      users: { username: string; roles: string[] }[];
+      users: { username: string; display?: string; roles: string[] }[];
       roles: Record<string, string>;
     }>("/api/concepts/roles"),
+  conceptsMembers: () =>
+    req<{
+      members: Record<string, unknown>[];
+      roles: Record<string, string>;
+      functions: Record<string, string>;
+    }>("/api/concepts/members"),
   conceptsProfiles: () =>
     req<{
       profiles: Record<string, unknown>[];
@@ -277,3 +329,7 @@ export const serverApi = {
       body: JSON.stringify(payload),
     }),
 };
+
+function encodeURURIComponentSafe(s: string): string {
+  return encodeURIComponent(s);
+}

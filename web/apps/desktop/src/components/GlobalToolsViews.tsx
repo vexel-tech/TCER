@@ -1,5 +1,20 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  ArrowDown,
+  ArrowUp,
+  Calendar,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  FileText,
+  Layers,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import {
   Badge,
   CodeBlock,
   CopyButton,
@@ -7,8 +22,14 @@ import {
   KpiCard,
   MarkdownBlock,
   Modal,
+  SegmentedTabs,
   SourceBadge,
+  SourceIcon,
+  VendorIcon,
+  shortenModelId,
+  sourceDisplayName,
   type Artifact,
+  type Misconception,
   type ProjectRef,
   type TermEntry,
   type TermHit,
@@ -25,8 +46,33 @@ import {
   type UpdateCheckDto,
   type UploadPreviewDto,
   type WeeklyBundleDto,
+  type WeeklyProjectSummaryDto,
 } from "../ipc";
 import { OutboundConfirmModal } from "./InsightsAndSemantics";
+
+function fmtTok(n: number): string {
+  if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(n) >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+function fmtBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function fmtMtimeNs(ns: number | undefined | null): string {
+  if (!ns || ns <= 0) return "-";
+  const ms = ns > 1e15 ? Math.floor(ns / 1_000_000) : ns > 1e12 ? ns : ns * 1000;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "-";
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
 
 /* ==========================================================================
    1. Termbase Workbench (术语库工作台)
@@ -46,6 +92,68 @@ const EMPTY_TERM: TermEntry = {
   owner: "",
 };
 
+// Canonical roles accepted by tcer_core::termbase validation
+const PRIMARY_RENDERING_ROLES: { key: string; label: string; placeholder: string }[] = [
+  {
+    key: "eng",
+    label: "工程研发视角",
+    placeholder: "面向工程师的实现口径、数据结构或代码边界…",
+  },
+  {
+    key: "designer",
+    label: "产品与策划视角",
+    placeholder: "面向产品经理与业务策划的机制语义与预期行为…",
+  },
+  {
+    key: "ux",
+    label: "交互与设计视角",
+    placeholder: "面向设计师的界面呈现、状态反馈与感知规则…",
+  },
+  {
+    key: "qa",
+    label: "质量与管理验收视角",
+    placeholder: "面向测试验收与项目管理的度量口径与判定标准…",
+  },
+];
+
+const EXTENDED_RENDERING_ROLES: { key: string; label: string }[] = [
+  { key: "art", label: "视觉美术视角" },
+  { key: "audio", label: "音频表现视角" },
+];
+
+function roleDisplayName(role: string): string {
+  switch ((role || "").trim().toLowerCase()) {
+    case "eng":
+    case "engineering":
+    case "developer":
+    case "program":
+      return "工程研发";
+    case "pm":
+    case "product":
+      return "产品管理";
+    case "designer":
+    case "design":
+      return "产品策划";
+    case "ux":
+      return "交互设计";
+    case "qa":
+    case "test":
+      return "质量与管理";
+    case "mgmt":
+    case "management":
+      return "工程管理";
+    case "art":
+      return "视觉美术";
+    case "audio":
+    case "sound":
+      return "音频设计";
+    case "":
+      return "通用跨职能";
+    default:
+      return "跨职能角色";
+  }
+}
+
 function mdaLayerLabel(layer: string): string {
   switch (layer) {
     case "mechanics":
@@ -56,8 +164,10 @@ function mdaLayerLabel(layer: string): string {
       return "体验层";
     case "cross":
       return "跨层";
+    case "":
+      return "通用层";
     default:
-      return layer || "未分类";
+      return "通用层";
   }
 }
 
@@ -70,7 +180,7 @@ function termStatusLabel(status: string): string {
     case "deprecated":
       return "已废弃";
     default:
-      return status;
+      return "生效";
   }
 }
 
@@ -85,8 +195,40 @@ function deleteModeLabel(mode: string): string {
     case "unsupported":
       return "保留不删";
     default:
-      return mode;
+      return "本地清理";
   }
+}
+
+/**
+ * Deduplicate overlapping TermHit intervals on Unicode scalar offsets `[start, end)`.
+ * Longest span wins so `"自返工率"` (`[s, s+4)`) suppresses overlapping `"返工率"` (`[s+1, s+4)`).
+ */
+function dedupeOverlappingTermHits(hits: TermHit[]): TermHit[] {
+  const valid = hits.filter(
+    (h) =>
+      typeof h.start === "number" &&
+      typeof h.end === "number" &&
+      h.end > h.start,
+  );
+  const prioritized = [...valid].sort((a, b) => {
+    const lenDiff = b.end - b.start - (a.end - a.start);
+    if (lenDiff !== 0) return lenDiff;
+    const aCanonical = a.matched_label === a.term.pref_label ? 1 : 0;
+    const bCanonical = b.matched_label === b.term.pref_label ? 1 : 0;
+    if (bCanonical !== aCanonical) return bCanonical - aCanonical;
+    return a.start - b.start;
+  });
+
+  const accepted: TermHit[] = [];
+  for (const cand of prioritized) {
+    const hasOverlap = accepted.some(
+      (ex) => cand.start < ex.end && cand.end > ex.start,
+    );
+    if (!hasOverlap) {
+      accepted.push(cand);
+    }
+  }
+  return accepted.sort((a, b) => a.start - b.start);
 }
 
 export function TermbaseView() {
@@ -94,7 +236,15 @@ export function TermbaseView() {
   const [editing, setEditing] = useState<TermEntry | null>(null);
   const [origSlug, setOrigSlug] = useState<string | null>(null);
   const [aliasesText, setAliasesText] = useState("");
+  const [showExtendedRoles, setShowExtendedRoles] = useState(false);
+
+  const [termQuery, setTermQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [layerFilter, setLayerFilter] = useState<string>("all");
+  const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
+
   const [scanInput, setScanInput] = useState("");
+  const [scannedSnapshot, setScannedSnapshot] = useState("");
   const [scanHits, setScanHits] = useState<TermHit[]>([]);
   const [scanDone, setScanDone] = useState(false);
   const [outboundTask, setOutboundTask] = useState<
@@ -115,26 +265,71 @@ export function TermbaseView() {
   }, []);
 
   const openEditor = (entry?: TermEntry) => {
-    const target = entry ? { ...entry } : { ...EMPTY_TERM };
+    const target: TermEntry = entry
+      ? {
+          ...entry,
+          alt_labels: [...(entry.alt_labels || [])],
+          renderings: { ...(entry.renderings || {}) },
+          misconceptions: (entry.misconceptions || []).map((m) => ({ ...m })),
+        }
+      : {
+          ...EMPTY_TERM,
+          renderings: {},
+          misconceptions: [],
+        };
     setEditing(target);
     setOrigSlug(entry ? entry.slug : null);
-    setAliasesText((target.alt_labels || []).join(", "));
+    setAliasesText((target.alt_labels || []).join("、"));
+    setShowExtendedRoles(
+      Boolean(target.renderings?.art || target.renderings?.audio),
+    );
     setError(null);
   };
 
   const handleSaveEntry = async () => {
     if (!editing) return;
     setError(null);
+
+    const cleanedRenderings: Record<string, string> = {};
+    for (const [k, v] of Object.entries(editing.renderings || {})) {
+      const trimmed = (v || "").trim();
+      if (trimmed) {
+        cleanedRenderings[k] = trimmed;
+      }
+    }
+
+    const cleanedMisconceptions: Misconception[] = [];
+    for (const m of editing.misconceptions || []) {
+      const wrong = (m.wrong || "").trim();
+      const actual = (m.actual || "").trim();
+      if (!wrong && !actual) continue;
+      if (!wrong) {
+        setError("常见误解条目中的「误解表述」不能为空");
+        return;
+      }
+      cleanedMisconceptions.push({
+        role: (m.role || "").trim(),
+        wrong,
+        actual,
+      });
+    }
+
     const next: TermEntry = {
       ...editing,
+      slug: editing.slug.trim(),
+      pref_label: editing.pref_label.trim(),
+      term_en: editing.term_en.trim(),
       alt_labels: aliasesText
-        .split(/[,，]/)
+        .split(/[,，、]/)
         .map((s) => s.trim())
         .filter(Boolean),
+      renderings: cleanedRenderings,
+      misconceptions: cleanedMisconceptions,
     };
     try {
       const updated = await desktopApi.saveTermbaseEntry(next, origSlug);
       setBundle(updated);
+      setExpandedSlug(next.slug);
       setEditing(null);
     } catch (err) {
       setError(String(err));
@@ -144,7 +339,9 @@ export function TermbaseView() {
   const handleOfflineScan = async () => {
     setError(null);
     try {
-      const hits = await desktopApi.scanTextTerms(scanInput, false);
+      const text = scanInput;
+      const hits = await desktopApi.scanTextTerms(text, false);
+      setScannedSnapshot(text);
       setScanHits(hits);
       setScanDone(true);
     } catch (err) {
@@ -152,8 +349,105 @@ export function TermbaseView() {
     }
   };
 
+  const dedupedHits = useMemo(
+    () => dedupeOverlappingTermHits(scanHits),
+    [scanHits],
+  );
+
+  // Build inline highlighted segments using Unicode scalar indices (`Array.from`)
+  const highlightedSegments = useMemo(() => {
+    if (!scanDone || !scannedSnapshot) return [];
+    const chars = Array.from(scannedSnapshot);
+    if (dedupedHits.length === 0) {
+      return [{ kind: "plain" as const, text: scannedSnapshot }];
+    }
+    const segs: (
+      | { kind: "plain"; text: string }
+      | { kind: "hit"; text: string; hit: TermHit }
+    )[] = [];
+    let cursor = 0;
+    for (const h of dedupedHits) {
+      const st = Math.max(cursor, Math.min(chars.length, h.start));
+      const en = Math.max(st, Math.min(chars.length, h.end));
+      if (st > cursor) {
+        segs.push({
+          kind: "plain",
+          text: chars.slice(cursor, st).join(""),
+        });
+      }
+      if (en > st) {
+        segs.push({
+          kind: "hit",
+          text: chars.slice(st, en).join(""),
+          hit: h,
+        });
+      }
+      cursor = en;
+    }
+    if (cursor < chars.length) {
+      segs.push({
+        kind: "plain",
+        text: chars.slice(cursor).join(""),
+      });
+    }
+    return segs;
+  }, [scanDone, scannedSnapshot, dedupedHits]);
+
+  const allTerms = bundle?.termbase.terms || [];
+
+  const statusCounts = useMemo(() => {
+    const c = { all: allTerms.length, active: 0, draft: 0, deprecated: 0 };
+    for (const t of allTerms) {
+      if (t.status === "active") c.active += 1;
+      else if (t.status === "draft") c.draft += 1;
+      else if (t.status === "deprecated") c.deprecated += 1;
+    }
+    return c;
+  }, [allTerms]);
+
+  const layerCounts = useMemo(() => {
+    const c = {
+      all: allTerms.length,
+      mechanics: 0,
+      dynamics: 0,
+      aesthetics: 0,
+    };
+    for (const t of allTerms) {
+      if (t.mda_layer === "mechanics") c.mechanics += 1;
+      else if (t.mda_layer === "dynamics") c.dynamics += 1;
+      else if (t.mda_layer === "aesthetics") c.aesthetics += 1;
+    }
+    return c;
+  }, [allTerms]);
+
+  const filteredTerms = useMemo(() => {
+    const q = termQuery.trim().toLowerCase();
+    return allTerms.filter((t) => {
+      if (statusFilter !== "all" && t.status !== statusFilter) return false;
+      if (layerFilter !== "all" && t.mda_layer !== layerFilter) return false;
+      if (!q) return true;
+      const inBasic =
+        t.pref_label.toLowerCase().includes(q) ||
+        (t.term_en || "").toLowerCase().includes(q) ||
+        t.slug.toLowerCase().includes(q) ||
+        (t.definition || "").toLowerCase().includes(q) ||
+        (t.alt_labels || []).some((a) => a.toLowerCase().includes(q));
+      if (inBasic) return true;
+      const inRend = Object.values(t.renderings || {}).some((v) =>
+        v.toLowerCase().includes(q),
+      );
+      if (inRend) return true;
+      return (t.misconceptions || []).some(
+        (m) =>
+          m.wrong.toLowerCase().includes(q) ||
+          m.actual.toLowerCase().includes(q),
+      );
+    });
+  }, [allTerms, termQuery, statusFilter, layerFilter]);
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Header */}
       <div
         className="card"
         style={{
@@ -165,7 +459,7 @@ export function TermbaseView() {
         }}
       >
         <div>
-          <h2 style={{ margin: 0, fontSize: 16 }}>术语库管理</h2>
+          <h2 style={{ margin: 0, fontSize: 16 }}>术语库与概念对齐工作台</h2>
           <div
             style={{
               fontSize: 12,
@@ -177,9 +471,9 @@ export function TermbaseView() {
             }}
           >
             <span>
-              本地文件：<span className="tcer-mono">{bundle?.path || "-"}</span>
+              本地存储：<span className="tcer-mono">{bundle?.path || "-"}</span>
             </span>
-            <span>共 {bundle?.termbase.terms.length ?? 0} 个词条</span>
+            <span className="tcer-num">共 {allTerms.length} 个标准词条</span>
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
@@ -197,8 +491,10 @@ export function TermbaseView() {
             type="button"
             className="btn btn-primary"
             onClick={() => openEditor()}
+            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
           >
-            + 新建术语词条
+            <Plus size={14} />
+            <span>新建术语词条</span>
           </button>
         </div>
       </div>
@@ -212,15 +508,29 @@ export function TermbaseView() {
         </div>
       )}
 
-      {/* Offline Term Scanner & Opt-in Jev Ambiguity / Reverse Lookup */}
+      {bundle?.termbase.errors && bundle.termbase.errors.length > 0 && (
+        <div
+          className="card"
+          style={{
+            borderColor: "rgba(245, 158, 11, 0.4)",
+            color: "#fde68a",
+            fontSize: 12,
+          }}
+        >
+          词条格式校验提示：{bundle.termbase.errors.join("；")}
+        </div>
+      )}
+
+      {/* Offline Term Scanner & Inline Highlighted Text Preview */}
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">文本术语检测与反向查词</h3>
+          <Badge tone="neutral">最长跨度去重匹配</Badge>
         </div>
         <textarea
           className="textarea"
           style={{ width: "100%", marginBottom: 8 }}
-          placeholder="粘贴需求描述、提问内容或文档片段，检测已有术语、潜在歧义或按语义反向查词…"
+          placeholder="粘贴需求描述、提问内容或文档片段，检测标准术语、别名替换建议或按语义反向查词…"
           value={scanInput}
           onChange={(e) => {
             setScanInput(e.target.value);
@@ -255,20 +565,102 @@ export function TermbaseView() {
         </div>
 
         {scanDone && (
-          <div style={{ marginTop: 10, display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-            {scanHits.length === 0 ? (
+          <div
+            style={{
+              marginTop: 12,
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            {dedupedHits.length === 0 ? (
               <span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-                未在当前文本中检测到已收录术语或别名。
+                未在当前文本中检测到已收录的标准术语或别名。
               </span>
             ) : (
-              scanHits.map((h, i) => (
-                <Badge
-                  key={i}
-                  tone={h.matched_label === h.term.pref_label ? "success" : "warn"}
+              <>
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 7,
+                    background: "var(--bg-1)",
+                    border: "1px solid var(--border-subtle)",
+                    fontSize: 13,
+                    lineHeight: 1.75,
+                    whiteSpace: "pre-wrap",
+                  }}
                 >
-                  命中「{h.matched_label}」→ 标准术语：{h.term.pref_label} ({h.term.slug})
-                </Badge>
-              ))
+                  <div
+                    style={{
+                      fontSize: 11,
+                      color: "var(--fg-muted)",
+                      marginBottom: 6,
+                    }}
+                  >
+                    原文内联标注预览（绿色 = 标准术语直击，琥珀 = 别名命中建议归一）：
+                  </div>
+                  {highlightedSegments.map((seg, idx) => {
+                    if (seg.kind === "plain") {
+                      return (
+                        <React.Fragment key={idx}>{seg.text}</React.Fragment>
+                      );
+                    }
+                    const isCanonical =
+                      seg.hit.matched_label === seg.hit.term.pref_label;
+                    return (
+                      <mark
+                        key={idx}
+                        title={`标准术语：${seg.hit.term.pref_label} | 定义：${seg.hit.term.definition || "暂无定义"}`}
+                        style={{
+                          padding: "1px 5px",
+                          margin: "0 1px",
+                          borderRadius: 4,
+                          background: isCanonical
+                            ? "rgba(34, 197, 94, 0.18)"
+                            : "rgba(245, 158, 11, 0.2)",
+                          color: isCanonical ? "#86efac" : "#fde68a",
+                          borderBottom: isCanonical
+                            ? "1.5px solid #22c55e"
+                            : "1.5px dashed #f59e0b",
+                          cursor: "help",
+                        }}
+                      >
+                        {seg.text}
+                        {!isCanonical && (
+                          <span style={{ fontSize: 11, opacity: 0.9 }}>
+                            {" "}
+                            → {seg.hit.term.pref_label}
+                          </span>
+                        )}
+                      </mark>
+                    );
+                  })}
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 6,
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                  }}
+                >
+                  {dedupedHits.map((h, i) => {
+                    const isCanonical = h.matched_label === h.term.pref_label;
+                    return (
+                      <Badge
+                        key={`${h.term.slug}-${h.start}-${i}`}
+                        tone={isCanonical ? "success" : "warn"}
+                        title={`概念标识：${h.term.slug}${h.term.definition ? ` — ${h.term.definition}` : ""}`}
+                      >
+                        {isCanonical
+                          ? `标准术语「${h.term.pref_label}」`
+                          : `别名「${h.matched_label}」→ 标准术语「${h.term.pref_label}」`}
+                      </Badge>
+                    );
+                  })}
+                </div>
+              </>
             )}
           </div>
         )}
@@ -280,92 +672,453 @@ export function TermbaseView() {
         )}
       </div>
 
-      {/* Term Directory Table */}
+      {/* Filter Bar & Term Directory Table */}
       <div className="data-table-wrap">
-        {!bundle || bundle.termbase.terms.length === 0 ? (
+        <div
+          style={{
+            padding: "10px 14px",
+            borderBottom: "1px solid var(--border-subtle)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              flexWrap: "wrap",
+            }}
+          >
+            {(
+              [
+                ["all", "全部状态", statusCounts.all],
+                ["active", "生效", statusCounts.active],
+                ["draft", "草稿", statusCounts.draft],
+                ["deprecated", "已废弃", statusCounts.deprecated],
+              ] as [string, string, number][]
+            )
+              .filter(([k, , cnt]) => k === "all" || cnt > 0)
+              .map(([k, lbl, cnt]) => (
+                <button
+                  key={`st-${k}`}
+                  type="button"
+                  className={`btn btn-sm ${statusFilter === k ? "btn-primary" : ""}`}
+                  style={{ padding: "2.5px 8px", fontSize: 11.5 }}
+                  onClick={() => setStatusFilter(k)}
+                >
+                  {lbl} <span className="tcer-num">{cnt}</span>
+                </button>
+              ))}
+
+            <span
+              style={{
+                width: 1,
+                height: 16,
+                background: "var(--border-default)",
+                margin: "0 4px",
+              }}
+            />
+
+            {(
+              [
+                ["all", "全部层级", layerCounts.all],
+                ["mechanics", "机制层", layerCounts.mechanics],
+                ["dynamics", "动态层", layerCounts.dynamics],
+                ["aesthetics", "体验层", layerCounts.aesthetics],
+              ] as [string, string, number][]
+            )
+              .filter(([k, , cnt]) => k === "all" || cnt > 0)
+              .map(([k, lbl, cnt]) => (
+                <button
+                  key={`ly-${k}`}
+                  type="button"
+                  className={`btn btn-sm ${layerFilter === k ? "btn-primary" : ""}`}
+                  style={{ padding: "2.5px 8px", fontSize: 11.5 }}
+                  onClick={() => setLayerFilter(k)}
+                >
+                  {lbl} <span className="tcer-num">{cnt}</span>
+                </button>
+              ))}
+          </div>
+
+          <div style={{ position: "relative" }}>
+            <input
+              type="search"
+              className="input"
+              placeholder="搜术语、别名、角色译本或误解…"
+              style={{ width: 240, padding: "4.5px 10px" }}
+              value={termQuery}
+              onChange={(e) => setTermQuery(e.target.value)}
+            />
+          </div>
+        </div>
+
+        {!bundle || allTerms.length === 0 ? (
           <div style={{ padding: 28 }}>
             <EmptyState
               title="术语库暂无词条"
-              description="建立统一的概念词条、角色译本与常见误解边界，可有效消除人与 AI 协作中的语义漂移。"
+              description="建立统一的标准中文术语、跨职能角色译本与常见误解正本清源，可有效消除人与 AI 协作中的概念漂移。"
             />
+          </div>
+        ) : filteredTerms.length === 0 ? (
+          <div style={{ padding: 24 }}>
+            <EmptyState title="未找到匹配筛选条件的术语词条" />
           </div>
         ) : (
           <table className="data-table">
             <thead>
               <tr>
-                <th>概念标识</th>
                 <th>标准术语</th>
                 <th>常见别名</th>
                 <th>架构层级</th>
                 <th>状态</th>
                 <th>核心定义</th>
+                <th>译本与正源</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody>
-              {bundle.termbase.terms.map((t) => (
-                <tr key={t.slug}>
-                  <td className="tcer-mono">{t.slug}</td>
-                  <td>
-                    <div style={{ fontWeight: 600 }}>{t.pref_label}</div>
-                    {t.term_en && (
-                      <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-                        {t.term_en}
-                      </div>
-                    )}
-                  </td>
-                  <td>{(t.alt_labels || []).join("、") || "-"}</td>
-                  <td>
-                    <Badge tone="neutral">{mdaLayerLabel(t.mda_layer)}</Badge>
-                  </td>
-                  <td>
-                    <Badge
-                      tone={
-                        t.status === "active"
-                          ? "success"
-                          : t.status === "deprecated"
-                            ? "danger"
-                            : "warn"
+              {filteredTerms.map((t) => {
+                const isExp = expandedSlug === t.slug;
+                const rendEntries = Object.entries(t.renderings || {}).filter(
+                  ([, v]) => Boolean(v && v.trim()),
+                );
+                const miscList = t.misconceptions || [];
+                const hasDetails =
+                  rendEntries.length > 0 ||
+                  miscList.length > 0 ||
+                  Boolean(t.notes);
+
+                return (
+                  <React.Fragment key={t.slug}>
+                    <tr
+                      style={{
+                        cursor: "pointer",
+                        background: isExp ? "var(--bg-active)" : undefined,
+                      }}
+                      title={`概念标识：${t.slug}${t.owner ? ` | 负责人：${t.owner}` : ""}`}
+                      onClick={() =>
+                        setExpandedSlug(isExp ? null : t.slug)
                       }
                     >
-                      {termStatusLabel(t.status)}
-                    </Badge>
-                  </td>
-                  <td style={{ maxWidth: 360 }}>{t.definition}</td>
-                  <td>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => openEditor(t)}
-                      >
-                        编辑
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger"
-                        onClick={async () => {
-                          const next = await desktopApi.deleteTermbaseEntry(
-                            t.slug,
-                          );
-                          setBundle(next);
-                        }}
-                      >
-                        删除
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                      <td>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 5,
+                            fontWeight: 650,
+                          }}
+                        >
+                          {isExp ? (
+                            <ChevronDown size={13} />
+                          ) : (
+                            <ChevronRight size={13} />
+                          )}
+                          <span>{t.pref_label}</span>
+                        </div>
+                        {(t.term_en || t.owner) && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--fg-muted)",
+                              paddingLeft: 18,
+                            }}
+                          >
+                            {[t.term_en, t.owner ? `负责：${t.owner}` : ""]
+                              .filter(Boolean)
+                              .join(" / ")}
+                          </div>
+                        )}
+                      </td>
+                      <td>{(t.alt_labels || []).join("、") || "-"}</td>
+                      <td>
+                        <Badge tone="neutral">
+                          {mdaLayerLabel(t.mda_layer)}
+                        </Badge>
+                      </td>
+                      <td>
+                        <Badge
+                          tone={
+                            t.status === "active"
+                              ? "success"
+                              : t.status === "deprecated"
+                                ? "danger"
+                                : "warn"
+                          }
+                        >
+                          {termStatusLabel(t.status)}
+                        </Badge>
+                      </td>
+                      <td style={{ maxWidth: 340 }}>{t.definition || "-"}</td>
+                      <td>
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 5,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          {rendEntries.length > 0 && (
+                            <Badge tone="native">
+                              跨职能译本 {rendEntries.length}
+                            </Badge>
+                          )}
+                          {miscList.length > 0 && (
+                            <Badge tone="warn">
+                              误解辨析 {miscList.length}
+                            </Badge>
+                          )}
+                          {!hasDetails && (
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--fg-muted)",
+                              }}
+                            >
+                              点击补充
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => openEditor(t)}
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={async () => {
+                              const next =
+                                await desktopApi.deleteTermbaseEntry(t.slug);
+                              setBundle(next);
+                            }}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+
+                    {isExp && (
+                      <tr>
+                        <td
+                          colSpan={7}
+                          style={{
+                            background: "rgba(11, 13, 18, 0.68)",
+                            padding: "14px 18px",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 12,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                                flexWrap: "wrap",
+                                fontSize: 12,
+                                color: "var(--fg-secondary)",
+                              }}
+                            >
+                              <span>
+                                内部唯一标识：
+                                <span className="tcer-mono" style={{ marginLeft: 4 }}>
+                                  {t.slug}
+                                </span>
+                                {t.notes ? ` | 边界备注：${t.notes}` : ""}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-primary"
+                                onClick={() => openEditor(t)}
+                              >
+                                编辑跨职能译本与误解辨析
+                              </button>
+                            </div>
+
+                            <div
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns:
+                                  "repeat(auto-fit, minmax(300px, 1fr))",
+                                gap: 12,
+                              }}
+                            >
+                              {/* Cross-functional renderings */}
+                              <div className="card" style={{ padding: "11px 14px" }}>
+                                <div
+                                  style={{
+                                    fontWeight: 650,
+                                    fontSize: 12.5,
+                                    marginBottom: 8,
+                                  }}
+                                >
+                                  跨职能角色译本 ({rendEntries.length})
+                                </div>
+                                {rendEntries.length === 0 ? (
+                                  <div
+                                    style={{
+                                      fontSize: 12,
+                                      color: "var(--fg-muted)",
+                                    }}
+                                  >
+                                    暂未录入跨职能译本，点击右上角「编辑」可补充工程、产品、设计、管理视角阐释。
+                                  </div>
+                                ) : (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      gap: 7,
+                                    }}
+                                  >
+                                    {rendEntries.map(([rk, rv]) => (
+                                      <div
+                                        key={rk}
+                                        style={{
+                                          padding: "7px 10px",
+                                          borderRadius: 6,
+                                          background: "var(--bg-1)",
+                                          borderLeft:
+                                            "3px solid var(--accent-native)",
+                                          fontSize: 12,
+                                        }}
+                                      >
+                                        <div
+                                          style={{
+                                            fontWeight: 600,
+                                            color: "#93c5fd",
+                                            marginBottom: 2,
+                                          }}
+                                        >
+                                          {roleDisplayName(rk)}
+                                        </div>
+                                        <div style={{ color: "var(--fg-primary)" }}>
+                                          {rv}
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Misconceptions & ground truth */}
+                              <div className="card" style={{ padding: "11px 14px" }}>
+                                <div
+                                  style={{
+                                    fontWeight: 650,
+                                    fontSize: 12.5,
+                                    marginBottom: 8,
+                                  }}
+                                >
+                                  常见误解与正本清源 ({miscList.length})
+                                </div>
+                                {miscList.length === 0 ? (
+                                  <div
+                                    style={{
+                                      fontSize: 12,
+                                      color: "var(--fg-muted)",
+                                    }}
+                                  >
+                                    暂未录入常见误解边界，点击右上角「编辑」可添加易混误区与权威口径对比。
+                                  </div>
+                                ) : (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      flexDirection: "column",
+                                      gap: 8,
+                                    }}
+                                  >
+                                    {miscList.map((m, mi) => (
+                                      <div
+                                        key={mi}
+                                        style={{
+                                          padding: "8px 10px",
+                                          borderRadius: 6,
+                                          background: "var(--bg-1)",
+                                          border:
+                                            "1px solid var(--border-subtle)",
+                                          fontSize: 12,
+                                          display: "flex",
+                                          flexDirection: "column",
+                                          gap: 4,
+                                        }}
+                                      >
+                                        <div
+                                          style={{
+                                            display: "flex",
+                                            alignItems: "center",
+                                            justifyContent: "space-between",
+                                          }}
+                                        >
+                                          <Badge tone="neutral">
+                                            {roleDisplayName(m.role)}
+                                          </Badge>
+                                        </div>
+                                        <div
+                                          style={{
+                                            color: "#fca5a5",
+                                            borderLeft: "2px solid #ef4444",
+                                            paddingLeft: 8,
+                                          }}
+                                        >
+                                          误解：{m.wrong}
+                                        </div>
+                                        {m.actual && (
+                                          <div
+                                            style={{
+                                              color: "#86efac",
+                                              borderLeft: "2px solid #22c55e",
+                                              paddingLeft: 8,
+                                            }}
+                                          >
+                                            正源：{m.actual}
+                                          </div>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              })}
             </tbody>
           </table>
         )}
       </div>
 
-      {/* Term Editor Modal */}
+      {/* Term Editor Modal (Full Renderings & Misconceptions Editor) */}
       <Modal
         open={editing !== null}
-        title={origSlug ? `编辑术语：${origSlug}` : "新建术语词条"}
+        large
+        title={
+          origSlug && editing
+            ? `编辑标准术语：${editing.pref_label || origSlug}`
+            : "新建标准术语词条"
+        }
         onClose={() => setEditing(null)}
         footer={
           <>
@@ -387,24 +1140,19 @@ export function TermbaseView() {
         }
       >
         {editing && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "1.2fr 1fr 1fr",
+                gap: 10,
+              }}
+            >
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>唯一标识（小写字母/连字符）</span>
+                <span>标准中文术语（必填）</span>
                 <input
                   className="input"
-                  placeholder="例如 hot-patch"
-                  value={editing.slug}
-                  onChange={(e) =>
-                    setEditing({ ...editing, slug: e.target.value })
-                  }
-                />
-              </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>标准中文术语</span>
-                <input
-                  className="input"
-                  placeholder="例如 在线热补丁"
+                  placeholder="例如 自返工率"
                   value={editing.pref_label}
                   onChange={(e) =>
                     setEditing({ ...editing, pref_label: e.target.value })
@@ -412,10 +1160,21 @@ export function TermbaseView() {
                 />
               </label>
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <span>内部标识（小写字母与连字符）</span>
+                <input
+                  className="input tcer-mono"
+                  placeholder="例如 self-rework-rate"
+                  value={editing.slug}
+                  onChange={(e) =>
+                    setEditing({ ...editing, slug: e.target.value })
+                  }
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 <span>英文对照（可选）</span>
                 <input
                   className="input"
-                  placeholder="例如 Live Hot Patch"
+                  placeholder="例如 Self-Rework Rate"
                   value={editing.term_en}
                   onChange={(e) =>
                     setEditing({ ...editing, term_en: e.target.value })
@@ -424,7 +1183,13 @@ export function TermbaseView() {
               </label>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 10 }}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "1fr 1fr 1fr",
+                gap: 10,
+              }}
+            >
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 <span>词条状态</span>
                 <select
@@ -451,12 +1216,14 @@ export function TermbaseView() {
                   <option value="mechanics">机制层</option>
                   <option value="dynamics">动态层</option>
                   <option value="aesthetics">体验层</option>
+                  <option value="">通用层</option>
                 </select>
               </label>
               <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>负责人</span>
+                <span>概念负责人</span>
                 <input
                   className="input"
+                  placeholder="例如 核心架构组"
                   value={editing.owner}
                   onChange={(e) =>
                     setEditing({ ...editing, owner: e.target.value })
@@ -466,19 +1233,20 @@ export function TermbaseView() {
             </div>
 
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span>常见别名列表（逗号分隔）</span>
+              <span>常见别名列表（顿号或逗号分隔）</span>
               <input
                 className="input"
-                placeholder="例如 热更新, 动态替换"
+                placeholder="例如 回炉率、重写占比"
                 value={aliasesText}
                 onChange={(e) => setAliasesText(e.target.value)}
               />
             </label>
 
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span>权威定义</span>
+              <span>权威核心定义</span>
               <textarea
                 className="textarea"
+                rows={2}
                 value={editing.definition}
                 onChange={(e) =>
                   setEditing({ ...editing, definition: e.target.value })
@@ -486,8 +1254,271 @@ export function TermbaseView() {
               />
             </label>
 
+            {/* Cross-Functional Renderings Editor */}
+            <div
+              className="card"
+              style={{
+                background: "var(--bg-1)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <span style={{ fontWeight: 650, fontSize: 13 }}>
+                  跨职能译本（工程 / 产品 / 设计 / 管理验收）
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setShowExtendedRoles((v) => !v)}
+                >
+                  {showExtendedRoles ? "收起美术与音频译本" : "展开美术与音频译本"}
+                </button>
+              </div>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                {PRIMARY_RENDERING_ROLES.map((r) => (
+                  <label
+                    key={r.key}
+                    style={{ display: "flex", flexDirection: "column", gap: 4 }}
+                  >
+                    <span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+                      {r.label}
+                    </span>
+                    <textarea
+                      className="textarea"
+                      rows={2}
+                      placeholder={r.placeholder}
+                      value={editing.renderings?.[r.key] ?? ""}
+                      onChange={(e) =>
+                        setEditing({
+                          ...editing,
+                          renderings: {
+                            ...(editing.renderings || {}),
+                            [r.key]: e.target.value,
+                          },
+                        })
+                      }
+                    />
+                  </label>
+                ))}
+
+                {Object.keys(editing.renderings || {})
+                  .filter(
+                    (k) =>
+                      !PRIMARY_RENDERING_ROLES.some((p) => p.key === k) &&
+                      !EXTENDED_RENDERING_ROLES.some((p) => p.key === k),
+                  )
+                  .map((extraKey) => (
+                    <label
+                      key={extraKey}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                      }}
+                    >
+                      <span
+                        style={{ fontSize: 12, color: "var(--fg-secondary)" }}
+                      >
+                        {roleDisplayName(extraKey)}视角
+                      </span>
+                      <textarea
+                        className="textarea"
+                        rows={2}
+                        value={editing.renderings?.[extraKey] ?? ""}
+                        onChange={(e) =>
+                          setEditing({
+                            ...editing,
+                            renderings: {
+                              ...(editing.renderings || {}),
+                              [extraKey]: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                  ))}
+
+                {showExtendedRoles &&
+                  EXTENDED_RENDERING_ROLES.map((r) => (
+                    <label
+                      key={r.key}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                      }}
+                    >
+                      <span
+                        style={{ fontSize: 12, color: "var(--fg-secondary)" }}
+                      >
+                        {r.label}
+                      </span>
+                      <textarea
+                        className="textarea"
+                        rows={2}
+                        value={editing.renderings?.[r.key] ?? ""}
+                        onChange={(e) =>
+                          setEditing({
+                            ...editing,
+                            renderings: {
+                              ...(editing.renderings || {}),
+                              [r.key]: e.target.value,
+                            },
+                          })
+                        }
+                      />
+                    </label>
+                  ))}
+              </div>
+            </div>
+
+            {/* Misconceptions Editor */}
+            <div
+              className="card"
+              style={{
+                background: "var(--bg-1)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <span style={{ fontWeight: 650, fontSize: 13 }}>
+                  常见误解与正本清源 ({(editing.misconceptions || []).length})
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    setEditing({
+                      ...editing,
+                      misconceptions: [
+                        ...(editing.misconceptions || []),
+                        { role: "", wrong: "", actual: "" },
+                      ],
+                    })
+                  }
+                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+                >
+                  <Plus size={12} />
+                  <span>新增误解辨析</span>
+                </button>
+              </div>
+
+              {(editing.misconceptions || []).length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--fg-muted)" }}>
+                  记录团队或 AI 常犯的概念混淆（例如「把正常重构删行误算为返工」），明确正本清源边界。
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {(editing.misconceptions || []).map((m, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        display: "grid",
+                        gridTemplateColumns: "130px 1fr 1fr auto",
+                        gap: 8,
+                        alignItems: "start",
+                      }}
+                    >
+                      <select
+                        className="select"
+                        value={m.role}
+                        onChange={(e) => {
+                          const next = [...editing.misconceptions];
+                          next[idx] = { ...m, role: e.target.value };
+                          setEditing({ ...editing, misconceptions: next });
+                        }}
+                      >
+                        <option value="">通用跨职能</option>
+                        <option value="eng">工程研发</option>
+                        <option value="designer">产品策划</option>
+                        <option value="ux">交互设计</option>
+                        <option value="qa">质量与管理</option>
+                        <option value="art">视觉美术</option>
+                        <option value="audio">音频设计</option>
+                        {m.role &&
+                          ![
+                            "",
+                            "eng",
+                            "designer",
+                            "ux",
+                            "qa",
+                            "art",
+                            "audio",
+                          ].includes(m.role) && (
+                            <option value={m.role}>
+                              {roleDisplayName(m.role)}
+                            </option>
+                          )}
+                      </select>
+
+                      <input
+                        className="input"
+                        placeholder="常见误解表述（必填）"
+                        value={m.wrong}
+                        onChange={(e) => {
+                          const next = [...editing.misconceptions];
+                          next[idx] = { ...m, wrong: e.target.value };
+                          setEditing({ ...editing, misconceptions: next });
+                        }}
+                      />
+
+                      <input
+                        className="input"
+                        placeholder="正本清源：真实口径与边界"
+                        value={m.actual}
+                        onChange={(e) => {
+                          const next = [...editing.misconceptions];
+                          next[idx] = { ...m, actual: e.target.value };
+                          setEditing({ ...editing, misconceptions: next });
+                        }}
+                      />
+
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        title="移除此条误解"
+                        onClick={() => {
+                          const next = editing.misconceptions.filter(
+                            (_, i) => i !== idx,
+                          );
+                          setEditing({ ...editing, misconceptions: next });
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span>补充说明 / 边界备注（可选）</span>
+              <span>补充说明与边界备注（可选）</span>
               <input
                 className="input"
                 value={editing.notes}
@@ -520,30 +1551,155 @@ function artifactFileName(path: string): string {
   return path.split(/[/\\]/).pop() || path;
 }
 
+function effectiveArtifactKind(a: Artifact): string {
+  const raw = (a.kind || "").toLowerCase();
+  const fname = artifactFileName(a.path).toLowerCase();
+  if (fname.startsWith("walkthrough") || fname.includes("_walkthrough")) {
+    return "walkthrough";
+  }
+  if (fname === "task.md" || fname.startsWith("task_") || fname.startsWith("todo")) {
+    return "task";
+  }
+  return raw || "other";
+}
+
 function artifactKindLabel(kind: string): string {
-  switch (kind) {
+  switch ((kind || "").toLowerCase()) {
+    case "doc":
     case "brain_doc":
-      return "调研与规划稿";
-    case "scratch":
-      return "草稿与脚本";
+      return "知识文档";
+    case "worker":
+      return "协同代理记录";
     case "teamwork":
-      return "多代理协作";
+      return "协同记录";
     case "plan":
-      return "架构方案";
+      return "规划方案";
+    case "walkthrough":
+      return "验收走查";
+    case "task":
+      return "任务清单";
+    case "report":
+      return "调研与审计报告";
+    case "code":
+    case "scratch":
+      return "代码与脚本";
+    case "data":
+      return "结构化数据";
+    case "media":
+      return "媒体与图表";
+    case "backup":
+      return "历史文件备份";
+    case "upload":
+      return "上传附件";
+    case "internal":
+      return "运行归档";
+    case "other":
     default:
-      return kind || "会话产物";
+      return "其他产物";
   }
 }
+
+function artifactKindTone(
+  kind: string,
+): "native" | "orch" | "success" | "warn" | "neutral" {
+  switch ((kind || "").toLowerCase()) {
+    case "plan":
+      return "native";
+    case "walkthrough":
+    case "report":
+      return "success";
+    case "worker":
+    case "teamwork":
+      return "orch";
+    case "task":
+      return "warn";
+    default:
+      return "neutral";
+  }
+}
+
+/**
+ * Prettifies Claude encoded workspace folder hashes (`-tmp-tcer-swarm-visual-home-work-TCER`
+ * or `-home-user-repos-my-app` or `C--Users-foo-work-TCER`) into clean workspace basenames
+ * while preserving the full raw path/hash for hover tooltips.
+ */
+function prettifyArtifactProject(rawProject: string): {
+  display: string;
+  fullPathHint: string;
+} {
+  const raw = (rawProject || "").trim();
+  if (!raw) return { display: "", fullPathHint: "" };
+
+  if (raw.includes("/") || raw.includes("\\")) {
+    const parts = raw.split(/[/\\]/).filter(Boolean);
+    return {
+      display: parts[parts.length - 1] || raw,
+      fullPathHint: raw,
+    };
+  }
+
+  if (raw.startsWith("-") || /^[A-Za-z]--/.test(raw)) {
+    const stripped = raw.replace(/^[A-Za-z]--/, "").replace(/^-+/, "");
+    const segs = stripped.split("-").filter(Boolean);
+    if (segs.length === 0) return { display: raw, fullPathHint: raw };
+
+    const markers = new Set([
+      "work",
+      "workspace",
+      "workspaces",
+      "projects",
+      "project",
+      "repos",
+      "repo",
+      "code",
+      "dev",
+      "Desktop",
+      "Documents",
+      "src",
+    ]);
+    let markerIdx = -1;
+    for (let i = segs.length - 2; i >= 0; i--) {
+      if (markers.has(segs[i])) {
+        markerIdx = i;
+        break;
+      }
+    }
+    if (markerIdx >= 0 && segs.length - 1 - markerIdx <= 3) {
+      return {
+        display: segs.slice(markerIdx + 1).join("-"),
+        fullPathHint: `/${segs.join("/")}`,
+      };
+    }
+    return {
+      display: segs[segs.length - 1],
+      fullPathHint: `/${segs.join("/")}`,
+    };
+  }
+
+  return { display: raw, fullPathHint: raw };
+}
+
+type ArtifactSortField = "mtime" | "size";
 
 export function ArtifactsView() {
   const [items, setItems] = useState<Artifact[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState("");
+  const [sourceFilter, setSourceFilter] = useState<string>("all");
+  const [kindFilter, setKindFilter] = useState<string>("all");
+  const [sortBy, setSortBy] = useState<ArtifactSortField>("mtime");
+  const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
   const [selected, setSelected] = useState<Artifact | null>(null);
   const [preview, setPreview] = useState<string>("");
 
   const handleSelect = async (a: Artifact) => {
     setSelected(a);
+    if (a.count > 1) {
+      setPreview(
+        `# 系统运行归档目录\n\n- **目录路径**：\`${a.path}\`\n- **聚合文件数**：${a.count} 个文件\n- **合计大小**：${fmtBytes(a.size)}\n- **最近更新**：${fmtMtimeNs(a.mtime_ns)}\n\n该条目为自动折叠的运行时归档子目录，避免海量分块日志淹没核心设计文档。`,
+      );
+      return;
+    }
     setPreview("正在读取产物内容…");
     try {
       const txt = await desktopApi.readArtifactPreview(a.path);
@@ -571,21 +1727,63 @@ export function ArtifactsView() {
     load();
   }, []);
 
+  const sourceOptions = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const a of items) {
+      m.set(a.source, (m.get(a.source) || 0) + 1);
+    }
+    return Array.from(m.entries()).sort((a, b) => b[1] - a[1]);
+  }, [items]);
+
+  const kindOptions = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const a of items) {
+      if (sourceFilter !== "all" && a.source !== sourceFilter) continue;
+      const k = effectiveArtifactKind(a);
+      m.set(k, (m.get(k) || 0) + 1);
+    }
+    return Array.from(m.entries()).sort((a, b) => b[1] - a[1]);
+  }, [items, sourceFilter]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter((a) => {
+    const list = items.filter((a) => {
+      if (sourceFilter !== "all" && a.source !== sourceFilter) return false;
+      const effKind = effectiveArtifactKind(a);
+      if (kindFilter !== "all" && effKind !== kindFilter) return false;
+      if (!q) return true;
       const fname = artifactFileName(a.path).toLowerCase();
+      const proj = prettifyArtifactProject(a.project);
       return (
         fname.includes(q) ||
+        proj.display.toLowerCase().includes(q) ||
         (a.project || "").toLowerCase().includes(q) ||
         (a.session_title || "").toLowerCase().includes(q) ||
-        (a.kind || "").toLowerCase().includes(q)
+        artifactKindLabel(effKind).toLowerCase().includes(q)
       );
     });
-  }, [items, search]);
+
+    return [...list].sort((a, b) => {
+      const va = sortBy === "mtime" ? a.mtime_ns || 0 : a.size || 0;
+      const vb = sortBy === "mtime" ? b.mtime_ns || 0 : b.size || 0;
+      const diff = sortDir === "desc" ? vb - va : va - vb;
+      return diff !== 0 ? diff : a.path.localeCompare(b.path);
+    });
+  }, [items, search, sourceFilter, kindFilter, sortBy, sortDir]);
+
+  const toggleSort = (field: ArtifactSortField) => {
+    if (sortBy === field) {
+      setSortDir((d) => (d === "desc" ? "asc" : "desc"));
+    } else {
+      setSortBy(field);
+      setSortDir("desc");
+    }
+  };
 
   const selName = selected ? artifactFileName(selected.path) : "";
+  const isMarkdownPreview =
+    Boolean(selected && selected.count > 1) ||
+    selName.toLowerCase().endsWith(".md");
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -593,90 +1791,269 @@ export function ArtifactsView() {
         className="card"
         style={{
           display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          flexWrap: "wrap",
+          flexDirection: "column",
+          gap: 10,
         }}
       >
-        <div>
-          <h2 style={{ margin: 0, fontSize: 16 }}>会话产物浏览</h2>
-          <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-            汇总写入代码仓库之外的设计方案、调研记录与子代理草稿（共 {items.length} 份）。
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div>
+            <h2 style={{ margin: 0, fontSize: 16 }}>会话外部产物索引</h2>
+            <div
+              style={{
+                fontSize: 12,
+                color: "var(--fg-secondary)",
+                marginTop: 3,
+              }}
+            >
+              汇总代码仓库之外的规划方案、知识文档、验收走查与协同代理记录（共{" "}
+              <span className="tcer-num">{items.length}</span> 份）。
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <input
+              type="search"
+              className="input"
+              placeholder="搜索文件名、项目或类型…"
+              style={{ width: 220 }}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            <button
+              type="button"
+              className={`btn btn-sm ${sortBy === "mtime" ? "btn-primary" : ""}`}
+              onClick={() => toggleSort("mtime")}
+              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+            >
+              <Clock size={12} />
+              <span>更新时间</span>
+              {sortBy === "mtime" &&
+                (sortDir === "desc" ? (
+                  <ArrowDown size={11} />
+                ) : (
+                  <ArrowUp size={11} />
+                ))}
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${sortBy === "size" ? "btn-primary" : ""}`}
+              onClick={() => toggleSort("size")}
+              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+            >
+              <FileText size={12} />
+              <span>文件大小</span>
+              {sortBy === "size" &&
+                (sortDir === "desc" ? (
+                  <ArrowDown size={11} />
+                ) : (
+                  <ArrowUp size={11} />
+                ))}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={loading}
+              onClick={load}
+              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+            >
+              <RefreshCw size={12} />
+              <span>刷新</span>
+            </button>
           </div>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
-          <input
-            type="search"
-            className="input"
-            placeholder="搜索文件名、会话标题或项目…"
-            style={{ width: 230 }}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-          <button
-            type="button"
-            className="btn"
-            disabled={loading}
-            onClick={load}
+
+        {/* Source & Kind Filter Pills */}
+        {items.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              flexWrap: "wrap",
+              paddingTop: 6,
+              borderTop: "1px solid var(--border-subtle)",
+            }}
           >
-            刷新索引
-          </button>
-        </div>
+            <button
+              type="button"
+              className={`btn btn-sm ${sourceFilter === "all" ? "btn-primary" : ""}`}
+              style={{ padding: "2.5px 8px", fontSize: 11.5 }}
+              onClick={() => setSourceFilter("all")}
+            >
+              全部来源 <span className="tcer-num">{items.length}</span>
+            </button>
+            {sourceOptions.map(([src, cnt]) => (
+              <button
+                key={`src-${src}`}
+                type="button"
+                className={`btn btn-sm ${sourceFilter === src ? "btn-primary" : ""}`}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  padding: "2.5px 8px",
+                  fontSize: 11.5,
+                }}
+                onClick={() => setSourceFilter(src)}
+              >
+                <SourceIcon source={src} size={13} />
+                <span>{sourceDisplayName(src)}</span>
+                <span className="tcer-num">{cnt}</span>
+              </button>
+            ))}
+
+            <span
+              style={{
+                width: 1,
+                height: 16,
+                background: "var(--border-default)",
+                margin: "0 4px",
+              }}
+            />
+
+            <button
+              type="button"
+              className={`btn btn-sm ${kindFilter === "all" ? "btn-primary" : ""}`}
+              style={{ padding: "2.5px 8px", fontSize: 11.5 }}
+              onClick={() => setKindFilter("all")}
+            >
+              全部类型
+            </button>
+            {kindOptions.map(([k, cnt]) => (
+              <button
+                key={`kind-${k}`}
+                type="button"
+                className={`btn btn-sm ${kindFilter === k ? "btn-primary" : ""}`}
+                style={{ padding: "2.5px 8px", fontSize: 11.5 }}
+                onClick={() => setKindFilter(k)}
+              >
+                {artifactKindLabel(k)} <span className="tcer-num">{cnt}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "minmax(340px, 1fr) minmax(380px, 1.35fr)",
+          gridTemplateColumns: "minmax(370px, 1.05fr) minmax(380px, 1.35fr)",
           gap: 14,
           minHeight: 520,
         }}
       >
-        <div className="data-table-wrap" style={{ maxHeight: "74vh", overflowY: "auto" }}>
+        <div
+          className="data-table-wrap"
+          style={{ maxHeight: "74vh", overflowY: "auto" }}
+        >
           {filtered.length === 0 ? (
             <div style={{ padding: 24 }}>
-              <EmptyState title="未发现本地会话产物文件" />
+              <EmptyState title="未发现匹配的本地会话产物文件" />
             </div>
           ) : (
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>来源</th>
-                  <th>产物文件</th>
-                  <th>类型</th>
-                  <th className="num">大小</th>
+                  <th style={{ width: 42 }}>来源</th>
+                  <th>产物文件与所属项目</th>
+                  <th style={{ whiteSpace: "nowrap" }}>类型</th>
+                  <th className="num" style={{ whiteSpace: "nowrap" }}>
+                    更新时间
+                  </th>
+                  <th className="num" style={{ whiteSpace: "nowrap" }}>
+                    大小
+                  </th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.map((a) => {
                   const fname = artifactFileName(a.path);
+                  const effKind = effectiveArtifactKind(a);
+                  const projInfo = prettifyArtifactProject(a.project);
+                  const subLabel =
+                    projInfo.display ||
+                    a.session_title ||
+                    (a.session_id ? a.session_id.slice(0, 12) : "-");
+                  const hoverTip = [
+                    projInfo.fullPathHint
+                      ? `项目路径：${projInfo.fullPathHint}`
+                      : "",
+                    a.session_title ? `会话：${a.session_title}` : "",
+                    `文件：${a.path}`,
+                  ]
+                    .filter(Boolean)
+                    .join("\n");
+                  const isSel = selected?.path === a.path;
+
                   return (
                     <tr
                       key={a.path}
                       style={{
                         cursor: "pointer",
-                        background:
-                          selected?.path === a.path
-                            ? "var(--bg-active)"
-                            : undefined,
+                        background: isSel ? "var(--bg-active)" : undefined,
+                        boxShadow: isSel
+                          ? "inset 3px 0 0 var(--accent-native)"
+                          : undefined,
                       }}
+                      title={hoverTip}
                       onClick={() => handleSelect(a)}
                     >
                       <td>
-                        <SourceBadge source={a.source} />
+                        <SourceBadge source={a.source} iconOnly />
                       </td>
-                      <td>
-                        <div style={{ fontWeight: 600 }}>{fname}</div>
-                        <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-                          {a.project || a.session_title || a.session_id}
+                      <td style={{ maxWidth: 230 }}>
+                        <div
+                          style={{
+                            fontWeight: 600,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {fname}
+                          {a.count > 1 ? ` (${a.count} 项)` : ""}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--fg-muted)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {projInfo.display && a.session_title
+                            ? `${projInfo.display} / ${a.session_title}`
+                            : subLabel}
                         </div>
                       </td>
-                      <td>
-                        <Badge tone="neutral">{artifactKindLabel(a.kind)}</Badge>
+                      <td style={{ whiteSpace: "nowrap" }}>
+                        <Badge tone={artifactKindTone(effKind)}>
+                          {artifactKindLabel(effKind)}
+                        </Badge>
                       </td>
-                      <td className="num">
-                        {(a.size / 1024).toFixed(1)} KB
+                      <td
+                        className="num tcer-num"
+                        style={{
+                          whiteSpace: "nowrap",
+                          fontSize: 11.5,
+                          color: "var(--fg-secondary)",
+                        }}
+                      >
+                        {fmtMtimeNs(a.mtime_ns)}
+                      </td>
+                      <td
+                        className="num tcer-num"
+                        style={{ whiteSpace: "nowrap" }}
+                      >
+                        {fmtBytes(a.size)}
                       </td>
                     </tr>
                   );
@@ -699,23 +2076,56 @@ export function ArtifactsView() {
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
+                  gap: 10,
                   marginBottom: 12,
                   paddingBottom: 10,
                   borderBottom: "1px solid var(--border-subtle)",
                 }}
               >
-                <div>
-                  <div style={{ fontWeight: 650, fontSize: 14 }}>{selName}</div>
+                <div style={{ minWidth: 0 }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <SourceIcon source={selected.source} size={15} />
+                    <span style={{ fontWeight: 650, fontSize: 14 }}>
+                      {selName}
+                    </span>
+                    <Badge
+                      tone={artifactKindTone(effectiveArtifactKind(selected))}
+                    >
+                      {artifactKindLabel(effectiveArtifactKind(selected))}
+                    </Badge>
+                    {selected.project && (
+                      <Badge
+                        tone="neutral"
+                        title={
+                          prettifyArtifactProject(selected.project).fullPathHint
+                        }
+                      >
+                        项目：{prettifyArtifactProject(selected.project).display}
+                      </Badge>
+                    )}
+                  </div>
                   <div
                     className="tcer-mono"
-                    style={{ fontSize: 11, color: "var(--fg-muted)", wordBreak: "break-all" }}
+                    style={{
+                      fontSize: 11,
+                      color: "var(--fg-muted)",
+                      wordBreak: "break-all",
+                      marginTop: 4,
+                    }}
                   >
                     {selected.path}
                   </div>
                 </div>
                 <CopyButton text={preview} label="复制全文" />
               </div>
-              {selName.toLowerCase().endsWith(".md") ? (
+              {isMarkdownPreview ? (
                 <MarkdownBlock text={preview} />
               ) : (
                 <CodeBlock title={selName} code={preview} maxHeight={540} />
@@ -732,6 +2142,92 @@ export function ArtifactsView() {
    3. Cross-Source Weekly Report (跨源工作回顾周报)
    ========================================================================== */
 
+type WeeklyContentMode = "board" | "markdown";
+
+const WEEKDAY_SHORT = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+
+const WEEKLY_SOURCE_COLORS: Record<string, string> = {
+  claude: "#e07a5f",
+  codex: "#10b981",
+  antigravity: "#3b82f6",
+  opencode: "#94a3b8",
+  omp: "#f59e0b",
+  pi: "#34d399",
+  t3: "#06b6d4",
+};
+
+function enumerateDateRange(since: string, until: string): string[] {
+  const m1 = /^(\d{4})-(\d{2})-(\d{2})$/.exec((since || "").trim());
+  const m2 = /^(\d{4})-(\d{2})-(\d{2})$/.exec((until || "").trim());
+  if (!m1 || !m2) return [];
+  const start = new Date(Number(m1[1]), Number(m1[2]) - 1, Number(m1[3]));
+  const end = new Date(Number(m2[1]), Number(m2[2]) - 1, Number(m2[3]));
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) {
+    return [];
+  }
+  const out: string[] = [];
+  const cur = new Date(start);
+  let guard = 0;
+  while (cur <= end && guard < 45) {
+    const yyyy = cur.getFullYear();
+    const mm = String(cur.getMonth() + 1).padStart(2, "0");
+    const dd = String(cur.getDate()).padStart(2, "0");
+    out.push(`${yyyy}-${mm}-${dd}`);
+    cur.setDate(cur.getDate() + 1);
+    guard += 1;
+  }
+  return out;
+}
+
+function computeBiweeklyFallbackRange(workdayOnly: boolean): {
+  since: string;
+  until: string;
+} {
+  const now = new Date();
+  const jsDay = now.getDay(); // Sun=0..Sat=6
+  const daysSinceSat = (jsDay + 1) % 7;
+  const thisSat = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysSinceSat);
+  const lastSat = new Date(thisSat);
+  lastSat.setDate(thisSat.getDate() - 7);
+
+  const start = new Date(lastSat);
+  if (workdayOnly) start.setDate(start.getDate() + 2);
+  const end = new Date(thisSat);
+  end.setDate(thisSat.getDate() + (workdayOnly ? 5 : 6));
+
+  const fmt = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+      d.getDate(),
+    ).padStart(2, "0")}`;
+  return { since: fmt(start), until: fmt(end) };
+}
+
+function formatDayHeader(dateStr: string): { md: string; wd: string } {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!m) return { md: dateStr, wd: "" };
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return {
+    md: `${m[2]}-${m[3]}`,
+    wd: WEEKDAY_SHORT[d.getDay()] || "",
+  };
+}
+
+function projCost(p: WeeklyProjectSummaryDto): number {
+  return p.total_cost ?? p.cost ?? 0;
+}
+function projTokens(p: WeeklyProjectSummaryDto): number {
+  return p.total_tokens ?? p.tokens ?? 0;
+}
+function projNetLoc(p: WeeklyProjectSummaryDto): number {
+  return p.total_net_loc ?? p.net_loc ?? 0;
+}
+function projPrompts(p: WeeklyProjectSummaryDto): number {
+  return p.total_prompts ?? p.prompt_count ?? 0;
+}
+function projSessionCount(p: WeeklyProjectSummaryDto): number {
+  return p.sessions?.length ?? p.session_count ?? 0;
+}
+
 export function WeeklyView() {
   const [preset, setPreset] = useState("this_week");
   const [workdayOnly, setWorkdayOnly] = useState(false);
@@ -740,23 +2236,54 @@ export function WeeklyView() {
   const [customUntil, setCustomUntil] = useState("");
   const [bundle, setBundle] = useState<WeeklyBundleDto | null>(null);
   const [polishedMd, setPolishedMd] = useState<string | null>(null);
+  const [showRawMd, setShowRawMd] = useState(false);
+  const [contentMode, setContentMode] = useState<WeeklyContentMode>("board");
+  const [activeDateFilter, setActiveDateFilter] = useState<string | null>(null);
+  const [showSessionDetails, setShowSessionDetails] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
 
-  const generate = () => {
+  const generate = async () => {
+    if (preset === "custom" && (!customSince || !customUntil)) {
+      setError("请选择自定义区间的起始日期与结束日期");
+      return;
+    }
     setLoading(true);
+    setError(null);
     setPolishedMd(null);
-    desktopApi
-      .collectWeekly({
+    setActiveDateFilter(null);
+    try {
+      let res = await desktopApi.collectWeekly({
         preset,
         workdayOnly,
         customSince,
         customUntil,
         source,
-      })
-      .then((res) => setBundle(res))
-      .catch(() => {})
-      .finally(() => setLoading(false));
+      });
+      // Defensive fallback if binary predates native `biweekly` preset arm
+      if (preset === "biweekly") {
+        const span = enumerateDateRange(
+          res.aggregate.since,
+          res.aggregate.until,
+        );
+        if (span.length > 0 && span.length <= 7) {
+          const fb = computeBiweeklyFallbackRange(workdayOnly);
+          res = await desktopApi.collectWeekly({
+            preset: "custom",
+            workdayOnly,
+            customSince: fb.since,
+            customUntil: fb.until,
+            source,
+          });
+        }
+      }
+      setBundle(res);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -765,10 +2292,182 @@ export function WeeklyView() {
     }
   }, [preset, workdayOnly, source]);
 
-  const activeMd = polishedMd || bundle?.offline_markdown || "";
+  const dedupeCost =
+    bundle?.dedupe_cost ?? bundle?.aggregate.dedupe_cost ?? 0;
+  const dedupeTokens =
+    bundle?.dedupe_tokens ?? bundle?.aggregate.dedupe_tokens ?? 0;
+  const dedupeNetLoc =
+    bundle?.dedupe_net_loc ?? bundle?.aggregate.dedupe_net_loc ?? 0;
+
+  // Daily engineering rhythm across the date span
+  const rhythmDays = useMemo(() => {
+    if (!bundle) return [];
+    const dates = enumerateDateRange(
+      bundle.aggregate.since,
+      bundle.aggregate.until,
+    );
+    const dayIdx = bundle.aggregate.day_index || {};
+    const statsByDate = new Map<
+      string,
+      {
+        sessions: number;
+        prompts: number;
+        cost: number;
+        netLoc: number;
+        projects: Set<string>;
+      }
+    >();
+
+    for (const d of dates) {
+      statsByDate.set(d, {
+        sessions: 0,
+        prompts: 0,
+        cost: 0,
+        netLoc: 0,
+        projects: new Set(dayIdx[d] || []),
+      });
+    }
+
+    for (const p of bundle.aggregate.project_summaries || []) {
+      for (const s of p.sessions || []) {
+        const activeDates =
+          s.active_dates && s.active_dates.length > 0
+            ? s.active_dates
+            : s.date_str
+              ? [s.date_str]
+              : [];
+        const primaryDate = s.date_str || activeDates[0];
+        if (primaryDate && statsByDate.has(primaryDate)) {
+          const st = statsByDate.get(primaryDate)!;
+          st.sessions += 1;
+          st.prompts += s.prompts?.length ?? 0;
+          st.cost += s.cost || 0;
+          st.netLoc += s.net_loc || 0;
+          st.projects.add(p.name);
+        }
+        for (const ad of activeDates) {
+          if (statsByDate.has(ad)) {
+            const st = statsByDate.get(ad)!;
+            if (ad !== primaryDate && st.sessions === 0) {
+              st.sessions += 1;
+            }
+            st.projects.add(p.name);
+          }
+        }
+      }
+    }
+
+    const list = dates.map((d) => {
+      const st = statsByDate.get(d)!;
+      const hdr = formatDayHeader(d);
+      const activityScore =
+        st.sessions > 0
+          ? st.sessions
+          : st.projects.size > 0
+            ? st.projects.size
+            : 0;
+      return {
+        date: d,
+        md: hdr.md,
+        wd: hdr.wd,
+        sessions: st.sessions,
+        prompts: st.prompts,
+        cost: st.cost,
+        netLoc: st.netLoc,
+        projectNames: Array.from(st.projects),
+        activityScore,
+      };
+    });
+
+    const maxScore = Math.max(1, ...list.map((x) => x.activityScore));
+    return list.map((x) => ({
+      ...x,
+      heightPct: (x.activityScore / maxScore) * 100,
+    }));
+  }, [bundle]);
+
+  // Source & Model breakdown
+  const sourceShares = useMemo(() => {
+    if (!bundle) return [];
+    const counts = new Map<string, number>();
+    const rawMap = bundle.aggregate.source_counts;
+    if (rawMap && Object.keys(rawMap).length > 0) {
+      for (const [k, v] of Object.entries(rawMap)) {
+        if (v > 0) counts.set(k, v);
+      }
+    } else {
+      for (const p of bundle.aggregate.project_summaries || []) {
+        if (p.sessions && p.sessions.length > 0) {
+          for (const s of p.sessions) {
+            counts.set(s.source, (counts.get(s.source) || 0) + 1);
+          }
+        } else {
+          for (const src of p.sources || []) {
+            counts.set(src, (counts.get(src) || 0) + 1);
+          }
+        }
+      }
+    }
+    const total = Array.from(counts.values()).reduce((a, b) => a + b, 0);
+    return Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([src, cnt]) => ({
+        source: src,
+        count: cnt,
+        pct: total > 0 ? (cnt / total) * 100 : 0,
+        color: WEEKLY_SOURCE_COLORS[src] || "#60a5fa",
+      }));
+  }, [bundle]);
+
+  const modelShares = useMemo(() => {
+    if (!bundle) return [];
+    const counts = new Map<string, number>();
+    const rawMap = bundle.aggregate.model_counts;
+    if (rawMap && Object.keys(rawMap).length > 0) {
+      for (const [k, v] of Object.entries(rawMap)) {
+        if (k && v > 0) counts.set(k, v);
+      }
+    } else {
+      for (const p of bundle.aggregate.project_summaries || []) {
+        for (const s of p.sessions || []) {
+          for (const m of s.models || []) {
+            if (m) counts.set(m, (counts.get(m) || 0) + 1);
+          }
+        }
+      }
+    }
+    const total = Array.from(counts.values()).reduce((a, b) => a + b, 0);
+    const entries = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+    const maxCnt = entries[0]?.[1] || 1;
+    return entries.slice(0, 6).map(([model, cnt]) => ({
+      model,
+      count: cnt,
+      pct: total > 0 ? (cnt / total) * 100 : 0,
+      barPct: (cnt / maxCnt) * 100,
+    }));
+  }, [bundle]);
+
+  const filteredProjects = useMemo(() => {
+    const projs = bundle?.aggregate.project_summaries || [];
+    if (!activeDateFilter) return projs;
+    return projs.filter((p) => {
+      if ((p.active_dates || []).includes(activeDateFilter)) return true;
+      return (p.sessions || []).some(
+        (s) =>
+          s.date_str === activeDateFilter ||
+          (s.active_dates || []).includes(activeDateFilter),
+      );
+    });
+  }, [bundle, activeDateFilter]);
+
+  const activeMd =
+    polishedMd && !showRawMd
+      ? polishedMd
+      : bundle?.offline_markdown || "";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      {/* Top Controls Card */}
       <div
         className="card"
         style={{
@@ -779,7 +2478,14 @@ export function WeeklyView() {
           flexWrap: "wrap",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
           <select
             className="select"
             value={preset}
@@ -787,7 +2493,8 @@ export function WeeklyView() {
           >
             <option value="this_week">本周迭代（周六 ~ 周五）</option>
             <option value="last_week">上周迭代</option>
-            <option value="biweekly">近两周</option>
+            <option value="biweekly">近两周迭代（14 天）</option>
+            <option value="last_30_days">近 30 天</option>
             <option value="custom">自定义日期区间</option>
           </select>
 
@@ -824,34 +2531,47 @@ export function WeeklyView() {
             <option value="t3">T3 Code</option>
           </select>
 
-          <label
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 5,
-              fontSize: 12.5,
-              cursor: "pointer",
-            }}
-          >
-            <input
-              type="checkbox"
-              checked={workdayOnly}
-              onChange={(e) => setWorkdayOnly(e.target.checked)}
-            />
-            仅统计工作日
-          </label>
+          {preset !== "last_30_days" && preset !== "custom" && (
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={workdayOnly}
+                onChange={(e) => setWorkdayOnly(e.target.checked)}
+              />
+              仅统计工作日
+            </label>
+          )}
 
           <button
             type="button"
             className="btn"
             disabled={loading}
             onClick={generate}
+            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
           >
-            {loading ? "汇总中…" : "重新生成周报"}
+            <RefreshCw size={13} />
+            <span>{loading ? "汇总中…" : "重新生成"}</span>
           </button>
         </div>
 
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          {(dedupeCost > 0 || dedupeTokens > 0) && (
+            <Badge
+              tone="orch"
+              title="已通过跨平面强关联对账扣除 T3 编排流与本地原生执行会话的重叠开销，杜绝双计"
+            >
+              双平面已去重 -${dedupeCost.toFixed(2)} ({fmtTok(dedupeTokens)}
+              {dedupeNetLoc ? ` / ${dedupeNetLoc} 行` : ""})
+            </Badge>
+          )}
           {activeMd && (
             <>
               <CopyButton text={activeMd} label="复制周报" />
@@ -875,14 +2595,26 @@ export function WeeklyView() {
             className="btn btn-primary"
             disabled={!bundle || bundle.aggregate.total_sessions === 0}
             onClick={() => setConfirmOpen(true)}
+            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
           >
-            智能归纳润色（需确认外发）
+            <Sparkles size={13} />
+            <span>智能归纳润色（需确认外发）</span>
           </button>
         </div>
       </div>
 
+      {error && (
+        <div
+          className="card"
+          style={{ borderColor: "rgba(239,68,68,0.45)", color: "#fca5a5" }}
+        >
+          {error}
+        </div>
+      )}
+
       {bundle && (
         <>
+          {/* KPI Grid */}
           <div className="kpi-grid">
             <KpiCard
               label="统计区间"
@@ -890,25 +2622,686 @@ export function WeeklyView() {
               sub={`${bundle.aggregate.title_label}，活跃 ${bundle.aggregate.active_days} 天`}
             />
             <KpiCard
-              label="活跃会话 / 工作流"
+              label="活跃会话与工作流"
               value={String(bundle.aggregate.total_sessions)}
               sub={`真实用户提问 ${(bundle.aggregate.total_prompts ?? 0).toLocaleString()} 条`}
             />
             <KpiCard
-              label="区间总成本"
+              label="区间去重总成本"
               value={`$${bundle.aggregate.total_cost.toFixed(2)}`}
-              sub={`总 Token ${bundle.aggregate.total_tokens.toLocaleString()}`}
+              sub={
+                dedupeCost > 0
+                  ? `已扣跨源重叠 -$${dedupeCost.toFixed(2)} / 总 Token ${fmtTok(bundle.aggregate.total_tokens)}`
+                  : `总 Token ${fmtTok(bundle.aggregate.total_tokens)}`
+              }
             />
             <KpiCard
               label="区间净增代码行"
               value={bundle.aggregate.total_net_loc.toLocaleString()}
-              sub={`涉及工程项目 ${(bundle.aggregate.project_summaries || []).length} 个`}
+              sub={
+                typeof bundle.aggregate.total_added === "number" &&
+                typeof bundle.aggregate.total_deleted === "number"
+                  ? `+${bundle.aggregate.total_added.toLocaleString()} / -${bundle.aggregate.total_deleted.toLocaleString()}（${(bundle.aggregate.project_summaries || []).length} 个项目）`
+                  : `涉及工程项目 ${(bundle.aggregate.project_summaries || []).length} 个`
+              }
             />
           </div>
 
-          <div className="card">
-            <MarkdownBlock text={activeMd} />
+          {/* 7-Day / Daily Engineering Rhythm Strip + Source/Vendor Share Breakdown */}
+          {bundle.aggregate.total_sessions > 0 && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "minmax(340px, 1.25fr) minmax(320px, 1fr)",
+                gap: 14,
+              }}
+            >
+              {/* Daily Rhythm Bar Strip */}
+              <div
+                className="card"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  justifyContent: "space-between",
+                  gap: 10,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <Calendar size={14} style={{ color: "var(--accent-native-bright)" }} />
+                    <span style={{ fontWeight: 650, fontSize: 13 }}>
+                      每日工程活跃节奏（点击单日柱条筛选下方项目）
+                    </span>
+                  </div>
+                  {activeDateFilter && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setActiveDateFilter(null)}
+                    >
+                      已筛 {activeDateFilter} ×
+                    </button>
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: `repeat(${Math.max(1, rhythmDays.length)}, minmax(0, 1fr))`,
+                    gap: rhythmDays.length > 14 ? 3 : 7,
+                    alignItems: "end",
+                    minHeight: 112,
+                    paddingTop: 8,
+                  }}
+                >
+                  {rhythmDays.map((d) => {
+                    const isSel = activeDateFilter === d.date;
+                    const active = d.activityScore > 0;
+                    return (
+                      <button
+                        key={d.date}
+                        type="button"
+                        onClick={() =>
+                          setActiveDateFilter(isSel ? null : d.date)
+                        }
+                        title={`${d.date} (${d.wd})：${d.sessions} 会话，${d.prompts} 提问，$${d.cost.toFixed(2)}，净增 ${d.netLoc} 行${d.projectNames.length > 0 ? `\n项目：${d.projectNames.join("、")}` : ""}`}
+                        style={{
+                          background: isSel
+                            ? "rgba(59, 130, 246, 0.16)"
+                            : "transparent",
+                          border: isSel
+                            ? "1px solid rgba(59, 130, 246, 0.45)"
+                            : "1px solid transparent",
+                          borderRadius: 6,
+                          padding: rhythmDays.length > 14 ? "4px 1px" : "6px 4px",
+                          cursor: "pointer",
+                          display: "flex",
+                          flexDirection: "column",
+                          alignItems: "center",
+                          gap: 4,
+                          color: "inherit",
+                        }}
+                      >
+                        <span
+                          className="tcer-num"
+                          style={{
+                            fontSize: 10.5,
+                            color: active
+                              ? "var(--fg-primary)"
+                              : "var(--fg-muted)",
+                            fontWeight: active ? 600 : 400,
+                          }}
+                        >
+                          {active && rhythmDays.length <= 14
+                            ? d.sessions || d.projectNames.length
+                            : ""}
+                        </span>
+                        <div
+                          style={{
+                            width: "100%",
+                            maxWidth: 26,
+                            height: 58,
+                            borderRadius: 5,
+                            background: "var(--bg-0)",
+                            display: "flex",
+                            alignItems: "flex-end",
+                            overflow: "hidden",
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: "100%",
+                              height: active
+                                ? `${Math.max(14, d.heightPct)}%`
+                                : "4%",
+                              background: isSel
+                                ? "#60a5fa"
+                                : active
+                                  ? "linear-gradient(180deg, #3b82f6, #06b6d4)"
+                                  : "rgba(255,255,255,0.06)",
+                              borderRadius: 4,
+                              transition: "height 0.2s ease",
+                            }}
+                          />
+                        </div>
+                        {rhythmDays.length <= 14 && (
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              color: active
+                                ? "var(--fg-secondary)"
+                                : "var(--fg-muted)",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {d.wd}
+                          </span>
+                        )}
+                        <span
+                          className="tcer-num"
+                          style={{
+                            fontSize: 10,
+                            color: "var(--fg-muted)",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {rhythmDays.length > 16 ? d.md.slice(3) : d.md}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* SourceIcon & VendorIcon Share Breakdown */}
+              <div
+                className="card"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 12,
+                }}
+              >
+                <div>
+                  <div
+                    style={{
+                      fontWeight: 650,
+                      fontSize: 12.5,
+                      marginBottom: 6,
+                    }}
+                  >
+                    工具来源分布
+                  </div>
+                  {sourceShares.length > 0 && (
+                    <>
+                      <div
+                        style={{
+                          height: 8,
+                          borderRadius: 999,
+                          background: "var(--bg-0)",
+                          overflow: "hidden",
+                          display: "flex",
+                          marginBottom: 8,
+                        }}
+                      >
+                        {sourceShares.map((s) => (
+                          <div
+                            key={s.source}
+                            style={{
+                              width: `${s.pct}%`,
+                              background: s.color,
+                            }}
+                            title={`${sourceDisplayName(s.source)}：${s.count} 会话 (${s.pct.toFixed(1)}%)`}
+                          />
+                        ))}
+                      </div>
+                      <div
+                        style={{
+                          display: "flex",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        {sourceShares.map((s) => (
+                          <span
+                            key={s.source}
+                            className="tcer-num"
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              fontSize: 11.5,
+                              padding: "2px 8px",
+                              borderRadius: 999,
+                              background: "var(--bg-1)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <SourceIcon source={s.source} size={13} />
+                            <span>{sourceDisplayName(s.source)}</span>
+                            <strong>{s.count}</strong>
+                            <span style={{ color: "var(--fg-muted)" }}>
+                              ({s.pct.toFixed(0)}%)
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {modelShares.length > 0 && (
+                  <div
+                    style={{
+                      paddingTop: 8,
+                      borderTop: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontWeight: 650,
+                        fontSize: 12.5,
+                        marginBottom: 6,
+                      }}
+                    >
+                      主力模型分布
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                      }}
+                    >
+                      {modelShares.map((m) => (
+                        <div
+                          key={m.model}
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "minmax(115px, 1.2fr) 1fr auto",
+                            alignItems: "center",
+                            gap: 8,
+                            fontSize: 11.5,
+                          }}
+                          title={m.model}
+                        >
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                              minWidth: 0,
+                            }}
+                          >
+                            <VendorIcon model={m.model} size={13} />
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {shortenModelId(m.model) || m.model}
+                            </span>
+                          </span>
+                          <div
+                            style={{
+                              height: 6,
+                              borderRadius: 999,
+                              background: "var(--bg-0)",
+                              overflow: "hidden",
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: `${Math.max(4, m.barPct)}%`,
+                                height: "100%",
+                                borderRadius: 999,
+                                background: "var(--accent-native)",
+                              }}
+                            />
+                          </div>
+                          <span
+                            className="tcer-num"
+                            style={{ color: "var(--fg-secondary)" }}
+                          >
+                            {m.count} ({m.pct.toFixed(0)}%)
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Mode Toggle: Structured Project Board vs Markdown Report */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <SegmentedTabs<WeeklyContentMode>
+              active={contentMode}
+              onChange={setContentMode}
+              tabs={[
+                {
+                  id: "board",
+                  label: "结构化项目看板",
+                  badge: filteredProjects.length,
+                },
+                {
+                  id: "markdown",
+                  label: polishedMd ? "Markdown 报告（含润色）" : "Markdown 报告",
+                },
+              ]}
+            />
+
+            {contentMode === "markdown" && polishedMd && (
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${!showRawMd ? "btn-primary" : ""}`}
+                  onClick={() => setShowRawMd(false)}
+                >
+                  智能润色稿
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm ${showRawMd ? "btn-primary" : ""}`}
+                  onClick={() => setShowRawMd(true)}
+                >
+                  离线原始稿
+                </button>
+              </div>
+            )}
           </div>
+
+          {contentMode === "board" ? (
+            filteredProjects.length === 0 ? (
+              <EmptyState
+                title={
+                  activeDateFilter
+                    ? `所选日期 ${activeDateFilter} 无活跃工程记录`
+                    : "当前统计区间内暂无实质性编程会话"
+                }
+              />
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {filteredProjects.map((p, idx) => {
+                  const pCost = projCost(p);
+                  const pTok = projTokens(p);
+                  const pNet = projNetLoc(p);
+                  const pPrompts = projPrompts(p);
+                  const pSessCount = projSessionCount(p);
+                  const visibleSessions = (p.sessions || []).filter((s) =>
+                    !activeDateFilter
+                      ? true
+                      : s.date_str === activeDateFilter ||
+                        (s.active_dates || []).includes(activeDateFilter),
+                  );
+
+                  return (
+                    <div
+                      key={`${p.name}-${idx}`}
+                      className="card"
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                        borderLeft: "3px solid var(--accent-native)",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 12,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <h3 style={{ margin: 0, fontSize: 14.5 }}>
+                            {p.name}
+                          </h3>
+                          <div style={{ display: "flex", gap: 4 }}>
+                            {(p.sources || []).map((src) => (
+                              <SourceBadge
+                                key={src}
+                                source={src}
+                                iconOnly
+                              />
+                            ))}
+                          </div>
+                          {(p.models || []).slice(0, 4).map((m) => (
+                            <span
+                              key={m}
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                fontSize: 11,
+                                padding: "1.5px 7px",
+                                borderRadius: 999,
+                                background: "var(--bg-1)",
+                                border: "1px solid var(--border-subtle)",
+                                color: "var(--fg-secondary)",
+                              }}
+                              title={m}
+                            >
+                              <VendorIcon model={m} size={12} />
+                              <span>{shortenModelId(m) || m}</span>
+                            </span>
+                          ))}
+                        </div>
+
+                        <div
+                          className="tcer-num"
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 14,
+                            flexWrap: "wrap",
+                            fontSize: 12.5,
+                          }}
+                        >
+                          <span>{pSessCount} 会话</span>
+                          <span>{pPrompts} 提问</span>
+                          <span style={{ color: "var(--metric-cost)", fontWeight: 650 }}>
+                            ${pCost.toFixed(2)}
+                          </span>
+                          <span>{fmtTok(pTok)}</span>
+                          <span style={{ fontWeight: 600 }}>
+                            {pNet >= 0 ? "+" : ""}
+                            {pNet.toLocaleString()} 行
+                          </span>
+                        </div>
+                      </div>
+
+                      {p.cwd && (
+                        <div
+                          className="tcer-mono"
+                          style={{ fontSize: 11, color: "var(--fg-muted)" }}
+                        >
+                          {p.cwd}
+                        </div>
+                      )}
+
+                      {p.edited_files && p.edited_files.length > 0 && (
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            flexWrap: "wrap",
+                            fontSize: 11.5,
+                          }}
+                        >
+                          <span style={{ color: "var(--fg-muted)" }}>
+                            核心变更文件：
+                          </span>
+                          {p.edited_files.slice(0, 8).map((f) => (
+                            <span
+                              key={f}
+                              className="tcer-mono"
+                              title={f}
+                              style={{
+                                padding: "1.5px 7px",
+                                borderRadius: 5,
+                                background: "var(--bg-1)",
+                                border: "1px solid var(--border-subtle)",
+                                fontSize: 11,
+                              }}
+                            >
+                              {f.split(/[/\\]/).pop() || f}
+                            </span>
+                          ))}
+                          {p.edited_files.length > 8 && (
+                            <span
+                              className="tcer-num"
+                              style={{ color: "var(--fg-muted)" }}
+                            >
+                              +{p.edited_files.length - 8} 个文件
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {visibleSessions.length > 0 && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                            paddingTop: 6,
+                            borderTop: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {visibleSessions.slice(0, 8).map((s, si) => {
+                            const leadPrompt =
+                              (s.prompts && s.prompts[0]) || "代码编辑与执行会话";
+                            return (
+                              <div
+                                key={`${s.session_id}-${si}`}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "baseline",
+                                  justifyContent: "space-between",
+                                  gap: 12,
+                                  padding: "6px 9px",
+                                  borderRadius: 6,
+                                  background: "var(--bg-1)",
+                                  fontSize: 12,
+                                }}
+                                title={`会话标识：${s.session_id}`}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 7,
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  <SourceIcon source={s.source} size={13} />
+                                  <span
+                                    className="tcer-num"
+                                    style={{
+                                      color: "var(--fg-muted)",
+                                      fontSize: 11,
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    {s.datetime_str || s.date_str}
+                                  </span>
+                                  <span
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {leadPrompt}
+                                  </span>
+                                </div>
+
+                                <div
+                                  className="tcer-num"
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 10,
+                                    flexShrink: 0,
+                                    fontSize: 11.5,
+                                    color: "var(--fg-secondary)",
+                                  }}
+                                >
+                                  <span style={{ color: "var(--metric-cost)" }}>
+                                    ${s.cost.toFixed(2)}
+                                  </span>
+                                  <span>
+                                    {s.net_loc >= 0 ? "+" : ""}
+                                    {s.net_loc} 行
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                          {visibleSessions.length > 8 && (
+                            <div
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--fg-muted)",
+                                paddingLeft: 6,
+                              }}
+                            >
+                              其余 {visibleSessions.length - 8} 场会话已收录于「Markdown 报告」视图中。
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div className="card">
+                <MarkdownBlock text={activeMd} />
+              </div>
+
+              {bundle.session_details && bundle.session_details.length > 0 && (
+                <div className="card">
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      cursor: "pointer",
+                    }}
+                    onClick={() => setShowSessionDetails((v) => !v)}
+                  >
+                    <span style={{ fontWeight: 650, fontSize: 13 }}>
+                      {showSessionDetails ? "▾ " : "▸ "}会话逐条原始回顾明细（
+                      {bundle.session_details.length} 条）
+                    </span>
+                    <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+                      {showSessionDetails ? "点击收起" : "点击展开"}
+                    </span>
+                  </div>
+                  {showSessionDetails && (
+                    <div style={{ marginTop: 12 }}>
+                      <MarkdownBlock
+                        text={bundle.session_details.join("\n\n---\n\n")}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
 
@@ -917,7 +3310,11 @@ export function WeeklyView() {
         task="weekly"
         sessionIndex={null}
         onClose={() => setConfirmOpen(false)}
-        onCompleted={(res) => setPolishedMd(res.markdown)}
+        onCompleted={(res) => {
+          setPolishedMd(res.markdown);
+          setShowRawMd(false);
+          setContentMode("markdown");
+        }}
       />
     </div>
   );
@@ -965,7 +3362,11 @@ export function DeleteModal({
     <Modal
       open={open}
       large
-      title={wholeProject ? "清理项目全部会话（官方命令优先）" : "清理 / 隐藏会话（官方命令优先）"}
+      title={
+        wholeProject
+          ? "清理项目全部会话（官方命令优先）"
+          : "清理 / 隐藏会话（官方命令优先）"
+      }
       onClose={onClose}
       footer={
         <>
@@ -1016,19 +3417,19 @@ export function DeleteModal({
                   }
                 >
                   {m === "official"
-                    ? `官方 CLI 清理: ${cnt}`
+                    ? `官方命令行清理：${cnt}`
                     : m === "physical"
-                      ? `对齐官方范围直接删除: ${cnt}`
+                      ? `对齐官方范围直接删除：${cnt}`
                       : m === "hidden"
-                        ? `TCER 隐藏 (T3 数据库保护): ${cnt}`
-                        : `无官方途径（保留不删）: ${cnt}`}
+                        ? `TCER 本地隐藏（T3 数据库保护）：${cnt}`
+                        : `无官方途径（保留不删）：${cnt}`}
                 </Badge>
               ))}
             </div>
 
             {preview.project_commands.length > 0 && (
               <CodeBlock
-                title="将执行的项目级官方 CLI 命令"
+                title="将执行的项目级官方命令"
                 code={preview.project_commands.join("\n")}
                 maxHeight={140}
               />
@@ -1051,10 +3452,18 @@ export function DeleteModal({
                           {item.identity.title || item.identity.key}
                         </div>
                         <div
-                          className="tcer-mono"
-                          style={{ fontSize: 11, color: "var(--fg-muted)" }}
+                          style={{
+                            fontSize: 11,
+                            color: "var(--fg-muted)",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 5,
+                            marginTop: 2,
+                          }}
                         >
-                          [{item.identity.source}] {item.identity.key}
+                          <SourceIcon source={item.identity.source} size={12} />
+                          <span>{sourceDisplayName(item.identity.source)}</span>
+                          <span className="tcer-mono">{item.identity.key}</span>
                         </div>
                       </td>
                       <td>
@@ -1244,7 +3653,9 @@ export function UploadModal({
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+        <div
+          style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}
+        >
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span>团队服务端地址（例如 http://127.0.0.1:8890）</span>
             <input
@@ -1426,7 +3837,7 @@ export function UpdateModal({
   }, [open]);
 
   return (
-    <Modal open={open} title="检查版本更新（GitHub Releases）" onClose={onClose}>
+    <Modal open={open} title="检查版本更新（发布中心）" onClose={onClose}>
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         {checking ? (
           <div>正在查询最新稳定版发布记录…</div>
@@ -1434,11 +3845,13 @@ export function UpdateModal({
           <>
             <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
               <span>
-                当前版本：<strong className="tcer-mono">{info.current_version}</strong>
+                当前版本：
+                <strong className="tcer-mono">{info.current_version}</strong>
               </span>
               {info.release && (
                 <span>
-                  远端最新：<strong className="tcer-mono">{info.release.tag}</strong>
+                  远端最新：
+                  <strong className="tcer-mono">{info.release.tag}</strong>
                 </span>
               )}
             </div>

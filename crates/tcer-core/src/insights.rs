@@ -52,8 +52,6 @@ mod th {
     pub const RBW_HIGH: f64 = 0.80;
     pub const CHR_LOW: f64 = 0.50;
     pub const CHR_HIGH: f64 = 0.85;
-    pub const AXIS_STRONG: f64 = 0.65;
-    pub const AXIS_WEAK: f64 = 0.35;
     pub const UNSEEN_WRITES: i64 = 3;
     pub const RETRY_LOOP_LEN: i64 = 4;
     pub const EDIT_RATIO_LOW: f64 = 0.30;
@@ -150,64 +148,52 @@ fn err_copy(rate: f64) -> (&'static str, &'static str) {
     }
 }
 
+fn is_substantive_session(report: &SessionReport) -> bool {
+    report.usage.total() > 0
+        || report.usage.assistant_msgs > 0
+        || report.net_loc.unwrap_or(0) != 0
+        || !report.usage.tool_calls.is_empty()
+}
+
 fn axis_insights(report: &SessionReport, good: &mut Vec<Insight>, drag: &mut Vec<Insight>) {
-    if let Some(val) = report.score_output_axis {
-        let ev = format!("产出效率 {val:.2}（0.5 是及格线，越高越划算）");
-        if val >= th::AXIS_STRONG {
+    let tcer_base = metrics::tcer_baseline();
+    if let Some(tcer_val) = report.tcer.filter(|_| report.net_loc.unwrap_or(0) > 0 && tcer_base > 0.0)
+    {
+        if tcer_val >= tcer_base * 1.8 {
             good.push(Insight::new(
                 "good",
-                "产出效率很高：花的 token 换来了实打实的代码",
-                ev,
+                "Token 代码转化率很高：投入的上下文换来了充实产出",
+                format!(
+                    "实测 TCER 为 {tcer_val:.1} 行/百万 Token（参考基准 {tcer_base:.0}）"
+                ),
                 "",
-                "score_output_axis",
+                "tcer",
             ));
-        } else if val < th::AXIS_WEAK {
+        } else if tcer_val < tcer_base * 0.45 && report.usage.total() >= 150_000 {
             drag.push(Insight::new(
                 "drag",
-                "产出效率偏低：花了不少 token，落地的代码却少",
-                ev,
-                "把任务拆小、目标说具体，减少来回确认和空转；让它专注写代码，别在长篇解释上耗 token。",
-                "score_output_axis",
+                "Token 转化率偏低：消耗大量上下文但落地净增代码较少",
+                format!(
+                    "实测 TCER 为 {tcer_val:.1} 行/百万 Token（参考基准 {tcer_base:.0}）"
+                ),
+                "把任务拆小、目标说具体，减少来回确认和空转；让 AI 聚焦修改目标文件，避免在长篇解释或无关检索上消耗上下文。",
+                "tcer",
             ));
         }
     }
-    if let Some(val) = report.score_cost_axis {
-        let ev = format!("成本表现 {val:.2}（0.5 是及格线，越高越省）");
-        if val >= th::AXIS_STRONG {
+
+    let cpe_base = metrics::cpe_baseline();
+    if let Some(cpe_val) = report
+        .cpe
+        .filter(|&v| v > 0.0 && cpe_base > 0.0 && report.net_loc.unwrap_or(0) >= 30)
+    {
+        if cpe_val <= cpe_base * 0.55 {
             good.push(Insight::new(
                 "good",
-                "单位成本控制得好：写代码花得少",
-                ev,
+                "千行代码单位成本控制优秀",
+                format!("每千行净增代码成本 ${cpe_val:.2}（参考基准 ${cpe_base:.2}）"),
                 "",
-                "score_cost_axis",
-            ));
-        } else if val < th::AXIS_WEAK {
-            drag.push(Insight::new(
-                "drag",
-                "单位成本偏高：写同样多代码，花得比基准多",
-                ev,
-                "两手抓——让缓存多命中（开头别老变）、少让它返工重写，成本就下来了。",
-                "score_cost_axis",
-            ));
-        }
-    }
-    if let Some(val) = report.score_quality_axis {
-        let ev = format!("质量表现 {val:.2}（看返工/报错/先读后改，0.5 是及格线）");
-        if val >= th::AXIS_STRONG {
-            good.push(Insight::new(
-                "good",
-                "过程质量高：少返工、少报错、先读后改",
-                ev,
-                "",
-                "score_quality_axis",
-            ));
-        } else if val < th::AXIS_WEAK {
-            drag.push(Insight::new(
-                "drag",
-                "过程质量偏低：返工、报错或偏多",
-                ev,
-                "养成三个习惯就能明显改善：改前先读、小步改、改完跑一下验证。",
-                "score_quality_axis",
+                "cpe",
             ));
         }
     }
@@ -218,9 +204,9 @@ fn cost_insights(report: &SessionReport, cost: &mut Vec<Insight>) {
     if c >= th::COST_HIGH_USD {
         cost.push(Insight::new(
             "cost",
-            "土豪！这一单挥金如土",
-            format!("本次会话花费约 ${c:.2}，出手阔绰"),
-            "花得多不叫浪费——只要问题解决了、东西学到了，这钱就花得值。要是没换来什么，下次再考虑省着点。",
+            "单次会话理论成本较高，建议复核投入产出",
+            format!("本次会话按模型公开单价折算约 ${c:.2}"),
+            "结合净增代码与问题复杂度评估性价比；若包含长程上下文反复重读，可优先检查缓存命中率与最高成本回合。",
             "cost",
         ));
     }
@@ -230,12 +216,12 @@ fn cost_insights(report: &SessionReport, cost: &mut Vec<Insight>) {
     {
         cost.push(Insight::new(
             "cost",
-            "每千行代码走的是「精装修」预算",
+            "千行代码单位成本显著高于基准",
             format!(
-                "每千行成本 ${cpe:.1}，约为你平常（${base:.1}）的 {:.1} 倍",
+                "每千行成本 ${cpe:.1}，约为参考基准（${base:.1}）的 {:.1} 倍",
                 cpe / base
             ),
-            "单位成本比你平时高——如果是啃硬骨头、探新路，贵得有道理；要只是日常搬砖，那可以回看下是不是返工或缓存拖了后腿。",
+            "若属于复杂架构攻坚或深水区排查属合理投入；若为常规功能开发，建议回看是否存在反复返工或缓存前缀失效。",
             "cpe",
         ));
     }
@@ -246,10 +232,10 @@ fn cost_insights(report: &SessionReport, cost: &mut Vec<Insight>) {
     {
         cost.push(Insight::new(
             "cost",
-            "有一笔钱是花在「反复横跳」上的",
-            format!("约 {} 的代码是返工重写，这部分 token 基本是白花的", pct0(Some(churn))),
-            "AI 推翻自己重写的那部分 token，是实打实没换来产出的开销。下次先把需求/方案聊定再落笔，能少烧这一份。",
-            "cost_churn",
+            "自返工重写占用了可观的计费开销",
+            format!("约 {} 的新增代码在本会话内被推翻重写", pct0(Some(churn))),
+            "AI 推翻自身刚写代码所消耗的 Token 未形成净产出；动笔前先对齐方案与边界条件可显著压缩此类损耗。",
+            "churn",
         ));
     }
 
@@ -259,28 +245,28 @@ fn cost_insights(report: &SessionReport, cost: &mut Vec<Insight>) {
     {
         let where_str = match report.turn_cost_spike_turn {
             Some(turn) => format!("第 {} 回合", turn + 1),
-            None => "某个回合".to_string(),
+            None => "单个峰值回合".to_string(),
         };
         cost.push(Insight::new(
             "cost",
-            "有一个回合是「大户」，单回合就吃掉了三成以上的会话开销",
-            format!("整场会话 {} 的回合成本都花在了{where_str}", pct0(Some(share))),
-            "去会话时间线看那个回合在干什么——通常是失控循环、粘贴了巨块内容、或一次读入超大文件；定位到就拆小/避开，钱立刻省下来。",
-            "turn_cost_max_share",
+            "单回合成本尖峰占整场开销三成以上",
+            format!("整场会话 {} 的回合成本集中在{where_str}", pct0(Some(share))),
+            "前往会话时间线或对话转录定位该峰值回合——常见原因为一次读入超大文件、缓存失效重建或连续工具重试。",
+            "turn_cost_share",
         ));
     }
 }
 
 pub fn session_insights(report: &SessionReport) -> Vec<Insight> {
-    let Some(score_val) = report.score else {
+    if !is_substantive_session(report) {
         return vec![Insight::new(
             "tip",
-            "这场会话是空的，没有可评分的数据",
-            "这次没有新增代码，也没有成本数据——看起来是纯调研或代码审查",
-            "若你预期它有内容：确认会话文件完整（非截断/进行中），且没开「跳过代码统计」。纯问答/只看代码的会话会按收缩规则拿到中间分，只有零 token 空会话才完全无分。",
-            "score",
+            "该会话暂无有效计量记录",
+            "未检测到模型 Token 消耗、工具调用或代码变更",
+            "若预期该会话包含工作记录，请确认本地会话文件完整且未处于刚创建未发送首轮请求的初始状态。",
+            "total_tokens",
         )];
-    };
+    }
 
     let mut good = Vec::new();
     let mut drag = Vec::new();
@@ -556,6 +542,105 @@ pub fn session_insights(report: &SessionReport) -> Vec<Insight> {
         ));
     }
 
+    if report.cache_invalidation_events >= 2 {
+        drag.push(Insight::new(
+            "drag",
+            "会话中途发生多次缓存失效重建",
+            format!(
+                "检测到 {} 次上下文缓存大规模重建（单轮缓存写激增且缓存读回落）",
+                report.cache_invalidation_events
+            ),
+            "避免在长会话中途切换模型、改动系统指令或长时间搁置导致缓存 TTL 过期；离开超过 5 分钟前建议先阶段性收口。",
+            "cache_efficiency",
+        ));
+    }
+
+    if report.killed_subagent_count >= 1 {
+        drag.push(Insight::new(
+            "drag",
+            "存在被中途移除的子代理，已耗 Token 未形成有效交付",
+            format!(
+                "共 {} 个并行子代理被协调者主动终止移除",
+                report.killed_subagent_count
+            ),
+            "派发并行子代理前先明确各自独占的文件边界与验收标准，避免职责重叠或方向跑偏后被迫废弃。",
+            "killed_subagents",
+        ));
+    }
+
+    if report.usage.read_truncation_count >= 3 {
+        drag.push(Insight::new(
+            "drag",
+            "多次读取大文件触发截断，产生重复上下文开销",
+            format!(
+                "文件读取输出因超长被截断 {} 次",
+                report.usage.read_truncation_count
+            ),
+            "对大文件先用 Grep 定位目标行号，再指定起始与结束行号分段读取，避免整篇盲读被截断后反复补读。",
+            "read_truncations",
+        ));
+    }
+
+    if report.usage.revert_events >= 1 || report.usage.user_modified_count >= 2 {
+        let mut ev_parts = Vec::new();
+        if report.usage.revert_events > 0 {
+            ev_parts.push(format!("回退操作 {} 次", report.usage.revert_events));
+        }
+        if report.usage.user_modified_count > 0 {
+            ev_parts.push(format!("人工二次修改 {} 次", report.usage.user_modified_count));
+        }
+        let metric_key = if report.usage.revert_events >= 1 {
+            "revert_events"
+        } else {
+            "user_modified"
+        };
+        drag.push(Insight::new(
+            "drag",
+            "AI 代码改动被人工回退或二次修正",
+            format!("检测到{}", ev_parts.join("，")),
+            "动笔前先让 AI 列出拟改文件与边界条件，确认方案一致后再执行编辑，减少事后人工兜底返工。",
+            metric_key,
+        ));
+    }
+
+    if report.usage.hook_error_count >= 2 || report.usage.hook_duration_ms_total >= 30_000 {
+        let secs = (report.usage.hook_duration_ms_total as f64) / 1000.0;
+        let kind = if report.usage.hook_error_count >= 2 {
+            "drag"
+        } else {
+            "tip"
+        };
+        let target = if kind == "drag" { &mut drag } else { &mut tip };
+        target.push(Insight::new(
+            kind,
+            "本地钩子（Hook）执行耗时或失败偏多",
+            format!(
+                "共运行 {} 次钩子，累计耗时 {secs:.1}s，失败 {} 次",
+                report.usage.hook_run_count, report.usage.hook_error_count
+            ),
+            "检查本地配置的钩子是否包含全量慢速套件；高频回合钩子建议仅跑增量检查，全量测试放到阶段收尾。",
+            "hook_overhead",
+        ));
+    }
+
+    let unattr = report.usage.unattributed_input_tokens + report.usage.unattributed_output_tokens;
+    if report.usage.partial_usage_turns > 0 || unattr > 0 {
+        let mut details = Vec::new();
+        if report.usage.partial_usage_turns > 0 {
+            details.push(format!("{} 个部分记录回合", report.usage.partial_usage_turns));
+        }
+        if unattr > 0 {
+            details.push(format!("{} 未归因 Token", fmt::fmt_int(Some(unattr))));
+        }
+        tip.push(Insight::new(
+            "tip",
+            "包含部分计量或未归因 Token，成本按已归因下限展示",
+            format!("记录含{}", details.join("，")),
+            "未归因 Token 已单列展示且不按默认单价编造成本；如需精确明细，可跳转至关联的本地原生执行会话核对。",
+            "partial_usage_turns",
+        ));
+    }
+
     cost_insights(report, &mut cost);
 
     let mut ordered = Vec::new();
@@ -567,10 +652,15 @@ pub fn session_insights(report: &SessionReport) -> Vec<Insight> {
     if ordered.is_empty() {
         ordered.push(Insight::new(
             "tip",
-            "各方面都中规中矩，没有明显长短板",
-            format!("综合效率分 {score_val:.0}，三条轴都在中间水平"),
-            "想再提分，先看「得分构成」里最低的那一轴，照它下面的建议改一处就行。",
-            "score",
+            "各项过程与成本指标处于平稳区间",
+            format!(
+                "共 {} 轮请求，消耗 {} Token，成本 ${:.2}",
+                report.usage.assistant_msgs,
+                fmt::fmt_int(Some(report.usage.total())),
+                report.cost
+            ),
+            "当前会话未触发高返工、工具报错循环或单轮成本尖峰等异常阈值，可保持现有协作节奏。",
+            "total_tokens",
         ));
     }
     ordered
@@ -617,7 +707,7 @@ fn tool_failure_insight(reports: &[SessionReport]) -> Option<Insight> {
 }
 
 pub fn project_insights(reports: &[SessionReport]) -> Vec<Insight> {
-    let scored: Vec<&SessionReport> = reports.iter().filter(|r| r.score.is_some()).collect();
+    let scored: Vec<&SessionReport> = reports.iter().filter(|r| is_substantive_session(r)).collect();
     let n = scored.len();
     if n < MIN_SESSIONS {
         return Vec::new();
@@ -827,12 +917,28 @@ fn claude_md_rule_for(metric: &str) -> Option<(&'static str, &'static str)> {
             "## 优先读代码而非试命令\n- 理解逻辑时优先直接读源码，不要靠一连串命令行反复试探。\n- 命令只用于确认/验证，不作为主要的探索手段。",
             "的会话过度依赖命令行试探",
         )),
+        "cache_efficiency" => Some((
+            "## 上下文与缓存稳定性\n- 同一任务内保持系统指令与工具集合稳定，避免中途频繁切换模型触发全量前缀重算。\n- 阶段性任务完成后及时收口新开会话，减少冷启动重读超长历史上下文。",
+            "的会话多次触发缓存失效重建",
+        )),
+        "killed_subagents" => Some((
+            "## 子代理派发边界\n- 仅在子任务文件边界清晰、互不重叠时派发并行子代理。\n- 每个子代理任务书必须写明独占文件范围与验收标准，禁止多代理同时编辑同一文件。",
+            "的会话存在被中途废弃移除的子代理",
+        )),
+        "read_truncations" => Some((
+            "## 大文件按需分段读取\n- 读取未知规模的源码或日志前，先用 Grep 搜索符号定位行号。\n- 对超过 500 行的文件指定起始与结束行号切片读取，避免触发输出截断后重复补读。",
+            "的会话多次因大文件读取截断产生额外开销",
+        )),
+        "revert_events" | "user_modified" => Some((
+            "## 关键改动先对齐方案\n- 涉及核心接口或跨文件修改时，先列出拟改文件清单与边界条件，确认一致后再落笔。\n- 每次仅落地已对齐的改动范围，禁止顺手改写无关逻辑。",
+            "的会话出现人工回退或二次改写",
+        )),
         _ => None,
     }
 }
 
 pub fn claude_md_suggestions(reports: &[SessionReport]) -> Vec<ClaudeMdSuggestion> {
-    let scored: Vec<&SessionReport> = reports.iter().filter(|r| r.score.is_some()).collect();
+    let scored: Vec<&SessionReport> = reports.iter().filter(|r| is_substantive_session(r)).collect();
     let n = scored.len();
     if n < MIN_SESSIONS {
         return Vec::new();
@@ -1042,23 +1148,32 @@ pub fn horizon_suggestions(reports: &[SessionReport]) -> Vec<Recommendation> {
         });
     }
     if s.big_sessions >= 2 || s.n >= 8 {
+        let why = if s.big_sessions >= 2 {
+            format!(
+                "项目包含 {} 个千行级大会话——把跨模块实现、测试校验、变更日志与文档同步拆给文件边界不重叠的并行子代理，可显著缩短长链路等待。",
+                s.big_sessions
+            )
+        } else {
+            format!(
+                "项目已累计 {} 个会话、{} 次工具调用——将多线程独立子任务（代码实现、测试验证、文档同步）拆给文件边界互不重叠的并行子代理同时推进，可大幅压缩串行耗时。",
+                s.n, s.total_calls
+            )
+        };
         out.push(Recommendation {
             title: "并行子代理拆解大任务".into(),
-            why: format!(
-                "你有 {} 个千行级大会话——把发布/大改这类多线程工作拆给并行子代理（一个跑测试、一个改版本号、一个写变更日志、一个更新文档），大幅压缩耗时。",
-                s.big_sessions
-            ),
-            prompt: "这次发布请拆成并行子代理同时做：A 跑全量测试并报结果；B 更新所有版本号引用；C 根据 git log 写结构化变更日志；D 更新 README/文档。四个都完成后汇总清单，我批准前不要提交。".into(),
+            why,
+            prompt: "这次任务请拆成文件边界互不重叠的并行子代理同时推进：A 跑全量测试并报结果；B 完成指定模块修改；C 核对接口契约与回归；D 同步更新相关文档。全部完成后汇总清单，我批准前不要提交。".into(),
         });
     }
-    if s.low_test_sessions >= 1 {
+    if s.ctx_high_sessions >= 1 || s.retry_loop_sessions >= 1 || s.n >= 6 {
         out.push(Recommendation {
-            title: "测试驱动自动实现".into(),
+            title: "结构化检查点与跨会话接力".into(),
             why: format!(
-                "{} 个有规模产出的会话缺测试——可以反过来：先定验收测试，让 AI 对着测试自动实现、自测、自我重构，只在设计边界找你。",
-                s.low_test_sessions
+                "跨 {} 个会话累计 {} 行净增产出——在复杂特性中途输出结构化交接单开新会话接力，既能保持轻量上下文窗口，又能防止后期衰减。",
+                s.n,
+                fmt::fmt_int(Some(s.total_net_loc))
             ),
-            prompt: "我把期望行为写成验收测试放在测试文件里。你的任务：不改测试，读懂测试契约后实现代码，反复跑这些测试直到全绿；再跑全量测试查回归，最后给我完整改动 diff。".into(),
+            prompt: "请输出一份结构化阶段交接单（包含：1. 已验证通过的改动与文件；2. 当前未决问题与关键约束；3. 下一阶段最小可执行步骤与验证命令），以便我在全新轻量会话中零损耗接力。".into(),
         });
     }
     if s.total_net_loc >= 5000 || s.n >= 10 {
@@ -1117,5 +1232,51 @@ mod tests {
         assert!(proj_ins.iter().any(|i| i.title.starts_with("系统性：")));
         let cmd_sugg = claude_md_suggestions(&[rep.clone(), rep]);
         assert!(cmd_sugg.iter().any(|s| s.metric == "churn"));
+    }
+
+    #[test]
+    fn test_zero_or_negative_net_loc_sessions_receive_diagnostics_and_clean_horizon_copy() {
+        let mut u = TokenUsage {
+            input_tokens: 80_000,
+            cache_creation_input_tokens: 40_000,
+            cache_read_input_tokens: 20_000,
+            output_tokens: 15_000,
+            assistant_msgs: 6,
+            tool_errors: 5,
+            read_truncation_count: 4,
+            revert_events: 1,
+            ..Default::default()
+        };
+        u.models.insert("claude-opus-4-6".into());
+        u.bucket("claude-opus-4-6").add(80_000, 40_000, 20_000, 15_000, 0);
+        u.tool_calls.insert("Bash".into(), 14);
+        let mut rep = metrics::compute(
+            SessionMeta::default(),
+            u,
+            Some(-35),
+            &metrics::ComputeOptions {
+                code_added: Some(15),
+                code_deleted: Some(50),
+                ..Default::default()
+            },
+        );
+        rep.cache_invalidation_events = 3;
+        rep.killed_subagent_count = 1;
+        assert!(rep.score.is_none());
+
+        let ins = session_insights(&rep);
+        assert!(!ins.iter().any(|i| i.title.contains("空的")));
+        assert!(ins.iter().any(|i| i.metric == "tool_error_rate"));
+        assert!(ins.iter().any(|i| i.metric == "cache_efficiency"));
+        assert!(ins.iter().any(|i| i.metric == "killed_subagents"));
+        assert!(ins.iter().any(|i| i.metric == "read_truncations"));
+        assert!(ins.iter().any(|i| i.metric == "revert_events"));
+
+        let eight = vec![rep; 8];
+        let hz = horizon_suggestions(&eight);
+        assert!(
+            hz.iter().all(|h| !h.why.contains("0 个千行级")),
+            "must never emit '0 个千行级大会话'"
+        );
     }
 }

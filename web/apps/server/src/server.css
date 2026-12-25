@@ -1,0 +1,457 @@
+/* ==========================================================================
+   TCER Team Server Web — Observatory Analytical & Forest Plot Extensions
+   Scoped to @tcer/server-web so @tcer/ui styles.css stays collision-free.
+   ========================================================================== */
+
+.kpi-sub,
+.badge,
+.srv-num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.srv-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.data-table td.metric-val-compound,
+.data-table th.metric-val-compound {
+  color: var(--metric-compound);
+}
+
+.data-table td.metric-val-cost,
+.data-table th.metric-val-cost {
+  color: var(--metric-cost);
+}
+
+.srv-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(400px, 1fr));
+  gap: 14px;
+  align-items: start;
+}
+
+.srv-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 12px;
+  align-items: start;
+  grid-auto-flow: row dense;
+}
+
+/* Observatory Hero KPI Deck */
+.srv-hero-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(188px, 1fr));
+  gap: 12px;
+}
+
+.srv-hero-tile {
+  background: var(--bg-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.srv-hero-tile:hover {
+  border-color: var(--border-default);
+  background: rgba(24, 29, 40, 0.92);
+}
+
+.srv-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+}
+
+.srv-hero-mid {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.srv-hero-val {
+  font-size: 20.5px;
+  font-weight: 650;
+  line-height: 1.15;
+  letter-spacing: -0.015em;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.srv-hero-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--fg-muted);
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.035);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.srv-delta-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  white-space: nowrap;
+}
+
+.srv-delta-good {
+  background: rgba(34, 197, 94, 0.14);
+  color: #86efac;
+}
+
+.srv-delta-warn {
+  background: rgba(245, 158, 11, 0.15);
+  color: #fcd34d;
+}
+
+.srv-delta-danger {
+  background: rgba(239, 68, 68, 0.15);
+  color: #fca5a5;
+}
+
+.srv-delta-neutral {
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--fg-secondary);
+}
+
+/* Quiet Chrome Left State Rail Cards */
+.srv-rail-card {
+  position: relative;
+  padding: 11px 13px 11px 15px;
+  border-radius: 8px;
+  background: var(--bg-1);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.srv-rail-card::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--border-strong);
+}
+
+.srv-rail-danger::before {
+  background: #ef4444;
+}
+
+.srv-rail-warn::before {
+  background: #f59e0b;
+}
+
+.srv-rail-info::before {
+  background: #3b82f6;
+}
+
+.srv-rail-ok::before {
+  background: #22c55e;
+}
+
+.srv-rail-orch::before {
+  background: #06b6d4;
+}
+
+.srv-action-box {
+  margin-top: 4px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.03);
+  border-left: 2px solid rgba(96, 165, 250, 0.45);
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+  line-height: 1.45;
+}
+
+/* Hover-tucked Info Pill */
+.srv-info-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--fg-secondary);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-subtle);
+  cursor: help;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.srv-info-hint:hover {
+  color: var(--fg-primary);
+  border-color: var(--border-default);
+}
+
+/* Visual Proportional Share Cell */
+.srv-share-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  min-width: 84px;
+}
+
+.srv-share-track {
+  width: 100%;
+  max-width: 96px;
+  height: 4.5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.055);
+  overflow: hidden;
+}
+
+.srv-share-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.18s ease;
+}
+
+/* Model & Entity Label Cell */
+.srv-model-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg-primary);
+  white-space: nowrap;
+}
+
+.srv-entity-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+  transition: color 0.12s ease;
+}
+
+.srv-entity-btn:hover {
+  color: var(--accent-native-bright);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* Stratified Bootstrap 95% CI Forest Plot */
+.srv-forest-cell {
+  min-width: 210px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.srv-forest-track {
+  position: relative;
+  height: 14px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.038);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.srv-forest-zero {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  width: 0;
+  border-left: 1.5px dashed rgba(255, 255, 255, 0.34);
+  z-index: 1;
+}
+
+.srv-forest-whisker {
+  position: absolute;
+  top: 5px;
+  height: 3px;
+  border-radius: 2px;
+  z-index: 2;
+}
+
+.srv-forest-cap {
+  position: absolute;
+  top: 3px;
+  width: 1.5px;
+  height: 7px;
+  border-radius: 1px;
+  z-index: 2;
+}
+
+.srv-forest-point {
+  position: absolute;
+  top: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid #0f1218;
+  z-index: 3;
+}
+
+.srv-forest-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--fg-secondary);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* P25 - P50 - P75 IQR Mini Distribution Bar */
+.srv-iqr-cell {
+  min-width: 124px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.srv-iqr-track {
+  position: relative;
+  width: 96px;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.srv-iqr-band {
+  position: absolute;
+  top: 1px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.38);
+}
+
+.srv-iqr-med {
+  position: absolute;
+  top: 0;
+  width: 2.5px;
+  height: 7px;
+  border-radius: 1px;
+  background: #f3f4f6;
+}
+
+/* Helicone Counterfactual Cache ROI Card */
+.srv-cache-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(260px, 1fr);
+  gap: 16px;
+  align-items: center;
+}
+
+@media (max-width: 920px) {
+  .srv-cache-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.srv-cost-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-1);
+  border: 1px solid var(--border-subtle);
+}
+
+.srv-cost-bar-row {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr) 74px;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+}
+
+/* Table Toolbar & Interactive Header */
+.srv-table-headbar {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.srv-table-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.srv-th-sort {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.12s ease;
+}
+
+.srv-th-sort:hover {
+  color: var(--fg-white);
+}
+
+/* Topbar Redline Summary Bar */
+.srv-redline-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Forensic Transcript Blocks in Session Drawer */
+.srv-turn-card {
+  padding: 10px 13px;
+  border-radius: 8px;
+  background: var(--bg-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.srv-turn-user {
+  background: rgba(59, 130, 246, 0.075);
+  border-color: rgba(59, 130, 246, 0.28);
+}
+
+.srv-turn-tool {
+  padding: 7px 11px;
+  background: var(--bg-1);
+  border-color: var(--border-subtle);
+}

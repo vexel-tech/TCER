@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ReportEnvelopeDto, TurnStat } from "./types";
 
 export function compactTelemetryNum(v: number): string {
@@ -10,11 +10,78 @@ export function compactTelemetryNum(v: number): string {
   return abs < 1 ? v.toFixed(2) : v.toFixed(1);
 }
 
-function shortAxisLabel(raw: string, fallbackIdx: number): string {
-  const s = (raw || "").trim();
+function stripMiddleDots(s: string): string {
+  return s.replace(/\s*\u00b7\s*/g, " / ").trim();
+}
+
+/**
+ * Estimates visual pixel width of a string rendered in 10px Google Sans / Noto Sans SC inside SVG viewBox coordinates.
+ */
+function estimateSvgTextWidth(text: string, fontSize = 10): number {
+  let width = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code > 0x2e7f) {
+      width += fontSize * 1.04;
+    } else if (/[A-Z@%MW]/.test(ch)) {
+      width += fontSize * 0.68;
+    } else if (/[0-9#$-]/.test(ch)) {
+      width += fontSize * 0.58;
+    } else {
+      width += fontSize * 0.54;
+    }
+  }
+  return width;
+}
+
+/**
+ * Truncates axis labels by visual column budget (CJK = 2 cols, ASCII = 1 col) so long Chinese titles stay compact.
+ */
+function shortAxisLabel(
+  raw: string,
+  fallbackIdx: number,
+  maxCols = 13,
+): string {
+  const s = stripMiddleDots(raw || "");
   if (!s) return `#${fallbackIdx + 1}`;
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s.slice(5);
-  return s.length > 9 ? `${s.slice(0, 8)}…` : s;
+  if (/^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}/.test(s)) {
+    return maxCols >= 11 ? s.slice(5, 16).replace("T", " ") : s.slice(5, 10);
+  }
+  let cols = 0;
+  let out = "";
+  const chars = Array.from(s);
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const w = (ch.codePointAt(0) ?? 0) > 0x2e7f ? 2 : 1;
+    if (cols + w > maxCols) {
+      return `${out.trimEnd()}…`;
+    }
+    out += ch;
+    cols += w;
+  }
+  return out;
+}
+
+function computeQuantile(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0];
+  const pos = (sorted.length - 1) * q;
+  const base = Math.floor(pos);
+  const rest = pos - base;
+  const next = sorted[Math.min(sorted.length - 1, base + 1)];
+  return sorted[base] + rest * (next - sorted[base]);
+}
+
+function computePercentileOverlay(values: number[]): PercentileOverlay | null {
+  const sorted = values.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+  if (sorted.length < 2) return null;
+  return {
+    p25: computeQuantile(sorted, 0.25),
+    p50: computeQuantile(sorted, 0.5),
+    p75: computeQuantile(sorted, 0.75),
+    p90: computeQuantile(sorted, 0.9),
+  };
 }
 
 /**
@@ -195,10 +262,13 @@ export function PulseOutlierStrip({
         </div>
       </div>
 
-      <div className="pulse-bars-track" role="region" aria-label={modeLabel || "异常脉冲条"}>
+      <div
+        className="pulse-bars-track"
+        role="region"
+        aria-label={modeLabel || "异常脉冲条"}
+      >
         {buckets.map((b, i) => {
           const v = Math.max(0, b.value);
-          // Square-root scale per Langfuse Pulse spec
           const sqrtPct = v > 0 ? Math.sqrt(v / maxV) * 100 : 0;
           const inSel =
             !activeRange || (i >= activeRange[0] && i <= activeRange[1]);
@@ -249,7 +319,7 @@ export function PulseOutlierStrip({
           <span className="pulse-hover-readout">
             <strong>{hovItem.label}</strong>
             <span>{formatValue(hovItem.value)}</span>
-            {hovItem.detail && <small>{hovItem.detail}</small>}
+            {hovItem.detail && <small>{stripMiddleDots(hovItem.detail)}</small>}
           </span>
         ) : selectedRange ? (
           <button
@@ -301,11 +371,103 @@ export interface SegmentLegendItem {
   color: string;
 }
 
+interface PlacedAxisTick {
+  idx: number;
+  x: number;
+  label: string;
+  anchor: "start" | "middle" | "end";
+  left: number;
+  right: number;
+}
+
+function selectNonCollidingAxisTicks(
+  count: number,
+  getRawLabel: (i: number) => string,
+  xAt: (i: number) => number,
+  plotW: number,
+  maxTicks?: number,
+): PlacedAxisTick[] {
+  if (count <= 0) return [];
+  if (count === 1) {
+    const label = shortAxisLabel(getRawLabel(0), 0, 18);
+    const w = estimateSvgTextWidth(label, 10);
+    const x = xAt(0);
+    return [
+      {
+        idx: 0,
+        x,
+        label,
+        anchor: "middle",
+        left: x - w / 2,
+        right: x + w / 2,
+      },
+    ];
+  }
+
+  const maxCols = count > 8 ? 11 : 13;
+  const candidates: PlacedAxisTick[] = [];
+  let totalW = 0;
+
+  for (let i = 0; i < count; i++) {
+    const label = shortAxisLabel(getRawLabel(i), i, maxCols);
+    const w = estimateSvgTextWidth(label, 10);
+    totalW += w;
+    const x = xAt(i);
+    const anchor: "start" | "middle" | "end" =
+      i === 0 ? "start" : i === count - 1 ? "end" : "middle";
+    const left =
+      anchor === "start" ? x : anchor === "end" ? x - w : x - w / 2;
+    const right =
+      anchor === "start" ? x + w : anchor === "end" ? x : x + w / 2;
+    candidates.push({ idx: i, x, label, anchor, left, right });
+  }
+
+  const avgW = totalW / count;
+  const minGapPx = 16;
+  const autoCap = Math.max(
+    2,
+    Math.min(10, Math.floor(plotW / Math.max(42, avgW + minGapPx + 4))),
+  );
+  const targetTicks = maxTicks
+    ? Math.max(2, Math.min(autoCap, maxTicks))
+    : autoCap;
+  const stride = Math.max(
+    1,
+    Math.ceil((count - 1) / Math.max(1, targetTicks - 1)),
+  );
+
+  const selected: PlacedAxisTick[] = [candidates[0]];
+  let nextTarget = stride;
+
+  for (let i = 1; i < count - 1; i++) {
+    if (i < nextTarget) continue;
+    const cand = candidates[i];
+    const prev = selected[selected.length - 1];
+    if (cand.left >= prev.right + minGapPx) {
+      selected.push(cand);
+      nextTarget = i + stride;
+    }
+  }
+
+  const last = candidates[count - 1];
+  const prev = selected[selected.length - 1];
+  if (last.left >= prev.right + minGapPx) {
+    selected.push(last);
+  } else if (selected.length > 1) {
+    const beforePrev = selected[selected.length - 2];
+    if (last.left >= beforePrev.right + minGapPx) {
+      selected[selected.length - 1] = last;
+    }
+  }
+
+  return selected;
+}
+
 /**
  * Interactive 2D Single / Dual-Axis Line & Distribution Chart:
  * - Supports Linear Insights P25–P75 interquartile shaded band + P50 median & P90 tail markers
- * - Supports Segment-colored points & legend
- * - Supports bidirectional hover sync with the table below
+ * - Deduplicates single-series title when `primary.label === title` and right-aligns P50/P90 stats
+ * - Enforces collision-free X-axis tick stride & visual truncation
  */
 export function MultiSeriesLineChart({
   title,
@@ -320,6 +482,7 @@ export function MultiSeriesLineChart({
   externalHoverIdx,
   onHoverIndexChange,
   height = 228,
+  maxTicks,
   emptyText = "暂无序列样本",
   onSelectIndex,
 }: {
@@ -335,6 +498,7 @@ export function MultiSeriesLineChart({
   externalHoverIdx?: number | null;
   onHoverIndexChange?: (idx: number | null) => void;
   height?: number;
+  maxTicks?: number;
   emptyText?: string;
   onSelectIndex?: (idx: number) => void;
 }) {
@@ -350,8 +514,7 @@ export function MultiSeriesLineChart({
   const hasSecondary = Boolean(
     secondary &&
       points.some(
-        (p) =>
-          p.y2 !== undefined && p.y2 !== null && Number.isFinite(p.y2),
+        (p) => p.y2 !== undefined && p.y2 !== null && Number.isFinite(p.y2),
       ),
   );
 
@@ -478,6 +641,14 @@ export function MultiSeriesLineChart({
   const fmt1 = primary.format ?? compactTelemetryNum;
   const fmt2 = secondary?.format ?? compactTelemetryNum;
 
+  const xTicks = selectNonCollidingAxisTicks(
+    points.length,
+    (i) => points[i]?.xLabel ?? "",
+    xAt,
+    plotW,
+    maxTicks,
+  );
+
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     const el = svgRef.current;
     if (!el || points.length === 0) return;
@@ -509,6 +680,44 @@ export function MultiSeriesLineChart({
   const hovX = hovPt && hoverIdx !== null ? xAt(hoverIdx) : 0;
   const hovLeftPct = hovPt && hoverIdx !== null ? (hovX / W) * 100 : 50;
 
+  const isSingleSeriesSameAsTitle =
+    !hasSecondary &&
+    (!segmentLegend || segmentLegend.length === 0) &&
+    typeof title === "string" &&
+    primary.label.trim() === title.trim();
+
+  const percentileBadges = percentiles ? (
+    <>
+      <span
+        className="chart-legend-item tcer-num"
+        style={{ color: "var(--fg-secondary)" }}
+        title={`四分位区间 P25 ${fmt1(percentiles.p25)} – P75 ${fmt1(percentiles.p75)}`}
+      >
+        P50{" "}
+        <strong style={{ color: "var(--fg-primary)", fontWeight: 600 }}>
+          {fmt1(percentiles.p50)}
+        </strong>
+      </span>
+      <span
+        className="chart-legend-item tcer-num"
+        style={{ color: "#f59e0b" }}
+        title="90% 分位长尾阈值线"
+      >
+        P90 <strong>{fmt1(percentiles.p90)}</strong>
+      </span>
+    </>
+  ) : medianY1 !== null ? (
+    <span
+      className="chart-legend-item tcer-num"
+      style={{ color: "var(--fg-secondary)" }}
+    >
+      P50{" "}
+      <strong style={{ color: "var(--fg-primary)", fontWeight: 600 }}>
+        {fmt1(medianY1)}
+      </strong>
+    </span>
+  ) : null;
+
   return (
     <div className="card" style={{ position: "relative" }}>
       <div className="card-header" style={{ marginBottom: 8 }}>
@@ -520,68 +729,80 @@ export function MultiSeriesLineChart({
             flexWrap: "wrap",
           }}
         >
-          <div className="card-title">{title}</div>
-          <div className="chart-legend-inline">
-            {segmentLegend && segmentLegend.length > 0 ? (
-              segmentLegend.map((seg) => (
-                <span key={seg.key} className="chart-legend-item">
-                  <span
-                    className="chart-legend-dot"
-                    style={{ background: seg.color }}
-                  />
-                  {seg.label}
+          <div className="card-title">
+            {isSingleSeriesSameAsTitle && (
+              <span
+                className="chart-legend-dot"
+                style={{ background: primary.color }}
+              />
+            )}
+            <span>{title}</span>
+            {isSingleSeriesSameAsTitle &&
+              primary.unit &&
+              typeof title === "string" &&
+              !title.includes(primary.unit) && (
+                <span
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 500,
+                    color: "var(--fg-muted)",
+                  }}
+                >
+                  ({primary.unit})
                 </span>
-              ))
-            ) : (
-              <>
-                <span className="chart-legend-item">
-                  <span
-                    className="chart-legend-dot"
-                    style={{ background: primary.color }}
-                  />
-                  {primary.label}
-                </span>
-                {hasSecondary && secondary && (
+              )}
+          </div>
+
+          {!isSingleSeriesSameAsTitle && (
+            <div className="chart-legend-inline">
+              {segmentLegend && segmentLegend.length > 0 ? (
+                segmentLegend.map((seg) => (
+                  <span key={seg.key} className="chart-legend-item">
+                    <span
+                      className="chart-legend-dot"
+                      style={{ background: seg.color }}
+                    />
+                    {seg.label}
+                  </span>
+                ))
+              ) : (
+                <>
                   <span className="chart-legend-item">
                     <span
                       className="chart-legend-dot"
-                      style={{ background: secondary.color }}
+                      style={{ background: primary.color }}
                     />
-                    {secondary.label}
+                    {primary.label}
                   </span>
-                )}
-              </>
-            )}
-            {percentiles ? (
-              <>
-                <span
-                  className="chart-legend-item tcer-num"
-                  style={{ color: "var(--fg-muted)" }}
-                  title={`四分位区间 P25 ${fmt1(percentiles.p25)} – P75 ${fmt1(percentiles.p75)}`}
-                >
-                  P50 {fmt1(percentiles.p50)}
-                </span>
-                <span
-                  className="chart-legend-item tcer-num"
-                  style={{ color: "#f59e0b" }}
-                  title="90% 分位长尾阈值线"
-                >
-                  P90 {fmt1(percentiles.p90)}
-                </span>
-              </>
-            ) : (
-              medianY1 !== null && (
-                <span
-                  className="chart-legend-item tcer-num"
-                  style={{ color: "var(--fg-muted)" }}
-                >
-                  P50 {fmt1(medianY1)}
-                </span>
-              )
-            )}
-          </div>
+                  {hasSecondary && secondary && (
+                    <span className="chart-legend-item">
+                      <span
+                        className="chart-legend-dot"
+                        style={{ background: secondary.color }}
+                      />
+                      {secondary.label}
+                    </span>
+                  )}
+                </>
+              )}
+              {headerRight ? percentileBadges : null}
+            </div>
+          )}
         </div>
-        {headerRight}
+
+        <div
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          {(isSingleSeriesSameAsTitle || !headerRight) && percentileBadges && (
+            <div className="chart-legend-inline">{percentileBadges}</div>
+          )}
+          {headerRight}
+        </div>
       </div>
 
       <div style={{ position: "relative" }}>
@@ -609,7 +830,11 @@ export function MultiSeriesLineChart({
           <defs>
             <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor={primary.color} stopOpacity={0.22} />
-              <stop offset="100%" stopColor={primary.color} stopOpacity={0.01} />
+              <stop
+                offset="100%"
+                stopColor={primary.color}
+                stopOpacity={0.01}
+              />
             </linearGradient>
           </defs>
 
@@ -684,6 +909,7 @@ export function MultiSeriesLineChart({
                   y={y1At(medianY1) + 3}
                   fill="#8b95a5"
                   fontSize={9.5}
+                  style={{ fontVariantNumeric: "tabular-nums" }}
                 >
                   P50
                 </text>
@@ -692,45 +918,59 @@ export function MultiSeriesLineChart({
           )}
 
           {/* P90 Long-Tail Threshold Reference Line */}
-          {percentiles && percentiles.p90 > percentiles.p50 && (
-            <g>
-              <line
-                x1={padL}
-                x2={W - padR}
-                y1={y1At(percentiles.p90)}
-                y2={y1At(percentiles.p90)}
-                stroke="#f59e0b"
-                strokeDasharray="3 3"
-                strokeOpacity={0.62}
-                strokeWidth={1.1}
-              />
-              {!hasSecondary && (
-                <text
-                  x={W - padR + 4}
-                  y={y1At(percentiles.p90) + 3}
-                  fill="#f59e0b"
-                  fontSize={9.5}
-                >
-                  P90
-                </text>
-              )}
-            </g>
-          )}
+          {percentiles &&
+            percentiles.p90 > percentiles.p50 &&
+            (!medianY1 ||
+              Math.abs(y1At(percentiles.p90) - y1At(medianY1)) >= 11) && (
+              <g>
+                <line
+                  x1={padL}
+                  x2={W - padR}
+                  y1={y1At(percentiles.p90)}
+                  y2={y1At(percentiles.p90)}
+                  stroke="#f59e0b"
+                  strokeDasharray="3 3"
+                  strokeOpacity={0.62}
+                  strokeWidth={1.1}
+                />
+                {!hasSecondary && (
+                  <text
+                    x={W - padR + 4}
+                    y={y1At(percentiles.p90) + 3}
+                    fill="#f59e0b"
+                    fontSize={9.5}
+                    style={{ fontVariantNumeric: "tabular-nums" }}
+                  >
+                    P90
+                  </text>
+                )}
+              </g>
+            )}
 
           {/* Compaction vertical markers */}
           {points.map((p, i) =>
             p.marker === "compaction" ? (
-              <line
-                key={`comp-${i}`}
-                x1={xAt(i)}
-                x2={xAt(i)}
-                y1={padT}
-                y2={padT + plotH}
-                stroke="#22d3ee"
-                strokeDasharray="3 3"
-                strokeOpacity={0.65}
-                strokeWidth={1.2}
-              />
+              <g key={`comp-${i}`}>
+                <line
+                  x1={xAt(i)}
+                  x2={xAt(i)}
+                  y1={padT}
+                  y2={padT + plotH}
+                  stroke="#0a0c10"
+                  strokeOpacity={0.8}
+                  strokeWidth={3}
+                />
+                <line
+                  x1={xAt(i)}
+                  x2={xAt(i)}
+                  y1={padT}
+                  y2={padT + plotH}
+                  stroke="#22d3ee"
+                  strokeDasharray="3 3"
+                  strokeOpacity={0.9}
+                  strokeWidth={1.5}
+                />
+              </g>
             ) : null,
           )}
 
@@ -741,7 +981,9 @@ export function MultiSeriesLineChart({
               d={line1}
               fill="none"
               stroke={primary.color}
-              strokeOpacity={segmentLegend && segmentLegend.length > 0 ? 0.55 : 1}
+              strokeOpacity={
+                segmentLegend && segmentLegend.length > 0 ? 0.55 : 1
+              }
               strokeWidth={1.95}
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -824,41 +1066,20 @@ export function MultiSeriesLineChart({
               );
             })}
 
-          {/* X-axis sparse labels */}
-          {points.map((p, i) => {
-            const stride = Math.max(1, Math.ceil(points.length / 8));
-            const showLbl =
-              points.length <= 9 ||
-              i % stride === 0 ||
-              i === points.length - 1;
-            if (!showLbl) return null;
-            if (
-              i !== points.length - 1 &&
-              points.length > 9 &&
-              points.length - 1 - i < Math.ceil(stride * 0.6)
-            ) {
-              return null;
-            }
-            return (
-              <text
-                key={`xl-${i}`}
-                x={xAt(i)}
-                y={H - 8}
-                textAnchor={
-                  i === 0 && points.length > 1
-                    ? "start"
-                    : i === points.length - 1 && points.length > 1
-                      ? "end"
-                      : "middle"
-                }
-                fill="#768194"
-                fontSize={10}
-                style={{ fontVariantNumeric: "tabular-nums" }}
-              >
-                {shortAxisLabel(p.xLabel, i)}
-              </text>
-            );
-          })}
+          {/* Collision-free X-axis ticks */}
+          {xTicks.map((tick) => (
+            <text
+              key={`xl-${tick.idx}`}
+              x={tick.x}
+              y={H - 8}
+              textAnchor={tick.anchor}
+              fill="#768194"
+              fontSize={10}
+              style={{ fontVariantNumeric: "tabular-nums" }}
+            >
+              {tick.label}
+            </text>
+          ))}
         </svg>
 
         {/* Floating HUD Tooltip inside chart bounds */}
@@ -876,10 +1097,13 @@ export function MultiSeriesLineChart({
                   : undefined,
             }}
           >
-            <div className="chart-hud-title">{hovPt.title}</div>
+            <div className="chart-hud-title">{stripMiddleDots(hovPt.title)}</div>
             {(hovPt.subtitle || hovPt.segmentLabel) && (
               <div className="chart-hud-sub">
-                {[hovPt.segmentLabel, hovPt.subtitle].filter(Boolean).join("  ")}
+                {[hovPt.segmentLabel, hovPt.subtitle]
+                  .filter(Boolean)
+                  .map((x) => stripMiddleDots(String(x)))
+                  .join("  ")}
               </div>
             )}
             <div className="chart-hud-row">
@@ -925,7 +1149,7 @@ export function MultiSeriesLineChart({
               )}
             {hovPt.extraLines?.map((line, li) => (
               <div key={li} className="chart-hud-sub">
-                {line}
+                {stripMiddleDots(line)}
               </div>
             ))}
           </div>
@@ -936,19 +1160,40 @@ export function MultiSeriesLineChart({
 }
 
 /**
- * Synchronized multi-turn Token Stacked Bar + Error/Compaction Timeline.
+ * Synchronized multi-turn Token Stacked Bar + High-Contrast Compaction Pill/Flag + Optional CHR% Overlay Line.
  */
 export function TurnTimelineChart({
   turns,
   compactionTurns = [],
+  showChrOverlay = true,
   onSelectTurn,
 }: {
   turns: TurnStat[];
   compactionTurns?: number[];
+  showChrOverlay?: boolean;
   onSelectTurn?: (turnIndex: number) => void;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [chrVisible, setChrVisible] = useState<boolean>(showChrOverlay);
+
+  useEffect(() => {
+    setChrVisible(showChrOverlay);
+  }, [showChrOverlay]);
+
   const compSet = useMemo(() => new Set(compactionTurns), [compactionTurns]);
+
+  const chrByTurn = useMemo(() => {
+    if (!turns) return [];
+    return turns.map((t) => {
+      const gross = t.input_tokens + t.cache_write + t.cache_read;
+      return gross > 0 ? (t.cache_read / gross) * 100 : null;
+    });
+  }, [turns]);
+
+  const hasChrSeries = useMemo(
+    () => chrByTurn.filter((v): v is number => v !== null).length >= 2,
+    [chrByTurn],
+  );
 
   if (!turns || turns.length === 0) {
     return (
@@ -965,18 +1210,85 @@ export function TurnTimelineChart({
     ),
   );
 
+  const showChr = chrVisible && hasChrSeries;
+  const hasCompAny = turns.some((t) => compSet.has(t.turn));
+
   const W = 880;
-  const H = 216;
+  const H = 236;
   const padL = 54;
-  const padR = 18;
-  const padT = 16;
+  const padR = showChr ? 44 : 18;
+  const padT = hasCompAny ? 30 : 20;
   const padB = 26;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
   const barStep = plotW / Math.max(turns.length, 1);
-  const barW = Math.max(3, Math.min(24, barStep * 0.7));
+  const barW = Math.max(3, Math.min(26, barStep * 0.68));
+
+  const barCenterAt = (i: number) => padL + i * barStep + barStep / 2;
+
+  const xTicks = selectNonCollidingAxisTicks(
+    turns.length,
+    (i) => `#${turns[i].turn + 1}`,
+    barCenterAt,
+    plotW,
+    14,
+  );
+
+  const chrPts = showChr
+    ? chrByTurn
+        .map((val, i) =>
+          val !== null
+            ? {
+                x: barCenterAt(i),
+                y: padT + plotH * (1 - Math.max(0, Math.min(1, val / 100))),
+                val,
+                idx: i,
+              }
+            : null,
+        )
+        .filter(
+          (x): x is { x: number; y: number; val: number; idx: number } =>
+            x !== null,
+        )
+    : [];
+
+  const chrPath = chrPts
+    .map(
+      (pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`,
+    )
+    .join(" ");
+
+  // De-collide top compaction flag pills if multiple adjacent turns compact
+  const compactionFlags: {
+    idx: number;
+    cx: number;
+    pillX: number;
+    pillY: number;
+  }[] = [];
+  let lastFlagRight = -999;
+  let lastFlagRow = 0;
+  const pillW = 34;
+  const pillH = 15;
+  turns.forEach((t, i) => {
+    if (!compSet.has(t.turn)) return;
+    const cx = barCenterAt(i);
+    const pillX = Math.max(
+      padL + 1,
+      Math.min(W - padR - pillW - 1, cx - pillW / 2),
+    );
+    let row = 0;
+    if (pillX < lastFlagRight + 4) {
+      row = lastFlagRow === 0 ? 1 : 0;
+    }
+    const pillY = row === 0 ? 4 : 13;
+    lastFlagRight = pillX + pillW;
+    lastFlagRow = row;
+    compactionFlags.push({ idx: i, cx, pillX, pillY });
+  });
 
   const hovered = hoverIdx !== null ? turns[hoverIdx] : null;
+  const hoveredChr = hoverIdx !== null ? chrByTurn[hoverIdx] : null;
+  const hoveredComp = hovered ? compSet.has(hovered.turn) : false;
   const hovLeftPct =
     hoverIdx !== null ? ((padL + hoverIdx * barStep) / W) * 100 : 50;
 
@@ -1020,14 +1332,53 @@ export function TurnTimelineChart({
             />
             报错
           </span>
-          {compactionTurns.length > 0 && (
+          {(compactionTurns.length > 0 || hasCompAny) && (
             <span className="chart-legend-item">
               <span
-                className="chart-legend-dot"
-                style={{ background: "#22d3ee" }}
+                style={{
+                  display: "inline-block",
+                  width: 9,
+                  height: 9,
+                  borderRadius: 2,
+                  background: "#083344",
+                  border: "1.2px solid #22d3ee",
+                  flexShrink: 0,
+                }}
               />
               压缩
             </span>
+          )}
+          {hasChrSeries && (
+            <button
+              type="button"
+              className="btn-link tcer-num"
+              onClick={() => setChrVisible((v) => !v)}
+              title="切换逐回合缓存命中率折线叠加"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                padding: "2px 7px",
+                borderRadius: 999,
+                border: chrVisible
+                  ? "1px solid rgba(250, 204, 21, 0.38)"
+                  : "1px solid var(--border-subtle)",
+                background: chrVisible
+                  ? "rgba(234, 179, 8, 0.12)"
+                  : "rgba(255, 255, 255, 0.03)",
+                color: chrVisible ? "#fde047" : "var(--fg-muted)",
+              }}
+            >
+              <span
+                style={{
+                  width: 9,
+                  height: 2,
+                  background: chrVisible ? "#fde047" : "#687282",
+                  borderRadius: 1,
+                }}
+              />
+              命中率线
+            </button>
           )}
         </div>
       </div>
@@ -1035,7 +1386,7 @@ export function TurnTimelineChart({
       <div style={{ position: "relative" }}>
         <svg
           viewBox={`0 0 ${W} ${H}`}
-          style={{ width: "100%", maxHeight: 230, display: "block" }}
+          style={{ width: "100%", maxHeight: 246, display: "block" }}
         >
           {[0, 0.5, 1].map((frac) => {
             const y = padT + plotH * (1 - frac);
@@ -1058,10 +1409,23 @@ export function TurnTimelineChart({
                 >
                   {compactTelemetryNum(Math.round(maxTok * frac))}
                 </text>
+                {showChr && (
+                  <text
+                    x={W - padR + 7}
+                    y={y + 3.5}
+                    textAnchor="start"
+                    fill="#a1883c"
+                    fontSize={9.5}
+                    style={{ fontVariantNumeric: "tabular-nums" }}
+                  >
+                    {Math.round(frac * 100)}%
+                  </text>
+                )}
               </g>
             );
           })}
 
+          {/* Column backdrops + stacked Token bars */}
           {turns.map((t, i) => {
             const x = padL + i * barStep + (barStep - barW) / 2;
             const hCr = (t.cache_read / maxTok) * plotH;
@@ -1076,70 +1440,192 @@ export function TurnTimelineChart({
             const yOut = (curY -= hOut);
 
             const isComp = compSet.has(t.turn);
+            const isHov = hoverIdx === i;
+
             return (
-              <g
-                key={`${t.turn}-${i}`}
-                style={{ cursor: onSelectTurn ? "pointer" : "default" }}
-                onMouseEnter={() => setHoverIdx(i)}
-                onMouseLeave={() => setHoverIdx(null)}
-                onClick={() => onSelectTurn?.(t.turn)}
-              >
-                <rect
-                  x={padL + i * barStep}
-                  y={padT}
-                  width={barStep}
-                  height={plotH}
-                  fill={
-                    hoverIdx === i ? "rgba(255,255,255,0.055)" : "transparent"
-                  }
-                />
+              <g key={`bar-${t.turn}-${i}`}>
+                {(isComp || isHov) && (
+                  <rect
+                    x={padL + i * barStep}
+                    y={padT}
+                    width={barStep}
+                    height={plotH}
+                    fill={
+                      isComp
+                        ? isHov
+                          ? "rgba(34, 211, 238, 0.16)"
+                          : "rgba(34, 211, 238, 0.085)"
+                        : "rgba(255, 255, 255, 0.055)"
+                    }
+                  />
+                )}
                 {hCr > 0 && (
-                  <rect x={x} y={yCr} width={barW} height={hCr} fill="#10b981" />
+                  <rect
+                    x={x}
+                    y={yCr}
+                    width={barW}
+                    height={hCr}
+                    fill="#10b981"
+                  />
                 )}
                 {hCw > 0 && (
-                  <rect x={x} y={yCw} width={barW} height={hCw} fill="#f59e0b" />
+                  <rect
+                    x={x}
+                    y={yCw}
+                    width={barW}
+                    height={hCw}
+                    fill="#f59e0b"
+                  />
                 )}
                 {hIn > 0 && (
-                  <rect x={x} y={yIn} width={barW} height={hIn} fill="#3b82f6" />
+                  <rect
+                    x={x}
+                    y={yIn}
+                    width={barW}
+                    height={hIn}
+                    fill="#3b82f6"
+                  />
                 )}
                 {hOut > 0 && (
-                  <rect x={x} y={yOut} width={barW} height={hOut} fill="#38bdf8" />
+                  <rect
+                    x={x}
+                    y={yOut}
+                    width={barW}
+                    height={hOut}
+                    fill="#38bdf8"
+                  />
                 )}
                 {t.errors > 0 && (
                   <circle
-                    cx={x + barW / 2}
+                    cx={isComp ? x + barW / 2 + Math.min(8, barW * 0.35) : x + barW / 2}
                     cy={Math.max(padT + 5, yOut - 6)}
-                    r={3.3}
+                    r={3.6}
                     fill="#ef4444"
-                  />
-                )}
-                {isComp && (
-                  <line
-                    x1={x + barW / 2}
-                    x2={x + barW / 2}
-                    y1={padT}
-                    y2={padT + plotH}
-                    stroke="#22d3ee"
-                    strokeDasharray="3 3"
+                    stroke="#0a0c10"
                     strokeWidth={1.3}
                   />
-                )}
-                {(turns.length <= 24 ||
-                  i % Math.ceil(turns.length / 14) === 0) && (
-                  <text
-                    x={x + barW / 2}
-                    y={H - 7}
-                    textAnchor="middle"
-                    fill="#768194"
-                    fontSize={10}
-                    style={{ fontVariantNumeric: "tabular-nums" }}
-                  >
-                    #{t.turn + 1}
-                  </text>
                 )}
               </g>
             );
           })}
+
+          {/* Optional CHR% overlay line with dark halo for crisp contrast over stacked bars */}
+          {showChr && chrPts.length > 1 && (
+            <g pointerEvents="none">
+              <path
+                d={chrPath}
+                fill="none"
+                stroke="#0a0c10"
+                strokeOpacity={0.82}
+                strokeWidth={3.4}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <path
+                d={chrPath}
+                fill="none"
+                stroke="#fde047"
+                strokeOpacity={0.92}
+                strokeWidth={1.65}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              {turns.length <= 36 &&
+                chrPts.map((pt) => (
+                  <circle
+                    key={`chr-dot-${pt.idx}`}
+                    cx={pt.x}
+                    cy={pt.y}
+                    r={hoverIdx === pt.idx ? 3.5 : 2.1}
+                    fill="#fde047"
+                    stroke="#0a0c10"
+                    strokeWidth={1.1}
+                  />
+                ))}
+            </g>
+          )}
+
+          {/* High-contrast Compaction vertical markers + Top `压缩` flag pills (drawn ABOVE orange cache-write bars) */}
+          {compactionFlags.map((flag) => (
+            <g key={`comp-flag-${flag.idx}`} pointerEvents="none">
+              <line
+                x1={flag.cx}
+                x2={flag.cx}
+                y1={flag.pillY + pillH}
+                y2={padT + plotH}
+                stroke="#0a0c10"
+                strokeOpacity={0.88}
+                strokeWidth={3.8}
+              />
+              <line
+                x1={flag.cx}
+                x2={flag.cx}
+                y1={flag.pillY + pillH}
+                y2={padT + plotH}
+                stroke="#67e8f9"
+                strokeDasharray="4 3"
+                strokeWidth={1.95}
+              />
+              <polygon
+                points={`${flag.cx - 3.5},${flag.pillY + pillH} ${flag.cx + 3.5},${flag.pillY + pillH} ${flag.cx},${flag.pillY + pillH + 4.5}`}
+                fill="#22d3ee"
+              />
+              <rect
+                x={flag.pillX}
+                y={flag.pillY}
+                width={pillW}
+                height={pillH}
+                rx={4}
+                fill="#083344"
+                stroke="#22d3ee"
+                strokeWidth={1.2}
+              />
+              <text
+                x={flag.pillX + pillW / 2}
+                y={flag.pillY + pillH / 2 + 3.2}
+                textAnchor="middle"
+                fill="#ecfeff"
+                fontSize={9.5}
+                fontWeight={650}
+              >
+                压缩
+              </text>
+            </g>
+          ))}
+
+          {/* Collision-free X-axis turn labels */}
+          {xTicks.map((tick) => (
+            <text
+              key={`tx-${tick.idx}`}
+              x={tick.x}
+              y={H - 7}
+              textAnchor="middle"
+              fill={
+                compSet.has(turns[tick.idx].turn) ? "#67e8f9" : "#768194"
+              }
+              fontSize={10}
+              fontWeight={compSet.has(turns[tick.idx].turn) ? 600 : 400}
+              style={{ fontVariantNumeric: "tabular-nums" }}
+            >
+              {tick.label}
+            </text>
+          ))}
+
+          {/* Full-column pointer hit targets */}
+          {turns.map((t, i) => (
+            <rect
+              key={`hit-${t.turn}-${i}`}
+              x={padL + i * barStep}
+              y={0}
+              width={barStep}
+              height={H}
+              fill="transparent"
+              style={{ cursor: onSelectTurn ? "pointer" : "default" }}
+              onMouseEnter={() => setHoverIdx(i)}
+              onMouseLeave={() => setHoverIdx(null)}
+              onClick={() => onSelectTurn?.(t.turn)}
+            />
+          ))}
         </svg>
 
         {hovered && (
@@ -1156,9 +1642,33 @@ export function TurnTimelineChart({
                   : undefined,
             }}
           >
-            <div className="chart-hud-title">
-              回合 #{hovered.turn + 1}
-              {hovered.user_turn !== null ? ` (U${hovered.user_turn})` : ""}
+            <div
+              className="chart-hud-title"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+              }}
+            >
+              <span>
+                回合 #{hovered.turn + 1}
+                {hovered.user_turn !== null ? ` (U${hovered.user_turn})` : ""}
+              </span>
+              {hoveredComp && (
+                <span
+                  style={{
+                    fontSize: 10,
+                    padding: "0.5px 5px",
+                    borderRadius: 4,
+                    background: "rgba(8, 51, 68, 0.95)",
+                    border: "1px solid #22d3ee",
+                    color: "#67e8f9",
+                  }}
+                >
+                  上下文压缩
+                </span>
+              )}
             </div>
             {hovered.model && (
               <div className="chart-hud-sub">{hovered.model}</div>
@@ -1177,6 +1687,14 @@ export function TurnTimelineChart({
                 {compactTelemetryNum(hovered.output_tokens)}
               </strong>
             </div>
+            {hoveredChr !== null && (
+              <div className="chart-hud-row">
+                <span>缓存命中率</span>
+                <strong style={{ color: "#fde047" }}>
+                  {hoveredChr.toFixed(1)}%
+                </strong>
+              </div>
+            )}
             {(hovered.duration_ms !== null ||
               hovered.tool_calls > 0 ||
               hovered.errors > 0) && (
@@ -1200,31 +1718,64 @@ export function TurnTimelineChart({
 }
 
 /**
- * 2D Time-Series / Session Trend Line & Area Chart with Median Reference Line.
+ * 2D Time-Series / Session Trend Line & Area Chart with Right-Aligned P50/P90 Quantiles & Zero Header Duplication.
  */
 export function SessionTrendChart({
   title,
   points,
   unit = "",
   color = "#3b82f6",
+  formatValue,
+  height = 208,
+  maxTicks,
   onSelectIndex,
 }: {
   title: string;
-  points: { label: string; value: number; sub?: string }[];
+  points: {
+    label: string;
+    value: number;
+    sub?: string;
+    title?: string;
+    marker?: "error" | "compaction" | null;
+    pointColor?: string;
+  }[];
   unit?: string;
   color?: string;
+  formatValue?: (v: number) => string;
+  height?: number;
+  maxTicks?: number;
   onSelectIndex?: (idx: number) => void;
 }) {
   const linePts: LineSeriesPoint[] = useMemo(
     () =>
       points.map((p, i) => ({
         xLabel: p.label || `#${i + 1}`,
-        title: p.label || `#${i + 1}`,
+        title: p.title || p.label || `#${i + 1}`,
         subtitle: p.sub,
         y1: p.value,
+        marker: p.marker,
+        pointColor: p.pointColor,
       })),
     [points],
   );
+
+  const percentiles = useMemo(
+    () => computePercentileOverlay(points.map((p) => p.value)),
+    [points],
+  );
+
+  const resolvedFormat = useMemo(() => {
+    if (formatValue) return formatValue;
+    if (unit === "USD" || unit === "$") {
+      return (v: number) =>
+        !Number.isFinite(v)
+          ? "-"
+          : Math.abs(v) < 1
+            ? `$${v.toFixed(2)}`
+            : `$${compactTelemetryNum(v)}`;
+    }
+    return undefined;
+  }, [formatValue, unit]);
 
   return (
     <MultiSeriesLineChart
@@ -1233,10 +1784,13 @@ export function SessionTrendChart({
       primary={{
         label: title,
         color,
-        unit,
+        unit: unit === "USD" || unit === "$" ? undefined : unit,
+        format: resolvedFormat,
       }}
       showMedian
-      height={208}
+      percentiles={percentiles}
+      height={height}
+      maxTicks={maxTicks}
       onSelectIndex={onSelectIndex}
     />
   );
@@ -1257,20 +1811,20 @@ const CORR_AXES: {
   },
   {
     key: "chr",
-    label: "缓存命中率",
+    label: "缓存命中率 (%)",
     shortLabel: "缓存率",
     get: (e) => (e.report.chr !== null ? e.report.chr * 100 : null),
   },
   {
     key: "churn",
-    label: "自返工率",
+    label: "自返工率 (%)",
     shortLabel: "返工率",
     get: (e) =>
       e.report.churn_ratio !== null ? e.report.churn_ratio * 100 : null,
   },
   {
     key: "rbw",
-    label: "先读后写率",
+    label: "先读后写率 (%)",
     shortLabel: "读后写",
     get: (e) =>
       e.report.read_before_write !== null
@@ -1279,7 +1833,7 @@ const CORR_AXES: {
   },
   {
     key: "err",
-    label: "工具错误率",
+    label: "工具错误率 (%)",
     shortLabel: "错误率",
     get: (e) =>
       e.report.tool_error_rate !== null ? e.report.tool_error_rate * 100 : null,
@@ -1306,12 +1860,14 @@ function pearson(xs: number[], ys: number[]): number | null {
 }
 
 /**
- * Interactive Pearson Correlation Heatmap + Linked 2D Scatter Drill-Down.
+ * Interactive Pearson Correlation Heatmap + Linked 2D Quadrant Bubble Scatter Drill-Down.
  */
 export function CorrelationMatrixChart({
   sessions,
+  onSelectSession,
 }: {
   sessions: ReportEnvelopeDto[];
+  onSelectSession?: (sessionIndex: number) => void;
 }) {
   const [pair, setPair] = useState<[string, string]>(["cost", "tcer"]);
 
@@ -1352,7 +1908,15 @@ export function CorrelationMatrixChart({
   const rVal = matrix[yAxis.key]?.[xAxis.key] ?? null;
 
   const scatterPts = useMemo(() => {
-    const pts: { x: number; y: number; label: string }[] = [];
+    const pts: {
+      origIdx: number;
+      x: number;
+      y: number;
+      tokens: number;
+      anomaly: boolean;
+      label: string;
+      sub: string;
+    }[] = [];
     sessions.forEach((s, idx) => {
       const vx = xAxis.get(s);
       const vy = yAxis.get(s);
@@ -1362,10 +1926,24 @@ export function CorrelationMatrixChart({
         Number.isFinite(vx) &&
         Number.isFinite(vy)
       ) {
+        const u = s.report.usage;
+        const totTok =
+          u.input_tokens +
+          u.cache_creation_input_tokens +
+          u.cache_read_input_tokens +
+          u.output_tokens;
+        const hasAnom =
+          (s.economics?.anomaly_flags?.length ?? 0) > 0 ||
+          (s.report.tool_error_rate ?? 0) > 0.15 ||
+          (s.report.churn_ratio ?? 0) > 0.35;
         pts.push({
+          origIdx: idx,
           x: vx,
           y: vy,
+          tokens: totTok,
+          anomaly: hasAnom,
           label: s.report.meta.title || `#${idx + 1}`,
+          sub: `$${s.report.cost.toFixed(2)}  净增 ${s.report.net_loc ?? 0} 行`,
         });
       }
     });
@@ -1394,6 +1972,9 @@ export function CorrelationMatrixChart({
       <div className="card">
         <div className="card-header">
           <h3 className="card-title">相关性矩阵</h3>
+          <span style={{ fontSize: 11, color: "var(--fg-muted)" }}>
+            点击单元格联动右侧象限散点
+          </span>
         </div>
         <div className="data-table-wrap">
           <table
@@ -1477,33 +2058,95 @@ export function CorrelationMatrixChart({
         points={scatterPts.map((p) => ({
           x: p.x,
           y: p.y,
-          size: 5.5,
+          tokens: p.tokens,
+          anomaly: p.anomaly,
           label: p.label,
+          sub: p.sub,
         }))}
+        onSelectPoint={
+          onSelectSession
+            ? (ptIdx) => {
+                const target = scatterPts[ptIdx];
+                if (target) onSelectSession(target.origIdx);
+              }
+            : undefined
+        }
       />
     </div>
   );
 }
 
+export interface ScatterPointItem {
+  x: number;
+  y: number;
+  size?: number;
+  tokens?: number;
+  label: string;
+  sub?: string;
+  tone?: string;
+  anomaly?: boolean;
+  hasAnomaly?: boolean;
+}
+
+function shortAxisTag(axisLabel: string): string {
+  const clean = axisLabel.replace(/\s*\([^)]*\)\s*/g, "").trim();
+  return clean.length > 5 ? clean.slice(0, 5) : clean || "指标";
+}
+
+function deriveQuadrantLabels(xLabel: string, yLabel: string): {
+  topLeft: string;
+  topRight: string;
+  bottomLeft: string;
+  bottomRight: string;
+} {
+  const isCostX = /成本|费用|支出|\$|USD/i.test(xLabel);
+  const isOutputY = /TCER|产出|净增|回报|行数/i.test(yLabel);
+  if (isCostX && isOutputY) {
+    return {
+      topLeft: "低成本 / 高产出",
+      topRight: "高投入 / 高产出",
+      bottomLeft: "低投入 / 低产出",
+      bottomRight: "高成本 / 低产出",
+    };
+  }
+  const sx = shortAxisTag(xLabel);
+  const sy = shortAxisTag(yLabel);
+  return {
+    topLeft: `低${sx} / 高${sy}`,
+    topRight: `高${sx} / 高${sy}`,
+    bottomLeft: `低${sx} / 低${sy}`,
+    bottomRight: `高${sx} / 低${sy}`,
+  };
+}
+
 /**
- * Shared 2D Bubble / Scatter Plot with Constrained Aspect Ratio & Floating Hover HUD.
+ * Shared 2D Bubble / Scatter Plot with P50 x P50 Quadrant Crosshairs, Token-Scaled Radii, Anomaly Rings & Click Drill-Down.
  */
 export function BubbleScatterChart({
   title,
   xLabel,
   yLabel,
   points,
+  showQuadrants = true,
+  quadrantLabels,
+  xFormat = compactTelemetryNum,
+  yFormat = compactTelemetryNum,
+  onSelectPoint,
 }: {
   title: string;
   xLabel: string;
   yLabel: string;
-  points: {
-    x: number;
-    y: number;
-    size?: number;
-    label: string;
-    tone?: string;
-  }[];
+  points: ScatterPointItem[];
+  showQuadrants?: boolean;
+  quadrantLabels?: {
+    topLeft?: string;
+    topRight?: string;
+    bottomLeft?: string;
+    bottomRight?: string;
+  };
+  xFormat?: (v: number) => string;
+  yFormat?: (v: number) => string;
+  onSelectPoint?: (index: number) => void;
 }) {
   const [hover, setHover] = useState<number | null>(null);
 
@@ -1515,37 +2158,72 @@ export function BubbleScatterChart({
     );
   }
 
-  const xs = points.map((p) => p.x);
-  const ys = points.map((p) => p.y);
+  const xs = points.map((p) => (Number.isFinite(p.x) ? p.x : 0));
+  const ys = points.map((p) => (Number.isFinite(p.y) ? p.y : 0));
   const rawMinX = Math.min(...xs);
   const rawMaxX = Math.max(...xs);
-  const spanX = Math.max(1e-6, rawMaxX - rawMinX);
-  const minX = rawMinX - spanX * 0.16;
-  const maxX = rawMaxX + spanX * 0.18;
+  const spanX =
+    rawMaxX === rawMinX
+      ? Math.max(1, Math.abs(rawMaxX) * 0.25)
+      : rawMaxX - rawMinX;
+  const minX = rawMinX - spanX * 0.18;
+  const maxX = rawMaxX + spanX * 0.2;
 
   const rawMinY = Math.min(...ys);
   const rawMaxY = Math.max(...ys);
-  const spanY = Math.max(1e-6, rawMaxY - rawMinY);
-  const minY = rawMinY - spanY * 0.18;
-  const maxY = rawMaxY + spanY * 0.2;
+  const spanY =
+    rawMaxY === rawMinY
+      ? Math.max(1, Math.abs(rawMaxY) * 0.25)
+      : rawMaxY - rawMinY;
+  const minY = rawMinY - spanY * 0.2;
+  const maxY = rawMaxY + spanY * 0.22;
+
+  const sortedX = [...xs].sort((a, b) => a - b);
+  const sortedY = [...ys].sort((a, b) => a - b);
+  const medX = computeQuantile(sortedX, 0.5);
+  const medY = computeQuantile(sortedY, 0.5);
+  const drawQuadrants = showQuadrants && points.length >= 3;
+
+  const hasTokenField = points.some(
+    (p) => typeof p.tokens === "number" && p.tokens > 0,
+  );
+  const maxTokenVal = hasTokenField
+    ? Math.max(1, ...points.map((p) => Math.max(0, p.tokens ?? 0)))
+    : 1;
+  const maxRawSize = Math.max(0, ...points.map((p) => p.size ?? 0));
+  const sizeIsVolume = !hasTokenField && maxRawSize > 32;
+  const hasAnyAnomaly = points.some((p) => Boolean(p.anomaly || p.hasAnomaly));
 
   const W = 820;
-  const H = 236;
+  const H = 246;
   const padL = 58;
-  const padR = 24;
-  const padT = 16;
-  const padB = 32;
+  const padR = 26;
+  const padT = 18;
+  const padB = 34;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  const showDirectLabels = points.length <= 10;
+  const xToSvg = (v: number) =>
+    padL + ((v - minX) / Math.max(1e-9, maxX - minX)) * plotW;
+  const yToSvg = (v: number) =>
+    padT + plotH - ((v - minY) / Math.max(1e-9, maxY - minY)) * plotH;
+
+  const showDirectLabels = points.length <= 8;
 
   const placed = points.map((p) => {
-    const cx = padL + ((p.x - minX) / (maxX - minX)) * plotW;
-    const cy = padT + plotH - ((p.y - minY) / (maxY - minY)) * plotH;
-    const r = Math.max(5, Math.min(16, p.size ?? 6.5));
+    const cx = xToSvg(Number.isFinite(p.x) ? p.x : 0);
+    const cy = yToSvg(Number.isFinite(p.y) ? p.y : 0);
+    let r = 6.5;
+    if (hasTokenField && typeof p.tokens === "number") {
+      r = 5.0 + Math.sqrt(Math.max(0, p.tokens) / maxTokenVal) * 10.2;
+    } else if (sizeIsVolume && typeof p.size === "number") {
+      r = 5.0 + Math.sqrt(Math.max(0, p.size) / Math.max(1, maxRawSize)) * 10.2;
+    } else if (typeof p.size === "number") {
+      r = Math.max(4.8, Math.min(17, p.size));
+    }
+    const isAnom = Boolean(p.anomaly || p.hasAnomaly);
     const anchorLeft = cx > padL + plotW * 0.66;
-    return { cx, cy, r, anchorLeft, dyOffset: 3.5 };
+    return { cx, cy, r, isAnom, anchorLeft, dyOffset: 3.5 };
   });
 
   for (let i = 1; i < placed.length; i++) {
@@ -1563,18 +2241,55 @@ export function BubbleScatterChart({
     }
   }
 
+  const autoQ = deriveQuadrantLabels(xLabel, yLabel);
+  const qLabels = {
+    topLeft: quadrantLabels?.topLeft ?? autoQ.topLeft,
+    topRight: quadrantLabels?.topRight ?? autoQ.topRight,
+    bottomLeft: quadrantLabels?.bottomLeft ?? autoQ.bottomLeft,
+    bottomRight: quadrantLabels?.bottomRight ?? autoQ.bottomRight,
+  };
+
+  const qx = xToSvg(medX);
+  const qy = yToSvg(medY);
+
   const hovPt = hover !== null ? points[hover] : null;
-  const hovLeftPct = hover !== null ? (placed[hover].cx / W) * 100 : 50;
+  const hovPlaced = hover !== null ? placed[hover] : null;
+  const hovLeftPct = hovPlaced ? (hovPlaced.cx / W) * 100 : 50;
 
   return (
     <div className="card">
       <div className="card-header" style={{ marginBottom: 8 }}>
-        <h3 className="card-title">{title}</h3>
+        <h3 className="card-title">{stripMiddleDots(title)}</h3>
+        <div className="chart-legend-inline" style={{ fontSize: 11 }}>
+          {drawQuadrants && (
+            <span className="tcer-num" style={{ color: "var(--fg-muted)" }}>
+              P50 象限 ({xFormat(medX)}, {yFormat(medY)})
+            </span>
+          )}
+          {(hasTokenField || sizeIsVolume) && (
+            <span style={{ color: "var(--fg-muted)" }}>气泡 = Token 规模</span>
+          )}
+          {hasAnyAnomaly && (
+            <span className="chart-legend-item" style={{ color: "#fca5a5" }}>
+              <span
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: "50%",
+                  border: "1.4px dashed #f87171",
+                  display: "inline-block",
+                }}
+              />
+              异常信号
+            </span>
+          )}
+        </div>
       </div>
+
       <div style={{ position: "relative" }}>
         <svg
           viewBox={`0 0 ${W} ${H}`}
-          style={{ width: "100%", maxHeight: 248, display: "block" }}
+          style={{ width: "100%", maxHeight: 256, display: "block" }}
         >
           <rect
             x={padL}
@@ -1585,6 +2300,7 @@ export function BubbleScatterChart({
             fill="rgba(10, 12, 16, 0.45)"
             stroke="rgba(255,255,255,0.065)"
           />
+
           {[0.25, 0.5, 0.75].map((f) => {
             const gy = padT + plotH * (1 - f);
             const gx = padL + plotW * f;
@@ -1595,7 +2311,7 @@ export function BubbleScatterChart({
                   x2={padL + plotW}
                   y1={gy}
                   y2={gy}
-                  stroke="rgba(255,255,255,0.045)"
+                  stroke="rgba(255,255,255,0.04)"
                   strokeDasharray="3 3"
                 />
                 <line
@@ -1603,7 +2319,7 @@ export function BubbleScatterChart({
                   x2={gx}
                   y1={padT}
                   y2={padT + plotH}
-                  stroke="rgba(255,255,255,0.045)"
+                  stroke="rgba(255,255,255,0.04)"
                   strokeDasharray="3 3"
                 />
                 <text
@@ -1614,7 +2330,7 @@ export function BubbleScatterChart({
                   fontSize={10}
                   style={{ fontVariantNumeric: "tabular-nums" }}
                 >
-                  {compactTelemetryNum(minY + (maxY - minY) * f)}
+                  {yFormat(minY + (maxY - minY) * f)}
                 </text>
                 <text
                   x={gx}
@@ -1624,11 +2340,75 @@ export function BubbleScatterChart({
                   fontSize={9.5}
                   style={{ fontVariantNumeric: "tabular-nums" }}
                 >
-                  {compactTelemetryNum(minX + (maxX - minX) * f)}
+                  {xFormat(minX + (maxX - minX) * f)}
                 </text>
               </g>
             );
           })}
+
+          {/* P50 x P50 Dashed Quadrant Reference Lines + Corner Labels */}
+          {drawQuadrants && (
+            <g pointerEvents="none">
+              <line
+                x1={qx}
+                x2={qx}
+                y1={padT}
+                y2={padT + plotH}
+                stroke="rgba(148, 163, 184, 0.45)"
+                strokeDasharray="4 4"
+                strokeWidth={1.15}
+              />
+              <line
+                x1={padL}
+                x2={padL + plotW}
+                y1={qy}
+                y2={qy}
+                stroke="rgba(148, 163, 184, 0.45)"
+                strokeDasharray="4 4"
+                strokeWidth={1.15}
+              />
+              <text
+                x={padL + 8}
+                y={padT + 13}
+                textAnchor="start"
+                fill="rgba(110, 231, 183, 0.65)"
+                fontSize={9.5}
+                fontWeight={500}
+              >
+                {qLabels.topLeft}
+              </text>
+              <text
+                x={padL + plotW - 8}
+                y={padT + 13}
+                textAnchor="end"
+                fill="rgba(147, 197, 253, 0.65)"
+                fontSize={9.5}
+                fontWeight={500}
+              >
+                {qLabels.topRight}
+              </text>
+              <text
+                x={padL + 8}
+                y={padT + plotH - 6}
+                textAnchor="start"
+                fill="rgba(148, 163, 184, 0.62)"
+                fontSize={9.5}
+                fontWeight={500}
+              >
+                {qLabels.bottomLeft}
+              </text>
+              <text
+                x={padL + plotW - 8}
+                y={padT + plotH - 6}
+                textAnchor="end"
+                fill="rgba(252, 211, 77, 0.68)"
+                fontSize={9.5}
+                fontWeight={500}
+              >
+                {qLabels.bottomRight}
+              </text>
+            </g>
+          )}
 
           <text
             x={padL + plotW / 2}
@@ -1651,33 +2431,48 @@ export function BubbleScatterChart({
           </text>
 
           {points.map((p, idx) => {
-            const { cx, cy, r, anchorLeft, dyOffset } = placed[idx];
+            const { cx, cy, r, isAnom, anchorLeft, dyOffset } = placed[idx];
             const isHov = hover === idx;
-            const shortLbl =
-              p.label.length > 14 ? `${p.label.slice(0, 13)}…` : p.label;
+            const shortLbl = shortAxisLabel(p.label, idx, 16);
+            const fillTone = p.tone || (isAnom ? "#f59e0b" : "#3b82f6");
+            const effR = isHov ? r + 2.2 : r;
             return (
               <g
                 key={`${p.label}-${idx}`}
-                style={{ cursor: "pointer" }}
+                style={{ cursor: onSelectPoint ? "pointer" : "crosshair" }}
                 onMouseEnter={() => setHover(idx)}
                 onMouseLeave={() => setHover(null)}
+                onClick={() => onSelectPoint?.(idx)}
               >
+                {isAnom && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={effR + 3.2}
+                    fill="none"
+                    stroke="#f87171"
+                    strokeWidth={isHov ? 1.8 : 1.4}
+                    strokeDasharray="3 2"
+                  />
+                )}
                 <circle
                   cx={cx}
                   cy={cy}
-                  r={isHov ? r + 2.5 : r}
-                  fill={p.tone || "#3b82f6"}
-                  fillOpacity={isHov ? 0.94 : 0.74}
-                  stroke={isHov ? "#ffffff" : "#93c5fd"}
-                  strokeWidth={isHov ? 1.8 : 1}
+                  r={effR}
+                  fill={fillTone}
+                  fillOpacity={isHov ? 0.92 : 0.72}
+                  stroke={
+                    isHov ? "#ffffff" : isAnom ? "#fcd34d" : "#93c5fd"
+                  }
+                  strokeWidth={isHov ? 1.9 : 1.05}
                 />
                 {showDirectLabels && (
                   <text
-                    x={anchorLeft ? cx - r - 6 : cx + r + 6}
+                    x={anchorLeft ? cx - effR - 6 : cx + effR + 6}
                     y={cy + dyOffset}
                     textAnchor={anchorLeft ? "end" : "start"}
                     fill="#edf0f5"
-                    fontSize={10.5}
+                    fontSize={10}
                     fontWeight={500}
                   >
                     {shortLbl}
@@ -1688,7 +2483,7 @@ export function BubbleScatterChart({
           })}
         </svg>
 
-        {hovPt && (
+        {hovPt && hovPlaced && (
           <div
             className="chart-floating-hud tcer-num"
             style={{
@@ -1702,17 +2497,449 @@ export function BubbleScatterChart({
                   : undefined,
             }}
           >
-            <div className="chart-hud-title">{hovPt.label}</div>
+            <div className="chart-hud-title">
+              {stripMiddleDots(hovPt.label)}
+            </div>
+            {hovPt.sub && (
+              <div className="chart-hud-sub">{stripMiddleDots(hovPt.sub)}</div>
+            )}
             <div className="chart-hud-row">
               <span>{xLabel}</span>
-              <strong>{compactTelemetryNum(hovPt.x)}</strong>
+              <strong>{xFormat(hovPt.x)}</strong>
             </div>
             <div className="chart-hud-row">
               <span>{yLabel}</span>
-              <strong>{compactTelemetryNum(hovPt.y)}</strong>
+              <strong>{yFormat(hovPt.y)}</strong>
             </div>
+            {typeof hovPt.tokens === "number" && hovPt.tokens > 0 && (
+              <div className="chart-hud-row">
+                <span>总 Token</span>
+                <strong>{compactTelemetryNum(hovPt.tokens)}</strong>
+              </div>
+            )}
+            {(hovPlaced.isAnom || onSelectPoint) && (
+              <div className="chart-hud-sub" style={{ color: hovPlaced.isAnom ? "#fca5a5" : undefined }}>
+                {[
+                  hovPlaced.isAnom ? "触发异常诊断信号" : "",
+                  onSelectPoint ? "点击定位该会话" : "",
+                ]
+                  .filter(Boolean)
+                  .join("  ")}
+              </div>
+            )}
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+export interface ActivityRhythmInput {
+  n_sessions?: number;
+  task_type_dist?: [string, number][];
+  top_tools?: [string, number][];
+  time_of_day?: [string, number][];
+  size_dist?: [string, number][];
+  peak_hours?: [number, number][];
+  total_net_loc?: number;
+  total_tool_calls?: number;
+}
+
+const TASK_TYPE_CN: Record<string, string> = {
+  code_creation: "代码创作",
+  code_maintenance: "代码维护",
+  non_coding: "非编码",
+  debugging: "故障排查",
+  unknown: "常规会话",
+};
+
+const CANONICAL_PERIODS: { key: string; match: string; color: string }[] = [
+  { key: "凌晨 (0–6)", match: "凌晨", color: "#64748b" },
+  { key: "上午 (6–12)", match: "上午", color: "#38bdf8" },
+  { key: "下午 (12–18)", match: "下午", color: "#3b82f6" },
+  { key: "晚间 (18–24)", match: "晚间", color: "#06b6d4" },
+];
+
+const CANONICAL_SCALES: { key: string; match: string; color: string }[] = [
+  { key: "小 (<100 行)", match: "小", color: "#60a5fa" },
+  { key: "中 (100–1k 行)", match: "中", color: "#10b981" },
+  { key: "大 (>1k 行)", match: "大", color: "#f59e0b" },
+];
+
+const TASK_COLORS = ["#3b82f6", "#10b981", "#f59e0b", "#06b6d4", "#94a3b8"];
+
+function RhythmDistColumn({
+  heading,
+  unitSuffix,
+  items,
+  extraTop,
+}: {
+  heading: string;
+  unitSuffix: string;
+  items: { label: string; count: number; color: string }[];
+  extraTop?: React.ReactNode;
+}) {
+  const total = items.reduce((acc, it) => acc + Math.max(0, it.count), 0);
+
+  return (
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 8,
+        padding: "10px 12px",
+        borderRadius: 7,
+        background: "var(--bg-tile)",
+      }}
+    >
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          fontSize: 11.5,
+          fontWeight: 600,
+          color: "var(--fg-secondary)",
+        }}
+      >
+        <span>{heading}</span>
+        <span
+          className="tcer-num"
+          style={{ fontSize: 11, fontWeight: 500, color: "var(--fg-muted)" }}
+        >
+          共 {compactTelemetryNum(total)} {unitSuffix}
+        </span>
+      </div>
+
+      {extraTop}
+
+      <div className="token-comp-bar" style={{ height: 7 }}>
+        {total > 0 ? (
+          items
+            .filter((it) => it.count > 0)
+            .map((it) => (
+              <div
+                key={it.label}
+                title={`${it.label}: ${it.count} (${Math.round((it.count / total) * 100)}%)`}
+                style={{
+                  width: `${(it.count / total) * 100}%`,
+                  background: it.color,
+                  minWidth: 3,
+                }}
+              />
+            ))
+        ) : (
+          <div style={{ width: "100%", background: "rgba(255,255,255,0.04)" }} />
+        )}
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+        {items.map((it) => {
+          const pct = total > 0 ? (it.count / total) * 100 : 0;
+          return (
+            <div
+              key={it.label}
+              className="tcer-num"
+              style={{
+                display: "grid",
+                gridTemplateColumns: "minmax(90px, 1.2fr) minmax(48px, 1fr) auto",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 11.5,
+              }}
+            >
+              <span
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  color: it.count > 0 ? "var(--fg-primary)" : "var(--fg-muted)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 2,
+                    background: it.color,
+                    opacity: it.count > 0 ? 1 : 0.35,
+                    flexShrink: 0,
+                  }}
+                />
+                {it.label}
+              </span>
+              <div className="share-bar-track" style={{ height: 5 }}>
+                <div
+                  className="share-bar-fill"
+                  style={{
+                    width: `${pct}%`,
+                    background: it.color,
+                  }}
+                />
+              </div>
+              <span
+                style={{
+                  textAlign: "right",
+                  minWidth: 64,
+                  color:
+                    it.count > 0 ? "var(--fg-secondary)" : "var(--fg-muted)",
+                }}
+              >
+                <strong
+                  style={{
+                    color: it.count > 0 ? "var(--fg-primary)" : "var(--fg-muted)",
+                  }}
+                >
+                  {compactTelemetryNum(it.count)}
+                </strong>{" "}
+                <small style={{ fontSize: 10.5, color: "var(--fg-muted)" }}>
+                  {total > 0 ? `${Math.round(pct)}%` : "0%"}
+                </small>
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Compact 3-Column Visual Rhythm Strip for `project.activity_overview`:
+ * - 24-Hour Time-of-Day Activity Distribution (with optional 24-slot hourly micro-histogram)
+ * - Session Output Scale Distribution (S / M / L LOC tiers)
+ * - Task Category Distribution (Creation / Maintenance / Non-Coding)
+ */
+export function ActivityRhythmStrip({
+  overview,
+  activity,
+  sessions,
+  title = "项目活动节律与规模分布",
+}: {
+  overview?: ActivityRhythmInput | null;
+  activity?: ActivityRhythmInput | null;
+  sessions?: ReportEnvelopeDto[];
+  title?: string;
+}) {
+  const src = overview ?? activity ?? null;
+
+  // Optional 24-hour fine histogram derived from `peak_hours` or `sessions[].report.usage.turn_stats[].ts`
+  const hourlyBins = useMemo(() => {
+    const bins = new Array<number>(24).fill(0);
+    let hasAny = false;
+    if (src?.peak_hours && src.peak_hours.length > 0) {
+      for (const [hr, cnt] of src.peak_hours) {
+        if (hr >= 0 && hr < 24 && cnt > 0) {
+          bins[hr] += cnt;
+          hasAny = true;
+        }
+      }
+    } else if (sessions && sessions.length > 0) {
+      for (const s of sessions) {
+        let recordedTurnTs = false;
+        for (const ts of s.report.usage.turn_stats) {
+          if (ts.ts && ts.ts > 0) {
+            const h = new Date(ts.ts).getHours();
+            if (h >= 0 && h < 24) {
+              bins[h] += 1;
+              hasAny = true;
+              recordedTurnTs = true;
+            }
+          }
+        }
+        if (!recordedTurnTs && s.report.usage.started_at) {
+          const h = new Date(s.report.usage.started_at).getHours();
+          if (h >= 0 && h < 24) {
+            bins[h] += 1;
+            hasAny = true;
+          }
+        }
+      }
+    }
+    return hasAny ? bins : null;
+  }, [src?.peak_hours, sessions]);
+
+  const periodItems = useMemo(() => {
+    const rawTod = (src as Record<string, unknown> | null)?.time_of_day as
+      | [string, number][]
+      | undefined;
+    return CANONICAL_PERIODS.map((p) => {
+      let count = 0;
+      if (Array.isArray(rawTod) && rawTod.length > 0) {
+        for (const [lbl, cnt] of rawTod) {
+          if (String(lbl).includes(p.match)) count += Number(cnt) || 0;
+        }
+      } else if (hourlyBins) {
+        const range =
+          p.match === "凌晨"
+            ? [0, 5]
+            : p.match === "上午"
+              ? [6, 11]
+              : p.match === "下午"
+                ? [12, 17]
+                : [18, 23];
+        for (let h = range[0]; h <= range[1]; h++) count += hourlyBins[h];
+      }
+      return { label: p.key, count, color: p.color };
+    });
+  }, [src, hourlyBins]);
+
+  const scaleItems = useMemo(() => {
+    const rawSize = (src as Record<string, unknown> | null)?.size_dist as
+      | [string, number][]
+      | undefined;
+    return CANONICAL_SCALES.map((sc) => {
+      let count = 0;
+      if (Array.isArray(rawSize) && rawSize.length > 0) {
+        for (const [lbl, cnt] of rawSize) {
+          if (String(lbl).startsWith(sc.match)) count += Number(cnt) || 0;
+        }
+      } else if (sessions && sessions.length > 0) {
+        for (const s of sessions) {
+          const nl = s.report.net_loc ?? 0;
+          if (sc.match === "小" && nl >= 0 && nl < 100) count += 1;
+          else if (sc.match === "中" && nl >= 100 && nl < 1000) count += 1;
+          else if (sc.match === "大" && nl >= 1000) count += 1;
+        }
+      }
+      return { label: sc.key, count, color: sc.color };
+    });
+  }, [src, sessions]);
+
+  const taskItems = useMemo(() => {
+    const rawTasks = src?.task_type_dist ?? [];
+    const merged = new Map<string, number>();
+    for (const [rawKey, cnt] of rawTasks) {
+      const k = String(rawKey).trim();
+      const cn = TASK_TYPE_CN[k] ?? stripMiddleDots(k);
+      merged.set(cn, (merged.get(cn) ?? 0) + (Number(cnt) || 0));
+    }
+    if (merged.size === 0 && sessions && sessions.length > 0) {
+      for (const s of sessions) {
+        const cat = s.economics?.inferred_task_category || "unknown";
+        const cn = TASK_TYPE_CN[cat] ?? stripMiddleDots(cat);
+        merged.set(cn, (merged.get(cn) ?? 0) + 1);
+      }
+    }
+    return Array.from(merged.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([label, count], idx) => ({
+        label,
+        count,
+        color: TASK_COLORS[idx % TASK_COLORS.length],
+      }));
+  }, [src?.task_type_dist, sessions]);
+
+  if (!src && (!sessions || sessions.length === 0)) return null;
+
+  const nSessions = src?.n_sessions ?? sessions?.length ?? 0;
+  const totalTools = (src as Record<string, unknown> | null)
+    ?.total_tool_calls as number | undefined;
+  const totalLoc = (src as Record<string, unknown> | null)?.total_net_loc as
+    | number
+    | undefined;
+  const maxHourVal = hourlyBins ? Math.max(1, ...hourlyBins) : 1;
+
+  return (
+    <div className="card">
+      <div className="card-header" style={{ marginBottom: 10 }}>
+        <h3 className="card-title">{title}</h3>
+        <div
+          className="chart-legend-inline tcer-num"
+          style={{ fontSize: 11.5, color: "var(--fg-muted)" }}
+        >
+          <span>{nSessions} 个会话</span>
+          {typeof totalTools === "number" && totalTools > 0 && (
+            <span>工具调用 {compactTelemetryNum(totalTools)} 次</span>
+          )}
+          {typeof totalLoc === "number" && totalLoc !== 0 && (
+            <span>
+              累计净增 {totalLoc > 0 ? "+" : ""}
+              {compactTelemetryNum(totalLoc)} 行
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div
+        style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(226px, 1fr))",
+          gap: 12,
+        }}
+      >
+        <RhythmDistColumn
+          heading="24 小时活跃时段"
+          unitSuffix="回合"
+          items={periodItems}
+          extraTop={
+            hourlyBins ? (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "flex-end",
+                  gap: 2,
+                  height: 22,
+                  padding: "2px 0",
+                }}
+                aria-label="24 小时分布"
+              >
+                {hourlyBins.map((v, hr) => {
+                  const pct = v > 0 ? Math.max(16, Math.sqrt(v / maxHourVal) * 100) : 0;
+                  const c =
+                    hr < 6
+                      ? "#64748b"
+                      : hr < 12
+                        ? "#38bdf8"
+                        : hr < 18
+                          ? "#3b82f6"
+                          : "#06b6d4";
+                  return (
+                    <div
+                      key={hr}
+                      title={`${String(hr).padStart(2, "0")}:00–${String(hr).padStart(2, "0")}:59  活跃 ${v} 回合`}
+                      style={{
+                        flex: 1,
+                        height: "100%",
+                        display: "flex",
+                        alignItems: "flex-end",
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: "100%",
+                          height: v > 0 ? `${pct}%` : 2,
+                          borderRadius: 1.5,
+                          background:
+                            v > 0 ? c : "rgba(255, 255, 255, 0.055)",
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            ) : undefined
+          }
+        />
+
+        <RhythmDistColumn
+          heading="会话产出规模"
+          unitSuffix="会话"
+          items={scaleItems}
+        />
+
+        <RhythmDistColumn
+          heading="任务形态构成"
+          unitSuffix="会话"
+          items={
+            taskItems.length > 0
+              ? taskItems
+              : [{ label: "常规会话", count: nSessions, color: "#3b82f6" }]
+          }
+        />
       </div>
     </div>
   );

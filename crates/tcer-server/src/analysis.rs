@@ -63,7 +63,7 @@ pub const METRICS: &[AnalysisMetric] = &[
         higher_is_better: true,
         fmt: "float2",
         guardrail: false,
-        hint: "三正交轴（产出效率·成本·质量）各比参考线、按会话规模收缩后加权的 0–100 分",
+        hint: "三正交轴（产出效率、成本、质量）各比参考线、按会话规模收缩后加权的 0–100 分",
         get: |r| finite(r.score),
     },
     AnalysisMetric {

@@ -32,22 +32,38 @@ pub fn role_label(role: &str) -> Option<&'static str> {
         "eng" => Some("程序"),
         "audio" => Some("音频"),
         "qa" => Some("QA"),
+        "pm" => Some("产品"),
+        "mgmt" => Some("管理"),
+        "ops" => Some("运维"),
+        "data" => Some("数据"),
         _ => None,
     }
 }
 
 pub fn canonical_role(role: &str) -> &str {
     match role {
-        "engineering" | "client" | "server" | "developer" | "program" => "eng",
-        "design" => "designer",
-        "test" => "qa",
-        "sound" => "audio",
+        "engineering" | "engineer" | "client" | "server" | "developer" | "program" | "dev"
+        | "程序" | "工程" | "研发" => "eng",
+        "design" | "planner" | "策划" | "设计" => "designer",
+        "product" | "product_manager" | "po" | "产品" => "pm",
+        "management" | "manager" | "lead" | "exec" | "admin" | "管理" => "mgmt",
+        "ui" | "interaction" | "交互" => "ux",
+        "artist" | "visual" | "美术" => "art",
+        "test" | "testing" | "tester" | "测试" => "qa",
+        "sound" | "music" | "sfx" | "音频" => "audio",
+        "devops" | "sre" | "infra" | "运维" => "ops",
+        "analytics" | "analyst" | "bi" | "数据" => "data",
         other => other,
     }
 }
 
 pub fn is_valid_role(role: &str) -> bool {
-    role_label(canonical_role(role)).is_some()
+    let trimmed = role.trim();
+    if role_label(canonical_role(trimmed)).is_some() {
+        return true;
+    }
+    let low = trimmed.to_lowercase();
+    role_label(canonical_role(&low)).is_some()
 }
 
 pub fn mda_layer_label(layer: &str) -> Option<&'static str> {
@@ -170,7 +186,8 @@ impl TermEntry {
         let mut renderings = BTreeMap::new();
         if let Some(rends) = data.get("renderings").and_then(|v| v.as_object()) {
             for (k, v) in rends {
-                let ck = canonical_role(k.trim()).to_string();
+                let low = k.trim().to_lowercase();
+                let ck = canonical_role(&low).to_string();
                 let val = v.as_str().unwrap_or("").trim().to_string();
                 renderings.insert(ck, val);
             }
@@ -188,7 +205,8 @@ impl TermEntry {
                     let role = if raw_role.is_empty() {
                         String::new()
                     } else {
-                        canonical_role(raw_role).to_string()
+                        let low = raw_role.to_lowercase();
+                        canonical_role(&low).to_string()
                     };
                     let wrong = m
                         .get("wrong")
@@ -360,7 +378,7 @@ pub fn validate_entry_json(
             for rk in obj.keys() {
                 if !is_valid_role(rk.trim()) {
                     errs.push(format!(
-                        "renderings 职能 '{rk}' 非法（必须为 art, audio, designer, eng, qa, ux 之一）"
+                        "renderings 职能 '{rk}' 非法（必须为 eng, pm, designer, ux, qa, mgmt, ops, data, art, audio 之一）"
                     ));
                 }
             }
@@ -379,7 +397,7 @@ pub fn validate_entry_json(
                 if let Some(r) = obj.get("role").and_then(|v| v.as_str()).map(str::trim) {
                     if !r.is_empty() && !is_valid_role(r) {
                         errs.push(format!(
-                            "misconceptions[{idx}] 职能 '{r}' 非法（必须为 art, audio, designer, eng, qa, ux 之一）"
+                            "misconceptions[{idx}] 职能 '{r}' 非法（必须为 eng, pm, designer, ux, qa, mgmt, ops, data, art, audio 之一）"
                         ));
                     }
                 }
@@ -656,19 +674,40 @@ pub fn find_terms_in_text(text: &str, tb: &Termbase, include_deprecated: bool) -
         }
     }
 
+    // Greedy longest-span non-overlapping selection so compound terms (e.g. "自返工率")
+    // suppress overlapping shorter substrings (e.g. "返工率").
     hits.sort_by(|a, b| {
+        let len_a = a.end.saturating_sub(a.start);
+        let len_b = b.end.saturating_sub(b.start);
+        len_b
+            .cmp(&len_a)
+            .then_with(|| a.start.cmp(&b.start))
+            .then_with(|| a.term.slug.cmp(&b.term.slug))
+    });
+
+    let mut chosen: Vec<TermHit> = Vec::with_capacity(hits.len());
+    for cand in hits {
+        let overlaps = chosen
+            .iter()
+            .any(| ex| cand.start < ex.end && ex.start < cand.end);
+        if !overlaps {
+            chosen.push(cand);
+        }
+    }
+
+    chosen.sort_by(|a, b| {
         a.start
             .cmp(&b.start)
             .then_with(|| a.end.cmp(&b.end))
             .then_with(|| a.term.slug.cmp(&b.term.slug))
     });
-    hits
+    chosen
 }
 
 pub fn export_markdown(tb: &Termbase) -> String {
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut lines: Vec<String> = vec![
-        format!("# TCER 术语库导出 · {} 词条", tb.terms.len()),
+        format!("# TCER 术语库导出（{} 词条）", tb.terms.len()),
         format!("> 生成时间: {now_str}"),
         String::new(),
     ];
@@ -860,5 +899,46 @@ mod tests {
         );
         let labels: Vec<&str> = short_hits.iter().map(|h| h.matched_label.as_str()).collect();
         assert_eq!(labels, vec!["ping"]);
+    }
+
+    #[test]
+    fn test_pm_mgmt_roles_and_longest_span_overlap_dedupe() {
+        let entry_json = json!({
+            "slug": "self-rework-rate",
+            "pref_label": "自返工率",
+            "status": "active",
+            "mda_layer": "dynamics",
+            "renderings": {
+                "pm": "迭代需求变更与 AI 自我推翻分离计量",
+                "mgmt": "反映提示清晰度与一次成型质量",
+                "Product": "产品验收口径"
+            },
+            "misconceptions": [
+                { "role": "PM", "wrong": "把重构删代码算成返工", "actual": "仅计本会话先写后删的行" }
+            ]
+        });
+        let map = entry_json.as_object().unwrap();
+        assert!(validate_entry_json(map, None).is_empty());
+        let parsed = TermEntry::from_json_map(map);
+        assert_eq!(role_label("pm"), Some("产品"));
+        assert_eq!(role_label("mgmt"), Some("管理"));
+        assert!(parsed.renderings.contains_key("pm"));
+        assert!(parsed.renderings.contains_key("mgmt"));
+
+        let tb = Termbase {
+            version: 1,
+            terms: vec![
+                parsed,
+                TermEntry {
+                    slug: "rework-rate".into(),
+                    pref_label: "返工率".into(),
+                    ..Default::default()
+                },
+            ],
+            errors: Vec::new(),
+        };
+        let hits = find_terms_in_text("本轮会话的自返工率很低，但历史返工率偏高。", &tb, false);
+        let matched: Vec<&str> = hits.iter().map(|h| h.matched_label.as_str()).collect();
+        assert_eq!(matched, vec!["自返工率", "返工率"]);
     }
 }

@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from "react";
+import { ArrowUpRight, GitBranch, GitFork } from "lucide-react";
 import {
+  SourceIcon,
   VendorIcon,
   dominantModelId,
   shortenModelId,
@@ -22,7 +24,28 @@ import type {
   Insight,
   MetricSchemaBundle,
   ReportEnvelopeDto,
+  T3OriginLinkDto,
 } from "./types";
+
+function cleanText(s: string | undefined | null): string {
+  if (!s) return "";
+  return s.replace(/\s*\u00b7\s*/g, " / ");
+}
+
+function invalidationCauseLabel(cause?: string): string {
+  switch (cause) {
+    case "compaction":
+      return "上下文压缩";
+    case "model_switch":
+      return "模型切换";
+    case "ttl_idle_expiry":
+      return "闲置缓存过期";
+    case "prefix_mutation":
+      return "系统前缀变更";
+    default:
+      return cause || "前缀重建";
+  }
+}
 
 type ProjectMeasure =
   | "cost"
@@ -140,6 +163,7 @@ export function ObservatoryOverview({
   onJumpTurn,
   onOpenModels,
   onOpenInsights,
+  onJumpT3Origin,
 }: {
   project: AnalyzedProjectDto;
   activeEnvelope: ReportEnvelopeDto;
@@ -150,6 +174,7 @@ export function ObservatoryOverview({
   onJumpTurn?: (turnIndex: number) => void;
   onOpenModels?: () => void;
   onOpenInsights?: () => void;
+  onJumpT3Origin?: (origin: T3OriginLinkDto) => void;
 }) {
   // Linear Insights + Langfuse Unified Analytical Controls
   const [projMeasure, setProjMeasure] = useState<ProjectMeasure>("cost");
@@ -1419,15 +1444,162 @@ export function ObservatoryOverview({
         </div>
       )}
 
+      {/* Single-Session T3 Origin Reverse Link & Forensic Telemetry Strip */}
+      {!isAggregate &&
+        Boolean(
+          activeEnvelope.t3_origin ||
+            activeEnvelope.subagent_breakdown ||
+            rep.subagent_count > 0 ||
+            rep.cache_invalidation_events > 0 ||
+            (u.compaction_turns && u.compaction_turns.length > 0) ||
+            rep.retry_loop_count > 0 ||
+            (activeEnvelope.forensics?.cache_invalidations?.length ?? 0) > 0 ||
+            (activeEnvelope.forensics?.compaction_impacts?.length ?? 0) > 0,
+        ) && (
+          <div className="obs-forensics-strip">
+            {activeEnvelope.t3_origin && (
+              <div className="obs-t3-origin-pill">
+                <SourceIcon source="t3" size={13} title="T3 Code" />
+                <span>
+                  T3 编排源：
+                  <strong>
+                    {activeEnvelope.t3_origin.t3_title ||
+                      activeEnvelope.t3_origin.t3_thread_id.slice(0, 12)}
+                  </strong>
+                </span>
+                {onJumpT3Origin && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-orch"
+                    onClick={() => onJumpT3Origin(activeEnvelope.t3_origin!)}
+                  >
+                    <GitBranch size={11} />
+                    <span>查看编排树</span>
+                    <ArrowUpRight size={11} />
+                  </button>
+                )}
+              </div>
+            )}
+
+            {(activeEnvelope.subagent_breakdown || rep.subagent_count > 0) && (
+              <span
+                className="hotspot-chip tcer-num"
+                title={
+                  activeEnvelope.subagent_breakdown
+                    ? `主线程 ${fmtUsd(activeEnvelope.subagent_breakdown.main_cost_usd)} (${compactTelemetryNum(activeEnvelope.subagent_breakdown.main_tokens)} tok) / 子代理 ${fmtUsd(activeEnvelope.subagent_breakdown.subagent_cost_usd)} (${compactTelemetryNum(activeEnvelope.subagent_breakdown.subagent_tokens)} tok)`
+                    : `已将 ${rep.subagent_count} 个子代理真实消耗折叠并入本会话`
+                }
+              >
+                <GitFork size={12} style={{ color: "var(--accent-orch-bright)" }} />
+                <span>
+                  子代理 {rep.subagent_count}
+                  {rep.killed_subagent_count > 0
+                    ? ` (含废弃 ${rep.killed_subagent_count})`
+                    : ""}
+                </span>
+                {activeEnvelope.subagent_breakdown &&
+                  activeEnvelope.subagent_breakdown.subagent_cost_usd > 0.0005 && (
+                    <strong className="metric-val-cost">
+                      {fmtUsd(activeEnvelope.subagent_breakdown.subagent_cost_usd)}
+                      {activeEnvelope.subagent_breakdown.subagent_cost_share_pct !==
+                      undefined
+                        ? ` (${activeEnvelope.subagent_breakdown.subagent_cost_share_pct.toFixed(0)}%)`
+                        : ""}
+                    </strong>
+                  )}
+              </span>
+            )}
+
+            {activeEnvelope.forensics?.cache_invalidations &&
+            activeEnvelope.forensics.cache_invalidations.length > 0 ? (
+              activeEnvelope.forensics.cache_invalidations
+                .slice(0, 3)
+                .map((ev, idx) => (
+                  <span
+                    key={`inv-${ev.turn}-${idx}`}
+                    className="hotspot-chip churn tcer-num"
+                    title={`回合 #${ev.turn + 1} 触发前缀缓存重建${ev.cache_write_tokens ? `（缓存写 ${compactTelemetryNum(ev.cache_write_tokens)}）` : ""}`}
+                  >
+                    <span>
+                      缓存重建 #{ev.turn + 1} (
+                      {invalidationCauseLabel(ev.cause || ev.root_cause)})
+                    </span>
+                    {ev.penalty_usd !== undefined && ev.penalty_usd > 0.001 && (
+                      <strong>+{fmtUsd(ev.penalty_usd)}</strong>
+                    )}
+                  </span>
+                ))
+            ) : (
+              rep.cache_invalidation_events > 0 && (
+                <span
+                  className="hotspot-chip churn tcer-num"
+                  title="会话中途出现系统提示词或上下文前缀失效导致的缓存重新写入"
+                >
+                  <span>缓存失效重建</span>
+                  <strong>{rep.cache_invalidation_events} 次</strong>
+                </span>
+              )
+            )}
+
+            {activeEnvelope.forensics?.compaction_impacts &&
+            activeEnvelope.forensics.compaction_impacts.length > 0 ? (
+              activeEnvelope.forensics.compaction_impacts
+                .slice(0, 2)
+                .map((ci, idx) => (
+                  <span
+                    key={`cmp-${ci.turn}-${idx}`}
+                    className="hotspot-chip tcer-num"
+                    style={{ borderColor: "rgba(6, 182, 212, 0.35)", color: "#a5f3fc" }}
+                    title={
+                      ci.pre_prompt_tokens && ci.post_prompt_tokens
+                        ? `压缩前 ${compactTelemetryNum(ci.pre_prompt_tokens)} → 压缩后 ${compactTelemetryNum(ci.post_prompt_tokens)}${ci.rebuild_cost_usd ? `（重建成本 ${fmtUsd(ci.rebuild_cost_usd)}）` : ""}`
+                        : `回合 #${ci.turn + 1} 触发上下文压缩`
+                    }
+                  >
+                    <span>压缩 #{ci.turn + 1}</span>
+                    {ci.shrink_pct !== null && ci.shrink_pct !== undefined && (
+                      <strong>-{Math.abs(ci.shrink_pct).toFixed(0)}%</strong>
+                    )}
+                  </span>
+                ))
+            ) : (
+              u.compaction_turns &&
+              u.compaction_turns.length > 0 && (
+                <span
+                  className="hotspot-chip tcer-num"
+                  style={{ borderColor: "rgba(6, 182, 212, 0.35)", color: "#a5f3fc" }}
+                >
+                  <span>上下文压缩</span>
+                  <strong>
+                    {u.compaction_turns.map((t) => `#${t + 1}`).join(", ")}
+                  </strong>
+                </span>
+              )
+            )}
+
+            {rep.retry_loop_count > 0 && (
+              <span
+                className="hotspot-chip churn tcer-num"
+                title={`检测到对同一文件或工具的连续失败/重试循环（最长连续 ${rep.retry_loop_max_len} 步）`}
+              >
+                <span>重试循环</span>
+                <strong>
+                  {rep.retry_loop_count} 处 (最长 {rep.retry_loop_max_len} 步)
+                </strong>
+              </span>
+            )}
+          </div>
+        )}
+
       {/* Layer 1: Context-Rich Hero KPI Strip (Distributions, Deltas & Cache ROI) */}
       <div className="obs-kpi-strip">
         {/* Card 1: Spend & Percentile / Trend Context */}
         <div
           className="obs-kpi-tile"
-          title={
+          title={cleanText(
             lookup.cost?.tip ||
-            "按逐消息模型计价累加的真实成本（P50 为中位会话成本，P90 为前 10% 长尾成本阈值）"
-          }
+              "按逐消息模型计价累加的真实成本（P50 为中位会话成本，P90 为前 10% 长尾成本阈值）",
+          )}
         >
           <div className="obs-kpi-head">
             <span>计费成本</span>
@@ -1449,14 +1621,14 @@ export function ObservatoryOverview({
               dv.cost_per_mt !== "-" &&
               dv.cost_per_mt !== "不适用" && (
                 <span className="obs-kpi-pill tcer-num" title="百万 Token 综合单价">
-                  {dv.cost_per_mt}/MT
+                  {cleanText(dv.cost_per_mt)}/MT
                 </span>
               )
             )}
           </div>
           <div className="obs-kpi-main">
             <span className="obs-kpi-val metric-val-cost tcer-num">
-              {kpiCostVal}
+              {cleanText(kpiCostVal)}
             </span>
             <MiniSparkline values={sparkData.cost} color="#f59e0b" />
           </div>
@@ -1495,7 +1667,7 @@ export function ObservatoryOverview({
         {/* Card 2: Helicone Cache Net Savings & Token Volume */}
         <div
           className="obs-kpi-tile"
-          title={`无缓存按标准输入价计费需 ${fmtUsd(effUncached)}，实际含缓存读写溢价后计费 ${kpiCostVal}，缓存净${effSavings >= 0 ? "省" : "增"} ${fmtUsd(Math.abs(effSavings))}`}
+          title={`无缓存按标准输入价计费需 ${fmtUsd(effUncached)}，实际含缓存读写溢价后计费 ${cleanText(kpiCostVal)}，缓存净${effSavings >= 0 ? "省" : "增"} ${fmtUsd(Math.abs(effSavings))}`}
         >
           <div className="obs-kpi-head">
             <span>缓存经济</span>
@@ -1514,7 +1686,7 @@ export function ObservatoryOverview({
               dv.chr !== "-" &&
               dv.chr !== "不适用" && (
                 <span className="obs-kpi-pill obs-kpi-pill-emerald tcer-num">
-                  {dv.chr}
+                  {cleanText(dv.chr)}
                 </span>
               )
             )}
@@ -1532,7 +1704,7 @@ export function ObservatoryOverview({
                 ? sliceSummary.chr !== null
                   ? `${sliceSummary.chr.toFixed(1)}%`
                   : "-"
-                : (dv.chr ?? "-")}
+                : cleanText(dv.chr ?? "-")}
             </span>
             {effSavingsPct !== null && Math.abs(effSavingsPct) >= 0.5 ? (
               <span>
@@ -1549,7 +1721,9 @@ export function ObservatoryOverview({
         {/* Card 3: Code Output & Unit Economics (CPE & Rework) */}
         <div
           className="obs-kpi-tile"
-          title={lookup.net_loc?.tip || "会话编辑工具回放所得净增代码与文档行数"}
+          title={cleanText(
+            lookup.net_loc?.tip || "会话编辑工具回放所得净增代码与文档行数",
+          )}
         >
           <div className="obs-kpi-head">
             <span>代码产出</span>
@@ -1567,7 +1741,7 @@ export function ObservatoryOverview({
           </div>
           <div className="obs-kpi-main">
             <span className="obs-kpi-val metric-val-basic tcer-num">
-              {kpiNetVal}
+              {cleanText(kpiNetVal)}
             </span>
             {locSum > 0 && (
               <div
@@ -1599,7 +1773,7 @@ export function ObservatoryOverview({
                   ? fmtUsd(sliceSummary.cpe)
                   : "-"
                 : dv.cpe && dv.cpe !== "不适用"
-                  ? dv.cpe
+                  ? cleanText(dv.cpe)
                   : "-"}
             </span>
             <span>
@@ -1609,7 +1783,7 @@ export function ObservatoryOverview({
                   ? `${sliceSummary.churn.toFixed(1)}%`
                   : "-"
                 : dv.churn && dv.churn !== "不适用"
-                  ? dv.churn
+                  ? cleanText(dv.churn)
                   : "-"}
             </span>
           </div>
@@ -1618,9 +1792,9 @@ export function ObservatoryOverview({
         {/* Card 4: TCER Distribution & Decay */}
         <div
           className="obs-kpi-tile"
-          title={
-            lookup.tcer?.tip || "每百万计费 Token 产出的净增代码行数（含参考基准）"
-          }
+          title={cleanText(
+            lookup.tcer?.tip || "每百万计费 Token 产出的净增代码行数（含参考基准）",
+          )}
         >
           <div className="obs-kpi-head">
             <span>TCER</span>
@@ -1646,7 +1820,7 @@ export function ObservatoryOverview({
               {kpiTcerVal === "不适用" ? (
                 <span className="metric-val-na">不适用</span>
               ) : (
-                kpiTcerVal
+                cleanText(kpiTcerVal)
               )}
             </span>
             <MiniSparkline values={sparkData.tcer} color="#eab308" />
@@ -1664,7 +1838,7 @@ export function ObservatoryOverview({
                     衰减比 {rep.efficiency_decay_ratio.toFixed(2)}
                   </span>
                 ) : (
-                  <span>先读后写 {dv.read_before_write ?? "-"}</span>
+                  <span>先读后写 {cleanText(dv.read_before_write ?? "-")}</span>
                 )}
                 {econ?.tokens_per_net_loc && (
                   <span>
@@ -1681,17 +1855,45 @@ export function ObservatoryOverview({
           className="obs-kpi-tile"
           title={
             isAggregate
-              ? "会话吞吐、单次用户提问均摊成本与异常损耗会话分诊"
+              ? "会话吞吐、累计活跃工作时长与异常损耗会话分诊"
               : "响应轮次、工具调用与异常状态分诊"
           }
         >
           <div className="obs-kpi-head">
             <span>{isAggregate ? "吞吐与分诊" : "轮次与状态"}</span>
-            {dv.duration && dv.duration !== "-" && dv.duration !== "不适用" && (
-              <span className="obs-kpi-pill tcer-num">
-                {dv.duration}
-                {lookup.duration?.unit ? ` ${lookup.duration.unit}` : ""}
+            {isAggregate &&
+            rep.active_duration_minutes !== null &&
+            rep.active_duration_minutes > 0 ? (
+              <span
+                className="obs-kpi-pill tcer-num"
+                title={`各会话累计活跃时长${
+                  dv.duration && dv.duration !== "-" && dv.duration !== "不适用"
+                    ? `（首末会话日历跨度 ${cleanText(dv.duration)} ${cleanText(lookup.duration?.unit)}）`
+                    : ""
+                }`}
+              >
+                活跃{" "}
+                {rep.active_duration_minutes >= 60
+                  ? `${(rep.active_duration_minutes / 60).toFixed(1)}h`
+                  : `${Math.round(rep.active_duration_minutes)}m`}
               </span>
+            ) : (
+              dv.duration &&
+              dv.duration !== "-" &&
+              dv.duration !== "不适用" && (
+                <span
+                  className="obs-kpi-pill tcer-num"
+                  title={
+                    isAggregate
+                      ? "首末会话起止日历时间跨度"
+                      : "本会话起止持续时长"
+                  }
+                >
+                  {isAggregate ? "跨度 " : ""}
+                  {cleanText(dv.duration)}
+                  {lookup.duration?.unit ? ` ${cleanText(lookup.duration.unit)}` : ""}
+                </span>
+              )
             )}
           </div>
           <div className="obs-kpi-main">
@@ -1992,104 +2194,181 @@ export function ObservatoryOverview({
           <div className="obs-divider" />
 
           {isAggregate ? (
-            <div style={{ flex: 1, minHeight: 0 }}>
-              <div className="card-header" style={{ marginBottom: 8 }}>
-                <div className="pill-strip">
-                  {(
-                    [
-                      ["task", "任务形态"],
-                      ["model", "模型"],
-                      ["scale", "规模"],
-                      ["health", "健康度"],
-                    ] as [CohortDimension, string][]
-                  ).map(([id, lbl]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      className={`pill-btn ${cohortDim === id ? "active" : ""}`}
-                      onClick={() => setCohortDim(id)}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
+            <div
+              style={{
+                flex: 1,
+                minHeight: 0,
+                display: "flex",
+                flexDirection: "column",
+                justifyContent: "space-between",
+                gap: 10,
+              }}
+            >
+              <div>
+                <div className="card-header" style={{ marginBottom: 8 }}>
+                  <div className="pill-strip">
+                    {(
+                      [
+                        ["task", "任务形态"],
+                        ["model", "模型"],
+                        ["scale", "规模"],
+                        ["health", "健康度"],
+                      ] as [CohortDimension, string][]
+                    ).map(([id, lbl]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`pill-btn ${cohortDim === id ? "active" : ""}`}
+                        onClick={() => setCohortDim(id)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                  {cohortDim === "model" &&
+                    onOpenModels &&
+                    project.models.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn-link"
+                        onClick={onOpenModels}
+                      >
+                        矩阵 →
+                      </button>
+                    )}
                 </div>
-                {cohortDim === "model" &&
-                  onOpenModels &&
-                  project.models.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn-link"
-                      onClick={onOpenModels}
-                    >
-                      矩阵 →
-                    </button>
+
+                {cohortDim === "task" &&
+                  renderCohortRows(
+                    analytics?.task_cohorts ?? [],
+                    taskFilter,
+                    (k) => setTaskFilter((prev) => (prev === k ? null : k)),
                   )}
+
+                {cohortDim === "scale" &&
+                  renderCohortRows(
+                    analytics?.scale_cohorts ?? [],
+                    scaleFilter,
+                    (k) => setScaleFilter((prev) => (prev === k ? null : k)),
+                  )}
+
+                {cohortDim === "health" &&
+                  renderCohortRows(
+                    analytics?.health_cohorts ?? [],
+                    healthFilter,
+                    (k) =>
+                      setHealthFilter((prev) =>
+                        prev === k ? null : (k as "healthy" | "anomaly"),
+                      ),
+                  )}
+
+                {cohortDim === "model" && (
+                  <div className="ranked-list">
+                    {modelList.map((m) => {
+                      const isSel = modelFilter === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          className={`cohort-model-row ${isSel ? "active" : ""}`}
+                          title={`点击按模型「${m.id}」筛选会话\n参与 ${m.sessions} 会话${m.cpd ? ` | 每美元产出 ${Math.round(m.cpd)} 行` : ""}`}
+                          onClick={() =>
+                            setModelFilter((prev) =>
+                              prev === m.id ? null : m.id,
+                            )
+                          }
+                        >
+                          <div className="ranked-row-label">
+                            <VendorIcon model={m.id} size={14} />
+                            <span>{m.name}</span>
+                          </div>
+                          <div className="share-bar-track">
+                            <div
+                              className="share-bar-fill"
+                              style={{
+                                width: `${Math.max(2, Math.min(100, m.costShare))}%`,
+                                background: "var(--accent-native)",
+                              }}
+                            />
+                          </div>
+                          <div className="ranked-row-val tcer-num">
+                            <span className="metric-val-cost">
+                              {m.cost >= 0
+                                ? fmtUsd(m.cost)
+                                : compactTelemetryNum(m.tok)}
+                            </span>
+                            <small>{m.costShare.toFixed(0)}%</small>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
-              {cohortDim === "task" &&
-                renderCohortRows(
-                  analytics?.task_cohorts ?? [],
-                  taskFilter,
-                  (k) => setTaskFilter((prev) => (prev === k ? null : k)),
-                )}
-
-              {cohortDim === "scale" &&
-                renderCohortRows(
-                  analytics?.scale_cohorts ?? [],
-                  scaleFilter,
-                  (k) => setScaleFilter((prev) => (prev === k ? null : k)),
-                )}
-
-              {cohortDim === "health" &&
-                renderCohortRows(
-                  analytics?.health_cohorts ?? [],
-                  healthFilter,
-                  (k) =>
-                    setHealthFilter((prev) =>
-                      prev === k ? null : (k as "healthy" | "anomaly"),
-                    ),
-                )}
-
-              {cohortDim === "model" && (
-                <div className="ranked-list">
-                  {modelList.map((m) => {
-                    const isSel = modelFilter === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`cohort-model-row ${isSel ? "active" : ""}`}
-                        title={`点击按模型「${m.id}」筛选会话\n参与 ${m.sessions} 会话${m.cpd ? ` | 每美元产出 ${Math.round(m.cpd)} 行` : ""}`}
-                        onClick={() =>
-                          setModelFilter((prev) =>
-                            prev === m.id ? null : m.id,
-                          )
-                        }
-                      >
-                        <div className="ranked-row-label">
-                          <VendorIcon model={m.id} size={14} />
-                          <span>{m.name}</span>
+              {/* Compact Scale / Subagent / Workflow Discipline Strip (eliminates dead void when primary cohort has <= 2 rows) */}
+              {((cohortDim === "task" && (analytics?.task_cohorts?.length ?? 0) <= 2) ||
+                (cohortDim === "scale" && (analytics?.scale_cohorts?.length ?? 0) <= 2) ||
+                (cohortDim === "health" && (analytics?.health_cohorts?.length ?? 0) <= 2) ||
+                (cohortDim === "model" && modelList.length <= 2)) && (
+                <div className="cohort-aux-strip tcer-num">
+                  {cohortDim !== "scale" &&
+                    (analytics?.scale_cohorts?.length ?? 0) > 0 && (
+                      <div className="cohort-aux-row">
+                        <span className="cohort-aux-lbl">规模分层</span>
+                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                          {(analytics?.scale_cohorts ?? []).map((sc) => (
+                            <button
+                              key={sc.key}
+                              type="button"
+                              className={`cohort-mini-pill ${scaleFilter === sc.key ? "active" : ""}`}
+                              title={`点击按「${sc.label}」筛选 (${fmtUsd(sc.total_cost)})`}
+                              onClick={() =>
+                                setScaleFilter((prev) =>
+                                  prev === sc.key ? null : sc.key,
+                                )
+                              }
+                            >
+                              <span>{sc.key}</span>
+                              <strong>{sc.session_count}</strong>
+                            </button>
+                          ))}
                         </div>
-                        <div className="share-bar-track">
-                          <div
-                            className="share-bar-fill"
-                            style={{
-                              width: `${Math.max(2, Math.min(100, m.costShare))}%`,
-                              background: "var(--accent-native)",
-                            }}
-                          />
-                        </div>
-                        <div className="ranked-row-val tcer-num">
-                          <span className="metric-val-cost">
-                            {m.cost >= 0
-                              ? fmtUsd(m.cost)
-                              : compactTelemetryNum(m.tok)}
+                      </div>
+                    )}
+                  <div className="cohort-aux-row">
+                    <span className="cohort-aux-lbl">工程纪律</span>
+                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 11.5 }}>
+                      {dv.read_before_write &&
+                        dv.read_before_write !== "-" &&
+                        dv.read_before_write !== "不适用" && (
+                          <span title="编辑文件前先读取上下文的比例">
+                            先读后写{" "}
+                            <strong style={{ color: "var(--fg-primary)" }}>
+                              {cleanText(dv.read_before_write)}
+                            </strong>
                           </span>
-                          <small>{m.costShare.toFixed(0)}%</small>
-                        </div>
-                      </button>
-                    );
-                  })}
+                        )}
+                      {dv.edit_verify_ratio &&
+                        dv.edit_verify_ratio !== "-" &&
+                        dv.edit_verify_ratio !== "不适用" && (
+                          <span title="修改代码后紧跟命令验证的比例">
+                            改后即验{" "}
+                            <strong style={{ color: "var(--fg-primary)" }}>
+                              {cleanText(dv.edit_verify_ratio)}
+                            </strong>
+                          </span>
+                        )}
+                      {project.n_subagents > 0 && (
+                        <span title={`已自动折叠并入 ${project.n_subagents} 个子代理真实消耗`}>
+                          子代理{" "}
+                          <strong style={{ color: "var(--accent-orch-bright)" }}>
+                            {project.n_subagents}
+                          </strong>
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -2466,7 +2745,7 @@ export function ObservatoryOverview({
                             onOpenTranscript(origIdx);
                           }}
                         >
-                          ↗
+                          <ArrowUpRight size={13} />
                         </button>
                       </td>
                     </tr>
@@ -2508,15 +2787,30 @@ export function ObservatoryOverview({
               </button>
             </div>
 
-            {sessTableTab === "waterfall" && turnWaterfallRows.length > 14 && (
-              <button
-                type="button"
-                className="btn-link tcer-num"
-                onClick={() => setShowAllRows((v) => !v)}
-              >
-                {showAllRows ? "收起" : `展开全部 (${turnWaterfallRows.length})`}
-              </button>
-            )}
+            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+              {sessTableTab === "waterfall" && rep.cost > 0 && (
+                <span
+                  className="tcer-num"
+                  style={{ fontSize: 11.5, color: "var(--fg-muted)" }}
+                  title="主线程逐轮成本与折叠子代理/1h缓存分档合计对齐会话总计费"
+                >
+                  {sessPulseRange
+                    ? `区间小计 ${fmtUsd(
+                        turnWaterfallRows.reduce((a, r) => a + r.cost, 0),
+                      )}`
+                    : `会话总计 ${fmtUsd(rep.cost)} (100%)`}
+                </span>
+              )}
+              {sessTableTab === "waterfall" && turnWaterfallRows.length > 14 && (
+                <button
+                  type="button"
+                  className="btn-link tcer-num"
+                  onClick={() => setShowAllRows((v) => !v)}
+                >
+                  {showAllRows ? "收起" : `展开全部 (${turnWaterfallRows.length})`}
+                </button>
+              )}
+            </div>
           </div>
 
           {sessTableTab === "waterfall" ? (
@@ -2728,6 +3022,77 @@ export function ObservatoryOverview({
                       </tr>
                     );
                   })}
+
+                  {/* Accounting Reconciliation Row: Folded Subagents / 1h Cache TTL Premium */}
+                  {(() => {
+                    if (sessPulseRange) return null;
+                    const sumTurnCost = turnCosts.reduce((a, b) => a + b, 0);
+                    const residual = rep.cost - sumTurnCost;
+                    if (residual <= 0.001) return null;
+                    const resShare =
+                      rep.cost > 1e-9 ? (residual / rep.cost) * 100 : 0;
+                    const subBd = activeEnvelope.subagent_breakdown;
+                    const hasSub = rep.subagent_count > 0 || (subBd?.subagent_tokens ?? 0) > 0;
+                    const has1h = (u.cache_write_1h_tokens ?? 0) > 0;
+                    const label =
+                      hasSub && has1h
+                        ? `子代理并入 (${rep.subagent_count}) 与 1h 缓存溢价`
+                        : hasSub
+                          ? `子代理折叠消耗 (${rep.subagent_count} 个子代理)`
+                          : has1h
+                            ? "1h 长期缓存写分档溢价"
+                            : "会话级附加计费差额";
+                    return (
+                      <tr
+                        className="waterfall-reconcile-row"
+                        title="子代理独立轨迹与 1 小时 TTL 缓存写溢价计入会话真实总成本，在此单列以确保逐轮账本 100% 守恒"
+                      >
+                        <td className="tcer-num" style={{ color: "var(--accent-orch-bright)" }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            <GitFork size={12} />
+                            <span>并入</span>
+                          </span>
+                        </td>
+                        <td colSpan={2} style={{ color: "var(--fg-secondary)", fontSize: 12 }}>
+                          <span>{label}</span>
+                          {subBd && subBd.subagent_tokens > 0 && (
+                            <span
+                              className="tcer-num"
+                              style={{ marginLeft: 8, fontSize: 11, color: "var(--fg-muted)" }}
+                            >
+                              ({compactTelemetryNum(subBd.subagent_tokens)} tok)
+                            </span>
+                          )}
+                        </td>
+                        <td className="num" style={{ color: "var(--fg-muted)" }}>
+                          -
+                        </td>
+                        <td className="num" style={{ color: "var(--fg-muted)" }}>
+                          -
+                        </td>
+                        <td className="num" style={{ color: "var(--fg-muted)" }}>
+                          -
+                        </td>
+                        <td className="num">
+                          <span
+                            className="metric-val-cost"
+                            style={{ fontWeight: 600 }}
+                          >
+                            {fmtUsd(residual)}
+                          </span>
+                          <span
+                            style={{
+                              marginLeft: 6,
+                              fontSize: 11,
+                              color: "var(--fg-muted)",
+                            }}
+                          >
+                            {resShare.toFixed(0)}%
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })()}
                 </tbody>
               </table>
             </div>

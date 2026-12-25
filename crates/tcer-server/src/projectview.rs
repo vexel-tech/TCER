@@ -14,7 +14,10 @@ use crate::personas::{resolve_window, slice_rows};
 
 const LOC_PER_HOUR: f64 = 18.0;
 
-fn primary_model(rows: &[UploadRow], model_amap: &BTreeMap<String, String>) -> Option<String> {
+fn primary_model(
+    rows: &[UploadRow],
+    model_amap: &BTreeMap<String, String>,
+) -> Option<(String, String)> {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for r in rows {
         if let Some(m) = r.model.as_deref().filter(|s| !s.is_empty()) {
@@ -22,7 +25,9 @@ fn primary_model(rows: &[UploadRow], model_amap: &BTreeMap<String, String>) -> O
         }
     }
     let (&raw, _) = counts.iter().max_by_key(|(_, n)| *n)?;
-    Some(model_display(&canonical_model(Some(raw), model_amap)))
+    let canon = canonical_model(Some(raw), model_amap);
+    let disp = model_display(&canon);
+    Some((canon, disp))
 }
 
 fn dominant_stack(rows: &[UploadRow]) -> Option<String> {
@@ -80,6 +85,7 @@ fn project_metrics(
     } else {
         None
     };
+    let pm = primary_model(rows, model_amap);
 
     json!({
         "project": name,
@@ -88,10 +94,12 @@ fn project_metrics(
         "acceptance": acceptance,
         "hours_saved": hours_saved,
         "roi": roi,
-        "primary_model": primary_model(rows, model_amap),
+        "primary_model": pm.as_ref().map(|(_, disp)| disp.as_str()),
+        "primary_raw_model": pm.as_ref().map(|(canon, _)| canon.as_str()),
         "net_loc": net,
         "cost_usd": m["cost_usd"],
         "tcer": tcer,
+        "chr": m["chr"],
         "score": m["score"],
         "tier": m["tier"],
         "sessions": m["sessions"],
@@ -227,7 +235,7 @@ pub fn project_board(db: &Db, filters: &CommonFilters) -> rusqlite::Result<Value
                 "roi": r_val,
                 "z": round_n(z, 2),
                 "over": over,
-                "reason": reason.join(" · "),
+                "reason": reason.join("，"),
             }));
         }
     }
