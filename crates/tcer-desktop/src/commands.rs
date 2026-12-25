@@ -44,6 +44,7 @@ use tcer_core::models::{
 };
 use tcer_core::paths;
 use tcer_core::prefs;
+use tcer_core::pricing;
 use tcer_core::termbase::{self, TermEntry, TermHit, Termbase};
 use tcer_core::tool_summary::ContentRef;
 use tcer_core::transcript::{
@@ -123,6 +124,62 @@ pub struct MeteringBadgeDto {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EconomicsSummaryDto {
+    pub uncached_cost_usd: f64,
+    pub cache_net_savings_usd: f64,
+    pub cache_savings_pct: Option<f64>,
+    pub cost_per_prompt_usd: Option<f64>,
+    pub tokens_per_net_loc: Option<f64>,
+    pub turn_costs_usd: Vec<f64>,
+    pub inferred_task_category: String,
+    pub size_bucket: String,
+    pub anomaly_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DistributionStatsDto {
+    pub count: usize,
+    pub min: f64,
+    pub p25: f64,
+    pub p50: f64,
+    pub p75: f64,
+    pub p90: f64,
+    pub max: f64,
+    pub mean: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CohortRowDto {
+    pub key: String,
+    pub label: String,
+    pub session_count: usize,
+    pub total_cost: f64,
+    pub cost_share_pct: f64,
+    pub total_tokens: i64,
+    pub net_loc: i64,
+    pub loc_share_pct: f64,
+    pub p50_cost: f64,
+    pub p90_cost: f64,
+    pub cache_net_savings_usd: f64,
+    pub agg_tcer: Option<f64>,
+    pub agg_cpe: Option<f64>,
+    pub agg_chr: Option<f64>,
+    pub agg_churn: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectAnalyticsDto {
+    pub distributions: BTreeMap<String, DistributionStatsDto>,
+    pub recent_vs_prior_cost_pct: Option<f64>,
+    pub recent_vs_prior_tcer_pct: Option<f64>,
+    pub recent_vs_prior_chr_pp: Option<f64>,
+    pub task_cohorts: Vec<CohortRowDto>,
+    pub scale_cohorts: Vec<CohortRowDto>,
+    pub health_cohorts: Vec<CohortRowDto>,
+    pub anomaly_session_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportEnvelopeDto {
     pub report: SessionReport,
@@ -130,6 +187,7 @@ pub struct ReportEnvelopeDto {
     pub raw_values: BTreeMap<String, Option<f64>>,
     pub insights: Vec<Insight>,
     pub metering_badge: MeteringBadgeDto,
+    pub economics: EconomicsSummaryDto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +222,7 @@ pub struct AnalyzedProjectDto {
     pub feature_suggestions: Vec<Recommendation>,
     pub horizon_suggestions: Vec<Recommendation>,
     pub reconciliation_ledger: Option<ReconciliationLedger>,
+    pub analytics: ProjectAnalyticsDto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -366,6 +425,489 @@ pub fn compute_metering_badge(report: &SessionReport) -> MeteringBadgeDto {
     }
 }
 
+fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = q.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = pos - (lo as f64);
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    }
+}
+
+pub fn compute_distribution_stats(values: &[f64]) -> Option<DistributionStatsDto> {
+    let mut clean: Vec<f64> = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    clean.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = clean.len();
+    let mean = clean.iter().sum::<f64>() / (n as f64);
+    Some(DistributionStatsDto {
+        count: n,
+        min: clean[0],
+        p25: sorted_quantile(&clean, 0.25),
+        p50: sorted_quantile(&clean, 0.50),
+        p75: sorted_quantile(&clean, 0.75),
+        p90: sorted_quantile(&clean, 0.90),
+        max: clean[n - 1],
+        mean,
+    })
+}
+
+pub fn compute_economics_summary(
+    report: &SessionReport,
+    include_turn_costs: bool,
+) -> EconomicsSummaryDto {
+    let u = &report.usage;
+    let total_tok = u.total();
+
+    // Counterfactual uncached cost using exact per-model pricing table
+    let uncached_cost_usd = if !u.per_model.is_empty() {
+        u.per_model
+            .iter()
+            .filter(|(mid, _)| !mid.is_empty() && mid.as_str() != "<synthetic>")
+            .map(|(mid, mu)| {
+                let r = pricing::resolve(Some(mid));
+                let prompt_all =
+                    mu.input_tokens + mu.cache_creation_input_tokens + mu.cache_read_input_tokens;
+                ((prompt_all as f64) * r.input + (mu.output_tokens as f64) * r.output)
+                    / 1_000_000.0
+            })
+            .sum::<f64>()
+    } else if total_tok > 0 {
+        let r = if u.models.len() == 1 {
+            pricing::resolve(u.models.iter().next().map(String::as_str))
+        } else {
+            pricing::default_pricing()
+        };
+        let prompt_all =
+            u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens;
+        ((prompt_all as f64) * r.input + (u.output_tokens as f64) * r.output) / 1_000_000.0
+    } else {
+        0.0
+    };
+
+    let cache_net_savings_usd = if total_tok > 0 && uncached_cost_usd > 0.0 {
+        uncached_cost_usd - report.cost
+    } else {
+        0.0
+    };
+    let cache_savings_pct = if uncached_cost_usd > 1e-9 {
+        Some((cache_net_savings_usd / uncached_cost_usd) * 100.0)
+    } else {
+        None
+    };
+
+    let cost_per_prompt_usd = if u.user_msgs > 0 && report.cost > 0.0 {
+        Some(report.cost / (u.user_msgs as f64))
+    } else {
+        None
+    };
+
+    let tokens_per_net_loc = match report.net_loc {
+        Some(net) if net > 0 && total_tok > 0 => Some((total_tok as f64) / (net as f64)),
+        _ => None,
+    };
+
+    let fallback_model = if u.models.len() == 1 {
+        u.models.iter().next().map(String::as_str)
+    } else {
+        None
+    };
+
+    let turn_costs_usd = if include_turn_costs {
+        u.turn_stats
+            .iter()
+            .map(|t| {
+                let r = if !t.model.is_empty() && t.model != "<synthetic>" {
+                    pricing::resolve(Some(&t.model))
+                } else if let Some(fm) = fallback_model {
+                    pricing::resolve(Some(fm))
+                } else {
+                    pricing::default_pricing()
+                };
+                metrics::cost_from_model_usage(
+                    &tcer_core::models::ModelUsage {
+                        input_tokens: t.input_tokens,
+                        cache_creation_input_tokens: t.cache_write,
+                        cache_read_input_tokens: t.cache_read,
+                        output_tokens: t.output_tokens,
+                        cache_write_1h_tokens: 0,
+                    },
+                    r,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let inferred_task_category = report
+        .task_category
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            metrics::infer_task_type(&metrics::TaskInferInput {
+                net_loc: report.net_loc,
+                total_tokens: total_tok,
+                exploration_ratio: report.exploration_ratio,
+                edit_ratio: report.edit_ratio,
+                read_write_ratio: report.read_write_ratio,
+                test_net_loc: report.test_net_loc,
+                doc_net_loc: report.doc_net_loc,
+                tool_error_rate: report.tool_error_rate,
+                bash_ratio: report.bash_ratio,
+                web_search_count: None,
+            })
+        });
+
+    let size_bucket = if u.assistant_msgs <= 4 {
+        "S".to_string()
+    } else if u.assistant_msgs <= 15 {
+        "M".to_string()
+    } else {
+        "L".to_string()
+    };
+
+    let mut anomaly_flags = Vec::new();
+    if u.tool_errors > 0 {
+        anomaly_flags.push("tool_error".to_string());
+    }
+    if report.retry_loop_count > 0 {
+        anomaly_flags.push("retry_loop".to_string());
+    }
+    if report.churn_ratio.unwrap_or(0.0) >= 0.25 || report.high_churn_file_count > 0 {
+        anomaly_flags.push("high_churn".to_string());
+    }
+    if cache_net_savings_usd < -0.01 && u.cache_creation_input_tokens > 0 {
+        anomaly_flags.push("cache_loss".to_string());
+    }
+    if report.turn_cost_max_share.unwrap_or(0.0) >= 0.45 && u.assistant_msgs >= 4 {
+        anomaly_flags.push("cost_spike".to_string());
+    }
+
+    EconomicsSummaryDto {
+        uncached_cost_usd,
+        cache_net_savings_usd,
+        cache_savings_pct,
+        cost_per_prompt_usd,
+        tokens_per_net_loc,
+        turn_costs_usd,
+        inferred_task_category,
+        size_bucket,
+        anomaly_flags,
+    }
+}
+
+fn build_cohort_row(
+    key: &str,
+    label: &str,
+    items: &[&ReportEnvelopeDto],
+    project_total_cost: f64,
+    project_pos_loc: i64,
+) -> CohortRowDto {
+    let session_count = items.len();
+    let mut total_cost = 0.0;
+    let mut total_tokens: i64 = 0;
+    let mut net_loc: i64 = 0;
+    let mut cache_net_savings_usd = 0.0;
+    let mut sum_prompt: i64 = 0;
+    let mut sum_cache_read: i64 = 0;
+    let mut sum_code_added: i64 = 0;
+    let mut sum_code_reworked: i64 = 0;
+    let mut costs = Vec::with_capacity(session_count);
+
+    for env in items {
+        let r = &env.report;
+        let u = &r.usage;
+        total_cost += r.cost;
+        costs.push(r.cost);
+        total_tokens += u.total();
+        net_loc += r.net_loc.unwrap_or(0);
+        cache_net_savings_usd += env.economics.cache_net_savings_usd;
+        sum_prompt += u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens;
+        sum_cache_read += u.cache_read_input_tokens;
+        sum_code_added += r.code_added.unwrap_or(0).max(0);
+        sum_code_reworked += r.code_reworked.unwrap_or(0).max(0);
+    }
+
+    let dist = compute_distribution_stats(&costs);
+    let cost_share_pct = if project_total_cost > 1e-9 {
+        (total_cost / project_total_cost) * 100.0
+    } else {
+        0.0
+    };
+    let loc_share_pct = if project_pos_loc > 0 && net_loc > 0 {
+        ((net_loc as f64) / (project_pos_loc as f64)) * 100.0
+    } else {
+        0.0
+    };
+    let agg_tcer = if total_tokens > 0 {
+        Some((net_loc as f64) / ((total_tokens as f64) / 1_000_000.0))
+    } else {
+        None
+    };
+    let agg_cpe = if net_loc > 0 && total_cost > 0.0 {
+        Some(total_cost / ((net_loc as f64) / 1000.0))
+    } else {
+        None
+    };
+    let agg_chr = if sum_prompt > 0 {
+        Some(((sum_cache_read as f64) / (sum_prompt as f64)) * 100.0)
+    } else {
+        None
+    };
+    let agg_churn = if sum_code_added > 0 {
+        Some(((sum_code_reworked as f64) / (sum_code_added as f64)) * 100.0)
+    } else {
+        None
+    };
+
+    CohortRowDto {
+        key: key.to_string(),
+        label: label.to_string(),
+        session_count,
+        total_cost,
+        cost_share_pct,
+        total_tokens,
+        net_loc,
+        loc_share_pct,
+        p50_cost: dist.as_ref().map_or(0.0, |d| d.p50),
+        p90_cost: dist.as_ref().map_or(0.0, |d| d.p90),
+        cache_net_savings_usd,
+        agg_tcer,
+        agg_cpe,
+        agg_chr,
+        agg_churn,
+    }
+}
+
+pub fn compute_project_analytics(sessions: &[ReportEnvelopeDto]) -> ProjectAnalyticsDto {
+    let mut distributions = BTreeMap::new();
+    if sessions.is_empty() {
+        return ProjectAnalyticsDto::default();
+    }
+
+    let costs: Vec<f64> = sessions.iter().map(|s| s.report.cost).collect();
+    if let Some(d) = compute_distribution_stats(&costs) {
+        distributions.insert("cost".to_string(), d);
+    }
+    let tcers: Vec<f64> = sessions
+        .iter()
+        .filter_map(|s| s.report.tcer)
+        .collect();
+    if let Some(d) = compute_distribution_stats(&tcers) {
+        distributions.insert("tcer".to_string(), d);
+    }
+    let locs: Vec<f64> = sessions
+        .iter()
+        .filter_map(|s| s.report.net_loc.map(|v| v as f64))
+        .collect();
+    if let Some(d) = compute_distribution_stats(&locs) {
+        distributions.insert("net_loc".to_string(), d);
+    }
+    let chrs: Vec<f64> = sessions
+        .iter()
+        .filter_map(|s| s.report.chr.map(|v| v * 100.0))
+        .collect();
+    if let Some(d) = compute_distribution_stats(&chrs) {
+        distributions.insert("chr".to_string(), d);
+    }
+    let churns: Vec<f64> = sessions
+        .iter()
+        .filter_map(|s| s.report.churn_ratio.map(|v| v * 100.0))
+        .collect();
+    if let Some(d) = compute_distribution_stats(&churns) {
+        distributions.insert("churn".to_string(), d);
+    }
+    let durs: Vec<f64> = sessions
+        .iter()
+        .filter_map(|s| s.report.session_duration_minutes)
+        .collect();
+    if let Some(d) = compute_distribution_stats(&durs) {
+        distributions.insert("duration_min".to_string(), d);
+    }
+    let toks: Vec<f64> = sessions
+        .iter()
+        .map(|s| s.report.usage.total() as f64)
+        .collect();
+    if let Some(d) = compute_distribution_stats(&toks) {
+        distributions.insert("tokens".to_string(), d);
+    }
+
+    // Recent-half vs Prior-half chronological comparison (Simpson-safe ratios)
+    let mut chrono: Vec<&ReportEnvelopeDto> = sessions.iter().collect();
+    chrono.sort_by_key(|s| s.report.usage.started_at.or(s.report.usage.ended_at).unwrap_or(0));
+
+    let (recent_vs_prior_cost_pct, recent_vs_prior_tcer_pct, recent_vs_prior_chr_pp) =
+        if chrono.len() >= 4 {
+            let mid = chrono.len() / 2;
+            let prior = &chrono[..mid];
+            let recent = &chrono[mid..];
+            let prior_row = build_cohort_row("prior", "前期", prior, 1.0, 1);
+            let recent_row = build_cohort_row("recent", "近期", recent, 1.0, 1);
+
+            let p_mean_cost = prior_row.total_cost / (prior.len() as f64);
+            let r_mean_cost = recent_row.total_cost / (recent.len() as f64);
+            let cost_delta = if p_mean_cost > 1e-6 {
+                Some(((r_mean_cost - p_mean_cost) / p_mean_cost) * 100.0)
+            } else {
+                None
+            };
+            let tcer_delta = match (prior_row.agg_tcer, recent_row.agg_tcer) {
+                (Some(pt), Some(rt)) if pt.abs() > 1e-6 => Some(((rt - pt) / pt.abs()) * 100.0),
+                _ => None,
+            };
+            let chr_delta = match (prior_row.agg_chr, recent_row.agg_chr) {
+                (Some(pc), Some(rc)) => Some(rc - pc),
+                _ => None,
+            };
+            (cost_delta, tcer_delta, chr_delta)
+        } else {
+            (None, None, None)
+        };
+
+    let project_total_cost: f64 = sessions.iter().map(|s| s.report.cost).sum();
+    let project_pos_loc_task: i64 = ["code_creation", "code_maintenance", "non_coding"]
+        .iter()
+        .map(|&k| {
+            sessions
+                .iter()
+                .filter(|s| s.economics.inferred_task_category == k)
+                .map(|s| s.report.net_loc.unwrap_or(0))
+                .sum::<i64>()
+                .max(0)
+        })
+        .sum();
+
+    let task_defs = [
+        ("code_creation", "功能创建"),
+        ("code_maintenance", "维护调试"),
+        ("non_coding", "探索问答"),
+    ];
+    let task_cohorts: Vec<CohortRowDto> = task_defs
+        .iter()
+        .filter_map(|&(k, lbl)| {
+            let group: Vec<&ReportEnvelopeDto> = sessions
+                .iter()
+                .filter(|s| s.economics.inferred_task_category == k)
+                .collect();
+            if group.is_empty() {
+                None
+            } else {
+                Some(build_cohort_row(
+                    k,
+                    lbl,
+                    &group,
+                    project_total_cost,
+                    project_pos_loc_task,
+                ))
+            }
+        })
+        .collect();
+
+    let project_pos_loc_scale: i64 = ["S", "M", "L"]
+        .iter()
+        .map(|&k| {
+            sessions
+                .iter()
+                .filter(|s| s.economics.size_bucket == k)
+                .map(|s| s.report.net_loc.unwrap_or(0))
+                .sum::<i64>()
+                .max(0)
+        })
+        .sum();
+    let scale_defs = [
+        ("S", "轻量 (1–4 轮)"),
+        ("M", "常规 (5–15 轮)"),
+        ("L", "长程 (16+ 轮)"),
+    ];
+    let scale_cohorts: Vec<CohortRowDto> = scale_defs
+        .iter()
+        .filter_map(|&(k, lbl)| {
+            let group: Vec<&ReportEnvelopeDto> = sessions
+                .iter()
+                .filter(|s| s.economics.size_bucket == k)
+                .collect();
+            if group.is_empty() {
+                None
+            } else {
+                Some(build_cohort_row(
+                    k,
+                    lbl,
+                    &group,
+                    project_total_cost,
+                    project_pos_loc_scale,
+                ))
+            }
+        })
+        .collect();
+
+    let healthy_group: Vec<&ReportEnvelopeDto> = sessions
+        .iter()
+        .filter(|s| s.economics.anomaly_flags.is_empty())
+        .collect();
+    let anomaly_group: Vec<&ReportEnvelopeDto> = sessions
+        .iter()
+        .filter(|s| !s.economics.anomaly_flags.is_empty())
+        .collect();
+    let anomaly_session_count = anomaly_group.len();
+    let pos_loc_health = healthy_group
+        .iter()
+        .map(|s| s.report.net_loc.unwrap_or(0))
+        .sum::<i64>()
+        .max(0)
+        + anomaly_group
+            .iter()
+            .map(|s| s.report.net_loc.unwrap_or(0))
+            .sum::<i64>()
+            .max(0);
+
+    let mut health_cohorts = Vec::new();
+    if !healthy_group.is_empty() {
+        health_cohorts.push(build_cohort_row(
+            "healthy",
+            "平稳收敛",
+            &healthy_group,
+            project_total_cost,
+            pos_loc_health,
+        ));
+    }
+    if !anomaly_group.is_empty() {
+        health_cohorts.push(build_cohort_row(
+            "anomaly",
+            "异常损耗",
+            &anomaly_group,
+            project_total_cost,
+            pos_loc_health,
+        ));
+    }
+
+    ProjectAnalyticsDto {
+        distributions,
+        recent_vs_prior_cost_pct,
+        recent_vs_prior_tcer_pct,
+        recent_vs_prior_chr_pp,
+        task_cohorts,
+        scale_cohorts,
+        health_cohorts,
+        anomaly_session_count,
+    }
+}
+
 pub fn wrap_report_envelope(
     report: SessionReport,
     schema: &MetricSchemaBundle,
@@ -402,6 +944,7 @@ pub fn wrap_report_envelope(
         Vec::new()
     };
     let metering_badge = compute_metering_badge(&report);
+    let economics = compute_economics_summary(&report, include_session_insights);
     let mut wire_report = report;
     wire_report.usage.tool_ops = Vec::new();
     wire_report.usage.user_message_texts = Vec::new();
@@ -419,6 +962,7 @@ pub fn wrap_report_envelope(
         raw_values,
         insights,
         metering_badge,
+        economics,
     }
 }
 
@@ -657,6 +1201,7 @@ pub fn analyze_project_inner(
         &AnalyzeOptions {
             source: &src,
             project_ref: Some(&project_ref),
+            task_type: Some("auto"),
             since: since_clean,
             until: until_clean,
             cancel_flag: Some(&cancel_flag),
@@ -703,6 +1248,7 @@ pub fn analyze_project_inner(
         .cloned()
         .map(|r| wrap_report_envelope(r, &schema, true))
         .collect();
+    let project_analytics = compute_project_analytics(&session_envs);
 
     let icon_key = analysis
         .project_ref
@@ -737,6 +1283,7 @@ pub fn analyze_project_inner(
         feature_suggestions,
         horizon_suggestions,
         reconciliation_ledger,
+        analytics: project_analytics,
     };
 
     if let Ok(mut tr_guard) = state.loaded_transcript.lock() {
@@ -3370,5 +3917,82 @@ mod tests {
             .expect("offline prepare");
         assert!(prep.estimated_tokens > 0);
         assert!(prep.user_payload.contains("[会话指标]"));
+    }
+
+    #[test]
+    fn test_economics_percentiles_and_simpson_safe_cohorts() {
+        use tcer_core::models::TurnStat;
+        let schema = metric_defs::schema_bundle();
+        let make_env = |sid: &str, ts: i64, cache_read: i64, net_loc: i64, errs: i64| {
+            let mut u = TokenUsage {
+                input_tokens: 10_000,
+                cache_creation_input_tokens: 5_000,
+                cache_read_input_tokens: cache_read,
+                output_tokens: 2_000,
+                assistant_msgs: 3,
+                user_msgs: 2,
+                started_at: Some(ts),
+                ended_at: Some(ts + 60_000),
+                tool_errors: errs,
+                turn_stats: vec![TurnStat {
+                    turn: 0,
+                    ts: Some(ts),
+                    input_tokens: 10_000,
+                    cache_write: 5_000,
+                    cache_read,
+                    output_tokens: 2_000,
+                    duration_ms: Some(1500),
+                    tool_calls: 2,
+                    errors: errs,
+                    model: "claude-sonnet-4-6".into(),
+                    user_turn: Some(1),
+                }],
+                ..Default::default()
+            };
+            u.models.insert("claude-sonnet-4-6".into());
+            u.bucket("claude-sonnet-4-6")
+                .add(10_000, 5_000, cache_read, 2_000, 0);
+            let rep = metrics::compute(
+                SessionMeta {
+                    source: "claude".into(),
+                    session_id: Some(sid.into()),
+                    ..Default::default()
+                },
+                u,
+                Some(net_loc),
+                &metrics::ComputeOptions {
+                    code_added: Some(net_loc.max(0)),
+                    code_deleted: Some(0),
+                    ..Default::default()
+                },
+            );
+            wrap_report_envelope(rep, &schema, true)
+        };
+
+        let s1 = make_env("s1", 1_000_000, 100_000, 120, 0);
+        let s2 = make_env("s2", 2_000_000, 200_000, 240, 0);
+        let s3 = make_env("s3", 3_000_000, 300_000, 0, 1);
+        let s4 = make_env("s4", 4_000_000, 400_000, 400, 0);
+
+        // High cache_read produces positive cache net savings and exact turn cost conservation
+        assert!(s1.economics.cache_net_savings_usd > 0.2);
+        assert_eq!(s1.economics.turn_costs_usd.len(), 1);
+        assert!((s1.economics.turn_costs_usd[0] - s1.report.cost).abs() < 1e-9);
+        assert!(s3.economics.anomaly_flags.contains(&"tool_error".to_string()));
+        assert_eq!(s1.economics.inferred_task_category, "code_creation");
+        assert_eq!(s3.economics.inferred_task_category, "non_coding");
+
+        let analytics = compute_project_analytics(&[s1.clone(), s2.clone(), s3.clone(), s4.clone()]);
+        assert_eq!(analytics.anomaly_session_count, 1);
+        assert_eq!(analytics.task_cohorts.len(), 2);
+        let cost_dist = analytics.distributions.get("cost").expect("cost dist");
+        assert_eq!(cost_dist.count, 4);
+        assert!(cost_dist.p25 <= cost_dist.p50 && cost_dist.p50 <= cost_dist.p90);
+        assert!(analytics.recent_vs_prior_cost_pct.is_some());
+
+        // Verify Simpson-safe Σnet_loc / ΣMT across all cohorts sums identically
+        let sum_cohort_cost: f64 = analytics.task_cohorts.iter().map(|c| c.total_cost).sum();
+        let total_cost = s1.report.cost + s2.report.cost + s3.report.cost + s4.report.cost;
+        assert!((sum_cohort_cost - total_cost).abs() < 1e-9);
     }
 }

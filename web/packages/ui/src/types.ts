@@ -402,12 +402,65 @@ export interface MeteringBadgeDto {
   detail: string;
 }
 
+export interface EconomicsSummaryDto {
+  uncached_cost_usd: number;
+  cache_net_savings_usd: number;
+  cache_savings_pct: number | null;
+  cost_per_prompt_usd: number | null;
+  tokens_per_net_loc: number | null;
+  turn_costs_usd: number[];
+  inferred_task_category: string;
+  size_bucket: string;
+  anomaly_flags: string[];
+}
+
+export interface DistributionStatsDto {
+  count: number;
+  min: number;
+  p25: number;
+  p50: number;
+  p75: number;
+  p90: number;
+  max: number;
+  mean: number;
+}
+
+export interface CohortRowDto {
+  key: string;
+  label: string;
+  session_count: number;
+  total_cost: number;
+  cost_share_pct: number;
+  total_tokens: number;
+  net_loc: number;
+  loc_share_pct: number;
+  p50_cost: number;
+  p90_cost: number;
+  cache_net_savings_usd: number;
+  agg_tcer: number | null;
+  agg_cpe: number | null;
+  agg_chr: number | null;
+  agg_churn: number | null;
+}
+
+export interface ProjectAnalyticsDto {
+  distributions: Record<string, DistributionStatsDto>;
+  recent_vs_prior_cost_pct: number | null;
+  recent_vs_prior_tcer_pct: number | null;
+  recent_vs_prior_chr_pp: number | null;
+  task_cohorts: CohortRowDto[];
+  scale_cohorts: CohortRowDto[];
+  health_cohorts: CohortRowDto[];
+  anomaly_session_count: number;
+}
+
 export interface ReportEnvelopeDto {
   report: SessionReport;
   display_values: Record<string, string>;
   raw_values: Record<string, number | null>;
   insights: Insight[];
   metering_badge: MeteringBadgeDto;
+  economics?: EconomicsSummaryDto;
 }
 
 export interface ModelRowDto {
@@ -440,6 +493,7 @@ export interface AnalyzedProjectDto {
   feature_suggestions: Recommendation[];
   horizon_suggestions: Recommendation[];
   reconciliation_ledger: ReconciliationLedger | null;
+  analytics?: ProjectAnalyticsDto;
 }
 
 /* Two-Plane RealProjects Rollup */

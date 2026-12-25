@@ -23,8 +23,8 @@ function shortAxisLabel(raw: string, fallbackIdx: number): string {
 export function MiniSparkline({
   values,
   color = "#3b82f6",
-  width = 72,
-  height = 24,
+  width = 68,
+  height = 22,
 }: {
   values: number[];
   color?: string;
@@ -36,7 +36,8 @@ export function MiniSparkline({
     [values],
   );
   const gradId = useMemo(
-    () => `spk-${color.replace(/[^a-z0-9]/gi, "")}-${Math.random().toString(36).slice(2, 7)}`,
+    () =>
+      `spk-${color.replace(/[^a-z0-9]/gi, "")}-${Math.random().toString(36).slice(2, 7)}`,
     [color],
   );
 
@@ -58,7 +59,9 @@ export function MiniSparkline({
   });
 
   const linePath = coords
-    .map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
+    .map(
+      (pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`,
+    )
     .join(" ");
   const areaPath = `${linePath} L${coords[coords.length - 1].x.toFixed(1)},${height - 1} L${coords[0].x.toFixed(1)},${height - 1} Z`;
   const last = coords[coords.length - 1];
@@ -91,6 +94,181 @@ export function MiniSparkline({
   );
 }
 
+export interface PulseBucketItem {
+  label: string;
+  value: number;
+  count: number;
+  hasAnomaly?: boolean;
+  detail?: string;
+}
+
+/**
+ * Langfuse v4-inspired `Pulse` Outlier Strip:
+ * - Uses square-root height scaling (sqrt(v / maxV)) so baseline load remains legible while spikes stand out
+ * - Renders a faint baseline tick when events exist with 0 metric value
+ * - Supports single-bar click OR drag-brush range selection to narrow the table & explorer below
+ */
+export function PulseOutlierStrip({
+  buckets,
+  modeLabel,
+  modes,
+  activeMode,
+  onModeChange,
+  selectedRange,
+  onSelectRange,
+  highlightedIndex,
+  onHoverIndex,
+  formatValue = compactTelemetryNum,
+}: {
+  buckets: PulseBucketItem[];
+  modeLabel?: string;
+  modes: { id: string; label: string }[];
+  activeMode: string;
+  onModeChange: (id: string) => void;
+  selectedRange: [number, number] | null;
+  onSelectRange: (range: [number, number] | null) => void;
+  highlightedIndex?: number | null;
+  onHoverIndex?: (idx: number | null) => void;
+  formatValue?: (v: number) => string;
+}) {
+  const [dragStart, setDragStart] = useState<number | null>(null);
+  const [dragCur, setDragCur] = useState<number | null>(null);
+  const [localHover, setLocalHover] = useState<number | null>(null);
+
+  if (!buckets || buckets.length < 2) return null;
+
+  const maxV = Math.max(1e-9, ...buckets.map((b) => Math.max(0, b.value)));
+  const activeRange: [number, number] | null =
+    dragStart !== null && dragCur !== null
+      ? [Math.min(dragStart, dragCur), Math.max(dragStart, dragCur)]
+      : selectedRange;
+
+  const effHover = localHover ?? highlightedIndex ?? null;
+  const hovItem = effHover !== null ? buckets[effHover] : null;
+
+  const finishDrag = () => {
+    if (dragStart !== null && dragCur !== null) {
+      const lo = Math.min(dragStart, dragCur);
+      const hi = Math.max(dragStart, dragCur);
+      if (
+        selectedRange &&
+        selectedRange[0] === lo &&
+        selectedRange[1] === hi
+      ) {
+        onSelectRange(null);
+      } else {
+        onSelectRange([lo, hi]);
+      }
+    }
+    setDragStart(null);
+    setDragCur(null);
+  };
+
+  return (
+    <div
+      className="pulse-strip-card"
+      onMouseUp={finishDrag}
+      onMouseLeave={() => {
+        if (dragStart !== null) finishDrag();
+        setLocalHover(null);
+        onHoverIndex?.(null);
+      }}
+    >
+      <div className="pulse-strip-left">
+        <span
+          className="pulse-strip-tag"
+          title="平方根缩放脉冲条：基线流量清晰可见，高成本或异常峰值一目了然；点击或拖拽柱体可框选局部区间"
+        >
+          脉冲
+        </span>
+        <div className="pill-strip">
+          {modes.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className={`pill-btn ${activeMode === m.id ? "active" : ""}`}
+              onClick={() => onModeChange(m.id)}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="pulse-bars-track" role="region" aria-label={modeLabel || "异常脉冲条"}>
+        {buckets.map((b, i) => {
+          const v = Math.max(0, b.value);
+          // Square-root scale per Langfuse Pulse spec
+          const sqrtPct = v > 0 ? Math.sqrt(v / maxV) * 100 : 0;
+          const inSel =
+            !activeRange || (i >= activeRange[0] && i <= activeRange[1]);
+          const isHov = effHover === i;
+          const barColor = b.hasAnomaly
+            ? "#ef4444"
+            : activeMode === "cost"
+              ? "#f59e0b"
+              : activeMode === "dur"
+                ? "#38bdf8"
+                : "#3b82f6";
+
+          return (
+            <div
+              key={`${b.label}-${i}`}
+              className={`pulse-bar-slot ${inSel ? "in-range" : "dimmed"} ${
+                isHov ? "hovered" : ""
+              }`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                setDragStart(i);
+                setDragCur(i);
+              }}
+              onMouseEnter={() => {
+                setLocalHover(i);
+                onHoverIndex?.(i);
+                if (dragStart !== null) setDragCur(i);
+              }}
+            >
+              {v > 0 ? (
+                <div
+                  className="pulse-bar-fill"
+                  style={{
+                    height: `${Math.max(12, sqrtPct)}%`,
+                    background: barColor,
+                  }}
+                />
+              ) : b.count > 0 ? (
+                <div className="pulse-bar-tick" />
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="pulse-strip-right tcer-num">
+        {hovItem ? (
+          <span className="pulse-hover-readout">
+            <strong>{hovItem.label}</strong>
+            <span>{formatValue(hovItem.value)}</span>
+            {hovItem.detail && <small>{hovItem.detail}</small>}
+          </span>
+        ) : selectedRange ? (
+          <button
+            type="button"
+            className="pulse-reset-btn"
+            title="重置脉冲框选区间"
+            onClick={() => onSelectRange(null)}
+          >
+            区间 {buckets[selectedRange[0]]?.label}–
+            {buckets[selectedRange[1]]?.label} ×
+          </button>
+        ) : (
+          <span className="pulse-hint">点击或拖拽峰值筛选</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export interface LineSeriesPoint {
   xLabel: string;
   title: string;
@@ -98,6 +276,8 @@ export interface LineSeriesPoint {
   y1: number;
   y2?: number | null;
   marker?: "error" | "compaction" | null;
+  pointColor?: string;
+  segmentLabel?: string;
   extraLines?: string[];
 }
 
@@ -108,8 +288,24 @@ export interface LineSeriesConfig {
   format?: (v: number) => string;
 }
 
+export interface PercentileOverlay {
+  p25: number;
+  p50: number;
+  p75: number;
+  p90: number;
+}
+
+export interface SegmentLegendItem {
+  key: string;
+  label: string;
+  color: string;
+}
+
 /**
- * Interactive 2D Single / Dual-Axis Line & Area Chart with Crosshair Scrubbing & Floating Popover.
+ * Interactive 2D Single / Dual-Axis Line & Distribution Chart:
+ * - Supports Linear Insights P25–P75 interquartile shaded band + P50 median & P90 tail markers
+ * - Supports Segment-colored points & legend
+ * - Supports bidirectional hover sync with the table below
  */
 export function MultiSeriesLineChart({
   title,
@@ -119,7 +315,11 @@ export function MultiSeriesLineChart({
   secondary,
   dualAxis = true,
   showMedian = false,
-  height = 224,
+  percentiles,
+  segmentLegend,
+  externalHoverIdx,
+  onHoverIndexChange,
+  height = 228,
   emptyText = "暂无序列样本",
   onSelectIndex,
 }: {
@@ -130,22 +330,33 @@ export function MultiSeriesLineChart({
   secondary?: LineSeriesConfig;
   dualAxis?: boolean;
   showMedian?: boolean;
+  percentiles?: PercentileOverlay | null;
+  segmentLegend?: SegmentLegendItem[];
+  externalHoverIdx?: number | null;
+  onHoverIndexChange?: (idx: number | null) => void;
   height?: number;
   emptyText?: string;
   onSelectIndex?: (idx: number) => void;
 }) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [localHoverIdx, setLocalHoverIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const gradId = useMemo(
     () => `msl-${Math.random().toString(36).slice(2, 8)}`,
     [],
   );
 
+  const hoverIdx = localHoverIdx ?? externalHoverIdx ?? null;
+
   const hasSecondary = Boolean(
-    secondary && points.some((p) => p.y2 !== undefined && p.y2 !== null && Number.isFinite(p.y2)),
+    secondary &&
+      points.some(
+        (p) =>
+          p.y2 !== undefined && p.y2 !== null && Number.isFinite(p.y2),
+      ),
   );
 
   const medianY1 = useMemo(() => {
+    if (percentiles) return percentiles.p50;
     if (!showMedian || points.length === 0) return null;
     const sorted = points
       .map((p) => p.y1)
@@ -156,11 +367,18 @@ export function MultiSeriesLineChart({
     return sorted.length % 2 !== 0
       ? sorted[mid]
       : (sorted[mid - 1] + sorted[mid]) / 2;
-  }, [points, showMedian]);
+  }, [points, showMedian, percentiles]);
 
   if (!points || points.length === 0) {
     return (
-      <div className="card" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
+      <div
+        className="card"
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          justifyContent: "space-between",
+        }}
+      >
         <div className="card-header" style={{ marginBottom: 8 }}>
           <div className="card-title">{title}</div>
           {headerRight}
@@ -181,10 +399,10 @@ export function MultiSeriesLineChart({
     );
   }
 
-  const W = 740;
+  const W = 760;
   const H = height;
-  const padL = 52;
-  const padR = hasSecondary && dualAxis ? 52 : 18;
+  const padL = 54;
+  const padR = hasSecondary && dualAxis ? 54 : percentiles ? 38 : 20;
   const padT = 16;
   const padB = 28;
   const plotW = W - padL - padR;
@@ -192,18 +410,27 @@ export function MultiSeriesLineChart({
 
   const y1Vals = points.map((p) => (Number.isFinite(p.y1) ? p.y1 : 0));
   const y2Vals = hasSecondary
-    ? points.map((p) => (p.y2 !== null && p.y2 !== undefined && Number.isFinite(p.y2) ? p.y2 : 0))
+    ? points.map((p) =>
+        p.y2 !== null && p.y2 !== undefined && Number.isFinite(p.y2)
+          ? p.y2
+          : 0,
+      )
     : [];
 
   const min1 = Math.min(0, ...y1Vals);
-  const rawMax1 = Math.max(min1 + 1e-6, ...y1Vals, !dualAxis ? Math.max(0, ...y2Vals) : 0);
-  const max1 = min1 + (rawMax1 - min1) * 1.12;
+  const rawMax1 = Math.max(
+    min1 + 1e-6,
+    ...y1Vals,
+    percentiles ? percentiles.p90 : 0,
+    !dualAxis ? Math.max(0, ...y2Vals) : 0,
+  );
+  const max1 = min1 + (rawMax1 - min1) * 1.13;
 
   const min2 = hasSecondary && dualAxis ? Math.min(0, ...y2Vals) : min1;
   const rawMax2 =
     hasSecondary && dualAxis ? Math.max(min2 + 1e-6, ...y2Vals) : max1;
   const max2 =
-    hasSecondary && dualAxis ? min2 + (rawMax2 - min2) * 1.12 : max1;
+    hasSecondary && dualAxis ? min2 + (rawMax2 - min2) * 1.13 : max1;
 
   const xAt = (i: number) =>
     points.length === 1
@@ -224,7 +451,9 @@ export function MultiSeriesLineChart({
 
   const pts1 = points.map((p, i) => ({ x: xAt(i), y: y1At(p.y1) }));
   const line1 = pts1
-    .map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
+    .map(
+      (pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`,
+    )
     .join(" ");
   const area1 =
     pts1.length > 1
@@ -241,7 +470,9 @@ export function MultiSeriesLineChart({
         .filter((x): x is { x: number; y: number; idx: number } => x !== null)
     : [];
   const line2 = pts2
-    .map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
+    .map(
+      (pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`,
+    )
     .join(" ");
 
   const fmt1 = primary.format ?? compactTelemetryNum;
@@ -253,39 +484,100 @@ export function MultiSeriesLineChart({
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return;
     const relX = ((e.clientX - rect.left) / rect.width) * W;
-    if (points.length === 1) {
-      setHoverIdx(0);
-      return;
-    }
-    const clamped = Math.max(padL, Math.min(padL + plotW, relX));
-    const idx = Math.round(((clamped - padL) / plotW) * (points.length - 1));
-    setHoverIdx(Math.max(0, Math.min(points.length - 1, idx)));
+    const next =
+      points.length === 1
+        ? 0
+        : Math.max(
+            0,
+            Math.min(
+              points.length - 1,
+              Math.round(
+                ((Math.max(padL, Math.min(padL + plotW, relX)) - padL) /
+                  plotW) *
+                  (points.length - 1),
+              ),
+            ),
+          );
+    setLocalHoverIdx(next);
+    onHoverIndexChange?.(next);
   };
 
-  const hovPt = hoverIdx !== null ? points[hoverIdx] : null;
-  const hovX = hoverIdx !== null ? xAt(hoverIdx) : 0;
-  const hovLeftPct = hoverIdx !== null ? (hovX / W) * 100 : 50;
+  const hovPt =
+    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < points.length
+      ? points[hoverIdx]
+      : null;
+  const hovX = hovPt && hoverIdx !== null ? xAt(hoverIdx) : 0;
+  const hovLeftPct = hovPt && hoverIdx !== null ? (hovX / W) * 100 : 50;
 
   return (
     <div className="card" style={{ position: "relative" }}>
       <div className="card-header" style={{ marginBottom: 8 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-          <h3 className="card-title">{title}</h3>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div className="card-title">{title}</div>
           <div className="chart-legend-inline">
-            <span className="chart-legend-item">
-              <span className="chart-legend-dot" style={{ background: primary.color }} />
-              {primary.label}
-            </span>
-            {hasSecondary && secondary && (
-              <span className="chart-legend-item">
-                <span className="chart-legend-dot" style={{ background: secondary.color }} />
-                {secondary.label}
-              </span>
+            {segmentLegend && segmentLegend.length > 0 ? (
+              segmentLegend.map((seg) => (
+                <span key={seg.key} className="chart-legend-item">
+                  <span
+                    className="chart-legend-dot"
+                    style={{ background: seg.color }}
+                  />
+                  {seg.label}
+                </span>
+              ))
+            ) : (
+              <>
+                <span className="chart-legend-item">
+                  <span
+                    className="chart-legend-dot"
+                    style={{ background: primary.color }}
+                  />
+                  {primary.label}
+                </span>
+                {hasSecondary && secondary && (
+                  <span className="chart-legend-item">
+                    <span
+                      className="chart-legend-dot"
+                      style={{ background: secondary.color }}
+                    />
+                    {secondary.label}
+                  </span>
+                )}
+              </>
             )}
-            {medianY1 !== null && (
-              <span className="chart-legend-item tcer-num" style={{ color: "var(--fg-muted)" }}>
-                中位 {fmt1(medianY1)}
-              </span>
+            {percentiles ? (
+              <>
+                <span
+                  className="chart-legend-item tcer-num"
+                  style={{ color: "var(--fg-muted)" }}
+                  title={`四分位区间 P25 ${fmt1(percentiles.p25)} – P75 ${fmt1(percentiles.p75)}`}
+                >
+                  P50 {fmt1(percentiles.p50)}
+                </span>
+                <span
+                  className="chart-legend-item tcer-num"
+                  style={{ color: "#f59e0b" }}
+                  title="90% 分位长尾阈值线"
+                >
+                  P90 {fmt1(percentiles.p90)}
+                </span>
+              </>
+            ) : (
+              medianY1 !== null && (
+                <span
+                  className="chart-legend-item tcer-num"
+                  style={{ color: "var(--fg-muted)" }}
+                >
+                  P50 {fmt1(medianY1)}
+                </span>
+              )
             )}
           </div>
         </div>
@@ -304,7 +596,10 @@ export function MultiSeriesLineChart({
             userSelect: "none",
           }}
           onMouseMove={handleMouseMove}
-          onMouseLeave={() => setHoverIdx(null)}
+          onMouseLeave={() => {
+            setLocalHoverIdx(null);
+            onHoverIndexChange?.(null);
+          }}
           onClick={() => {
             if (hoverIdx !== null && onSelectIndex) {
               onSelectIndex(hoverIdx);
@@ -313,10 +608,24 @@ export function MultiSeriesLineChart({
         >
           <defs>
             <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={primary.color} stopOpacity={0.25} />
+              <stop offset="0%" stopColor={primary.color} stopOpacity={0.22} />
               <stop offset="100%" stopColor={primary.color} stopOpacity={0.01} />
             </linearGradient>
           </defs>
+
+          {/* Linear Insights Interquartile Shaded Band (P25 - P75) */}
+          {percentiles && percentiles.p75 > percentiles.p25 && (
+            <rect
+              x={padL}
+              y={y1At(percentiles.p75)}
+              width={plotW}
+              height={Math.max(
+                2,
+                y1At(percentiles.p25) - y1At(percentiles.p75),
+              )}
+              fill="rgba(59, 130, 246, 0.075)"
+            />
+          )}
 
           {[0, 0.5, 1].map((frac) => {
             const y = padT + plotH * (1 - frac);
@@ -357,17 +666,55 @@ export function MultiSeriesLineChart({
             );
           })}
 
+          {/* P50 Median Reference Line */}
           {medianY1 !== null && (
-            <line
-              x1={padL}
-              x2={W - padR}
-              y1={y1At(medianY1)}
-              y2={y1At(medianY1)}
-              stroke="#eab308"
-              strokeDasharray="4 4"
-              strokeOpacity={0.55}
-              strokeWidth={1.1}
-            />
+            <g>
+              <line
+                x1={padL}
+                x2={W - padR}
+                y1={y1At(medianY1)}
+                y2={y1At(medianY1)}
+                stroke="rgba(148, 163, 184, 0.55)"
+                strokeDasharray="4 4"
+                strokeWidth={1.1}
+              />
+              {percentiles && !hasSecondary && (
+                <text
+                  x={W - padR + 4}
+                  y={y1At(medianY1) + 3}
+                  fill="#8b95a5"
+                  fontSize={9.5}
+                >
+                  P50
+                </text>
+              )}
+            </g>
+          )}
+
+          {/* P90 Long-Tail Threshold Reference Line */}
+          {percentiles && percentiles.p90 > percentiles.p50 && (
+            <g>
+              <line
+                x1={padL}
+                x2={W - padR}
+                y1={y1At(percentiles.p90)}
+                y2={y1At(percentiles.p90)}
+                stroke="#f59e0b"
+                strokeDasharray="3 3"
+                strokeOpacity={0.62}
+                strokeWidth={1.1}
+              />
+              {!hasSecondary && (
+                <text
+                  x={W - padR + 4}
+                  y={y1At(percentiles.p90) + 3}
+                  fill="#f59e0b"
+                  fontSize={9.5}
+                >
+                  P90
+                </text>
+              )}
+            </g>
           )}
 
           {/* Compaction vertical markers */}
@@ -394,7 +741,8 @@ export function MultiSeriesLineChart({
               d={line1}
               fill="none"
               stroke={primary.color}
-              strokeWidth={2}
+              strokeOpacity={segmentLegend && segmentLegend.length > 0 ? 0.55 : 1}
+              strokeWidth={1.95}
               strokeLinecap="round"
               strokeLinejoin="round"
             />
@@ -412,34 +760,43 @@ export function MultiSeriesLineChart({
           )}
 
           {/* Hover vertical crosshair */}
-          {hoverIdx !== null && (
+          {hovPt && hoverIdx !== null && (
             <line
               x1={hovX}
               x2={hovX}
               y1={padT}
               y2={padT + plotH}
-              stroke="rgba(255,255,255,0.24)"
+              stroke="rgba(255,255,255,0.28)"
               strokeDasharray="2 2"
               strokeWidth={1}
             />
           )}
 
-          {/* Data dots (sparse when many points, always show hovered & error markers) */}
+          {/* Data dots */}
           {pts1.map((pt, i) => {
             const p = points[i];
             const isHov = hoverIdx === i;
             const isErr = p.marker === "error";
-            const showDot = points.length <= 28 || isHov || isErr || i === 0 || i === points.length - 1;
+            const hasSegColor = Boolean(p.pointColor);
+            const showDot =
+              hasSegColor ||
+              points.length <= 32 ||
+              isHov ||
+              isErr ||
+              i === 0 ||
+              i === points.length - 1;
             if (!showDot) return null;
             return (
               <circle
                 key={`p1-${i}`}
                 cx={pt.x}
                 cy={pt.y}
-                r={isHov ? 4.2 : isErr ? 3.4 : 2.5}
-                fill={isErr ? "#ef4444" : primary.color}
+                r={isHov ? 4.6 : isErr || hasSegColor ? 3.4 : 2.6}
+                fill={
+                  isErr ? "#ef4444" : p.pointColor ? p.pointColor : primary.color
+                }
                 stroke={isHov ? "#ffffff" : "#0f1218"}
-                strokeWidth={isHov ? 1.6 : 1.1}
+                strokeWidth={isHov ? 1.8 : 1.1}
               />
             );
           })}
@@ -449,7 +806,7 @@ export function MultiSeriesLineChart({
             pts2.map((pt) => {
               const isHov = hoverIdx === pt.idx;
               const showDot =
-                points.length <= 28 ||
+                points.length <= 32 ||
                 isHov ||
                 pt.idx === 0 ||
                 pt.idx === points.length - 1;
@@ -459,10 +816,10 @@ export function MultiSeriesLineChart({
                   key={`p2-${pt.idx}`}
                   cx={pt.x}
                   cy={pt.y}
-                  r={isHov ? 4 : 2.3}
+                  r={isHov ? 4.2 : 2.4}
                   fill={secondary.color}
                   stroke={isHov ? "#ffffff" : "#0f1218"}
-                  strokeWidth={isHov ? 1.5 : 1}
+                  strokeWidth={isHov ? 1.6 : 1}
                 />
               );
             })}
@@ -504,22 +861,37 @@ export function MultiSeriesLineChart({
           })}
         </svg>
 
-        {/* Floating HUD Tooltip inside chart bounds (Zero layout shift) */}
+        {/* Floating HUD Tooltip inside chart bounds */}
         {hovPt && (
           <div
             className="chart-floating-hud tcer-num"
             style={{
-              left: hovLeftPct > 56 ? undefined : `${Math.max(8, hovLeftPct + 2)}%`,
-              right: hovLeftPct > 56 ? `${Math.max(8, 100 - hovLeftPct + 2)}%` : undefined,
+              left:
+                hovLeftPct > 56
+                  ? undefined
+                  : `${Math.max(8, hovLeftPct + 2)}%`,
+              right:
+                hovLeftPct > 56
+                  ? `${Math.max(8, 100 - hovLeftPct + 2)}%`
+                  : undefined,
             }}
           >
             <div className="chart-hud-title">{hovPt.title}</div>
-            {hovPt.subtitle && (
-              <div className="chart-hud-sub">{hovPt.subtitle}</div>
+            {(hovPt.subtitle || hovPt.segmentLabel) && (
+              <div className="chart-hud-sub">
+                {[hovPt.segmentLabel, hovPt.subtitle].filter(Boolean).join("  ")}
+              </div>
             )}
             <div className="chart-hud-row">
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                <span className="chart-legend-dot" style={{ background: primary.color }} />
+              <span
+                style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+              >
+                <span
+                  className="chart-legend-dot"
+                  style={{
+                    background: hovPt.pointColor || primary.color,
+                  }}
+                />
                 {primary.label}
               </span>
               <strong style={{ color: "var(--fg-white)" }}>
@@ -532,8 +904,17 @@ export function MultiSeriesLineChart({
               hovPt.y2 !== undefined &&
               hovPt.y2 !== null && (
                 <div className="chart-hud-row">
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-                    <span className="chart-legend-dot" style={{ background: secondary.color }} />
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 5,
+                    }}
+                  >
+                    <span
+                      className="chart-legend-dot"
+                      style={{ background: secondary.color }}
+                    />
                     {secondary.label}
                   </span>
                   <strong style={{ color: "var(--fg-white)" }}>
@@ -605,28 +986,46 @@ export function TurnTimelineChart({
         <h3 className="card-title">逐回合 Token 构成</h3>
         <div className="chart-legend-inline">
           <span className="chart-legend-item">
-            <span className="chart-legend-dot" style={{ background: "#10b981" }} />
+            <span
+              className="chart-legend-dot"
+              style={{ background: "#10b981" }}
+            />
             缓存读
           </span>
           <span className="chart-legend-item">
-            <span className="chart-legend-dot" style={{ background: "#f59e0b" }} />
+            <span
+              className="chart-legend-dot"
+              style={{ background: "#f59e0b" }}
+            />
             缓存写
           </span>
           <span className="chart-legend-item">
-            <span className="chart-legend-dot" style={{ background: "#3b82f6" }} />
+            <span
+              className="chart-legend-dot"
+              style={{ background: "#3b82f6" }}
+            />
             输入
           </span>
           <span className="chart-legend-item">
-            <span className="chart-legend-dot" style={{ background: "#38bdf8" }} />
+            <span
+              className="chart-legend-dot"
+              style={{ background: "#38bdf8" }}
+            />
             输出
           </span>
           <span className="chart-legend-item">
-            <span className="chart-legend-dot" style={{ background: "#ef4444" }} />
+            <span
+              className="chart-legend-dot"
+              style={{ background: "#ef4444" }}
+            />
             报错
           </span>
           {compactionTurns.length > 0 && (
             <span className="chart-legend-item">
-              <span className="chart-legend-dot" style={{ background: "#22d3ee" }} />
+              <span
+                className="chart-legend-dot"
+                style={{ background: "#22d3ee" }}
+              />
               压缩
             </span>
           )}
@@ -725,7 +1124,8 @@ export function TurnTimelineChart({
                     strokeWidth={1.3}
                   />
                 )}
-                {(turns.length <= 24 || i % Math.ceil(turns.length / 14) === 0) && (
+                {(turns.length <= 24 ||
+                  i % Math.ceil(turns.length / 14) === 0) && (
                   <text
                     x={x + barW / 2}
                     y={H - 7}
@@ -746,28 +1146,40 @@ export function TurnTimelineChart({
           <div
             className="chart-floating-hud tcer-num"
             style={{
-              left: hovLeftPct > 56 ? undefined : `${Math.max(8, hovLeftPct + 2)}%`,
-              right: hovLeftPct > 56 ? `${Math.max(8, 100 - hovLeftPct + 2)}%` : undefined,
+              left:
+                hovLeftPct > 56
+                  ? undefined
+                  : `${Math.max(8, hovLeftPct + 2)}%`,
+              right:
+                hovLeftPct > 56
+                  ? `${Math.max(8, 100 - hovLeftPct + 2)}%`
+                  : undefined,
             }}
           >
             <div className="chart-hud-title">
               回合 #{hovered.turn + 1}
               {hovered.user_turn !== null ? ` (U${hovered.user_turn})` : ""}
             </div>
-            {hovered.model && <div className="chart-hud-sub">{hovered.model}</div>}
+            {hovered.model && (
+              <div className="chart-hud-sub">{hovered.model}</div>
+            )}
             <div className="chart-hud-row">
               <span>缓存读 / 写</span>
               <strong>
-                {compactTelemetryNum(hovered.cache_read)} / {compactTelemetryNum(hovered.cache_write)}
+                {compactTelemetryNum(hovered.cache_read)} /{" "}
+                {compactTelemetryNum(hovered.cache_write)}
               </strong>
             </div>
             <div className="chart-hud-row">
               <span>输入 / 输出</span>
               <strong>
-                {compactTelemetryNum(hovered.input_tokens)} / {compactTelemetryNum(hovered.output_tokens)}
+                {compactTelemetryNum(hovered.input_tokens)} /{" "}
+                {compactTelemetryNum(hovered.output_tokens)}
               </strong>
             </div>
-            {(hovered.duration_ms !== null || hovered.tool_calls > 0 || hovered.errors > 0) && (
+            {(hovered.duration_ms !== null ||
+              hovered.tool_calls > 0 ||
+              hovered.errors > 0) && (
               <div className="chart-hud-sub">
                 {[
                   hovered.duration_ms !== null
@@ -837,7 +1249,12 @@ const CORR_AXES: {
   get: (e: ReportEnvelopeDto) => number | null;
 }[] = [
   { key: "tcer", label: "TCER", shortLabel: "TCER", get: (e) => e.report.tcer },
-  { key: "cost", label: "成本 ($)", shortLabel: "成本", get: (e) => e.report.cost },
+  {
+    key: "cost",
+    label: "成本 ($)",
+    shortLabel: "成本",
+    get: (e) => e.report.cost,
+  },
   {
     key: "chr",
     label: "缓存命中率",
@@ -957,7 +1374,10 @@ export function CorrelationMatrixChart({
 
   if (sessions.length < 3) {
     return (
-      <div className="card" style={{ color: "var(--fg-secondary)", fontSize: 12 }}>
+      <div
+        className="card"
+        style={{ color: "var(--fg-secondary)", fontSize: 12 }}
+      >
         相关性矩阵需至少 3 个会话样本（当前 {sessions.length}）
       </div>
     );
@@ -976,7 +1396,10 @@ export function CorrelationMatrixChart({
           <h3 className="card-title">相关性矩阵</h3>
         </div>
         <div className="data-table-wrap">
-          <table className="data-table" style={{ fontSize: 11.5, tableLayout: "fixed" }}>
+          <table
+            className="data-table"
+            style={{ fontSize: 11.5, tableLayout: "fixed" }}
+          >
             <thead>
               <tr>
                 <th style={{ padding: "7px 8px", width: 64 }}>指标</th>
@@ -1074,7 +1497,13 @@ export function BubbleScatterChart({
   title: string;
   xLabel: string;
   yLabel: string;
-  points: { x: number; y: number; size?: number; label: string; tone?: string }[];
+  points: {
+    x: number;
+    y: number;
+    size?: number;
+    label: string;
+    tone?: string;
+  }[];
 }) {
   const [hover, setHover] = useState<number | null>(null);
 
@@ -1123,7 +1552,11 @@ export function BubbleScatterChart({
     for (let j = 0; j < i; j++) {
       if (
         Math.abs(placed[i].cx - placed[j].cx) < 155 &&
-        Math.abs(placed[i].cy + placed[i].dyOffset - (placed[j].cy + placed[j].dyOffset)) < 14
+        Math.abs(
+          placed[i].cy +
+            placed[i].dyOffset -
+            (placed[j].cy + placed[j].dyOffset),
+        ) < 14
       ) {
         placed[i].dyOffset = placed[j].dyOffset <= 0 ? 15 : -9;
       }
@@ -1259,8 +1692,14 @@ export function BubbleScatterChart({
           <div
             className="chart-floating-hud tcer-num"
             style={{
-              left: hovLeftPct > 56 ? undefined : `${Math.max(8, hovLeftPct + 2)}%`,
-              right: hovLeftPct > 56 ? `${Math.max(8, 100 - hovLeftPct + 2)}%` : undefined,
+              left:
+                hovLeftPct > 56
+                  ? undefined
+                  : `${Math.max(8, hovLeftPct + 2)}%`,
+              right:
+                hovLeftPct > 56
+                  ? `${Math.max(8, 100 - hovLeftPct + 2)}%`
+                  : undefined,
             }}
           >
             <div className="chart-hud-title">{hovPt.label}</div>
