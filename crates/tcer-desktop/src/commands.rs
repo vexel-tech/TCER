@@ -354,6 +354,9 @@ pub struct SubagentEntryDto {
     pub net_loc: i64,
     pub duration_ms: Option<i64>,
     pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub parent_turn_index: Option<usize>,
+    pub parent_step_id: Option<String>,
     pub is_killed: bool,
     pub prompt_preview: Option<String>,
 }
@@ -450,6 +453,22 @@ pub struct GlobalSearchResultsDto {
     pub workspaces: Vec<GlobalWorkspaceHitDto>,
     pub sessions: Vec<GlobalSessionHitDto>,
     pub files: Vec<GlobalFileHitDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpotlightPreviewDto {
+    pub first_prompt: Option<String>,
+    pub target_turn_prompt: Option<String>,
+    pub turn_count: usize,
+    pub tool_calls: usize,
+    pub tool_errors: usize,
+    pub subagent_calls: usize,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub touched_files: Vec<String>,
+    pub resume_cli: Option<String>,
+    pub diff_file: Option<String>,
+    pub diff_lines: Vec<transcript::DiffLine>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3283,6 +3302,182 @@ pub fn load_session_transcript_inner(
     })
 }
 
+/// Stateless, non-mutating transcript loader for the Master-Detail Docked Split Trace Inspector
+/// (`DockedTurnInspector`) so inspecting turns inside `概览` never clobbers `DesktopState::loaded_transcript`.
+pub fn peek_session_transcript_inner(
+    source: &str,
+    path: &str,
+    session_id: Option<String>,
+) -> Result<TranscriptBundleDto, String> {
+    let p = PathBuf::from(path);
+    let tr = transcript::load_transcript(source, &p, session_id.as_deref(), true, true, None)?;
+    let auto_show_injected = !tr.turns.is_empty()
+        && tr.turns.iter().all(|t| t.question.is_none())
+        && tr.turns.iter().any(|t| !t.injected.is_empty());
+    let turn_index = transcript::build_turn_index(&tr.turns);
+    let telemetries = transcript::compute_turn_telemetries(&tr);
+    let file_changes = transcript::summarize_file_changes(&tr);
+    let rows = transcript::flatten_rows(
+        &tr.turns,
+        transcript::VIEW_ALL,
+        false,
+        None,
+        None,
+        None,
+        auto_show_injected,
+    );
+    let resume_cli = transcript::resume_command(
+        &tr.source,
+        tr.session_id.as_deref(),
+        Some(Path::new(&tr.path)),
+    );
+    let cd_resume_bash =
+        transcript::cd_resume_command(tr.cwd.as_deref(), resume_cli.as_deref(), "bash");
+    let cd_resume_powershell =
+        transcript::cd_resume_command(tr.cwd.as_deref(), resume_cli.as_deref(), "powershell");
+    let mut wire_tr = tr;
+    wire_tr.messages = Vec::new();
+    Ok(TranscriptBundleDto {
+        transcript: wire_tr,
+        turn_index,
+        telemetries,
+        file_changes,
+        rows,
+        search_hits: None,
+        resume_cli,
+        cd_resume_bash,
+        cd_resume_powershell,
+        auto_show_injected,
+    })
+}
+
+/// Fast, stateless preview extractor for the Raycast-style Dual-Pane `Ctrl+K` Spotlight right column.
+pub fn spotlight_preview_inner(
+    source: &str,
+    path: &str,
+    session_id: Option<String>,
+    turn_index: Option<usize>,
+    file_path: Option<String>,
+) -> Result<SpotlightPreviewDto, String> {
+    let p = PathBuf::from(path);
+    let tr = transcript::load_transcript(source, &p, session_id.as_deref(), false, true, None)?;
+    let file_changes = transcript::summarize_file_changes(&tr);
+    let resume_cli = transcript::resume_command(
+        &tr.source,
+        tr.session_id.as_deref(),
+        Some(Path::new(&tr.path)),
+    );
+
+    let first_prompt = tr
+        .turns
+        .iter()
+        .find_map(|t| t.question.as_ref())
+        .and_then(|q| tr.messages.get(q.message_index))
+        .map(transcript::message_text)
+        .map(|s| transcript::snippet(s.trim(), 220))
+        .filter(|s| !s.is_empty());
+
+    let target_zero = turn_index.filter(|&u| u > 0).map(|u| u - 1);
+    let target_turn_prompt = target_zero
+        .and_then(|ti| tr.turns.get(ti))
+        .and_then(|t| t.question.as_ref())
+        .and_then(|q| tr.messages.get(q.message_index))
+        .map(transcript::message_text)
+        .map(|s| transcript::snippet(s.trim(), 220))
+        .filter(|s| !s.is_empty());
+
+    let mut tool_calls = 0usize;
+    let mut tool_errors = 0usize;
+    let mut subagent_calls = 0usize;
+    let mut added_lines = 0usize;
+    let mut removed_lines = 0usize;
+    let mut diff_file: Option<String> = None;
+    let mut diff_lines: Vec<transcript::DiffLine> = Vec::new();
+
+    let wanted_file_norm = file_path
+        .as_deref()
+        .map(|f| f.replace('\\', "/"))
+        .filter(|f| !f.is_empty());
+
+    let matches_wanted_file = |cand: &str, wanted: &str| -> bool {
+        let cn = cand.replace('\\', "/");
+        cn == wanted || cn.ends_with(&format!("/{wanted}")) || wanted.ends_with(&format!("/{cn}"))
+    };
+
+    for (ti, t) in tr.turns.iter().enumerate() {
+        for s in &t.steps {
+            if let transcript::Step::Tool(ts_step) = s {
+                tool_calls += 1;
+                if ts_step.status == "error" || ts_step.status == "interrupted" {
+                    tool_errors += 1;
+                }
+                if let Some(ref c) = ts_step.call {
+                    if c.kind == "agent"
+                        || matches!(
+                            c.raw_name.as_str(),
+                            "Agent" | "Task" | "invoke_subagent" | "delegate_task"
+                        )
+                    {
+                        subagent_calls += 1;
+                    }
+                    if let Some(ref d) = c.diff {
+                        added_lines += d.added;
+                        removed_lines += d.removed;
+
+                        let turn_matches = target_zero.map(|tz| tz == ti).unwrap_or(true);
+                        let file_matches = match wanted_file_norm.as_deref() {
+                            Some(wf) => d.files.iter().any(|fe| matches_wanted_file(&fe.path, wf)),
+                            None => true,
+                        };
+                        let should_pick = if diff_lines.is_empty() {
+                            file_matches && (turn_matches || wanted_file_norm.is_some())
+                        } else {
+                            // Upgrade to an exact turn+file match if we previously grabbed an earlier turn
+                            wanted_file_norm.is_some() && file_matches && turn_matches
+                        };
+                        if should_pick {
+                            let raw_opt = transcript::build_input_diff(c, true).or_else(|| {
+                                transcript::read_content(d.full.as_ref(), 32 * 1024)
+                            });
+                            if let Some(raw_diff) = raw_opt {
+                                let mut parsed = transcript::parse_diff(&raw_diff);
+                                if parsed.len() > 22 {
+                                    parsed.truncate(22);
+                                }
+                                if !parsed.is_empty() {
+                                    diff_file = d.files.first().map(|f| f.path.clone());
+                                    diff_lines = parsed;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let touched_files = file_changes
+        .into_iter()
+        .take(8)
+        .map(|fc| fc.path)
+        .collect();
+
+    Ok(SpotlightPreviewDto {
+        first_prompt,
+        target_turn_prompt,
+        turn_count: tr.turns.len(),
+        tool_calls,
+        tool_errors,
+        subagent_calls,
+        added_lines,
+        removed_lines,
+        touched_files,
+        resume_cli,
+        diff_file,
+        diff_lines,
+    })
+}
+
 fn dominant_model_from_usage(u: &tcer_core::models::TokenUsage) -> Option<String> {
     u.per_model
         .iter()
@@ -3372,7 +3567,6 @@ fn parse_agent_type_from_preview(preview: &str) -> Option<String> {
 }
 
 fn extract_agent_role_and_title_from_json(v: &Value) -> (Option<String>, Option<String>) {
-    // Handle Antigravity `{ "Subagents": [ { "TypeName": ..., "Role": ..., "Prompt": ... } ] }`
     if let Some(arr) = v.get("Subagents").and_then(|x| x.as_array()) {
         if let Some(first) = arr.first() {
             let (r, t) = extract_agent_role_and_title_from_json(first);
@@ -3397,16 +3591,25 @@ fn extract_agent_role_and_title_from_json(v: &Value) -> (Option<String>, Option<
     (role, title)
 }
 
+#[derive(Debug, Clone)]
+struct ParentAgentCallHint {
+    role: Option<String>,
+    title: String,
+    parent_turn_index: usize,
+    parent_step_id: String,
+}
+
 fn extract_parent_agent_calls(
     source: &str,
     path: &Path,
     session_id: Option<&str>,
-) -> Vec<(Option<String>, String)> {
+) -> Vec<ParentAgentCallHint> {
     let Ok(tr) = transcript::load_transcript(source, path, session_id, false, true, None) else {
         return Vec::new();
     };
     let mut calls = Vec::new();
-    for t in &tr.turns {
+    for (ti, t) in tr.turns.iter().enumerate() {
+        let one_based_turn = ti + 1;
         for s in &t.steps {
             if let transcript::Step::Tool(ts_step) = s {
                 if let Some(ref c) = ts_step.call {
@@ -3422,10 +3625,31 @@ fn extract_parent_agent_calls(
                             transcript::read_content(c.input_full.as_ref(), 64 * 1024)
                                 .or_else(|| Some(c.input_preview.clone()))
                         };
-                        let (json_role, json_title) = raw_input
+                        let parsed_val = raw_input
                             .as_deref()
-                            .and_then(|txt| serde_json::from_str::<Value>(txt).ok())
-                            .map(|v| extract_agent_role_and_title_from_json(&v))
+                            .and_then(|txt| serde_json::from_str::<Value>(txt).ok());
+
+                        if let Some(arr) = parsed_val
+                            .as_ref()
+                            .and_then(|v| v.get("Subagents"))
+                            .and_then(|x| x.as_array())
+                            .filter(|a| !a.is_empty())
+                        {
+                            for item in arr {
+                                let (r, ttl) = extract_agent_role_and_title_from_json(item);
+                                calls.push(ParentAgentCallHint {
+                                    role: r,
+                                    title: ttl.unwrap_or_default(),
+                                    parent_turn_index: one_based_turn,
+                                    parent_step_id: ts_step.id.clone(),
+                                });
+                            }
+                            continue;
+                        }
+
+                        let (json_role, json_title) = parsed_val
+                            .as_ref()
+                            .map(extract_agent_role_and_title_from_json)
                             .unwrap_or((None, None));
 
                         let role = json_role
@@ -3449,7 +3673,12 @@ fn extract_parent_agent_calls(
                                 }
                             })
                             .unwrap_or_default();
-                        calls.push((role, title));
+                        calls.push(ParentAgentCallHint {
+                            role,
+                            title,
+                            parent_turn_index: one_based_turn,
+                            parent_step_id: ts_step.id.clone(),
+                        });
                     }
                 }
             }
@@ -3501,9 +3730,9 @@ pub fn list_session_subagents_inner(
                     .unwrap_or("subagent")
                     .to_string();
                 let parent_hint = parent_calls.get(idx);
-                let agent_type = parent_hint.and_then(|(r, _)| r.clone());
+                let agent_type = parent_hint.and_then(|h| h.role.clone());
                 let label = parent_hint
-                    .map(|(_, t)| t.clone())
+                    .map(|h| h.title.clone())
                     .filter(|t| {
                         !t.is_empty()
                             && t != "Agent"
@@ -3532,6 +3761,9 @@ pub fn list_session_subagents_inner(
                     net_loc,
                     duration_ms: u.session_duration_ms,
                     started_at: u.started_at,
+                    ended_at: u.ended_at,
+                    parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
+                    parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
                     is_killed: false,
                     prompt_preview: first_prompt,
                 });
@@ -3549,6 +3781,7 @@ pub fn list_session_subagents_inner(
                 let (tr_title, first_prompt) =
                     extract_transcript_first_prompt_and_role("codex", &sf, meta.session_id.as_deref());
                 let stem = meta.session_id.clone().unwrap_or_else(|| format!("codex-sub-{}", idx + 1));
+                let parent_hint = parent_calls.get(idx);
                 let label = meta
                     .title
                     .or(tr_title)
@@ -3571,6 +3804,9 @@ pub fn list_session_subagents_inner(
                     net_loc: loc.added - loc.deleted,
                     duration_ms: u.session_duration_ms,
                     started_at: u.started_at,
+                    ended_at: u.ended_at,
+                    parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
+                    parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
                     is_killed: false,
                     prompt_preview: first_prompt,
                 });
@@ -3596,6 +3832,7 @@ pub fn list_session_subagents_inner(
                     .and_then(|s| s.to_str())
                     .unwrap_or("sub")
                     .to_string();
+                let parent_hint = parent_calls.get(idx);
                 let label = meta
                     .title
                     .or(tr_title)
@@ -3605,7 +3842,7 @@ pub fn list_session_subagents_inner(
                 entries.push(SubagentEntryDto {
                     id: stem.clone(),
                     label: transcript::snippet(&label, 52),
-                    agent_type: None,
+                    agent_type: parent_hint.and_then(|h| h.role.clone()),
                     source: src.to_string(),
                     path: sf.to_string_lossy().into_owned(),
                     session_id: meta.session_id.or(Some(stem)),
@@ -3618,6 +3855,9 @@ pub fn list_session_subagents_inner(
                     net_loc: loc.added - loc.deleted,
                     duration_ms: u.session_duration_ms,
                     started_at: u.started_at,
+                    ended_at: u.ended_at,
+                    parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
+                    parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
                     is_killed: false,
                     prompt_preview: first_prompt,
                 });
@@ -3642,9 +3882,14 @@ pub fn list_session_subagents_inner(
                 let is_killed = killed.contains(&stem);
                 let (_, first_prompt) =
                     extract_transcript_first_prompt_and_role("antigravity", &sf, Some(&stem));
-                let agent_type = role_names.get(idx).cloned();
+                let parent_hint = parent_calls.get(idx);
+                let agent_type = role_names
+                    .get(idx)
+                    .cloned()
+                    .or_else(|| parent_hint.and_then(|h| h.role.clone()));
                 let label = meta
                     .title
+                    .or_else(|| parent_hint.map(|h| h.title.clone()).filter(|s| !s.is_empty()))
                     .or_else(|| agent_type.clone())
                     .or_else(|| first_prompt.clone())
                     .unwrap_or_else(|| format!("执行体 #{} ({})", idx + 1, &stem[..stem.len().min(8)]));
@@ -3665,6 +3910,9 @@ pub fn list_session_subagents_inner(
                     net_loc: loc.added - loc.deleted,
                     duration_ms: u.session_duration_ms,
                     started_at: u.started_at,
+                    ended_at: u.ended_at,
+                    parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
+                    parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
                     is_killed,
                     prompt_preview: first_prompt,
                 });
@@ -3684,6 +3932,7 @@ pub fn list_session_subagents_inner(
                     let meta = tcer_core::readers::opencode::read_session_meta(&p, &cid);
                     let (_, first_prompt) =
                         extract_transcript_first_prompt_and_role("opencode", &p, Some(&cid));
+                    let parent_hint = parent_calls.get(idx);
                     let label = meta
                         .and_then(|m| m.title)
                         .or_else(|| first_prompt.clone())
@@ -3692,7 +3941,7 @@ pub fn list_session_subagents_inner(
                     entries.push(SubagentEntryDto {
                         id: cid.clone(),
                         label: transcript::snippet(&label, 52),
-                        agent_type: None,
+                        agent_type: parent_hint.and_then(|h| h.role.clone()),
                         source: "opencode".to_string(),
                         path: p.to_string_lossy().into_owned(),
                         session_id: Some(cid),
@@ -3705,6 +3954,9 @@ pub fn list_session_subagents_inner(
                         net_loc: loc.added - loc.deleted,
                         duration_ms: u.session_duration_ms,
                         started_at: u.started_at,
+                        ended_at: u.ended_at,
+                        parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
+                        parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
                         is_killed: false,
                         prompt_preview: first_prompt,
                     });
@@ -3722,6 +3974,7 @@ pub fn list_session_subagents_inner(
                     let meta = tcer_core::readers::t3::read_session_meta(&p, &cid);
                     let (_, first_prompt) =
                         extract_transcript_first_prompt_and_role("t3", &p, Some(&cid));
+                    let parent_hint = parent_calls.get(idx);
                     let label = meta
                         .and_then(|m| m.title)
                         .or_else(|| first_prompt.clone())
@@ -3743,6 +3996,9 @@ pub fn list_session_subagents_inner(
                         net_loc: loc.added - loc.deleted,
                         duration_ms: u.session_duration_ms,
                         started_at: u.started_at,
+                        ended_at: u.ended_at,
+                        parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
+                        parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
                         is_killed: false,
                         prompt_preview: first_prompt,
                     });
@@ -6221,6 +6477,32 @@ pub async fn global_search_cmd(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub async fn peek_session_transcript_cmd(
+    source: String,
+    path: String,
+    session_id: Option<String>,
+) -> Result<TranscriptBundleDto, String> {
+    tokio::task::spawn_blocking(move || peek_session_transcript_inner(&source, &path, session_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn spotlight_preview_cmd(
+    source: String,
+    path: String,
+    session_id: Option<String>,
+    turn_index: Option<usize>,
+    file_path: Option<String>,
+) -> Result<SpotlightPreviewDto, String> {
+    tokio::task::spawn_blocking(move || {
+        spotlight_preview_inner(&source, &path, session_id, turn_index, file_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 // ---------------------------------------------------------------------------
 // Optional Loopback Dev/Preview Bridge (`--web-bridge 127.0.0.1:1421`)
 // ---------------------------------------------------------------------------
@@ -6324,6 +6606,22 @@ pub fn dispatch_web_bridge_rpc(
             let query: String = arg_opt(args, "query", "query")?.unwrap_or_default();
             let limit: usize = arg_opt(args, "limit", "limit")?.unwrap_or(16);
             to_val(global_search_inner(state, &query, limit))
+        }
+        "peek_session_transcript_cmd" => {
+            let source: String = arg_req(args, "source", "source")?;
+            let path: String = arg_req(args, "path", "path")?;
+            let session_id: Option<String> = arg_opt(args, "sessionId", "session_id")?;
+            to_val(peek_session_transcript_inner(&source, &path, session_id)?)
+        }
+        "spotlight_preview_cmd" => {
+            let source: String = arg_req(args, "source", "source")?;
+            let path: String = arg_req(args, "path", "path")?;
+            let session_id: Option<String> = arg_opt(args, "sessionId", "session_id")?;
+            let turn_index: Option<usize> = arg_opt(args, "turnIndex", "turn_index")?;
+            let file_path: Option<String> = arg_opt(args, "filePath", "file_path")?;
+            to_val(spotlight_preview_inner(
+                &source, &path, session_id, turn_index, file_path,
+            )?)
         }
         "cancel_analysis_cmd" => {
             let guard = state
@@ -7472,6 +7770,8 @@ mod tests {
         assert_eq!(subs.len(), 1);
         assert_eq!(subs[0].total_tokens, 4150);
         assert_eq!(subs[0].agent_type.as_deref(), Some("Explore"));
+        assert_eq!(subs[0].parent_turn_index, Some(1));
+        assert!(subs[0].parent_step_id.is_some());
 
         // Verify loading subagent transcript directly shows ONLY subagent's own 4150 tokens (not folded parent!)
         let st = DesktopState::default();
@@ -7487,6 +7787,31 @@ mod tests {
         .expect("load subagent transcript");
         assert_eq!(sub_bundle.transcript.total_tokens, Some(4150));
         assert!(!sub_bundle.rows.is_empty());
+
+        // Verify stateless `peek_session_transcript_inner` loads parent without clobbering `st.loaded_transcript`
+        let peeked =
+            peek_session_transcript_inner("claude", &parent_str, Some("sess-parent-1".into()))
+                .expect("peek parent transcript");
+        assert_eq!(peeked.transcript.turns.len(), 1);
+        let active_tr = st.loaded_transcript.lock().unwrap().clone().unwrap();
+        assert_eq!(active_tr.session_id.as_deref(), Some("agent-explore-1"));
+
+        // Verify stateless `spotlight_preview_inner` extracts prompt, turn count, and subagent call count
+        let spot = spotlight_preview_inner(
+            "claude",
+            &parent_str,
+            Some("sess-parent-1".into()),
+            Some(1),
+            None,
+        )
+        .expect("spotlight preview");
+        assert_eq!(spot.turn_count, 1);
+        assert_eq!(spot.subagent_calls, 1);
+        assert!(spot
+            .first_prompt
+            .as_deref()
+            .unwrap_or("")
+            .contains("派子代理"));
 
         // Verify Context Bloat Anatomy finds the noisy Bash command output culprit
         let anatomy =

@@ -12,7 +12,13 @@ import {
   formatProviderLabel,
   shortenModelId,
 } from "./BrandIcons";
-import { Badge, KpiCard, Modal } from "./primitives";
+import {
+  Badge,
+  KpiCard,
+  Modal,
+  copyToClipboardToast,
+  openContextMenu,
+} from "./primitives";
 import type {
   ConceptNote,
   CrossSourceModelRow,
@@ -302,6 +308,44 @@ export function MetricGrid({
           setHovered((prev) => (prev?.metric.key === m.key ? null : prev))
         }
         onClick={() => onSelectMetric?.(m)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const unitSuffix = m.unit ? ` ${cleanMiddleDots(m.unit)}` : "";
+          const mdLine = `- **${m.name}**：\`${val}\`${unitSuffix}（${cleanMiddleDots(m.tip)}）`;
+          openContextMenu(
+            e.clientX,
+            e.clientY,
+            [
+              {
+                id: "copy-val",
+                label: `复制指标数值 (${val})`,
+                onSelect: () =>
+                  copyToClipboardToast(val, `已复制 ${m.name}：${val}`),
+              },
+              {
+                id: "copy-md",
+                label: "复制 Markdown 指标与释义",
+                onSelect: () =>
+                  copyToClipboardToast(mdLine, `已复制 ${m.name} Markdown 摘要`),
+              },
+              {
+                id: "copy-key",
+                label: `复制字段标识 (${m.key})`,
+                onSelect: () =>
+                  copyToClipboardToast(m.key, `已复制字段标识 ${m.key}`),
+              },
+              { kind: "divider", id: "div-1" },
+              {
+                id: "open-notes",
+                label: "查看计量概念与公式口径",
+                tone: "accent",
+                onSelect: () => setNotesOpen(true),
+              },
+            ],
+            `${m.name} (${m.level === "compound" ? "参考基准" : "实测真值"})`,
+          );
+        }}
       >
         <div className="metric-cell-top">
           <span className="metric-cell-name">
@@ -1359,6 +1403,47 @@ export function ModelComparisonGrid({
                   className={`model-econ-row ${isActiveSess ? "is-active-session" : ""}`}
                   style={onSelectModel ? { cursor: "pointer" } : undefined}
                   onClick={() => onSelectModel?.(mc.model_id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const summaryLine = `${mc.display_name || mc.model_id} (${mc.model_id}) — ${mc.session_count} 会话 / 成本 ${fmtModelUsd(mc.cost)} / Token ${fmtCompactCount(totTok)}${effPerMt !== null ? ` / 等效单价 $${effPerMt.toFixed(2)}/MT` : ""}`;
+                    openContextMenu(
+                      e.clientX,
+                      e.clientY,
+                      [
+                        ...(onSelectModel
+                          ? [
+                              {
+                                id: "filter-model",
+                                label: "在概览工作台筛选该模型会话",
+                                tone: "accent" as const,
+                                onSelect: () => onSelectModel(mc.model_id),
+                              },
+                              { kind: "divider" as const, id: "div-m1" },
+                            ]
+                          : []),
+                        {
+                          id: "copy-model-id",
+                          label: `复制模型标识 (${mc.model_id})`,
+                          onSelect: () =>
+                            copyToClipboardToast(
+                              mc.model_id,
+                              `已复制模型标识 ${mc.model_id}`,
+                            ),
+                        },
+                        {
+                          id: "copy-model-summary",
+                          label: "复制模型经济学摘要",
+                          onSelect: () =>
+                            copyToClipboardToast(
+                              summaryLine,
+                              "已复制模型经济学摘要",
+                            ),
+                        },
+                      ],
+                      mc.display_name || shortenModelId(mc.model_id),
+                    );
+                  }}
                   title={[
                     `${mc.display_name} (${mc.model_id})`,
                     `参与 ${mc.session_count} 会话（独立 ${mc.solo_session_count}${row.turn_count ? ` / ${row.turn_count} 回合` : ""}）`,

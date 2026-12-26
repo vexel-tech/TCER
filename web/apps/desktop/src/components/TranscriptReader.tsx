@@ -32,6 +32,8 @@ import {
   MarkdownBlock,
   SegmentedTabs,
   VendorIcon,
+  copyToClipboardToast,
+  openContextMenu,
   shortenModelId,
   type ContentRef,
   type SubagentEntryDto,
@@ -46,6 +48,8 @@ import {
   type ToolDiffDto,
   type TranscriptBundleDto,
 } from "../ipc";
+import { ExecutionSwimlaneChart } from "./ExecutionSwimlaneChart";
+import { FileTreeDiffReview } from "./FileTreeDiffReview";
 
 interface FullTurnTelemetry extends TurnTelemetry {
   input_tokens?: number;
@@ -355,12 +359,18 @@ export function TranscriptReader({
   jumpToTurn?: number | null;
 }) {
   const [bundle, setBundle] = useState<TranscriptBundleDto | null>(null);
+  const [parentBundleCache, setParentBundleCache] =
+    useState<TranscriptBundleDto | null>(null);
   const [rows, setRows] = useState<TranscriptRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [subagents, setSubagents] = useState<SubagentEntryDto[]>([]);
   const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(
     null,
+  );
+  const [swimlaneManual, setSwimlaneManual] = useState<boolean | null>(null);
+  const [changesLayout, setChangesLayout] = useState<"filetree" | "stream">(
+    "filetree",
   );
 
   const [view, setView] = useState<SliceViewMode>("all");
@@ -397,6 +407,7 @@ export function TranscriptReader({
   useEffect(() => {
     let cancelled = false;
     setSelectedSubagentId(null);
+    setParentBundleCache(null);
     setSubagents([]);
     desktopApi
       .listSessionSubagents(source, path, sessionId)
@@ -450,6 +461,9 @@ export function TranscriptReader({
       .then((res) => {
         if (cancelled) return;
         setBundle(res);
+        if (!activeSubagent) {
+          setParentBundleCache(res);
+        }
         setRows(res.rows);
         setView("all");
         setExpandAll(false);
@@ -472,7 +486,7 @@ export function TranscriptReader({
     return () => {
       cancelled = true;
     };
-  }, [targetSource, targetPath, targetSessionId]);
+  }, [targetSource, targetPath, targetSessionId, activeSubagent]);
 
   // Fast row re-flattening in Rust when filters/overrides/search change
   const refreshSlice = useCallback(
@@ -1677,6 +1691,29 @@ export function TranscriptReader({
             }}
           />
 
+          {view === "changes" && (
+            <div className="pill-strip" title="切换代码变更审阅视图">
+              <button
+                type="button"
+                className={`pill-btn ${
+                  changesLayout === "filetree" ? "active" : ""
+                }`}
+                onClick={() => setChangesLayout("filetree")}
+              >
+                按文件树审阅
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${
+                  changesLayout === "stream" ? "active" : ""
+                }`}
+                onClick={() => setChangesLayout("stream")}
+              >
+                按回合流水
+              </button>
+            </div>
+          )}
+
           {/* 150ms Debounced Search + [↑][↓] k/N Match Jumper */}
           <div
             style={{
@@ -1700,7 +1737,7 @@ export function TranscriptReader({
                 type="text"
                 className="input"
                 placeholder="全文检索对话、命令或代码…"
-                style={{ width: 226, paddingLeft: 28, paddingRight: searchInput ? 24 : 10 }}
+                style={{ width: 214, paddingLeft: 28, paddingRight: searchInput ? 24 : 10 }}
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -1808,32 +1845,57 @@ export function TranscriptReader({
         >
           <button
             type="button"
-            className="btn btn-sm"
+            className={`btn btn-sm ${
+              (swimlaneManual ??
+              (subagents.length > 0 ||
+                (parentBundleCache ?? bundle).transcript.turns.length >= 2))
+                ? "btn-subtle-accent"
+                : ""
+            }`}
+            title="展开或收起多轨泳道执行火焰图（支持成本/时序双轴、Ctrl+滚轮缩放与拖拽框选）"
             onClick={() => {
-              const next = !expandAll;
-              setExpandAll(next);
-              setTurnOverrides({});
-              setStepOverrides({});
-              void refreshSlice({
-                expandAll: next,
-                turnOverrides: {},
-                stepOverrides: {},
-              });
+              const cur =
+                swimlaneManual ??
+                (subagents.length > 0 ||
+                  (parentBundleCache ?? bundle).transcript.turns.length >= 2);
+              setSwimlaneManual(!cur);
             }}
           >
-            {expandAll ? "折叠全部过程" : "展开全部过程"}
+            <GitFork size={12} />
+            <span>泳道火焰图</span>
           </button>
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              const next = !showInjected;
-              setShowInjected(next);
-              void refreshSlice({ showInjected: next });
-            }}
-          >
-            {showInjected ? "隐藏系统注入" : "显示系统注入"}
-          </button>
+          {!(view === "changes" && changesLayout === "filetree") && (
+            <>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  const next = !expandAll;
+                  setExpandAll(next);
+                  setTurnOverrides({});
+                  setStepOverrides({});
+                  void refreshSlice({
+                    expandAll: next,
+                    turnOverrides: {},
+                    stepOverrides: {},
+                  });
+                }}
+              >
+                {expandAll ? "折叠全部过程" : "展开全部过程"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  const next = !showInjected;
+                  setShowInjected(next);
+                  void refreshSlice({ showInjected: next });
+                }}
+              >
+                {showInjected ? "隐藏系统注入" : "显示系统注入"}
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="btn btn-sm"
@@ -1982,117 +2044,164 @@ export function TranscriptReader({
         </div>
       )}
 
-      {/* Top Involved Files Churn Strip in `仅代码变更` (`changes`) Mode */}
-      {view === "changes" && fileChangesSummary.sorted.length > 0 && (
-        <div
-          style={{
-            padding: "8px 14px",
-            background: "rgba(15, 18, 24, 0.92)",
-            borderBottom: "1px solid var(--border-subtle)",
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            overflowX: "auto",
-            flexShrink: 0,
+      {/* Paradigm 1: Perfetto / Speedscope Multi-Track Execution Swimlane Flamechart */}
+      {(swimlaneManual ??
+        (subagents.length > 0 ||
+          (parentBundleCache ?? bundle).transcript.turns.length >= 2)) && (
+        <ExecutionSwimlaneChart
+          parentBundle={parentBundleCache ?? bundle}
+          subagents={subagents}
+          activeSubagentId={selectedSubagentId}
+          activeTurnIdx={visibleTurnIdx}
+          onSelectSubagent={(sid) => setSelectedSubagentId(sid)}
+          onJumpToParentTurn={(turnZero) => {
+            if (selectedSubagentId !== null) {
+              pendingParentJumpRef.current = turnZero;
+              setSelectedSubagentId(null);
+            } else if (view === "changes" && changesLayout === "filetree") {
+              setView("all");
+              void refreshSlice({ view: "all" }).then(() =>
+                scrollToTurn(turnZero),
+              );
+            } else {
+              scrollToTurn(turnZero);
+            }
           }}
-        >
-          <span
-            className="tcer-num"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              fontSize: 11.5,
-              fontWeight: 600,
-              color: "var(--fg-secondary)",
-              flexShrink: 0,
-              paddingRight: 4,
-            }}
-          >
-            <FileCode2 size={13} style={{ color: "var(--accent-native-bright)" }} />
-            <span>涉及文件 ({fileChangesSummary.sorted.length})</span>
-            <span style={{ color: "#86efac" }}>
-              +{fileChangesSummary.totalAdded}
-            </span>
-            <span style={{ color: "#fca5a5" }}>
-              -{fileChangesSummary.totalRemoved}
-            </span>
-          </span>
-
-          {fileChangesSummary.sorted.map((fc) => {
-            const turns = fc.turn_indices ?? fc.turns ?? [];
-            const editCount = fc.edit_count ?? Math.max(1, turns.length);
-            const isHighChurn = editCount >= 3;
-            const isActive = activeFileChip === fc.path;
-            const disp = fc.display_path || fc.path;
-            return (
-              <button
-                key={fc.path}
-                type="button"
-                onClick={() => {
-                  setActiveFileChip(fc.path);
-                  if (turns.length > 0) {
-                    const cur = fileCycleMapRef.current[fc.path] ?? 0;
-                    const targetTurn = turns[cur % turns.length];
-                    fileCycleMapRef.current[fc.path] = cur + 1;
-                    scrollToTurn(targetTurn);
-                  }
-                }}
-                title={`${disp}\n编辑 ${editCount} 次（涉及回合：${turns
-                  .map((t) => `U${t + 1}`)
-                  .join(", ")}）\n点击定位对应代码变更 Diff（重复点击在多处改动间循环跳转）`}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 6,
-                  padding: "3px 9px",
-                  borderRadius: 6,
-                  border: `1px solid ${
-                    isActive
-                      ? "var(--accent-native-bright)"
-                      : isHighChurn
-                        ? "rgba(245, 158, 11, 0.38)"
-                        : "var(--border-subtle)"
-                  }`,
-                  background: isActive
-                    ? "rgba(59, 130, 246, 0.16)"
-                    : isHighChurn
-                      ? "rgba(245, 158, 11, 0.08)"
-                      : "var(--bg-2)",
-                  color: "var(--fg-primary)",
-                  fontSize: 11.5,
-                  cursor: "pointer",
-                  flexShrink: 0,
-                }}
-              >
-                <span className="tcer-mono">{shortFileLabel(disp)}</span>
-                <span className="tcer-num" style={{ fontSize: 11 }}>
-                  <span style={{ color: "#86efac" }}>+{fc.added}</span>{" "}
-                  <span style={{ color: "#fca5a5" }}>-{fc.removed}</span>
-                </span>
-                <span
-                  className="tcer-num"
-                  style={{
-                    padding: "0 5px",
-                    borderRadius: 999,
-                    fontSize: 10.5,
-                    fontWeight: 600,
-                    background: isHighChurn
-                      ? "rgba(245, 158, 11, 0.22)"
-                      : "rgba(255, 255, 255, 0.07)",
-                    color: isHighChurn ? "#fcd34d" : "var(--fg-secondary)",
-                  }}
-                >
-                  {isHighChurn ? `返工 ${editCount} 次` : `${editCount} 次`}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        />
       )}
 
-      {/* Body: Left Turn Outline Rail + Right Virtualized Stream */}
-      <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
+      {/* Top Involved Files Churn Strip in `仅代码变更` (`changes`) Stream Mode */}
+      {view === "changes" &&
+        changesLayout === "stream" &&
+        fileChangesSummary.sorted.length > 0 && (
+          <div
+            style={{
+              padding: "8px 14px",
+              background: "rgba(15, 18, 24, 0.92)",
+              borderBottom: "1px solid var(--border-subtle)",
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              overflowX: "auto",
+              flexShrink: 0,
+            }}
+          >
+            <span
+              className="tcer-num"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                fontSize: 11.5,
+                fontWeight: 600,
+                color: "var(--fg-secondary)",
+                flexShrink: 0,
+                paddingRight: 4,
+              }}
+            >
+              <FileCode2
+                size={13}
+                style={{ color: "var(--accent-native-bright)" }}
+              />
+              <span>涉及文件 ({fileChangesSummary.sorted.length})</span>
+              <span style={{ color: "#86efac" }}>
+                +{fileChangesSummary.totalAdded}
+              </span>
+              <span style={{ color: "#fca5a5" }}>
+                -{fileChangesSummary.totalRemoved}
+              </span>
+            </span>
+
+            {fileChangesSummary.sorted.map((fc) => {
+              const turns = fc.turn_indices ?? fc.turns ?? [];
+              const editCount = fc.edit_count ?? Math.max(1, turns.length);
+              const isHighChurn = editCount >= 3;
+              const isActive = activeFileChip === fc.path;
+              const disp = fc.display_path || fc.path;
+              return (
+                <button
+                  key={fc.path}
+                  type="button"
+                  onClick={() => {
+                    setActiveFileChip(fc.path);
+                    if (turns.length > 0) {
+                      const cur = fileCycleMapRef.current[fc.path] ?? 0;
+                      const targetTurn = turns[cur % turns.length];
+                      fileCycleMapRef.current[fc.path] = cur + 1;
+                      scrollToTurn(targetTurn);
+                    }
+                  }}
+                  title={`${disp}\n编辑 ${editCount} 次（涉及回合：${turns
+                    .map((t) => `U${t + 1}`)
+                    .join(", ")}）\n点击定位对应代码变更 Diff（重复点击在多处改动间循环跳转）`}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    padding: "3px 9px",
+                    borderRadius: 6,
+                    border: `1px solid ${
+                      isActive
+                        ? "var(--accent-native-bright)"
+                        : isHighChurn
+                          ? "rgba(245, 158, 11, 0.38)"
+                          : "var(--border-subtle)"
+                    }`,
+                    background: isActive
+                      ? "rgba(59, 130, 246, 0.16)"
+                      : isHighChurn
+                        ? "rgba(245, 158, 11, 0.08)"
+                        : "var(--bg-2)",
+                    color: "var(--fg-primary)",
+                    fontSize: 11.5,
+                    cursor: "pointer",
+                    flexShrink: 0,
+                  }}
+                >
+                  <span className="tcer-mono">{shortFileLabel(disp)}</span>
+                  <span className="tcer-num" style={{ fontSize: 11 }}>
+                    <span style={{ color: "#86efac" }}>+{fc.added}</span>{" "}
+                    <span style={{ color: "#fca5a5" }}>-{fc.removed}</span>
+                  </span>
+                  <span
+                    className="tcer-num"
+                    style={{
+                      padding: "0 5px",
+                      borderRadius: 999,
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      background: isHighChurn
+                        ? "rgba(245, 158, 11, 0.22)"
+                        : "rgba(255, 255, 255, 0.07)",
+                      color: isHighChurn ? "#fcd34d" : "var(--fg-secondary)",
+                    }}
+                  >
+                    {isHighChurn ? `返工 ${editCount} 次` : `${editCount} 次`}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+      {/* Paradigm 3: Cursor Composer / GitHub PR File-Tree Diff Review & Revision Scrubber */}
+      {view === "changes" && changesLayout === "filetree" ? (
+        <FileTreeDiffReview
+          bundle={bundle}
+          activeFileHint={activeFileChip}
+          lazyDiffs={lazyDiffs}
+          onRequestToolDiff={handleLoadToolDiff}
+          onSelectFile={(fp) => setActiveFileChip(fp)}
+          onJumpToConversationTurn={(turnZero) => {
+            setView("all");
+            void refreshSlice({ view: "all" }).then(() =>
+              scrollToTurn(turnZero),
+            );
+          }}
+        />
+      ) : (
+        /* Body: Left Turn Outline Rail + Right Virtualized Stream */
+        <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
         {/* Left Turn Outline Rail */}
         <div
           style={{
@@ -2222,6 +2331,69 @@ export function TranscriptReader({
                       } else {
                         scrollToTurn(tIdx);
                       }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const fullTurn = turnByIdx.get(tIdx);
+                      openContextMenu(
+                        e.clientX,
+                        e.clientY,
+                        [
+                          {
+                            id: "jump-turn",
+                            label: `跳转并聚焦 U${tIdx + 1}`,
+                            tone: "accent",
+                            onSelect: () => scrollToTurn(tIdx),
+                          },
+                          {
+                            id: "toggle-breakdown",
+                            label:
+                              inspectedTurnIdx === tIdx
+                                ? "收起本轮计费拆解"
+                                : "展开本轮计费拆解",
+                            onSelect: () => {
+                              scrollToTurn(tIdx);
+                              setInspectedTurnIdx((prev) =>
+                                prev === tIdx ? null : tIdx,
+                              );
+                            },
+                          },
+                          { kind: "divider", id: "div-to-1" },
+                          ...(fullTurn?.question?.text
+                            ? [
+                                {
+                                  id: "copy-q",
+                                  label: "复制本轮用户提问",
+                                  onSelect: () =>
+                                    copyToClipboardToast(
+                                      fullTurn.question!.text,
+                                      `已复制 U${tIdx + 1} 提问`,
+                                    ),
+                                },
+                              ]
+                            : []),
+                          ...(fullTurn?.final_reply?.text
+                            ? [
+                                {
+                                  id: "copy-a",
+                                  label: "复制本轮助手回复",
+                                  onSelect: () =>
+                                    copyToClipboardToast(
+                                      fullTurn.final_reply!.text,
+                                      `已复制 U${tIdx + 1} 助手回复`,
+                                    ),
+                                },
+                              ]
+                            : []),
+                          {
+                            id: "export-turn",
+                            label: `导出 U${tIdx + 1} Markdown`,
+                            onSelect: () => void handleExportMd(tIdx),
+                          },
+                        ],
+                        `回合 U${tIdx + 1}${costTxt ? ` (${costTxt})` : ""}`,
+                      );
                     }}
                   >
                     <div
@@ -2761,6 +2933,7 @@ export function TranscriptReader({
           )}
         </div>
       </div>
+      )}
 
       {/* File Changes Drawer */}
       <Drawer

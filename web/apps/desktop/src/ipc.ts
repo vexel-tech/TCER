@@ -437,6 +437,30 @@ export const desktopApi = {
       query,
       limit,
     }),
+  peekTranscript: (
+    source: string,
+    path: string,
+    sessionId?: string | null,
+  ) =>
+    call<TranscriptBundleDto>("peek_session_transcript_cmd", {
+      source,
+      path,
+      sessionId: sessionId || null,
+    }),
+  spotlightPreview: (params: {
+    source: string;
+    path: string;
+    sessionId?: string | null;
+    turnIndex?: number | null;
+    filePath?: string | null;
+  }) =>
+    call<import("@tcer/ui").SpotlightPreviewDto>("spotlight_preview_cmd", {
+      source: params.source,
+      path: params.path,
+      sessionId: params.sessionId || null,
+      turnIndex: params.turnIndex ?? null,
+      filePath: params.filePath || null,
+    }),
   cancelAnalysis: () => call<boolean>("cancel_analysis_cmd"),
   scanRealProjects: (since?: string, until?: string) =>
     call<RealProjectSummaryRow[]>("scan_real_projects_cmd", {

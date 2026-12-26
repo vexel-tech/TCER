@@ -168,6 +168,249 @@ export function ToastHost() {
   );
 }
 
+export async function copyToClipboardToast(
+  text: string,
+  toastMessage = "已复制到剪贴板",
+): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  }
+  notifyToast(toastMessage, "success");
+}
+
+export type ContextMenuEntry =
+  | {
+      kind?: "action";
+      id: string;
+      label: string;
+      shortcut?: string;
+      icon?: React.ReactNode;
+      tone?: "default" | "accent" | "danger";
+      disabled?: boolean;
+      onSelect: () => void;
+    }
+  | {
+      kind: "divider";
+      id?: string;
+    };
+
+interface ActiveContextMenuState {
+  seq: number;
+  x: number;
+  y: number;
+  header?: string;
+  items: ContextMenuEntry[];
+}
+
+let nextCtxSeq = 1;
+const ctxMenuListeners = new Set<(st: ActiveContextMenuState | null) => void>();
+
+export function openContextMenu(
+  x: number,
+  y: number,
+  items: ContextMenuEntry[],
+  header?: string,
+): void {
+  const filtered = items.filter(Boolean);
+  if (filtered.length === 0) return;
+  const st: ActiveContextMenuState = {
+    seq: nextCtxSeq++,
+    x,
+    y,
+    header,
+    items: filtered,
+  };
+  for (const fn of ctxMenuListeners) {
+    fn(st);
+  }
+}
+
+export function closeContextMenu(): void {
+  for (const fn of ctxMenuListeners) {
+    fn(null);
+  }
+}
+
+export function ContextMenuHost() {
+  const [menu, setMenu] = useState<ActiveContextMenuState | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const menuRef = React.useRef<HTMLDivElement | null>(null);
+  const [clampedPos, setClampedPos] = useState<{ left: number; top: number }>({
+    left: 0,
+    top: 0,
+  });
+
+  useEffect(() => {
+    const onMenu = (st: ActiveContextMenuState | null) => {
+      setMenu(st);
+      if (st) {
+        const firstIdx = st.items.findIndex(
+          (it) => it.kind !== "divider" && !it.disabled,
+        );
+        setActiveIndex(firstIdx >= 0 ? firstIdx : 0);
+        setClampedPos({ left: st.x, top: st.y });
+      }
+    };
+    ctxMenuListeners.add(onMenu);
+    return () => {
+      ctxMenuListeners.delete(onMenu);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!menu) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = menuRef.current;
+      const w = el ? el.offsetWidth : 240;
+      const h = el ? el.offsetHeight : 220;
+      const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+      const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+      const pad = 10;
+      const left = Math.max(pad, Math.min(menu.x, vw - w - pad));
+      const top = Math.max(pad, Math.min(menu.y, vh - h - pad));
+      setClampedPos({ left, top });
+    });
+
+    const actionableIndices = menu.items
+      .map((it, idx) =>
+        it.kind !== "divider" && !it.disabled ? idx : -1,
+      )
+      .filter((idx) => idx >= 0);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setMenu(null);
+      } else if (e.key === "ArrowDown" && actionableIndices.length > 0) {
+        e.preventDefault();
+        const curPos = actionableIndices.indexOf(activeIndex);
+        const nextPos =
+          curPos < 0 ? 0 : (curPos + 1) % actionableIndices.length;
+        setActiveIndex(actionableIndices[nextPos]);
+      } else if (e.key === "ArrowUp" && actionableIndices.length > 0) {
+        e.preventDefault();
+        const curPos = actionableIndices.indexOf(activeIndex);
+        const nextPos =
+          curPos <= 0
+            ? actionableIndices.length - 1
+            : curPos - 1;
+        setActiveIndex(actionableIndices[nextPos]);
+      } else if (e.key === "Enter") {
+        const chosen = menu.items[activeIndex];
+        if (chosen && chosen.kind !== "divider" && !chosen.disabled) {
+          e.preventDefault();
+          setMenu(null);
+          chosen.onSelect();
+        }
+      }
+    };
+    const onScrollOrBlur = () => setMenu(null);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onScrollOrBlur);
+    window.addEventListener("resize", onScrollOrBlur);
+    window.addEventListener("scroll", onScrollOrBlur, true);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onScrollOrBlur);
+      window.removeEventListener("resize", onScrollOrBlur);
+      window.removeEventListener("scroll", onScrollOrBlur, true);
+    };
+  }, [menu, activeIndex]);
+
+  if (!menu) return null;
+
+  return (
+    <div
+      className="tcer-ctx-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) {
+          setMenu(null);
+        }
+      }}
+      onContextMenu={(e) => {
+        if (e.target === e.currentTarget) {
+          e.preventDefault();
+          setMenu(null);
+        }
+      }}
+    >
+      <div
+        ref={menuRef}
+        className="tcer-ctx-menu"
+        role="menu"
+        style={{
+          left: clampedPos.left,
+          top: clampedPos.top,
+        }}
+        onContextMenu={(e) => e.preventDefault()}
+      >
+        {menu.header && (
+          <div className="tcer-ctx-header" title={menu.header}>
+            {menu.header}
+          </div>
+        )}
+        {menu.items.map((item, idx) => {
+          if (item.kind === "divider") {
+            return (
+              <div
+                key={item.id || `div-${idx}`}
+                className="tcer-ctx-divider"
+                role="separator"
+              />
+            );
+          }
+          const isFocused = idx === activeIndex;
+          const toneClass =
+            item.tone === "danger"
+              ? "tcer-ctx-item-danger"
+              : item.tone === "accent"
+                ? "tcer-ctx-item-accent"
+                : "";
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="menuitem"
+              disabled={item.disabled}
+              className={`tcer-ctx-item ${toneClass} ${isFocused ? "active" : ""}`}
+              onMouseEnter={() => {
+                if (!item.disabled) setActiveIndex(idx);
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (item.disabled) return;
+                setMenu(null);
+                item.onSelect();
+              }}
+            >
+              <span className="tcer-ctx-item-main">
+                {item.icon && (
+                  <span className="tcer-ctx-item-icon">{item.icon}</span>
+                )}
+                <span className="tcer-ctx-item-label">{item.label}</span>
+              </span>
+              {item.shortcut && (
+                <span className="tcer-ctx-item-kbd tcer-num">
+                  {item.shortcut}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function Keycap({ children }: { children: React.ReactNode }) {
   return <kbd className="tcer-kbd">{children}</kbd>;
 }

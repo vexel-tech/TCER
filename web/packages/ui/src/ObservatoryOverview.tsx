@@ -6,6 +6,7 @@ import {
   GitCompareArrows,
   GitFork,
   Layers,
+  PanelRightOpen,
 } from "lucide-react";
 import {
   SourceIcon,
@@ -25,7 +26,12 @@ import {
   type PulseBucketItem,
   type SegmentLegendItem,
 } from "./TelemetryCharts";
-import { Badge, Modal } from "./primitives";
+import {
+  Badge,
+  Modal,
+  copyToClipboardToast,
+  openContextMenu,
+} from "./primitives";
 import type {
   AnalyzedProjectDto,
   CohortRowDto,
@@ -178,6 +184,7 @@ export function ObservatoryOverview({
   activeEnvelope,
   schema,
   isAggregate,
+  activeSessionOrigIdx,
   onSelectSession,
   onOpenTranscript,
   onJumpTurn,
@@ -190,11 +197,15 @@ export function ObservatoryOverview({
   contextAnatomy,
   externalModelFilter,
   onConsumeExternalModelFilter,
+  inspectedTarget,
+  onInspectTarget,
+  dockedInspectorSlot,
 }: {
   project: AnalyzedProjectDto;
   activeEnvelope: ReportEnvelopeDto;
   schema: MetricSchemaBundle;
   isAggregate: boolean;
+  activeSessionOrigIdx?: number | null;
   onSelectSession: (idx: number) => void;
   onOpenTranscript: (idx: number) => void;
   onJumpTurn?: (turnIndex: number) => void;
@@ -207,6 +218,11 @@ export function ObservatoryOverview({
   contextAnatomy?: ContextBloatAnatomyDto | null;
   externalModelFilter?: string | null;
   onConsumeExternalModelFilter?: () => void;
+  inspectedTarget?: { sessionOrigIdx: number; turnZeroIdx: number } | null;
+  onInspectTarget?: (
+    target: { sessionOrigIdx: number; turnZeroIdx: number } | null,
+  ) => void;
+  dockedInspectorSlot?: React.ReactNode;
 }) {
   // Linear Insights + Langfuse Unified Analytical Controls
   const [projMeasure, setProjMeasure] = useState<ProjectMeasure>("cost");
@@ -218,6 +234,9 @@ export function ObservatoryOverview({
   const [projPulseRange, setProjPulseRange] = useState<[number, number] | null>(
     null,
   );
+  const [chartBrushedOrigIndices, setChartBrushedOrigIndices] = useState<
+    number[] | null
+  >(null);
 
   // Interactive Slice Facet Filters (Linear Insights click-to-filter)
   const [sourceFilter, setSourceFilter] = useState<string | null>(null);
@@ -259,6 +278,7 @@ export function ObservatoryOverview({
     setCompareIdxA(null);
     setCompareIdxB(null);
     setCompareOpen(false);
+    setChartBrushedOrigIndices(null);
   }, [project.project_hash, project.n_sessions]);
 
   useEffect(() => {
@@ -361,11 +381,21 @@ export function ObservatoryOverview({
   }, [chronoSessions, projPulseMode]);
 
   const p90CostThreshold = analytics?.distributions?.cost?.p90 ?? Infinity;
+  const chartBrushSet = useMemo(
+    () =>
+      chartBrushedOrigIndices && chartBrushedOrigIndices.length > 0
+        ? new Set(chartBrushedOrigIndices)
+        : null,
+    [chartBrushedOrigIndices],
+  );
 
-  // Apply Unified Facet Filters + Pulse Brush + Diagnostic Drill-Down to Chronological Sessions
+  // Apply Unified Facet Filters + Pulse Brush + 2D Chart Marquee + Diagnostic Drill-Down to Chronological Sessions
   const filteredChronoSessions = useMemo(() => {
     return chronoSessions.filter((item, chronoIdx) => {
       if (drillDownSet && !drillDownSet.has(item.origIdx)) {
+        return false;
+      }
+      if (chartBrushSet && !chartBrushSet.has(item.origIdx)) {
         return false;
       }
       if (
@@ -398,6 +428,7 @@ export function ObservatoryOverview({
   }, [
     chronoSessions,
     drillDownSet,
+    chartBrushSet,
     projPulseRange,
     sourceFilter,
     taskFilter,
@@ -410,6 +441,7 @@ export function ObservatoryOverview({
 
   const hasActiveProjFilter = Boolean(
     drillDownSet ||
+      chartBrushSet ||
       sourceFilter ||
       projPulseRange ||
       taskFilter ||
@@ -418,6 +450,201 @@ export function ObservatoryOverview({
       modelFilter ||
       tailOnly,
   );
+
+  // Paradigm 5: Grafana Explore / Hex `Brush-to-Diff` Simpson-Safe Root-Cause Attribution
+  const brushDiffAttribution = useMemo(() => {
+    if (
+      !isAggregate ||
+      !hasActiveProjFilter ||
+      filteredChronoSessions.length === 0 ||
+      filteredChronoSessions.length >= chronoSessions.length
+    ) {
+      return null;
+    }
+
+    const pickedSet = new Set(filteredChronoSessions.map((x) => x.origIdx));
+    const rest = chronoSessions.filter((x) => !pickedSet.has(x.origIdx));
+    if (rest.length === 0) return null;
+
+    const aggGroup = (list: typeof chronoSessions) => {
+      let cost = 0;
+      let tok = 0;
+      let net = 0;
+      let prompt = 0;
+      let cr = 0;
+      let add = 0;
+      let rew = 0;
+      let turns = 0;
+      let toolCalls = 0;
+      let toolErrs = 0;
+      const modelTok = new Map<string, number>();
+
+      for (const { env } of list) {
+        const r = env.report;
+        const u2 = r.usage;
+        cost += r.cost;
+        const stTok =
+          u2.input_tokens +
+          u2.cache_creation_input_tokens +
+          u2.cache_read_input_tokens +
+          u2.output_tokens;
+        tok += stTok;
+        net += r.net_loc ?? 0;
+        prompt +=
+          u2.input_tokens +
+          u2.cache_creation_input_tokens +
+          u2.cache_read_input_tokens;
+        cr += Math.max(0, u2.cache_read_input_tokens || 0);
+        add += Math.max(0, r.code_added ?? 0);
+        rew += Math.max(0, r.code_reworked ?? 0);
+        turns += Math.max(1, u2.assistant_msgs || u2.turn_stats.length || 1);
+        const calls = Object.values(u2.tool_calls || {}).reduce(
+          (a, b) => a + Number(b || 0),
+          0,
+        );
+        toolCalls += calls;
+        toolErrs += Math.max(0, u2.tool_errors || 0);
+        const dm = dominantModelId(u2.models, u2.per_model);
+        if (dm) {
+          modelTok.set(dm, (modelTok.get(dm) ?? 0) + Math.max(1, stTok));
+        }
+      }
+
+      let topModel = "";
+      let topModelTok = 0;
+      for (const [m, mt] of modelTok.entries()) {
+        if (mt > topModelTok) {
+          topModel = m;
+          topModelTok = mt;
+        }
+      }
+      const totalModelTok = Array.from(modelTok.values()).reduce(
+        (a, b) => a + b,
+        0,
+      );
+
+      return {
+        n: list.length,
+        totalCost: cost,
+        meanCost: cost / list.length,
+        meanTurns: turns / list.length,
+        meanTok: tok / list.length,
+        tcer: tok > 0 ? net / (tok / 1_000_000) : null,
+        chr: prompt > 0 ? (cr / prompt) * 100 : null,
+        churn: add > 0 ? (rew / add) * 100 : null,
+        errRate: toolCalls > 0 ? (toolErrs / toolCalls) * 100 : 0,
+        topModel,
+        topModelShare:
+          totalModelTok > 0 ? (topModelTok / totalModelTok) * 100 : 0,
+      };
+    };
+
+    const sub = aggGroup(filteredChronoSessions);
+    const base = aggGroup(rest);
+
+    const costRatio =
+      base.meanCost > 1e-6 ? sub.meanCost / base.meanCost : null;
+    const tcerDeltaPct =
+      sub.tcer !== null && base.tcer !== null && Math.abs(base.tcer) > 1e-6
+        ? ((sub.tcer - base.tcer) / Math.abs(base.tcer)) * 100
+        : null;
+
+    const drivers: {
+      id: string;
+      score: number;
+      label: string;
+      value: string;
+      tone: "warn" | "good" | "neutral";
+    }[] = [];
+
+    if (sub.chr !== null && base.chr !== null) {
+      const diffPt = sub.chr - base.chr;
+      if (Math.abs(diffPt) >= 1.2) {
+        drivers.push({
+          id: "chr",
+          score: Math.abs(diffPt) * 1.4,
+          label: "缓存命中率",
+          value: `${diffPt >= 0 ? "+" : ""}${diffPt.toFixed(1)}pt (${sub.chr.toFixed(0)}% vs ${base.chr.toFixed(0)}%)`,
+          tone: diffPt < -3 ? "warn" : diffPt > 3 ? "good" : "neutral",
+        });
+      }
+    }
+
+    if (base.meanTurns > 0) {
+      const turnRatio = sub.meanTurns / base.meanTurns;
+      if (Math.abs(turnRatio - 1) >= 0.18) {
+        drivers.push({
+          id: "turns",
+          score: Math.abs(turnRatio - 1) * 28,
+          label: "会话轮次深度",
+          value: `${turnRatio.toFixed(1)}× (${sub.meanTurns.toFixed(1)} vs ${base.meanTurns.toFixed(1)}轮)`,
+          tone: turnRatio > 1.4 ? "warn" : "neutral",
+        });
+      }
+    }
+
+    if (sub.churn !== null && base.churn !== null) {
+      const churnPt = sub.churn - base.churn;
+      if (Math.abs(churnPt) >= 1.5) {
+        drivers.push({
+          id: "churn",
+          score: Math.abs(churnPt) * 1.3,
+          label: "自返工率",
+          value: `${churnPt >= 0 ? "+" : ""}${churnPt.toFixed(1)}pt (${sub.churn.toFixed(0)}% vs ${base.churn.toFixed(0)}%)`,
+          tone: churnPt > 4 ? "warn" : churnPt < -4 ? "good" : "neutral",
+        });
+      }
+    }
+
+    const errPt = sub.errRate - base.errRate;
+    if (Math.abs(errPt) >= 1.0) {
+      drivers.push({
+        id: "err",
+        score: Math.abs(errPt) * 1.8,
+        label: "工具报错率",
+        value: `${errPt >= 0 ? "+" : ""}${errPt.toFixed(1)}pt`,
+        tone: errPt > 2 ? "warn" : errPt < -2 ? "good" : "neutral",
+      });
+    }
+
+    if (sub.topModel && sub.topModel !== base.topModel) {
+      drivers.push({
+        id: "model",
+        score: 16,
+        label: "主力模型偏移",
+        value: `${shortenModelId(sub.topModel)} (${sub.topModelShare.toFixed(0)}%) vs ${shortenModelId(base.topModel)}`,
+        tone: "neutral",
+      });
+    }
+
+    drivers.sort((a, b) => b.score - a.score);
+
+    // Representative sample A (highest cost in brushed subset) & sample B (median cost in baseline)
+    const sortedSub = [...filteredChronoSessions].sort(
+      (a, b) => b.env.report.cost - a.env.report.cost,
+    );
+    const sortedBase = [...rest].sort(
+      (a, b) => a.env.report.cost - b.env.report.cost,
+    );
+    const sampleOrigA = sortedSub[0]?.origIdx ?? 0;
+    const sampleOrigB =
+      sortedBase[Math.floor(sortedBase.length / 2)]?.origIdx ?? 0;
+
+    return {
+      sub,
+      base,
+      costRatio,
+      tcerDeltaPct,
+      drivers: drivers.slice(0, 4),
+      sampleOrigA,
+      sampleOrigB,
+    };
+  }, [
+    isAggregate,
+    hasActiveProjFilter,
+    filteredChronoSessions,
+    chronoSessions,
+  ]);
 
   // Simpson-Safe Recomputed Aggregate over Filtered Slice (`Σ分子 ÷ Σ分母`)
   const sliceSummary = useMemo(() => {
@@ -574,6 +801,77 @@ export function ObservatoryOverview({
           (i >= sessPulseRange[0] && i <= sessPulseRange[1]),
       );
   }, [u.turn_stats, sessPulseRange]);
+
+  const turnBrushAttribution = useMemo(() => {
+    if (
+      isAggregate ||
+      !sessPulseRange ||
+      visibleTurnIndices.length === 0 ||
+      visibleTurnIndices.length >= u.turn_stats.length
+    ) {
+      return null;
+    }
+    const selSet = new Set(visibleTurnIndices);
+    const restIndices = u.turn_stats
+      .map((_, i) => i)
+      .filter((i) => !selSet.has(i));
+    if (restIndices.length === 0) return null;
+
+    const sumTurns = (idxs: number[]) => {
+      let cost = 0;
+      let ctx = 0;
+      let cr = 0;
+      let cw = 0;
+      let errs = 0;
+      let peakIdx = idxs[0];
+      let peakCost = -1;
+      for (const i of idxs) {
+        const t = u.turn_stats[i];
+        const c = turnCosts[i] ?? 0;
+        cost += c;
+        if (c > peakCost) {
+          peakCost = c;
+          peakIdx = i;
+        }
+        ctx += t.input_tokens + t.cache_write + t.cache_read;
+        cr += t.cache_read;
+        cw += t.cache_write;
+        errs += t.errors || 0;
+      }
+      return {
+        n: idxs.length,
+        totalCost: cost,
+        meanCost: cost / idxs.length,
+        meanCtx: ctx / idxs.length,
+        chr: ctx > 0 ? (cr / ctx) * 100 : null,
+        cwShare: ctx > 0 ? (cw / ctx) * 100 : 0,
+        errs,
+        peakTurnZero: u.turn_stats[peakIdx]?.turn ?? peakIdx,
+      };
+    };
+
+    const sub = sumTurns(visibleTurnIndices);
+    const base = sumTurns(restIndices);
+    const costMult = base.meanCost > 1e-6 ? sub.meanCost / base.meanCost : null;
+    const ctxMult = base.meanCtx > 1 ? sub.meanCtx / base.meanCtx : null;
+    const chrDiff =
+      sub.chr !== null && base.chr !== null ? sub.chr - base.chr : null;
+
+    return {
+      sub,
+      base,
+      costMult,
+      ctxMult,
+      chrDiff,
+      rangeLabel: `#${sessPulseRange[0] + 1} ~ #${sessPulseRange[1] + 1}`,
+    };
+  }, [
+    isAggregate,
+    sessPulseRange,
+    visibleTurnIndices,
+    u.turn_stats,
+    turnCosts,
+  ]);
 
   // Sparkline data
   const sparkData = useMemo(() => {
@@ -773,6 +1071,12 @@ export function ObservatoryOverview({
             const hit = filteredChronoSessions[idx];
             if (hit) onSelectSession(hit.origIdx);
           },
+          onBrush: (indices: number[]) => {
+            const origs = indices
+              .map((i) => filteredChronoSessions[i]?.origIdx)
+              .filter((v): v is number => v !== undefined);
+            if (origs.length > 0) setChartBrushedOrigIndices(origs);
+          },
         };
       }
 
@@ -866,6 +1170,14 @@ export function ObservatoryOverview({
           externalHoverIdx: null,
           onHoverIdx: undefined,
           onPick: undefined,
+          onBrush: (indices: number[]) => {
+            const origs: number[] = [];
+            for (const di of indices) {
+              const items = dayEntries[di]?.[1] ?? [];
+              for (const it of items) origs.push(it.origIdx);
+            }
+            if (origs.length > 0) setChartBrushedOrigIndices(origs);
+          },
         };
       }
 
@@ -921,6 +1233,12 @@ export function ObservatoryOverview({
           const hit = valid[idx];
           if (hit) onSelectSession(hit.origIdx);
         },
+        onBrush: (indices: number[]) => {
+          const origs = indices
+            .map((i) => valid[i]?.origIdx)
+            .filter((v): v is number => v !== undefined);
+          if (origs.length > 0) setChartBrushedOrigIndices(origs);
+        },
       };
     }
 
@@ -932,10 +1250,58 @@ export function ObservatoryOverview({
       locByTurn.set(tIdx, [prev[0] + add, prev[1] + del]);
     }
 
+    const activeTurnLink =
+      linkedTurnIdx ??
+      (inspectedTarget &&
+      (activeSessionOrigIdx === null ||
+        activeSessionOrigIdx === undefined ||
+        inspectedTarget.sessionOrigIdx === activeSessionOrigIdx)
+        ? (() => {
+            const hitI = u.turn_stats.findIndex(
+              (st) =>
+                (st.user_turn !== null &&
+                st.user_turn !== undefined &&
+                st.user_turn > 0
+                  ? st.user_turn - 1
+                  : st.turn) === inspectedTarget.turnZeroIdx,
+            );
+            return hitI >= 0 ? hitI : inspectedTarget.turnZeroIdx;
+          })()
+        : null);
+
     const extTurnPos =
-      linkedTurnIdx !== null
-        ? visibleTurnIndices.indexOf(linkedTurnIdx)
-        : -1;
+      activeTurnLink !== null ? visibleTurnIndices.indexOf(activeTurnLink) : -1;
+
+    const handleSingleSessionTurnPick = (pos: number) => {
+      const origI = visibleTurnIndices[pos];
+      const t = origI !== undefined ? u.turn_stats[origI] : undefined;
+      if (!t) return;
+      const userTurnZero =
+        t.user_turn !== null && t.user_turn !== undefined && t.user_turn > 0
+          ? t.user_turn - 1
+          : t.turn;
+      if (
+        onInspectTarget &&
+        activeSessionOrigIdx !== null &&
+        activeSessionOrigIdx !== undefined
+      ) {
+        onInspectTarget({
+          sessionOrigIdx: activeSessionOrigIdx,
+          turnZeroIdx: userTurnZero,
+        });
+      } else if (onJumpTurn) {
+        onJumpTurn(t.turn);
+      }
+    };
+
+    const handleSingleSessionTurnBrush = (indices: number[]) => {
+      const mapped = indices
+        .map((pos) => visibleTurnIndices[pos])
+        .filter((v): v is number => v !== undefined);
+      if (mapped.length > 0) {
+        setSessPulseRange([Math.min(...mapped), Math.max(...mapped)]);
+      }
+    };
 
     if (sessMeasure === "turn_cost") {
       const pts: LineSeriesPoint[] = visibleTurnIndices.map((i) => {
@@ -971,11 +1337,8 @@ export function ObservatoryOverview({
         externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
         onHoverIdx: (pos: number | null) =>
           setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
-        onPick: (pos: number) => {
-          const origI = visibleTurnIndices[pos];
-          const t = origI !== undefined ? u.turn_stats[origI] : undefined;
-          if (t && onJumpTurn) onJumpTurn(t.turn);
-        },
+        onPick: handleSingleSessionTurnPick,
+        onBrush: handleSingleSessionTurnBrush,
       };
     }
 
@@ -1019,11 +1382,8 @@ export function ObservatoryOverview({
         externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
         onHoverIdx: (pos: number | null) =>
           setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
-        onPick: (pos: number) => {
-          const origI = visibleTurnIndices[pos];
-          const t = origI !== undefined ? u.turn_stats[origI] : undefined;
-          if (t && onJumpTurn) onJumpTurn(t.turn);
-        },
+        onPick: handleSingleSessionTurnPick,
+        onBrush: handleSingleSessionTurnBrush,
       };
     }
 
@@ -1052,11 +1412,8 @@ export function ObservatoryOverview({
         externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
         onHoverIdx: (pos: number | null) =>
           setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
-        onPick: (pos: number) => {
-          const origI = visibleTurnIndices[pos];
-          const t = origI !== undefined ? u.turn_stats[origI] : undefined;
-          if (t && onJumpTurn) onJumpTurn(t.turn);
-        },
+        onPick: handleSingleSessionTurnPick,
+        onBrush: handleSingleSessionTurnBrush,
       };
     }
 
@@ -1098,11 +1455,8 @@ export function ObservatoryOverview({
       externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
       onHoverIdx: (pos: number | null) =>
         setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
-      onPick: (pos: number) => {
-        const origI = visibleTurnIndices[pos];
-        const t = origI !== undefined ? u.turn_stats[origI] : undefined;
-        if (t && onJumpTurn) onJumpTurn(t.turn);
-      },
+      onPick: handleSingleSessionTurnPick,
+      onBrush: handleSingleSessionTurnBrush,
     };
   }, [
     isAggregate,
@@ -1120,6 +1474,11 @@ export function ObservatoryOverview({
     turnCosts,
     rep.cost,
     linkedTurnIdx,
+    inspectedTarget,
+    activeSessionOrigIdx,
+    onInspectTarget,
+    onJumpTurn,
+    onSelectSession,
   ]);
 
   // Token Composition Stacked Segments (Slice-Aware when Filtering)
@@ -1568,6 +1927,7 @@ export function ObservatoryOverview({
 
   const clearAllProjFilters = () => {
     setProjPulseRange(null);
+    setChartBrushedOrigIndices(null);
     setSourceFilter(null);
     setTaskFilter(null);
     setScaleFilter(null);
@@ -1578,7 +1938,9 @@ export function ObservatoryOverview({
   };
 
   return (
-    <div className="obs-overview-stack">
+    <div className="overview-master-detail">
+      <div className="overview-master-col">
+        <div className="obs-overview-stack">
       {/* Multi-Harness Unified Workspace Filter Bar (`[全部]` Mode) */}
       {isAggregate && isMultiSourceWorkspace && (
         <div className="ws-harness-strip">
@@ -1623,6 +1985,15 @@ export function ObservatoryOverview({
                 onClick={() => onClearDrillDown?.()}
               >
                 诊断证据：{drillDownFilter.label} ×
+              </button>
+            )}
+            {chartBrushedOrigIndices && chartBrushedOrigIndices.length > 0 && (
+              <button
+                type="button"
+                className="filter-chip"
+                onClick={() => setChartBrushedOrigIndices(null)}
+              >
+                图表框选 ({chartBrushedOrigIndices.length} 会话) ×
               </button>
             )}
             {sourceFilter && (
@@ -2435,7 +2806,25 @@ export function ObservatoryOverview({
           onModeChange={(id) => setSessPulseMode(id as SessionPulseMode)}
           selectedRange={sessPulseRange}
           onSelectRange={setSessPulseRange}
-          highlightedIndex={linkedTurnIdx}
+          highlightedIndex={
+            linkedTurnIdx ??
+            (inspectedTarget &&
+            (activeSessionOrigIdx === null ||
+              activeSessionOrigIdx === undefined ||
+              inspectedTarget.sessionOrigIdx === activeSessionOrigIdx)
+              ? (() => {
+                  const hitI = u.turn_stats.findIndex(
+                    (st) =>
+                      (st.user_turn !== null &&
+                      st.user_turn !== undefined &&
+                      st.user_turn > 0
+                        ? st.user_turn - 1
+                        : st.turn) === inspectedTarget.turnZeroIdx,
+                  );
+                  return hitI >= 0 ? hitI : inspectedTarget.turnZeroIdx;
+                })()
+              : null)
+          }
           onHoverIndex={setLinkedTurnIdx}
           formatValue={
             sessPulseMode === "cost"
@@ -2445,6 +2834,240 @@ export function ObservatoryOverview({
                 : compactTelemetryNum
           }
         />
+      )}
+
+      {/* Paradigm 5A: Grafana Explore / Hex `Brush-to-Diff` Project Subset vs Baseline Attribution */}
+      {isAggregate && brushDiffAttribution && (
+        <div
+          className="brush-diff-strip tcer-num"
+          data-testid="brush-diff-attribution"
+        >
+          <div className="brush-diff-head">
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <Badge tone="native">
+                框选归因对比 ({brushDiffAttribution.sub.n} 选中 vs{" "}
+                {brushDiffAttribution.base.n} 基线会话)
+              </Badge>
+              <span style={{ fontSize: 12 }}>
+                单次均摊成本{" "}
+                <strong style={{ color: "var(--metric-cost)" }}>
+                  {fmtUsd(brushDiffAttribution.sub.meanCost)}
+                </strong>{" "}
+                vs 基线 {fmtUsd(brushDiffAttribution.base.meanCost)}
+                {brushDiffAttribution.costRatio !== null && (
+                  <strong
+                    style={{
+                      marginLeft: 6,
+                      color:
+                        brushDiffAttribution.costRatio > 1.2
+                          ? "#fcd34d"
+                          : "#6ee7b7",
+                    }}
+                  >
+                    ({brushDiffAttribution.costRatio.toFixed(2)}×)
+                  </strong>
+                )}
+              </span>
+              {brushDiffAttribution.sub.tcer !== null &&
+                brushDiffAttribution.base.tcer !== null && (
+                  <span style={{ fontSize: 12 }}>
+                    聚合 TCER{" "}
+                    <strong style={{ color: "#eab308" }}>
+                      {Math.round(brushDiffAttribution.sub.tcer)}
+                    </strong>{" "}
+                    vs {Math.round(brushDiffAttribution.base.tcer)}
+                    {brushDiffAttribution.tcerDeltaPct !== null && (
+                      <span
+                        style={{
+                          marginLeft: 5,
+                          color:
+                            brushDiffAttribution.tcerDeltaPct >= 0
+                              ? "#6ee7b7"
+                              : "#fca5a5",
+                        }}
+                      >
+                        ({fmtSmartDeltaPct(brushDiffAttribution.tcerDeltaPct)})
+                      </span>
+                    )}
+                  </span>
+                )}
+            </div>
+
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              {onInspectTarget && (
+                <button
+                  type="button"
+                  className="btn btn-xs btn-subtle-accent"
+                  onClick={() =>
+                    onInspectTarget({
+                      sessionOrigIdx: brushDiffAttribution.sampleOrigA,
+                      turnZeroIdx: 0,
+                    })
+                  }
+                  title="在右侧同屏检视窗打开选中子集最高成本会话"
+                >
+                  <PanelRightOpen size={11} />
+                  <span>同屏检视代表会话</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => {
+                  setCompareIdxA(brushDiffAttribution.sampleOrigA);
+                  setCompareIdxB(brushDiffAttribution.sampleOrigB);
+                  setCompareOpen(true);
+                }}
+                title="自动将框选子集峰值会话 A 与基线中位会话 B 并排对照"
+              >
+                <GitCompareArrows size={11} />
+                <span>抽样 A/B 对比</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={clearAllProjFilters}
+              >
+                清除框选
+              </button>
+            </div>
+          </div>
+
+          {brushDiffAttribution.drivers.length > 0 && (
+            <div className="brush-driver-row">
+              <span style={{ fontSize: 11, color: "var(--fg-muted)" }}>
+                差异主因排序：
+              </span>
+              {brushDiffAttribution.drivers.map((drv, idx) => (
+                <span key={drv.id} className="brush-driver-chip">
+                  <span style={{ color: "var(--fg-muted)" }}>#{idx + 1}</span>
+                  <span>{drv.label}</span>
+                  <strong
+                    style={{
+                      color:
+                        drv.tone === "warn"
+                          ? "#fcd34d"
+                          : drv.tone === "good"
+                            ? "#6ee7b7"
+                            : "var(--fg-white)",
+                    }}
+                  >
+                    {drv.value}
+                  </strong>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Paradigm 5B: Single-Session Turn Brush vs Rest-of-Session Attribution */}
+      {!isAggregate && turnBrushAttribution && (
+        <div
+          className="brush-diff-strip tcer-num"
+          data-testid="turn-brush-diff-attribution"
+        >
+          <div className="brush-diff-head">
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <Badge tone="native">
+                框选回合归因 ({turnBrushAttribution.rangeLabel} 共{" "}
+                {turnBrushAttribution.sub.n} 轮 vs 其余{" "}
+                {turnBrushAttribution.base.n} 轮)
+              </Badge>
+              <span style={{ fontSize: 12 }}>
+                单轮均摊{" "}
+                <strong style={{ color: "var(--metric-cost)" }}>
+                  {fmtUsd(turnBrushAttribution.sub.meanCost)}
+                </strong>{" "}
+                vs 其余 {fmtUsd(turnBrushAttribution.base.meanCost)}
+                {turnBrushAttribution.costMult !== null && (
+                  <strong
+                    style={{
+                      marginLeft: 5,
+                      color:
+                        turnBrushAttribution.costMult > 1.25
+                          ? "#fcd34d"
+                          : "#6ee7b7",
+                    }}
+                  >
+                    ({turnBrushAttribution.costMult.toFixed(2)}×)
+                  </strong>
+                )}
+              </span>
+              {turnBrushAttribution.ctxMult !== null && (
+                <span className="brush-driver-chip">
+                  <span>上下文水位</span>
+                  <strong>{turnBrushAttribution.ctxMult.toFixed(2)}×</strong>
+                </span>
+              )}
+              {turnBrushAttribution.chrDiff !== null && (
+                <span className="brush-driver-chip">
+                  <span>缓存命中差</span>
+                  <strong
+                    style={{
+                      color:
+                        turnBrushAttribution.chrDiff < -2
+                          ? "#fcd34d"
+                          : "#6ee7b7",
+                    }}
+                  >
+                    {turnBrushAttribution.chrDiff >= 0 ? "+" : ""}
+                    {turnBrushAttribution.chrDiff.toFixed(1)}pt
+                  </strong>
+                </span>
+              )}
+              {turnBrushAttribution.sub.errs > 0 && (
+                <span className="brush-driver-chip" style={{ color: "#fca5a5" }}>
+                  工具报错 {turnBrushAttribution.sub.errs} 次
+                </span>
+              )}
+            </div>
+
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              {onInspectTarget &&
+                activeSessionOrigIdx !== null &&
+                activeSessionOrigIdx !== undefined && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-subtle-accent"
+                    onClick={() =>
+                      onInspectTarget({
+                        sessionOrigIdx: activeSessionOrigIdx,
+                        turnZeroIdx: turnBrushAttribution.sub.peakTurnZero,
+                      })
+                    }
+                  >
+                    <PanelRightOpen size={11} />
+                    <span>
+                      同屏检视峰值轮 #
+                      {turnBrushAttribution.sub.peakTurnZero + 1}
+                    </span>
+                  </button>
+                )}
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => setSessPulseRange(null)}
+              >
+                清除框选
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Layer 3: Unified Analytical Explorer (Measure x Slice x Segment) + Unit Economics & Cohort Matrix */}
@@ -2562,6 +3185,7 @@ export function ObservatoryOverview({
           onHoverIndexChange={explorerChart.onHoverIdx}
           height={226}
           onSelectIndex={explorerChart.onPick}
+          onBrushIndices={explorerChart.onBrush}
         />
 
         {/* Right Column: Token/Cache Counterfactual Economics + Interactive Cohort Slice Matrix */}
@@ -3102,21 +3726,92 @@ export function ObservatoryOverview({
                             ? (u2.output_tokens / totalTok) * 100
                             : 0;
 
+                        const isInspectedRow =
+                          inspectedTarget?.sessionOrigIdx === origIdx;
+
                         return (
                           <tr
                             key={`${r.meta.path}-${r.meta.session_id ?? origIdx}`}
-                            className={isLinked ? "is-linked-hover" : ""}
+                            className={
+                              isLinked || isInspectedRow ? "is-linked-hover" : ""
+                            }
                             style={{
                               cursor: "pointer",
-                              background: isPickA
-                                ? "rgba(34, 211, 238, 0.08)"
-                                : isPickB
-                                  ? "rgba(245, 158, 11, 0.08)"
-                                  : undefined,
+                              background: isInspectedRow
+                                ? "rgba(59, 130, 246, 0.12)"
+                                : isPickA
+                                  ? "rgba(34, 211, 238, 0.08)"
+                                  : isPickB
+                                    ? "rgba(245, 158, 11, 0.08)"
+                                    : undefined,
                             }}
                             onMouseEnter={() => setLinkedSessionOrigIdx(origIdx)}
                             onMouseLeave={() => setLinkedSessionOrigIdx(null)}
                             onClick={() => onSelectSession(origIdx)}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const spikeTurn = r.turn_cost_spike_turn ?? 0;
+                              openContextMenu(
+                                e.clientX,
+                                e.clientY,
+                                [
+                                  ...(onInspectTarget
+                                    ? [
+                                        {
+                                          id: "split-inspect",
+                                          label: "右侧同屏速览对话与变更",
+                                          tone: "accent" as const,
+                                          onSelect: () =>
+                                            onInspectTarget({
+                                              sessionOrigIdx: origIdx,
+                                              turnZeroIdx: spikeTurn,
+                                            }),
+                                        },
+                                      ]
+                                    : []),
+                                  {
+                                    id: "open-single",
+                                    label: "进入单会话概览与瀑布流",
+                                    onSelect: () => onSelectSession(origIdx),
+                                  },
+                                  {
+                                    id: "open-tr",
+                                    label: "打开全屏对话与多轨泳道图",
+                                    onSelect: () => onOpenTranscript(origIdx),
+                                  },
+                                  { kind: "divider", id: "div-row-1" },
+                                  ...(tableSessions.length >= 2
+                                    ? [
+                                        {
+                                          id: "ab-pick",
+                                          label:
+                                            compareIdxA === null
+                                              ? "选为 A/B 对比基准会话 A"
+                                              : compareIdxA === origIdx
+                                                ? "取消基准会话 A"
+                                                : "选为对照会话 B 并打开对照台",
+                                          onSelect: () =>
+                                            handleRowComparePick(
+                                              origIdx,
+                                              e as unknown as React.MouseEvent,
+                                            ),
+                                        },
+                                      ]
+                                    : []),
+                                  {
+                                    id: "copy-row-md",
+                                    label: "复制会话指标摘要",
+                                    onSelect: () =>
+                                      copyToClipboardToast(
+                                        `${title} — 成本 ${fmtUsd(r.cost)} / 净增 ${net} 行 / TCER ${r.tcer !== null ? Math.round(r.tcer) : "-"}`,
+                                        "已复制会话指标摘要",
+                                      ),
+                                  },
+                                ],
+                                `${title} (${fmtUsd(r.cost)})`,
+                              );
+                            }}
                           >
                             <td>
                               <div className="wb-table-session-cell">
@@ -3294,6 +3989,34 @@ export function ObservatoryOverview({
                                   gap: 4,
                                 }}
                               >
+                                {onInspectTarget && (
+                                  <button
+                                    type="button"
+                                    data-testid={`split-inspect-row-${origIdx}`}
+                                    className="session-leader-jump"
+                                    style={{
+                                      opacity: isInspectedRow ? 1 : 0.78,
+                                      color: isInspectedRow
+                                        ? "#60a5fa"
+                                        : undefined,
+                                    }}
+                                    title="右侧同屏速览对话与代码变更（不离开概览）"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (isInspectedRow) {
+                                        onInspectTarget(null);
+                                      } else {
+                                        onInspectTarget({
+                                          sessionOrigIdx: origIdx,
+                                          turnZeroIdx:
+                                            r.turn_cost_spike_turn ?? 0,
+                                        });
+                                      }
+                                    }}
+                                  >
+                                    <PanelRightOpen size={12} />
+                                  </button>
+                                )}
                                 {tableSessions.length >= 2 && (
                                   <button
                                     type="button"
@@ -3325,7 +4048,7 @@ export function ObservatoryOverview({
                                   type="button"
                                   className="session-leader-jump"
                                   style={{ opacity: 0.75 }}
-                                  title="打开对话记录"
+                                  title="打开全屏对话记录"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     onOpenTranscript(origIdx);
@@ -3590,7 +4313,39 @@ export function ObservatoryOverview({
                           </span>
                         </div>
 
-                        <div style={{ textAlign: "right" }}>
+                        <div
+                          style={{
+                            textAlign: "right",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            justifyContent: "flex-end",
+                            gap: 4,
+                          }}
+                        >
+                          {onInspectTarget &&
+                            activeSessionOrigIdx !== null &&
+                            activeSessionOrigIdx !== undefined && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                title="在右侧同屏检视窗查看该轮完整提示词与工具输出"
+                                style={{
+                                  height: 22,
+                                  padding: "0 7px",
+                                  fontSize: 11,
+                                  gap: 3,
+                                }}
+                                onClick={() =>
+                                  onInspectTarget({
+                                    sessionOrigIdx: activeSessionOrigIdx,
+                                    turnZeroIdx: Math.max(0, c.turn_index - 1),
+                                  })
+                                }
+                              >
+                                <PanelRightOpen size={11} />
+                                <span>同屏</span>
+                              </button>
+                            )}
                           {onJumpUserTurn && (
                             <button
                               type="button"
@@ -3693,18 +4448,53 @@ export function ObservatoryOverview({
                     : turnWaterfallRows.slice(0, 14)
                   ).map((row) => {
                     const t = row.turn;
+                    const userTurnZero =
+                      t.user_turn !== null &&
+                      t.user_turn !== undefined &&
+                      t.user_turn > 0
+                        ? t.user_turn - 1
+                        : t.turn;
                     const isLinked = linkedTurnIdx === row.idx;
+                    const isInspectedTurn = Boolean(
+                      inspectedTarget &&
+                        (activeSessionOrigIdx === null ||
+                          activeSessionOrigIdx === undefined ||
+                          inspectedTarget.sessionOrigIdx ===
+                            activeSessionOrigIdx) &&
+                        inspectedTarget.turnZeroIdx === userTurnZero,
+                    );
                     return (
                       <tr
                         key={`${t.turn}-${row.idx}`}
-                        className={isLinked ? "is-linked-hover" : ""}
+                        className={[
+                          isLinked ? "is-linked-hover" : "",
+                          isInspectedTurn ? "is-inspected-row" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
                         style={{
-                          cursor: onJumpTurn ? "pointer" : "default",
+                          cursor:
+                            onInspectTarget || onJumpTurn
+                              ? "pointer"
+                              : "default",
                         }}
-                        title="点击跳转至对应对话回合"
+                        title="点击在右侧同屏检视该回合取证细节（J/K 步进，全屏可切对话标签）"
                         onMouseEnter={() => setLinkedTurnIdx(row.idx)}
                         onMouseLeave={() => setLinkedTurnIdx(null)}
-                        onClick={() => onJumpTurn?.(t.turn)}
+                        onClick={() => {
+                          if (
+                            onInspectTarget &&
+                            activeSessionOrigIdx !== null &&
+                            activeSessionOrigIdx !== undefined
+                          ) {
+                            onInspectTarget({
+                              sessionOrigIdx: activeSessionOrigIdx,
+                              turnZeroIdx: userTurnZero,
+                            });
+                          } else {
+                            onJumpTurn?.(t.turn);
+                          }
+                        }}
                       >
                         <td className="tcer-num">
                           <span style={{ fontWeight: 600 }}>#{t.turn + 1}</span>
@@ -4557,6 +5347,9 @@ export function ObservatoryOverview({
             </Modal>
           );
         })()}
+        </div>
+      </div>
+      {dockedInspectorSlot}
     </div>
   );
 }

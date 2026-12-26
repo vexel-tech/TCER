@@ -709,6 +709,9 @@ export interface SubagentEntryDto {
   net_loc: number;
   duration_ms: number | null;
   started_at: number | null;
+  ended_at?: number | null;
+  parent_turn_index?: number | null;
+  parent_step_id?: string | null;
   is_killed: boolean;
   prompt_preview: string | null;
 }
@@ -798,6 +801,21 @@ export interface GlobalSearchResultsDto {
   workspaces: GlobalWorkspaceHitDto[];
   sessions: GlobalSessionHitDto[];
   files: GlobalFileHitDto[];
+}
+
+export interface SpotlightPreviewDto {
+  first_prompt: string | null;
+  target_turn_prompt: string | null;
+  turn_count: number;
+  tool_calls: number;
+  tool_errors: number;
+  subagent_calls: number;
+  added_lines: number;
+  removed_lines: number;
+  touched_files: string[];
+  resume_cli: string | null;
+  diff_file: string | null;
+  diff_lines: DiffLine[];
 }
 
 /* Two-Plane RealProjects Rollup */

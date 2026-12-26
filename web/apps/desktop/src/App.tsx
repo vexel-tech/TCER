@@ -9,6 +9,7 @@ import {
   Calendar,
   CloudUpload,
   Command as CommandIcon,
+  Copy,
   Download,
   ExternalLink,
   Eye,
@@ -35,6 +36,7 @@ import {
   Badge,
   BubbleScatterChart,
   CommandPalette,
+  ContextMenuHost,
   CorrelationMatrixChart,
   Drawer,
   EmptyState,
@@ -53,8 +55,10 @@ import {
   TurnTimelineChart,
   VendorIcon,
   compactTelemetryNum,
+  copyToClipboardToast,
   dominantModelId,
   notifyToast,
+  openContextMenu,
   prettifyHomePath,
   shortenModelId,
   sourceDisplayName,
@@ -79,6 +83,7 @@ import {
   type SessionIdentity,
 } from "./ipc";
 import { TranscriptReader } from "./components/TranscriptReader";
+import { DockedTurnInspector } from "./components/DockedTurnInspector";
 import { OrchestrationFlowBoard } from "./components/OrchestrationFlowBoard";
 import { RealProjectsView } from "./components/RealProjectsView";
 import {
@@ -407,6 +412,10 @@ export function App() {
   const [drillDownFilter, setDrillDownFilter] = useState<{
     indices: number[];
     label: string;
+  } | null>(null);
+  const [inspectedTarget, setInspectedTarget] = useState<{
+    sessionOrigIdx: number;
+    turnZeroIdx: number;
   } | null>(null);
 
   // Live Copilot File Watcher state (100% local stat() FNV-1a fingerprint, zero network)
@@ -1021,6 +1030,7 @@ export function App() {
           }
 
           setSelectedSessionIdx(null);
+          setInspectedTarget(null);
           const curTab = stageTabRef.current;
           if (res.plane === "orchestration_flow" && curTab === "overview") {
             setStageTab("orchestration_dag");
@@ -1346,6 +1356,77 @@ export function App() {
       }
     },
     [since, applyQuickRange, analysis, route, nativeSource, refreshProjects],
+  );
+
+  const handleOpenGlobalSessionTranscript = useCallback(
+    (sess: GlobalSessionHitDto) => {
+      const needClearDate = Boolean(since);
+      if (needClearDate) {
+        applyQuickRange("all");
+      }
+      const targetRoute: ActivityRoute =
+        sess.plane === "orchestration_flow" ? "orchestration" : "native";
+      if (!needClearDate && analysis) {
+        const existingIdx = analysis.sessions.findIndex(
+          (s) =>
+            s.report.meta.source === sess.source &&
+            (s.report.meta.path === sess.path ||
+              (sess.session_id &&
+                s.report.meta.session_id === sess.session_id)),
+        );
+        if (existingIdx >= 0) {
+          if (route !== targetRoute) setRoute(targetRoute);
+          setSelectedSessionIdx(existingIdx);
+          setStageTab("transcript");
+          return;
+        }
+      }
+      const uid = projectRefUid(sess.project_ref);
+      savedLastProjectRef.current = uid;
+      desktopApi.saveUiPrefs({ last_project: uid }).catch(() => {});
+      pendingJumpRef.current = {
+        source: sess.source,
+        projectRef: sess.project_ref,
+        sessionId: sess.session_id || "",
+        sessionPath: sess.path,
+        targetTab: "transcript",
+      };
+      setSelectedRef(sess.project_ref);
+      if (targetRoute === "orchestration") {
+        if (route === "orchestration") {
+          refreshProjects("t3", sess.project_ref);
+        } else {
+          setRoute("orchestration");
+        }
+        return;
+      }
+      const nextSrc =
+        nativeSource === "native" || nativeSource === sess.source
+          ? nativeSource
+          : "native";
+      const sameRouteAndSrc = route === "native" && nativeSource === nextSrc;
+      if (nextSrc !== nativeSource) {
+        setNativeSource(nextSrc);
+        desktopApi.saveUiPrefs({ last_source: nextSrc }).catch(() => {});
+      }
+      if (route !== "native") {
+        setRoute("native");
+      } else if (sameRouteAndSrc) {
+        refreshProjects(nextSrc, sess.project_ref);
+      }
+    },
+    [since, applyQuickRange, analysis, route, nativeSource, refreshProjects],
+  );
+
+  const handleSpotlightPreview = useCallback(
+    (req: {
+      source: string;
+      path: string;
+      sessionId?: string | null;
+      turnIndex?: number | null;
+      filePath?: string | null;
+    }) => desktopApi.spotlightPreview(req),
+    [],
   );
 
   const handleJumpFromArtifact = useCallback(
@@ -2523,6 +2604,70 @@ export function App() {
                                   .catch(() => {});
                               }
                             }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const wsPath =
+                                ws.primaryRef.cwd ||
+                                ws.primaryRef.path ||
+                                ws.primaryRef.key;
+                              openContextMenu(
+                                e.clientX,
+                                e.clientY,
+                                [
+                                  {
+                                    id: "open-ws",
+                                    label: "打开工作区全量汇总",
+                                    tone: "accent",
+                                    onSelect: () => {
+                                      setSelectedSessionIdx(null);
+                                      setSelectedRef(ws.primaryRef);
+                                      setStageTab(
+                                        route === "orchestration"
+                                          ? "orchestration_dag"
+                                          : "overview",
+                                      );
+                                      if (isSelectedProj) {
+                                        runAnalyzeRefs(ws.memberRefs, {
+                                          preserveSelection: false,
+                                        });
+                                      }
+                                    },
+                                  },
+                                  {
+                                    id: "refresh-ws",
+                                    label: "重新扫描并刷新该工作区",
+                                    shortcut: "F5",
+                                    onSelect: () => {
+                                      setSelectedRef(ws.primaryRef);
+                                      runAnalyzeRefs(ws.memberRefs, {
+                                        preserveSelection: true,
+                                      });
+                                    },
+                                  },
+                                  { kind: "divider", id: "div-ws-1" },
+                                  {
+                                    id: "copy-ws-path",
+                                    label: "复制工作区路径",
+                                    onSelect: () =>
+                                      copyToClipboardToast(
+                                        String(wsPath),
+                                        "已复制工作区路径",
+                                      ),
+                                  },
+                                  {
+                                    id: "export-ws",
+                                    label: "导出工作区报告 (HTML / CSV / JSON)",
+                                    onSelect: () => {
+                                      setSelectedRef(ws.primaryRef);
+                                      setSelectedSessionIdx(null);
+                                      setExportOpen(true);
+                                    },
+                                  },
+                                ],
+                                `${ws.baseName} (${srcNames})`,
+                              );
+                            }}
                           >
                             <div
                               style={{
@@ -2863,6 +3008,138 @@ export function App() {
                                     prev === origIdx ? null : origIdx,
                                   );
                                 }
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                openContextMenu(
+                                  e.clientX,
+                                  e.clientY,
+                                  [
+                                    {
+                                      id: "open-sess-overview",
+                                      label: "查看单会话概览与瀑布流",
+                                      tone: "accent",
+                                      onSelect: () => {
+                                        setSelectedSessionIdx(origIdx);
+                                        setStageTab(
+                                          route === "orchestration"
+                                            ? "orchestration_dag"
+                                            : "overview",
+                                        );
+                                      },
+                                    },
+                                    {
+                                      id: "open-sess-transcript",
+                                      label: "打开完整对话与多轨泳道图",
+                                      shortcut: "双击",
+                                      onSelect: () => {
+                                        setSelectedSessionIdx(origIdx);
+                                        setStageTab("transcript");
+                                      },
+                                    },
+                                    {
+                                      id: "open-docked-inspector",
+                                      label: "在右侧同屏检视窗打开",
+                                      onSelect: () => {
+                                        setStageTab("overview");
+                                        setInspectedTarget({
+                                          sessionOrigIdx: origIdx,
+                                          turnZeroIdx: 0,
+                                        });
+                                      },
+                                    },
+                                    { kind: "divider", id: "div-sc-1" },
+                                    {
+                                      id: "toggle-pin",
+                                      label: pinned
+                                        ? "取消置顶该会话"
+                                        : "置顶该会话",
+                                      onSelect: () =>
+                                        togglePinSession(
+                                          m,
+                                          e as unknown as React.MouseEvent,
+                                        ),
+                                    },
+                                    {
+                                      id: "toggle-flag",
+                                      label: flagged
+                                        ? "取消红旗标记"
+                                        : "添加红旗标记",
+                                      onSelect: () =>
+                                        toggleFlagSession(
+                                          m,
+                                          e as unknown as React.MouseEvent,
+                                        ),
+                                    },
+                                    ...(m.session_id &&
+                                    (String(m.source) === "claude" ||
+                                      String(m.source) === "ccswitch" ||
+                                      String(m.source) === "codex")
+                                      ? [
+                                          {
+                                            id: "copy-resume-cli",
+                                            label: "复制官方 CLI 续接命令",
+                                            onSelect: () => {
+                                              const cmd =
+                                                String(m.source) === "codex"
+                                                  ? `codex resume ${m.session_id}`
+                                                  : `claude --resume ${m.session_id}`;
+                                              copyToClipboardToast(
+                                                cmd,
+                                                "已复制官方 CLI 续接命令",
+                                              );
+                                            },
+                                          },
+                                        ]
+                                      : []),
+                                    ...(m.session_id
+                                      ? [
+                                          {
+                                            id: "copy-sid",
+                                            label: `复制会话 ID (${m.session_id.slice(0, 10)}…)`,
+                                            onSelect: () =>
+                                              copyToClipboardToast(
+                                                m.session_id!,
+                                                "已复制会话 ID",
+                                              ),
+                                          },
+                                        ]
+                                      : []),
+                                    {
+                                      id: "copy-spath",
+                                      label: "复制本地会话文件路径",
+                                      onSelect: () =>
+                                        copyToClipboardToast(
+                                          m.path,
+                                          "已复制本地会话文件路径",
+                                        ),
+                                    },
+                                    { kind: "divider", id: "div-sc-2" },
+                                    {
+                                      id: "delete-sess",
+                                      label:
+                                        String(m.source) === "t3"
+                                          ? "隐藏该编排记录…"
+                                          : "通过官方命令清理该会话…",
+                                      tone: "danger",
+                                      onSelect: () => {
+                                        const projName =
+                                          analysis?.project_ref?.display_name ||
+                                          analysis?.project_hash ||
+                                          "";
+                                        setDeleteTarget({
+                                          open: true,
+                                          wholeProject: false,
+                                          identities: [
+                                            identityFromMeta(m, projName),
+                                          ],
+                                        });
+                                      },
+                                    },
+                                  ],
+                                  `${title} (${costInfo.text})`,
+                                );
                               }}
                             >
                               <div className="session-card-row1">
@@ -3375,9 +3652,74 @@ export function App() {
                           activeEnvelope={activeEnvelope}
                           schema={bootstrap.schema}
                           isAggregate={selectedSessionIdx === null}
-                          onSelectSession={(idx) => setSelectedSessionIdx(idx)}
+                          activeSessionOrigIdx={selectedSessionIdx}
+                          inspectedTarget={inspectedTarget}
+                          onInspectTarget={setInspectedTarget}
+                          dockedInspectorSlot={
+                            inspectedTarget &&
+                            analysis.sessions[inspectedTarget.sessionOrigIdx] ? (
+                              <DockedTurnInspector
+                                sessionEnvelope={
+                                  analysis.sessions[
+                                    inspectedTarget.sessionOrigIdx
+                                  ]
+                                }
+                                sessionOrigIdx={inspectedTarget.sessionOrigIdx}
+                                totalSessions={analysis.sessions.length}
+                                turnZeroIdx={inspectedTarget.turnZeroIdx}
+                                onChangeTurn={(nextTurnZero) =>
+                                  setInspectedTarget((prev) =>
+                                    prev
+                                      ? { ...prev, turnZeroIdx: nextTurnZero }
+                                      : null,
+                                  )
+                                }
+                                onStepSession={(delta) => {
+                                  setInspectedTarget((prev) => {
+                                    if (!prev || analysis.sessions.length === 0)
+                                      return prev;
+                                    const nextS = Math.max(
+                                      0,
+                                      Math.min(
+                                        analysis.sessions.length - 1,
+                                        prev.sessionOrigIdx + delta,
+                                      ),
+                                    );
+                                    if (selectedSessionIdx !== null) {
+                                      setSelectedSessionIdx(nextS);
+                                    }
+                                    return {
+                                      sessionOrigIdx: nextS,
+                                      turnZeroIdx: 0,
+                                    };
+                                  });
+                                }}
+                                onOpenFullTranscript={(sIdx, tZero) => {
+                                  const env = analysis.sessions[sIdx];
+                                  setSelectedSessionIdx(sIdx);
+                                  setInspectedTarget(null);
+                                  if (env) {
+                                    jumpToTranscriptTurn(env, tZero, true);
+                                  } else {
+                                    setStageTab("transcript");
+                                  }
+                                }}
+                                onClose={() => setInspectedTarget(null)}
+                              />
+                            ) : null
+                          }
+                          onSelectSession={(idx) => {
+                            setSelectedSessionIdx(idx);
+                            if (
+                              inspectedTarget &&
+                              inspectedTarget.sessionOrigIdx !== idx
+                            ) {
+                              setInspectedTarget(null);
+                            }
+                          }}
                           onOpenTranscript={(idx) => {
                             setSelectedSessionIdx(idx);
+                            setInspectedTarget(null);
                             setStageTab("transcript");
                           }}
                           onJumpTurn={(t) => {
@@ -4109,7 +4451,9 @@ export function App() {
         onGlobalSearch={handleGlobalSearch}
         onPickWorkspace={handlePickGlobalWorkspace}
         onPickSession={handlePickGlobalSession}
+        onOpenSessionTranscript={handleOpenGlobalSessionTranscript}
         onPickFile={handlePickGlobalFile}
+        onPreviewTarget={handleSpotlightPreview}
       />
 
       <ExportModal
@@ -4146,7 +4490,7 @@ export function App() {
           <div className="shortcut-card">
             <h4>全局导航与布局</h4>
             <div className="shortcut-row">
-              <span>打开全局跨源搜索与命令面板</span>
+              <span>打开全局跨源双栏搜索与实时预览</span>
               <span style={{ display: "inline-flex", gap: 4 }}>
                 <Keycap>Ctrl</Keycap>
                 <Keycap>K</Keycap>
@@ -4186,8 +4530,8 @@ export function App() {
               </span>
             </div>
             <div className="shortcut-row">
-              <span>拖拽侧栏分割线后双击</span>
-              <Keycap>恢复默认比例</Keycap>
+              <span>右键项目 / 会话 / 指标 / 回合</span>
+              <Keycap>唤起上下文菜单</Keycap>
             </div>
             <div className="shortcut-row">
               <span>点击侧栏图钉或排序按钮</span>
@@ -4205,38 +4549,41 @@ export function App() {
               </span>
             </div>
             <div className="shortcut-row">
+              <span>同屏联动检视窗上下切换回合</span>
+              <span className="shortcut-keys">
+                <Keycap>J</Keycap>
+                <Keycap>K</Keycap>
+              </span>
+            </div>
+            <div className="shortcut-row">
               <span>双会话并排效能与成本曲线对比</span>
               <Keycap>点选两行 A/B</Keycap>
             </div>
             <div className="shortcut-row">
-              <span>按单模型筛选概览工作台</span>
-              <Keycap>点击模型行或气泡</Keycap>
-            </div>
-            <div className="shortcut-row">
-              <span>框选局部时间或回合峰值刷选</span>
-              <Keycap>拖拽脉搏条</Keycap>
+              <span>框选脉搏条或散点图触发归因对比</span>
+              <Keycap>拖拽框选</Keycap>
             </div>
           </div>
 
           <div className="shortcut-card">
             <h4>转录取证与跨页联动</h4>
             <div className="shortcut-row">
-              <span>跨工作区输入文件名直达编辑回合</span>
-              <span className="shortcut-keys">
-                <Keycap>Ctrl</Keycap>
-                <Keycap>K</Keycap>
-              </span>
+              <span>多轨泳道执行火焰图缩放与框选</span>
+              <Keycap>Ctrl+滚轮 / 拖拽</Keycap>
             </div>
             <div className="shortcut-row">
-              <span>独立拆解折叠子代理对话轨迹</span>
-              <Keycap>点击执行拓扑芯片</Keycap>
+              <span>文件树代码审阅与返工版本步进</span>
+              <span className="shortcut-keys">
+                <Keycap>[</Keycap>
+                <Keycap>]</Keycap>
+              </span>
             </div>
             <div className="shortcut-row">
               <span>复制代码块或新建/修改补丁</span>
               <Keycap>自动剥离行号</Keycap>
             </div>
             <div className="shortcut-row">
-              <span>关闭任意弹窗或抽屉面板</span>
+              <span>关闭任意弹窗或检视窗面板</span>
               <Keycap>Esc</Keycap>
             </div>
           </div>
@@ -4445,6 +4792,7 @@ export function App() {
         )}
       </Drawer>
 
+      <ContextMenuHost />
       <ToastHost />
     </div>
   );

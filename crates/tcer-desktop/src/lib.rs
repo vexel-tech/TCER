@@ -185,6 +185,8 @@ pub fn run() {
             commands::list_session_subagents_cmd,
             commands::session_context_anatomy_cmd,
             commands::global_search_cmd,
+            commands::peek_session_transcript_cmd,
+            commands::spotlight_preview_cmd,
             commands::cancel_analysis_cmd,
             commands::scan_real_projects_cmd,
             commands::resolve_native_session_cmd,

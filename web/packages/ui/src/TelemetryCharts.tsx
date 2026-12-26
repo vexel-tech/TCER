@@ -517,6 +517,7 @@ export function MultiSeriesLineChart({
   maxTicks,
   emptyText = "暂无序列样本",
   onSelectIndex,
+  onBrushIndices,
 }: {
   title: React.ReactNode;
   headerRight?: React.ReactNode;
@@ -533,8 +534,16 @@ export function MultiSeriesLineChart({
   maxTicks?: number;
   emptyText?: string;
   onSelectIndex?: (idx: number) => void;
+  onBrushIndices?: (indices: number[]) => void;
 }) {
   const [localHoverIdx, setLocalHoverIdx] = useState<number | null>(null);
+  const [brushBox, setBrushBox] = useState<{
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+  } | null>(null);
+  const didBrushRef = useRef(false);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const gradId = useMemo(
     () => `msl-${Math.random().toString(36).slice(2, 8)}`,
@@ -682,9 +691,66 @@ export function MultiSeriesLineChart({
     (i) => points[i]?.subtitle,
   );
 
+  const toSvgCoords = (e: React.MouseEvent<SVGSVGElement>) => {
+    const el = svgRef.current;
+    if (!el) return { x: 0, y: 0 };
+    const rect = el.getBoundingClientRect();
+    const x =
+      rect.width > 0 ? ((e.clientX - rect.left) / rect.width) * W : 0;
+    const y =
+      rect.height > 0 ? ((e.clientY - rect.top) / rect.height) * H : 0;
+    return {
+      x: Math.max(padL, Math.min(padL + plotW, x)),
+      y: Math.max(padT, Math.min(padT + plotH, y)),
+    };
+  };
+
+  const finalizeBrush = (box: {
+    x0: number;
+    y0: number;
+    x1: number;
+    y1: number;
+  }) => {
+    if (!onBrushIndices || points.length < 2) return;
+    const minX = Math.min(box.x0, box.x1);
+    const maxX = Math.max(box.x0, box.x1);
+    const minY = Math.min(box.y0, box.y1);
+    const maxY = Math.max(box.y0, box.y1);
+    const dx = maxX - minX;
+    const dy = maxY - minY;
+    if (dx < 10 && dy < 10) return;
+
+    const is2D = dy >= 18 && dx >= 10;
+    const picked: number[] = [];
+    for (let i = 0; i < pts1.length; i++) {
+      const pt = pts1[i];
+      const inX = pt.x >= minX - 4 && pt.x <= maxX + 4;
+      const inY = !is2D || (pt.y >= minY - 5 && pt.y <= maxY + 5);
+      if (inX && inY) {
+        picked.push(i);
+      }
+    }
+    if (picked.length > 0 && picked.length < points.length) {
+      onBrushIndices(picked);
+    }
+  };
+
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
     const el = svgRef.current;
     if (!el || points.length === 0) return;
+    if (brushBox) {
+      const cur = toSvgCoords(e);
+      if (
+        Math.abs(cur.x - brushBox.x0) >= 8 ||
+        Math.abs(cur.y - brushBox.y0) >= 8
+      ) {
+        didBrushRef.current = true;
+      }
+      setBrushBox((prev) =>
+        prev ? { ...prev, x1: cur.x, y1: cur.y } : null,
+      );
+      return;
+    }
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0) return;
     const relX = ((e.clientX - rect.left) / rect.width) * W;
@@ -707,7 +773,7 @@ export function MultiSeriesLineChart({
   };
 
   const hovPt =
-    hoverIdx !== null && hoverIdx >= 0 && hoverIdx < points.length
+    !brushBox && hoverIdx !== null && hoverIdx >= 0 && hoverIdx < points.length
       ? points[hoverIdx]
       : null;
   const hovX = hovPt && hoverIdx !== null ? xAt(hoverIdx) : 0;
@@ -846,15 +912,41 @@ export function MultiSeriesLineChart({
             width: "100%",
             height,
             display: "block",
-            cursor: onSelectIndex ? "pointer" : "crosshair",
+            cursor: onBrushIndices
+              ? "crosshair"
+              : onSelectIndex
+                ? "pointer"
+                : "crosshair",
             userSelect: "none",
           }}
+          onMouseDown={(e) => {
+            if (!onBrushIndices || e.button !== 0 || points.length < 2) return;
+            const c = toSvgCoords(e);
+            didBrushRef.current = false;
+            setBrushBox({ x0: c.x, y0: c.y, x1: c.x, y1: c.y });
+          }}
           onMouseMove={handleMouseMove}
+          onMouseUp={() => {
+            if (brushBox) {
+              const snap = brushBox;
+              setBrushBox(null);
+              finalizeBrush(snap);
+            }
+          }}
           onMouseLeave={() => {
+            if (brushBox) {
+              const snap = brushBox;
+              setBrushBox(null);
+              finalizeBrush(snap);
+            }
             setLocalHoverIdx(null);
             onHoverIndexChange?.(null);
           }}
           onClick={() => {
+            if (didBrushRef.current) {
+              didBrushRef.current = false;
+              return;
+            }
             if (hoverIdx !== null && onSelectIndex) {
               onSelectIndex(hoverIdx);
             }
@@ -1098,6 +1190,31 @@ export function MultiSeriesLineChart({
                 />
               );
             })}
+
+          {/* 2D Marquee / Range Brush Visual Selection Box */}
+          {brushBox &&
+            (Math.abs(brushBox.x1 - brushBox.x0) >= 6 ||
+              Math.abs(brushBox.y1 - brushBox.y0) >= 6) && (
+              <rect
+                x={Math.min(brushBox.x0, brushBox.x1)}
+                y={
+                  Math.abs(brushBox.y1 - brushBox.y0) >= 18
+                    ? Math.min(brushBox.y0, brushBox.y1)
+                    : padT
+                }
+                width={Math.max(4, Math.abs(brushBox.x1 - brushBox.x0))}
+                height={
+                  Math.abs(brushBox.y1 - brushBox.y0) >= 18
+                    ? Math.max(4, Math.abs(brushBox.y1 - brushBox.y0))
+                    : plotH
+                }
+                fill="rgba(56, 189, 248, 0.14)"
+                stroke="#38bdf8"
+                strokeWidth={1.3}
+                strokeDasharray="3 2"
+                pointerEvents="none"
+              />
+            )}
 
           {/* Collision-free X-axis ticks */}
           {xTicks.map((tick) => (
