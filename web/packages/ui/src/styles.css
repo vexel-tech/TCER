@@ -909,25 +909,47 @@ input[type="checkbox"]:checked::before {
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
-  gap: 10px;
+  gap: 0;
   margin-bottom: 14px;
+  background: var(--bg-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
 }
 
 .kpi-card {
   background: var(--bg-2);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
-  padding: 11px 14px;
+  padding: 13px 17px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  justify-content: space-between;
+  gap: 6px;
   box-shadow: var(--shadow-card);
   transition: background 0.14s ease, border-color 0.14s ease;
 }
 
 .kpi-card:hover {
-  background: rgba(27, 33, 45, 0.85);
+  background: rgba(255, 255, 255, 0.024);
   border-color: var(--border-default);
+}
+
+.kpi-grid > .kpi-card {
+  background: transparent;
+  border: none;
+  border-right: 1px solid rgba(255, 255, 255, 0.052);
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.kpi-grid > .kpi-card:last-child {
+  border-right: none;
+}
+
+.kpi-grid > .kpi-card:hover {
+  background: rgba(255, 255, 255, 0.022);
 }
 
 .kpi-label {
@@ -3005,4 +3027,217 @@ input[type="checkbox"]:checked::before {
   animation: livePulseRing 2.2s infinite;
 }
 
+/* ==========================================================================
+   Subagent Forensic Topology Switcher & Context Bloat Anatomy
+   ========================================================================== */
 
+.subagent-topology-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  background: rgba(15, 20, 30, 0.88);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.subagent-topology-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding-right: 4px;
+}
+
+.subagent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 27px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--fg-secondary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.subagent-chip:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fg-primary);
+  border-color: var(--border-default);
+}
+
+.subagent-chip.active {
+  background: rgba(56, 189, 248, 0.13);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--fg-white);
+  font-weight: 600;
+}
+
+.subagent-chip.killed {
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.subagent-chip.killed.active {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(248, 113, 113, 0.55);
+}
+
+.bloat-anatomy-shell {
+  background: var(--bg-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: 15px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.bloat-cat-strip {
+  display: flex;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.05);
+  gap: 1px;
+}
+
+.bloat-culprit-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.bloat-culprit-row {
+  display: grid;
+  grid-template-columns: 52px minmax(180px, 1.5fr) minmax(130px, 0.9fr) 92px 72px;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+  font-size: 12px;
+}
+
+.bloat-culprit-row:last-child {
+  border-bottom: none;
+}
+
+.bloat-culprit-row:hover {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+@media (max-width: 960px) {
+  .bloat-culprit-row {
+    grid-template-columns: 46px 1fr 90px 66px;
+  }
+  .bloat-culprit-bar-col {
+    display: none;
+  }
+}
+
+/* ==========================================================================
+   Global Ctrl+K Spotlight Search & Session A/B Comparison & Workspace Pin
+   ========================================================================== */
+
+.cmd-group-heading {
+  padding: 8px 12px 4px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ab-compare-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 13px;
+  border-radius: 9px;
+  background: rgba(56, 189, 248, 0.09);
+  border: 1px solid rgba(56, 189, 248, 0.32);
+  font-size: 12px;
+}
+
+.ab-header-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ab-session-box {
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ab-matrix-table td,
+.ab-matrix-table th {
+  padding: 7px 11px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.ws-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ws-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  opacity: 0;
+  cursor: pointer;
+  padding: 0;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+
+.tree-item:hover .ws-pin-btn,
+.ws-pin-btn.pinned {
+  opacity: 1;
+}
+
+.ws-pin-btn.pinned {
+  color: #38bdf8;
+}
+
+.ws-pin-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--fg-white);
+}
+
+.ws-count-pill {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.055);
+  color: var(--fg-secondary);
+  line-height: 16px;
+}

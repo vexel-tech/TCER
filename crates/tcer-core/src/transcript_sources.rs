@@ -4801,6 +4801,9 @@ fn collect_claude_subagent_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn usage_of(src: &str, path: &Path, sid: Option<&str>) -> Option<TokenUsage> {
     match src {
         "claude" => {
+            if claude::is_subagent(path) {
+                return Some(claude::scan_session(path, true, false, true, None).0);
+            }
             let (_, main, sdir) = claude::session_artifacts(path);
             let mut files = if main.is_file() {
                 vec![main]

@@ -90,6 +90,7 @@ export interface TranscriptBundleDto {
   resume_cli: string | null;
   cd_resume_bash: string | null;
   cd_resume_powershell: string | null;
+  auto_show_injected?: boolean;
 }
 
 export interface TranscriptSliceDto {
@@ -407,6 +408,34 @@ export const desktopApi = {
       targetFile,
       ruleMarkdown,
       confirmed,
+    }),
+  listSessionSubagents: (
+    source: string,
+    path: string,
+    sessionId?: string | null,
+  ) =>
+    call<import("@tcer/ui").SubagentEntryDto[]>("list_session_subagents_cmd", {
+      source,
+      path,
+      sessionId: sessionId || null,
+    }),
+  sessionContextAnatomy: (
+    source: string,
+    path: string,
+    sessionId?: string | null,
+  ) =>
+    call<import("@tcer/ui").ContextBloatAnatomyDto>(
+      "session_context_anatomy_cmd",
+      {
+        source,
+        path,
+        sessionId: sessionId || null,
+      },
+    ),
+  globalSearch: (query: string, limit = 16) =>
+    call<import("@tcer/ui").GlobalSearchResultsDto>("global_search_cmd", {
+      query,
+      limit,
     }),
   cancelAnalysis: () => call<boolean>("cancel_analysis_cmd"),
   scanRealProjects: (since?: string, until?: string) =>

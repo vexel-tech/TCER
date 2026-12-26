@@ -66,6 +66,7 @@ pub struct DesktopState {
     pub loaded_transcript: Mutex<Option<Arc<Transcript>>>,
     pub cached_release: Mutex<Option<ReleaseInfo>>,
     pub cached_weekly: Mutex<Option<WeeklyAggregate>>,
+    pub cached_global_index: Mutex<Option<(u64, Arc<GlobalSearchIndex>)>>,
 }
 
 impl Default for DesktopState {
@@ -77,6 +78,7 @@ impl Default for DesktopState {
             loaded_transcript: Mutex::new(None),
             cached_release: Mutex::new(None),
             cached_weekly: Mutex::new(None),
+            cached_global_index: Mutex::new(None),
         }
     }
 }
@@ -121,6 +123,8 @@ pub struct ProjectEntryDto {
     pub workspace_key: String,
     #[serde(default)]
     pub workspace_display: String,
+    #[serde(default)]
+    pub approx_sessions: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +314,159 @@ pub struct AnalyzedProjectDto {
     pub active_sources: Vec<String>,
     #[serde(default)]
     pub insight_session_matches: BTreeMap<String, Vec<usize>>,
+    #[serde(default)]
+    pub period_comparison: Option<PeriodComparisonDto>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeriodComparisonDto {
+    pub window_days: i64,
+    pub prev_since: String,
+    pub prev_until: String,
+    pub prev_sessions: usize,
+    pub prev_cost_usd: f64,
+    pub prev_tokens: i64,
+    pub prev_net_loc: i64,
+    pub prev_tcer: Option<f64>,
+    pub prev_chr_pct: Option<f64>,
+    pub prev_rework_pct: Option<f64>,
+    pub cost_delta_pct: Option<f64>,
+    pub net_loc_delta_pct: Option<f64>,
+    pub tcer_delta_pct: Option<f64>,
+    pub chr_delta_pt: Option<f64>,
+    pub sessions_delta: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentEntryDto {
+    pub id: String,
+    pub label: String,
+    pub agent_type: Option<String>,
+    pub source: String,
+    pub path: String,
+    pub session_id: Option<String>,
+    pub model: Option<String>,
+    pub turns: i64,
+    pub tool_calls: i64,
+    pub tool_errors: i64,
+    pub total_tokens: i64,
+    pub cost_usd: f64,
+    pub net_loc: i64,
+    pub duration_ms: Option<i64>,
+    pub started_at: Option<i64>,
+    pub is_killed: bool,
+    pub prompt_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextCategoryShareDto {
+    pub key: String,
+    pub label: String,
+    pub color: String,
+    pub payload_chars: usize,
+    pub est_tokens: i64,
+    pub share_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextCulpritDto {
+    pub turn_index: usize,
+    pub step_id: Option<String>,
+    pub category: String,
+    pub title: String,
+    pub detail: String,
+    pub payload_chars: usize,
+    pub line_count: usize,
+    pub impact_tokens: i64,
+    pub share_pct: f64,
+    pub turn_cost_usd: f64,
+    pub advice: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContextBloatAnatomyDto {
+    pub peak_context_tokens: i64,
+    pub peak_turn: usize,
+    pub total_fresh_input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub compaction_count: usize,
+    pub compaction_rebuild_cost_usd: f64,
+    pub categories: Vec<ContextCategoryShareDto>,
+    pub culprits: Vec<ContextCulpritDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalWorkspaceHitDto {
+    pub workspace_key: String,
+    pub display_name: String,
+    pub cwd: Option<String>,
+    pub plane: SourcePlane,
+    pub primary_ref: ProjectRef,
+    pub member_refs: Vec<ProjectRef>,
+    pub sources: Vec<String>,
+    pub icon_keys: Vec<String>,
+    pub session_count: usize,
+    pub latest_activity_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalSessionHitDto {
+    pub source: String,
+    pub icon_key: String,
+    pub plane: SourcePlane,
+    pub workspace_name: String,
+    pub project_ref: ProjectRef,
+    pub session_id: Option<String>,
+    pub path: String,
+    pub title: String,
+    pub model: Option<String>,
+    pub cost_usd: f64,
+    pub net_loc: i64,
+    pub total_tokens: i64,
+    pub ended_at: Option<i64>,
+    pub match_kind: String,
+    pub match_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalFileHitDto {
+    pub file_path: String,
+    pub turn_index: usize,
+    pub tool: String,
+    pub source: String,
+    pub icon_key: String,
+    pub plane: SourcePlane,
+    pub workspace_name: String,
+    pub project_ref: ProjectRef,
+    pub session_id: Option<String>,
+    pub session_path: String,
+    pub session_title: String,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GlobalSearchResultsDto {
+    pub workspaces: Vec<GlobalWorkspaceHitDto>,
+    pub sessions: Vec<GlobalSessionHitDto>,
+    pub files: Vec<GlobalFileHitDto>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GlobalSearchIndex {
+    pub workspaces: Vec<GlobalWorkspaceHitDto>,
+    pub sessions: Vec<IndexedSessionEntry>,
+    pub files: Vec<GlobalFileHitDto>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexedSessionEntry {
+    pub base: GlobalSessionHitDto,
+    pub title_lower: String,
+    pub id_lower: String,
+    pub ws_lower: String,
+    pub model_lower: String,
+    pub prompts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -351,6 +508,8 @@ pub struct TranscriptBundleDto {
     pub resume_cli: Option<String>,
     pub cd_resume_bash: Option<String>,
     pub cd_resume_powershell: Option<String>,
+    #[serde(default)]
+    pub auto_show_injected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1892,6 +2051,156 @@ pub fn project_icon_key(r: &ProjectRef) -> String {
     }
 }
 
+pub fn approx_project_session_count(r: &ProjectRef) -> usize {
+    match r.source.as_str() {
+        "claude" | "" => {
+            let roots = paths::ref_root(r).map(|rt| vec![rt]);
+            tcer_core::readers::claude::discover_jsonl(Some(&r.key), roots.as_deref())
+                .into_iter()
+                .filter(|f| {
+                    !tcer_core::readers::claude::is_subagent(f)
+                        && f.file_name().and_then(|n| n.to_str()) != Some("journal.jsonl")
+                })
+                .count()
+        }
+        "codex" | "omp" | "pi" => r.session_paths.len(),
+        "antigravity" => {
+            if !r.session_paths.is_empty() {
+                r.session_paths.iter().filter(|p| p.is_file()).count()
+            } else {
+                tcer_core::readers::antigravity::discover_sessions_for_ref(r).len()
+            }
+        }
+        "opencode" => tcer_core::readers::opencode::sessions_for_ref(r).len(),
+        "t3" => tcer_core::readers::t3::sessions_for_ref(r).len(),
+        _ => r.session_paths.len(),
+    }
+}
+
+pub fn compute_period_comparison(
+    refs: &[ProjectRef],
+    cur_agg: &SessionReport,
+    cur_sessions: usize,
+    since: Option<&str>,
+    until: Option<&str>,
+) -> Option<PeriodComparisonDto> {
+    let since_str = since.map(str::trim).filter(|s| !s.is_empty())?;
+    let since_date = chrono::NaiveDate::parse_from_str(since_str, "%Y-%m-%d").ok()?;
+    let until_date = match until.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => chrono::NaiveDate::parse_from_str(u, "%Y-%m-%d").ok()?,
+        None => chrono::Local::now().date_naive(),
+    };
+    if until_date < since_date {
+        return None;
+    }
+    let window_days = (until_date - since_date).num_days() + 1;
+    if !(1..=366).contains(&window_days) {
+        return None;
+    }
+
+    let prev_until_date = since_date - chrono::Duration::days(1);
+    let prev_since_date = prev_until_date - chrono::Duration::days(window_days - 1);
+    let prev_since = prev_since_date.format("%Y-%m-%d").to_string();
+    let prev_until = prev_until_date.format("%Y-%m-%d").to_string();
+
+    let mut prev_reports: Vec<SessionReport> = Vec::new();
+    for pref in refs {
+        let src = if pref.source.is_empty() {
+            "claude"
+        } else {
+            pref.source.as_str()
+        };
+        let hidden = hidden_store::hidden_keys(src);
+        if let Ok(pa) = analyze::analyze_project(
+            &pref.key,
+            &AnalyzeOptions {
+                source: src,
+                project_ref: Some(pref),
+                task_type: Some("auto"),
+                since: Some(&prev_since),
+                until: Some(&prev_until),
+                exclude_keys: if hidden.is_empty() {
+                    None
+                } else {
+                    Some(&hidden)
+                },
+                ..Default::default()
+            },
+        ) {
+            prev_reports.extend(pa.reports);
+        }
+    }
+
+    let prev_sessions = prev_reports.len();
+    let prev_cost_usd: f64 = prev_reports.iter().map(|r| r.cost).sum();
+    let prev_tokens: i64 = prev_reports.iter().map(|r| r.usage.total()).sum();
+    let prev_net_loc: i64 = prev_reports.iter().map(|r| r.net_loc.unwrap_or(0)).sum();
+    let prev_in_total: i64 = prev_reports.iter().map(|r| r.usage.total_input()).sum();
+    let prev_cr_total: i64 = prev_reports
+        .iter()
+        .map(|r| r.usage.cache_read_input_tokens)
+        .sum();
+    let prev_added_total: i64 = prev_reports.iter().map(|r| r.code_added.unwrap_or(0)).sum();
+    let prev_rework_total: i64 = prev_reports
+        .iter()
+        .map(|r| r.code_reworked.unwrap_or(0))
+        .sum();
+
+    let prev_tcer = if prev_tokens > 0 {
+        Some((prev_net_loc as f64) / ((prev_tokens as f64) / 1_000_000.0))
+    } else {
+        None
+    };
+    let prev_chr_pct = if prev_in_total > 0 {
+        Some(((prev_cr_total as f64) / (prev_in_total as f64)) * 100.0)
+    } else {
+        None
+    };
+    let prev_rework_pct = if prev_added_total > 0 {
+        Some(((prev_rework_total as f64) / (prev_added_total as f64)) * 100.0)
+    } else {
+        None
+    };
+
+    let pct_delta = |cur: f64, prev: f64| -> Option<f64> {
+        if prev.abs() > 1e-6 {
+            Some(((cur - prev) / prev.abs()) * 100.0)
+        } else {
+            None
+        }
+    };
+
+    let cur_chr_pct = cur_agg.chr.map(|c| c * 100.0);
+    let cost_delta_pct = pct_delta(cur_agg.cost, prev_cost_usd);
+    let net_loc_delta_pct = pct_delta(cur_agg.net_loc.unwrap_or(0) as f64, prev_net_loc as f64);
+    let tcer_delta_pct = match (cur_agg.tcer, prev_tcer) {
+        (Some(c), Some(p)) => pct_delta(c, p),
+        _ => None,
+    };
+    let chr_delta_pt = match (cur_chr_pct, prev_chr_pct) {
+        (Some(c), Some(p)) => Some(c - p),
+        _ => None,
+    };
+
+    Some(PeriodComparisonDto {
+        window_days,
+        prev_since,
+        prev_until,
+        prev_sessions,
+        prev_cost_usd,
+        prev_tokens,
+        prev_net_loc,
+        prev_tcer,
+        prev_chr_pct,
+        prev_rework_pct,
+        cost_delta_pct,
+        net_loc_delta_pct,
+        tcer_delta_pct,
+        chr_delta_pt,
+        sessions_delta: (cur_sessions as i64) - (prev_sessions as i64),
+    })
+}
+
 pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
     let src = if source.trim().is_empty() {
         "native"
@@ -1912,6 +2221,12 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
         .into_iter()
         .enumerate()
         .map(|(idx, r)| {
+            let has_sessions = !empty_set.contains(&idx);
+            let approx_sessions = if has_sessions {
+                approx_project_session_count(&r)
+            } else {
+                0
+            };
             let plane = source_plane(&r.source);
             let lbl = source_display_label(&r.source).to_string();
             let icon_key = project_icon_key(&r);
@@ -1927,13 +2242,14 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
                 });
             ProjectEntryDto {
                 project_ref: r,
-                has_sessions: !empty_set.contains(&idx),
+                has_sessions,
                 latest_activity_ms: latest_map.get(&idx).copied().flatten(),
                 plane,
                 source_label: lbl,
                 icon_key,
                 workspace_key,
                 workspace_display,
+                approx_sessions,
             }
         })
         .collect();
@@ -2000,6 +2316,14 @@ pub fn analyze_project_inner(
         },
     )
     .map_err(|e| e.to_string())?;
+
+    let period_comparison = compute_period_comparison(
+        std::slice::from_ref(&project_ref),
+        &analysis.aggregate,
+        analysis.n_sessions,
+        since_clean,
+        until_clean,
+    );
 
     let schema = metric_defs::schema_bundle();
     let models = metrics::compare_models(&analysis.reports)
@@ -2075,6 +2399,7 @@ pub fn analyze_project_inner(
         member_refs: vec![project_ref],
         active_sources: vec![icon_key],
         insight_session_matches,
+        period_comparison,
     };
 
     if let Ok(mut tr_guard) = state.loaded_transcript.lock() {
@@ -2357,6 +2682,13 @@ pub fn analyze_workspace_inner(
     }
 
     let n_sessions = merged_reports.len();
+    let period_comparison = compute_period_comparison(
+        &member_refs,
+        &agg_rep,
+        n_sessions,
+        since_clean,
+        until_clean,
+    );
     let source_label = format!("跨 {} 个工具统一归并", active_icons.len());
     let primary_icon = active_icons
         .first()
@@ -2391,6 +2723,7 @@ pub fn analyze_workspace_inner(
         member_refs,
         active_sources: active_icons,
         insight_session_matches,
+        period_comparison,
     };
 
     let merged_analysis = ProjectAnalysis {
@@ -2895,6 +3228,12 @@ pub fn load_session_transcript_inner(
         Some(&cancel_flag),
     )?;
 
+    let auto_show_injected = !show_injected
+        && !tr.turns.is_empty()
+        && tr.turns.iter().all(|t| t.question.is_none())
+        && tr.turns.iter().any(|t| !t.injected.is_empty());
+    let eff_show_injected = show_injected || auto_show_injected;
+
     let view_mode = view.as_deref().unwrap_or(transcript::VIEW_ALL);
     let turn_index = transcript::build_turn_index(&tr.turns);
     let telemetries = transcript::compute_turn_telemetries(&tr);
@@ -2906,7 +3245,7 @@ pub fn load_session_transcript_inner(
         None,
         None,
         None,
-        show_injected,
+        eff_show_injected,
     );
     let resume_cli = transcript::resume_command(
         &tr.source,
@@ -2940,7 +3279,1119 @@ pub fn load_session_transcript_inner(
         resume_cli,
         cd_resume_bash,
         cd_resume_powershell,
+        auto_show_injected,
     })
+}
+
+fn dominant_model_from_usage(u: &tcer_core::models::TokenUsage) -> Option<String> {
+    u.per_model
+        .iter()
+        .max_by_key(|(_, mu)| mu.total_any())
+        .map(|(m, _)| m.clone())
+        .or_else(|| u.models.iter().next().cloned())
+}
+
+fn extract_transcript_first_prompt_and_role(
+    source: &str,
+    path: &Path,
+    session_id: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Ok(tr) = transcript::load_transcript(source, path, session_id, false, true, None) else {
+        return (None, None);
+    };
+    let mut first_prompt: Option<String> = None;
+    for m in &tr.messages {
+        if m.role == "user" {
+            let txt = transcript::message_text(m);
+            let clean = txt.trim();
+            if !clean.is_empty() {
+                let single_line = clean.lines().next().unwrap_or(clean).trim();
+                let preview = transcript::snippet(single_line, 96);
+                if !preview.is_empty() {
+                    first_prompt = Some(preview);
+                    break;
+                }
+            }
+        }
+    }
+    let title = tr.title.filter(|t| !t.trim().is_empty());
+    (title, first_prompt)
+}
+
+fn collect_claude_subagents_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_claude_subagents_recursive(&p, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+            && p.file_name().and_then(|s| s.to_str()) != Some("journal.jsonl")
+            && tcer_core::readers::claude::is_subagent(&p)
+        {
+            out.push(p);
+        }
+    }
+}
+
+fn parse_agent_type_from_preview(preview: &str) -> Option<String> {
+    for key in ["subagent_type", "agent_type", "TypeName", "role", "Role"] {
+        if let Some(pos) = preview.find(key) {
+            let after = preview[pos + key.len()..].trim_start();
+            let rest = after
+                .strip_prefix(':')
+                .or_else(|| after.strip_prefix("\":"))
+                .map(str::trim_start);
+            if let Some(val_part) = rest {
+                let unquoted = val_part.trim_start_matches('"');
+                let token: String = unquoted
+                    .chars()
+                    .take_while(|&ch| ch != '"' && ch != ',' && ch != '\n' && ch != '}')
+                    .collect();
+                let clean = token.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_parent_agent_calls(source: &str, path: &Path, session_id: Option<&str>) -> Vec<(Option<String>, String)> {
+    let Ok(tr) = transcript::load_transcript(source, path, session_id, false, true, None) else {
+        return Vec::new();
+    };
+    let mut calls = Vec::new();
+    for t in &tr.turns {
+        for s in &t.steps {
+            if let transcript::Step::Tool(ts_step) = s {
+                if let Some(ref c) = ts_step.call {
+                    if c.kind == "agent"
+                        || matches!(
+                            c.raw_name.as_str(),
+                            "Agent" | "Task" | "invoke_subagent" | "delegate_task"
+                        )
+                    {
+                        let role = c
+                            .detail
+                            .clone()
+                            .filter(|d| !d.trim().is_empty())
+                            .or_else(|| parse_agent_type_from_preview(&c.input_preview));
+                        let title = c.title.trim().to_string();
+                        calls.push((role, title));
+                    }
+                }
+            }
+        }
+    }
+    calls
+}
+
+/// Discover and summarize all folded child subagent conversations belonging to a parent session
+/// across all 6 Native Harnesses + T3 Orchestration Flow so `TranscriptReader` can inspect them 1-by-1.
+pub fn list_session_subagents_inner(
+    source: &str,
+    path: &str,
+    session_id: Option<String>,
+) -> Vec<SubagentEntryDto> {
+    let src = if source.trim().is_empty() {
+        "claude"
+    } else {
+        source.trim()
+    };
+    let p = PathBuf::from(path);
+    let parent_calls = extract_parent_agent_calls(src, &p, session_id.as_deref());
+    let mut entries: Vec<SubagentEntryDto> = Vec::new();
+
+    match src {
+        "claude" => {
+            if tcer_core::readers::claude::is_subagent(&p) {
+                return Vec::new();
+            }
+            let (_sid, _main, session_dir) = tcer_core::readers::claude::session_artifacts(&p);
+            if !session_dir.is_dir() {
+                return Vec::new();
+            }
+            let mut sub_files = Vec::new();
+            collect_claude_subagents_recursive(&session_dir, &mut sub_files);
+            sub_files.sort();
+            for (idx, sf) in sub_files.into_iter().enumerate() {
+                let (u, loc_opt) =
+                    tcer_core::readers::claude::scan_session(&sf, true, true, true, None);
+                if u.total() == 0 && u.assistant_msgs == 0 {
+                    continue;
+                }
+                let meta = tcer_core::readers::claude::read_session_meta(&sf);
+                let (tr_title, first_prompt) =
+                    extract_transcript_first_prompt_and_role("claude", &sf, meta.session_id.as_deref());
+                let stem = sf
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("subagent")
+                    .to_string();
+                let parent_hint = parent_calls.get(idx);
+                let agent_type = parent_hint.and_then(|(r, _)| r.clone());
+                let label = parent_hint
+                    .map(|(_, t)| t.clone())
+                    .filter(|t| !t.is_empty() && t != "Agent" && t != "Task")
+                    .or(meta.title)
+                    .or(tr_title)
+                    .or_else(|| first_prompt.clone())
+                    .unwrap_or_else(|| format!("子代理 #{} ({})", idx + 1, stem));
+                let net_loc = loc_opt.map(|l| l.added - l.deleted).unwrap_or(0);
+                let tc_sum: i64 = u.tool_calls.values().sum();
+                entries.push(SubagentEntryDto {
+                    id: stem.clone(),
+                    label: transcript::snippet(&label, 52),
+                    agent_type,
+                    source: "claude".to_string(),
+                    path: sf.to_string_lossy().into_owned(),
+                    session_id: meta.session_id.or(Some(stem)),
+                    model: dominant_model_from_usage(&u),
+                    turns: u.assistant_msgs,
+                    tool_calls: tc_sum,
+                    tool_errors: u.tool_errors,
+                    total_tokens: u.total(),
+                    cost_usd: metrics::cost_usd(&u, None),
+                    net_loc,
+                    duration_ms: u.session_duration_ms,
+                    started_at: u.started_at,
+                    is_killed: false,
+                    prompt_preview: first_prompt,
+                });
+            }
+        }
+        "codex" => {
+            let subs = tcer_core::readers::codex::folded_children(&p);
+            for (idx, sf) in subs.into_iter().enumerate() {
+                let u = tcer_core::readers::codex::aggregate_single(&sf);
+                if u.total() == 0 && u.assistant_msgs == 0 {
+                    continue;
+                }
+                let loc = tcer_core::readers::codex::session_loc_full(&sf);
+                let meta = tcer_core::readers::codex::read_session_meta(&sf);
+                let (tr_title, first_prompt) =
+                    extract_transcript_first_prompt_and_role("codex", &sf, meta.session_id.as_deref());
+                let stem = meta.session_id.clone().unwrap_or_else(|| format!("codex-sub-{}", idx + 1));
+                let label = meta
+                    .title
+                    .or(tr_title)
+                    .or_else(|| first_prompt.clone())
+                    .unwrap_or_else(|| format!("协作子线程 #{}", idx + 1));
+                let tc_sum: i64 = u.tool_calls.values().sum();
+                entries.push(SubagentEntryDto {
+                    id: stem.clone(),
+                    label: transcript::snippet(&label, 52),
+                    agent_type: meta.collaboration_mode,
+                    source: "codex".to_string(),
+                    path: sf.to_string_lossy().into_owned(),
+                    session_id: Some(stem),
+                    model: dominant_model_from_usage(&u),
+                    turns: u.assistant_msgs,
+                    tool_calls: tc_sum,
+                    tool_errors: u.tool_errors,
+                    total_tokens: u.total(),
+                    cost_usd: metrics::cost_usd(&u, None),
+                    net_loc: loc.added - loc.deleted,
+                    duration_ms: u.session_duration_ms,
+                    started_at: u.started_at,
+                    is_killed: false,
+                    prompt_preview: first_prompt,
+                });
+            }
+        }
+        "omp" | "pi" => {
+            let subs = tcer_core::readers::omp::subagent_files(&p);
+            for (idx, sf) in subs.into_iter().enumerate() {
+                let u = tcer_core::readers::omp::aggregate_single(&sf, true);
+                if u.total() == 0 && u.assistant_msgs == 0 {
+                    continue;
+                }
+                let loc = tcer_core::readers::omp::session_loc_full(&sf);
+                let meta = if src == "pi" {
+                    tcer_core::readers::pi::read_session_meta(&sf)
+                } else {
+                    tcer_core::readers::omp::read_session_meta(&sf)
+                };
+                let (tr_title, first_prompt) =
+                    extract_transcript_first_prompt_and_role(src, &sf, meta.session_id.as_deref());
+                let stem = sf
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sub")
+                    .to_string();
+                let label = meta
+                    .title
+                    .or(tr_title)
+                    .or_else(|| first_prompt.clone())
+                    .unwrap_or_else(|| format!("子代理 #{} ({})", idx + 1, stem));
+                let tc_sum: i64 = u.tool_calls.values().sum();
+                entries.push(SubagentEntryDto {
+                    id: stem.clone(),
+                    label: transcript::snippet(&label, 52),
+                    agent_type: None,
+                    source: src.to_string(),
+                    path: sf.to_string_lossy().into_owned(),
+                    session_id: meta.session_id.or(Some(stem)),
+                    model: dominant_model_from_usage(&u),
+                    turns: u.assistant_msgs,
+                    tool_calls: tc_sum,
+                    tool_errors: u.tool_errors,
+                    total_tokens: u.total(),
+                    cost_usd: metrics::cost_usd(&u, None),
+                    net_loc: loc.added - loc.deleted,
+                    duration_ms: u.session_duration_ms,
+                    started_at: u.started_at,
+                    is_killed: false,
+                    prompt_preview: first_prompt,
+                });
+            }
+        }
+        "antigravity" => {
+            let subs = tcer_core::readers::antigravity::subagent_dbs(&p);
+            let killed = tcer_core::readers::antigravity::killed_subagent_cids();
+            let role_names = tcer_core::readers::antigravity::subagent_names(&p);
+            for (idx, sf) in subs.into_iter().enumerate() {
+                let u = tcer_core::readers::antigravity::aggregate_single(&sf);
+                if u.total() == 0 && u.assistant_msgs == 0 {
+                    continue;
+                }
+                let (loc, _) = tcer_core::readers::antigravity::session_loc_full(&sf, None);
+                let meta = tcer_core::readers::antigravity::read_session_meta(&sf);
+                let stem = sf
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("agy-sub")
+                    .to_string();
+                let is_killed = killed.contains(&stem);
+                let (_, first_prompt) =
+                    extract_transcript_first_prompt_and_role("antigravity", &sf, Some(&stem));
+                let agent_type = role_names.get(idx).cloned();
+                let label = meta
+                    .title
+                    .or_else(|| agent_type.clone())
+                    .or_else(|| first_prompt.clone())
+                    .unwrap_or_else(|| format!("执行体 #{} ({})", idx + 1, &stem[..stem.len().min(8)]));
+                let tc_sum: i64 = u.tool_calls.values().sum();
+                entries.push(SubagentEntryDto {
+                    id: stem.clone(),
+                    label: transcript::snippet(&label, 52),
+                    agent_type,
+                    source: "antigravity".to_string(),
+                    path: sf.to_string_lossy().into_owned(),
+                    session_id: Some(stem),
+                    model: dominant_model_from_usage(&u),
+                    turns: u.assistant_msgs,
+                    tool_calls: tc_sum,
+                    tool_errors: u.tool_errors,
+                    total_tokens: u.total(),
+                    cost_usd: metrics::cost_usd(&u, None),
+                    net_loc: loc.added - loc.deleted,
+                    duration_ms: u.session_duration_ms,
+                    started_at: u.started_at,
+                    is_killed,
+                    prompt_preview: first_prompt,
+                });
+            }
+        }
+        "opencode" => {
+            if let Some(ref sid) = session_id.filter(|s| !s.is_empty()) {
+                let subs = tcer_core::readers::opencode::subagent_ids(&p, sid);
+                for (idx, cid) in subs.into_iter().enumerate() {
+                    let Some(u) = tcer_core::readers::opencode::aggregate_single(&p, &cid, true) else {
+                        continue;
+                    };
+                    if u.total() == 0 && u.assistant_msgs == 0 {
+                        continue;
+                    }
+                    let loc = tcer_core::readers::opencode::session_loc_full(&p, &cid);
+                    let meta = tcer_core::readers::opencode::read_session_meta(&p, &cid);
+                    let (_, first_prompt) =
+                        extract_transcript_first_prompt_and_role("opencode", &p, Some(&cid));
+                    let label = meta
+                        .and_then(|m| m.title)
+                        .or_else(|| first_prompt.clone())
+                        .unwrap_or_else(|| format!("子会话 #{}", idx + 1));
+                    let tc_sum: i64 = u.tool_calls.values().sum();
+                    entries.push(SubagentEntryDto {
+                        id: cid.clone(),
+                        label: transcript::snippet(&label, 52),
+                        agent_type: None,
+                        source: "opencode".to_string(),
+                        path: p.to_string_lossy().into_owned(),
+                        session_id: Some(cid),
+                        model: dominant_model_from_usage(&u),
+                        turns: u.assistant_msgs,
+                        tool_calls: tc_sum,
+                        tool_errors: u.tool_errors,
+                        total_tokens: u.total(),
+                        cost_usd: metrics::cost_usd(&u, None),
+                        net_loc: loc.added - loc.deleted,
+                        duration_ms: u.session_duration_ms,
+                        started_at: u.started_at,
+                        is_killed: false,
+                        prompt_preview: first_prompt,
+                    });
+                }
+            }
+        }
+        "t3" => {
+            if let Some(ref tid) = session_id.filter(|s| !s.is_empty()) {
+                let subs = tcer_core::readers::t3::subagent_ids(&p, tid);
+                for (idx, cid) in subs.into_iter().enumerate() {
+                    let Some(u) = tcer_core::readers::t3::direct_usage_cached(&p, &cid, true) else {
+                        continue;
+                    };
+                    let loc = tcer_core::readers::t3::session_loc_full(&p, &cid);
+                    let meta = tcer_core::readers::t3::read_session_meta(&p, &cid);
+                    let (_, first_prompt) =
+                        extract_transcript_first_prompt_and_role("t3", &p, Some(&cid));
+                    let label = meta
+                        .and_then(|m| m.title)
+                        .or_else(|| first_prompt.clone())
+                        .unwrap_or_else(|| format!("委派子任务 #{}", idx + 1));
+                    let tc_sum: i64 = u.tool_calls.values().sum();
+                    entries.push(SubagentEntryDto {
+                        id: cid.clone(),
+                        label: transcript::snippet(&label, 52),
+                        agent_type: Some("委派线程".to_string()),
+                        source: "t3".to_string(),
+                        path: p.to_string_lossy().into_owned(),
+                        session_id: Some(cid),
+                        model: dominant_model_from_usage(&u),
+                        turns: u.assistant_msgs,
+                        tool_calls: tc_sum,
+                        tool_errors: u.tool_errors,
+                        total_tokens: u.total(),
+                        cost_usd: metrics::cost_usd(&u, None),
+                        net_loc: loc.added - loc.deleted,
+                        duration_ms: u.session_duration_ms,
+                        started_at: u.started_at,
+                        is_killed: false,
+                        prompt_preview: first_prompt,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+
+    entries.sort_by(|a, b| {
+        a.started_at
+            .unwrap_or(i64::MAX)
+            .cmp(&b.started_at.unwrap_or(i64::MAX))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    entries
+}
+
+/// Deterministic single-session Context Bloat Anatomy: attributes fresh context expansion across
+/// tool stdout/stderr payloads, full-file reads, code edit inputs, compactions, and prompts.
+pub fn session_context_anatomy_inner(
+    source: &str,
+    path: &str,
+    session_id: Option<String>,
+) -> Result<ContextBloatAnatomyDto, String> {
+    let p = PathBuf::from(path);
+    let tr = transcript::load_transcript(source, &p, session_id.as_deref(), true, true, None)?;
+    let telems = transcript::compute_turn_telemetries(&tr);
+    let mut telem_by_turn: HashMap<usize, &TurnTelemetry> = HashMap::new();
+    for tm in &telems {
+        telem_by_turn.insert(tm.turn_index, tm);
+    }
+
+    let mut peak_context_tokens = 0i64;
+    let mut peak_turn = 1usize;
+    let mut total_fresh_input_tokens = 0i64;
+    let mut cache_read_tokens = 0i64;
+    let mut cache_write_tokens = 0i64;
+    let mut compaction_count = 0usize;
+    let mut compaction_rebuild_cost_usd = 0.0f64;
+
+    for tm in &telems {
+        let turn_ctx = tm.input_tokens + tm.cache_write_tokens + tm.cache_read_tokens;
+        if turn_ctx > peak_context_tokens {
+            peak_context_tokens = turn_ctx;
+            peak_turn = tm.turn_index + 1;
+        }
+        total_fresh_input_tokens += tm.input_tokens + tm.cache_write_tokens;
+        cache_read_tokens += tm.cache_read_tokens;
+        cache_write_tokens += tm.cache_write_tokens;
+        if tm.compaction_count > 0 {
+            compaction_count += tm.compaction_count;
+            compaction_rebuild_cost_usd += tm.cost_usd.unwrap_or(0.0);
+        }
+    }
+
+    // 4 canonical payload buckets: tool_output, file_read, code_edit, prompt_chat
+    let mut chars_tool_out = 0usize;
+    let mut chars_file_read = 0usize;
+    let mut chars_code_edit = 0usize;
+    let mut chars_prompt = 0usize;
+
+    struct RawCandidate {
+        turn_index: usize,
+        step_id: Option<String>,
+        category: String,
+        title: String,
+        detail: String,
+        payload_chars: usize,
+        line_count: usize,
+        est_tokens: i64,
+        turn_cost_usd: f64,
+        advice: String,
+    }
+    let mut candidates: Vec<RawCandidate> = Vec::new();
+
+    fn inspect_tool_step(
+        turn_idx: usize,
+        ts_step: &transcript::ToolStep,
+        turn_cost: f64,
+        candidates: &mut Vec<RawCandidate>,
+        chars_tool_out: &mut usize,
+        chars_file_read: &mut usize,
+        chars_code_edit: &mut usize,
+    ) {
+        let Some(ref call) = ts_step.call else {
+            return;
+        };
+        let in_len = call.input_total_len.max(call.input_preview.len());
+        let (out_len, lines) = ts_step
+            .result
+            .as_ref()
+            .map(|r| (r.total_len.max(r.preview.len()), r.line_count))
+            .unwrap_or((0, 0));
+        let raw_lower = call.raw_name.to_ascii_lowercase();
+        let is_read = call.kind == "read"
+            || matches!(
+                raw_lower.as_str(),
+                "read" | "view_file" | "read_file" | "cat"
+            );
+        let is_edit = call.kind == "edit"
+            || call.diff.is_some()
+            || matches!(
+                raw_lower.as_str(),
+                "edit"
+                    | "write"
+                    | "multiedit"
+                    | "apply_patch"
+                    | "replace_file_content"
+                    | "write_to_file"
+            );
+        let is_search = call.kind == "search"
+            || matches!(
+                raw_lower.as_str(),
+                "grep" | "glob" | "find_by_name" | "grep_search" | "web_search"
+            );
+
+        if is_read {
+            let tot = out_len + in_len;
+            *chars_file_read += tot;
+            let est = ((tot as f64) / 3.6).round() as i64;
+            if est >= 180 {
+                candidates.push(RawCandidate {
+                    turn_index: turn_idx,
+                    step_id: Some(ts_step.id.clone()),
+                    category: "文件读取载荷".to_string(),
+                    title: call.title.clone(),
+                    detail: call.detail.clone().unwrap_or_else(|| call.raw_name.clone()),
+                    payload_chars: tot,
+                    line_count: lines,
+                    est_tokens: est,
+                    turn_cost_usd: turn_cost,
+                    advice: "建议按行区间切片读取（StartLine/EndLine）或先用 Grep 定位目标符号，避免整文件塞入上下文。".to_string(),
+                });
+            }
+        } else if is_edit {
+            let tot = in_len + out_len;
+            *chars_code_edit += tot;
+            let est = ((tot as f64) / 3.6).round() as i64;
+            if est >= 220 {
+                candidates.push(RawCandidate {
+                    turn_index: turn_idx,
+                    step_id: Some(ts_step.id.clone()),
+                    category: "代码编辑载荷".to_string(),
+                    title: call.title.clone(),
+                    detail: call.detail.clone().unwrap_or_else(|| call.raw_name.clone()),
+                    payload_chars: tot,
+                    line_count: lines,
+                    est_tokens: est,
+                    turn_cost_usd: turn_cost,
+                    advice: "优先使用局部差异替换（Edit）而非整文件覆写（Write），降低单轮上下文与输出体积。".to_string(),
+                });
+            }
+        } else {
+            let tot = out_len + in_len;
+            *chars_tool_out += tot;
+            let est = ((tot as f64) / 3.6).round() as i64;
+            if est >= 160 {
+                let (cat, adv) = if is_search {
+                    (
+                        "搜索结果载荷".to_string(),
+                        "搜索匹配面过宽会一次性涌入大量命中行，建议限定子目录或文件后缀。".to_string(),
+                    )
+                } else {
+                    (
+                        "命令输出载荷".to_string(),
+                        "终端命令标准输出较长，建议加 --quiet / head / tail 或只筛选报错上下文。".to_string(),
+                    )
+                };
+                candidates.push(RawCandidate {
+                    turn_index: turn_idx,
+                    step_id: Some(ts_step.id.clone()),
+                    category: cat,
+                    title: call.title.clone(),
+                    detail: call.detail.clone().unwrap_or_else(|| call.raw_name.clone()),
+                    payload_chars: tot,
+                    line_count: lines,
+                    est_tokens: est,
+                    turn_cost_usd: turn_cost,
+                    advice: adv,
+                });
+            }
+        }
+    }
+
+    for turn in &tr.turns {
+        let tm = telem_by_turn.get(&turn.index).copied();
+        let turn_cost = tm.and_then(|t| t.cost_usd).unwrap_or(0.0);
+        let disp_turn = turn.index + 1;
+
+        if let Some(ref q) = turn.question {
+            let q_len = q.text.len();
+            chars_prompt += q_len;
+            let est = ((q_len as f64) / 3.4).round() as i64;
+            if est >= 350 {
+                candidates.push(RawCandidate {
+                    turn_index: disp_turn,
+                    step_id: None,
+                    category: "长提示词注入".to_string(),
+                    title: format!("用户提问 U{disp_turn}"),
+                    detail: transcript::snippet(q.text.trim(), 64),
+                    payload_chars: q_len,
+                    line_count: q.text.lines().count(),
+                    est_tokens: est,
+                    turn_cost_usd: turn_cost,
+                    advice: "单条提问夹带了大段日志或全文粘贴，建议改为给出文件路径让工具按需读取。".to_string(),
+                });
+            }
+        }
+        if let Some(ref f) = turn.final_reply {
+            chars_prompt += f.text.len();
+        }
+        for &mi in &turn.injected {
+            if let Some(msg) = tr.messages.get(mi) {
+                chars_prompt += transcript::message_text(msg).len();
+            }
+        }
+
+        if let Some(t_info) = tm {
+            if t_info.compaction_count > 0 && t_info.cache_write_tokens > 1_000 {
+                candidates.push(RawCandidate {
+                    turn_index: disp_turn,
+                    step_id: None,
+                    category: "上下文压缩重建".to_string(),
+                    title: format!("回合 U{disp_turn} 触发上下文压缩与缓存重铸"),
+                    detail: format!("重铸缓存写 {} tok", t_info.cache_write_tokens),
+                    payload_chars: (t_info.cache_write_tokens as usize).saturating_mul(3),
+                    line_count: 0,
+                    est_tokens: t_info.cache_write_tokens,
+                    turn_cost_usd: turn_cost,
+                    advice: "长会话触发自动压缩会导致前缀缓存失效重铸；阶段性目标完成后建议新开独立会话。".to_string(),
+                });
+            }
+        }
+
+        for step in &turn.steps {
+            match step {
+                transcript::Step::Tool(ts_step) => {
+                    inspect_tool_step(
+                        disp_turn,
+                        ts_step,
+                        turn_cost,
+                        &mut candidates,
+                        &mut chars_tool_out,
+                        &mut chars_file_read,
+                        &mut chars_code_edit,
+                    );
+                }
+                transcript::Step::Merged(ms) => {
+                    for ch in &ms.children {
+                        inspect_tool_step(
+                            disp_turn,
+                            ch,
+                            turn_cost,
+                            &mut candidates,
+                            &mut chars_tool_out,
+                            &mut chars_file_read,
+                            &mut chars_code_edit,
+                        );
+                    }
+                }
+                transcript::Step::Note(ns) => {
+                    chars_prompt += ns.text.len();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let total_chars = (chars_tool_out + chars_file_read + chars_code_edit + chars_prompt).max(1);
+    let raw_buckets = [
+        ("tool_output", "命令与搜索输出", "#f59e0b", chars_tool_out),
+        ("file_read", "文件读取内容", "#3b82f6", chars_file_read),
+        ("code_edit", "代码写入与参数", "#10b981", chars_code_edit),
+        ("prompt_chat", "对话与指令文本", "#38bdf8", chars_prompt),
+    ];
+    let calib_pool = if total_fresh_input_tokens > 0 {
+        total_fresh_input_tokens as f64
+    } else {
+        (total_chars as f64) / 3.6
+    };
+    let categories: Vec<ContextCategoryShareDto> = raw_buckets
+        .iter()
+        .map(|(k, lbl, col, ch)| {
+            let share = (*ch as f64 / total_chars as f64) * 100.0;
+            let est = ((share / 100.0) * calib_pool).round() as i64;
+            ContextCategoryShareDto {
+                key: (*k).to_string(),
+                label: (*lbl).to_string(),
+                color: (*col).to_string(),
+                payload_chars: *ch,
+                est_tokens: est,
+                share_pct: share,
+            }
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| b.est_tokens.cmp(&a.est_tokens));
+    candidates.truncate(8);
+    let denom_tok = candidates
+        .iter()
+        .map(|c| c.est_tokens)
+        .sum::<i64>()
+        .max(total_fresh_input_tokens)
+        .max(1) as f64;
+
+    let culprits: Vec<ContextCulpritDto> = candidates
+        .into_iter()
+        .map(|c| ContextCulpritDto {
+            turn_index: c.turn_index,
+            step_id: c.step_id,
+            category: c.category,
+            title: c.title,
+            detail: c.detail,
+            payload_chars: c.payload_chars,
+            line_count: c.line_count,
+            impact_tokens: c.est_tokens,
+            share_pct: ((c.est_tokens as f64 / denom_tok) * 100.0).min(99.9),
+            turn_cost_usd: c.turn_cost_usd,
+            advice: c.advice,
+        })
+        .collect();
+
+    Ok(ContextBloatAnatomyDto {
+        peak_context_tokens,
+        peak_turn,
+        total_fresh_input_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        compaction_count,
+        compaction_rebuild_cost_usd,
+        categories,
+        culprits,
+    })
+}
+
+fn build_or_get_global_search_index(state: &DesktopState) -> Arc<GlobalSearchIndex> {
+    let all_entries: Vec<ProjectEntryDto> = list_projects_inner("all")
+        .into_iter()
+        .filter(|e| e.has_sessions)
+        .collect();
+
+    let mut fp: u64 = 0xcbf29ce484222325;
+    for e in &all_entries {
+        for b in e.project_ref.source.as_bytes() {
+            fp = (fp ^ (*b as u64)).wrapping_mul(0x100000001b3);
+        }
+        for b in e.project_ref.key.as_bytes() {
+            fp = (fp ^ (*b as u64)).wrapping_mul(0x100000001b3);
+        }
+        for b in e.latest_activity_ms.unwrap_or(0).to_le_bytes() {
+            fp = (fp ^ (b as u64)).wrapping_mul(0x100000001b3);
+        }
+        for b in (e.approx_sessions as u64).to_le_bytes() {
+            fp = (fp ^ (b as u64)).wrapping_mul(0x100000001b3);
+        }
+    }
+
+    if let Ok(guard) = state.cached_global_index.lock() {
+        if let Some((cached_fp, ref idx_arc)) = *guard {
+            if cached_fp == fp {
+                return idx_arc.clone();
+            }
+        }
+    }
+
+    // Group entries into workspaces by (plane, workspace_key)
+    let mut ws_groups: BTreeMap<(u8, String), Vec<ProjectEntryDto>> = BTreeMap::new();
+    for e in &all_entries {
+        let plane_ord = match e.plane {
+            SourcePlane::NativeHarness => 0u8,
+            SourcePlane::OrchestrationFlow => 1u8,
+        };
+        let wk = if e.workspace_key.is_empty() {
+            format!("{}:{}", e.project_ref.source, e.project_ref.key)
+        } else {
+            e.workspace_key.clone()
+        };
+        ws_groups.entry((plane_ord, wk)).or_default().push(e.clone());
+    }
+
+    let mut workspaces: Vec<GlobalWorkspaceHitDto> = Vec::with_capacity(ws_groups.len());
+    for ((_, wk), mut group) in ws_groups {
+        group.sort_by_key(|e| std::cmp::Reverse(e.latest_activity_ms.unwrap_or(0)));
+        let primary = group[0].clone();
+        let mut sources = Vec::new();
+        let mut icons = Vec::new();
+        let mut member_refs = Vec::new();
+        let mut session_sum = 0usize;
+        let mut latest_ms: Option<i64> = None;
+        let mut cwd: Option<String> = None;
+        for g in group {
+            if !sources.contains(&g.project_ref.source) {
+                sources.push(g.project_ref.source.clone());
+            }
+            if !icons.contains(&g.icon_key) {
+                icons.push(g.icon_key.clone());
+            }
+            if cwd.is_none() {
+                cwd = g.project_ref.cwd.clone();
+            }
+            session_sum += g.approx_sessions;
+            if let Some(ms) = g.latest_activity_ms {
+                latest_ms = Some(latest_ms.map_or(ms, |cur| cur.max(ms)));
+            }
+            member_refs.push(g.project_ref);
+        }
+        let disp = if !primary.workspace_display.is_empty() {
+            primary.workspace_display.clone()
+        } else {
+            primary.project_ref.display_name.clone()
+        };
+        workspaces.push(GlobalWorkspaceHitDto {
+            workspace_key: wk,
+            display_name: disp,
+            cwd,
+            plane: primary.plane,
+            primary_ref: primary.project_ref,
+            member_refs,
+            sources,
+            icon_keys: icons,
+            session_count: session_sum,
+            latest_activity_ms: latest_ms,
+        });
+    }
+    workspaces.sort_by_key(|w| std::cmp::Reverse(w.latest_activity_ms.unwrap_or(0)));
+
+    // Parallel cached analysis across active project entries to index session titles, prompts, and touched files
+    use rayon::prelude::*;
+    let analyzed_batches: Vec<(ProjectEntryDto, Vec<SessionReport>)> = all_entries
+        .into_par_iter()
+        .filter_map(|entry| {
+            let src = if entry.project_ref.source.is_empty() {
+                "claude"
+            } else {
+                entry.project_ref.source.as_str()
+            };
+            let hidden = hidden_store::hidden_keys(src);
+            analyze::analyze_project(
+                &entry.project_ref.key,
+                &AnalyzeOptions {
+                    source: src,
+                    project_ref: Some(&entry.project_ref),
+                    task_type: Some("auto"),
+                    exclude_keys: if hidden.is_empty() {
+                        None
+                    } else {
+                        Some(&hidden)
+                    },
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .map(|pa| (entry, pa.reports))
+        })
+        .collect();
+
+    let mut sessions: Vec<IndexedSessionEntry> = Vec::new();
+    let mut files: Vec<GlobalFileHitDto> = Vec::new();
+
+    for (entry, reports) in analyzed_batches {
+        let ws_name = if !entry.workspace_display.is_empty() {
+            entry
+                .workspace_display
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&entry.workspace_display)
+                .to_string()
+        } else {
+            entry.project_ref.display_name.clone()
+        };
+        for rep in reports {
+            let title = rep
+                .meta
+                .title
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| rep.meta.session_id.clone())
+                .unwrap_or_else(|| "未命名会话".to_string());
+            let model = dominant_model_from_usage(&rep.usage);
+            let path_str = rep.meta.path.to_string_lossy().into_owned();
+            let prompts: Vec<String> = rep
+                .usage
+                .user_message_texts
+                .iter()
+                .take(6)
+                .map(|p| transcript::snippet(p.trim(), 140))
+                .filter(|p| !p.is_empty())
+                .collect();
+
+            let base = GlobalSessionHitDto {
+                source: entry.project_ref.source.clone(),
+                icon_key: entry.icon_key.clone(),
+                plane: entry.plane,
+                workspace_name: ws_name.clone(),
+                project_ref: entry.project_ref.clone(),
+                session_id: rep.meta.session_id.clone(),
+                path: path_str.clone(),
+                title: title.clone(),
+                model: model.clone(),
+                cost_usd: rep.cost,
+                net_loc: rep.net_loc.unwrap_or(0),
+                total_tokens: rep.usage.total(),
+                ended_at: rep.usage.ended_at.or(rep.usage.started_at),
+                match_kind: "标题".to_string(),
+                match_snippet: None,
+            };
+
+            sessions.push(IndexedSessionEntry {
+                title_lower: title.to_lowercase(),
+                id_lower: rep
+                    .meta
+                    .session_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase(),
+                ws_lower: ws_name.to_lowercase(),
+                model_lower: model.as_deref().unwrap_or("").to_lowercase(),
+                prompts,
+                base,
+            });
+
+            // Collect unique file paths touched in this session (first turn wins)
+            let expanded_user_turns: Option<Vec<usize>> = {
+                let sum_calls: usize = rep
+                    .usage
+                    .turn_stats
+                    .iter()
+                    .map(|ts| ts.tool_calls.max(0) as usize)
+                    .sum();
+                if sum_calls == rep.usage.tool_ops.len() && sum_calls > 0 {
+                    let mut v = Vec::with_capacity(sum_calls);
+                    for ts in &rep.usage.turn_stats {
+                        let ut = ts.user_turn.unwrap_or(1).max(1) as usize;
+                        for _ in 0..(ts.tool_calls.max(0) as usize) {
+                            v.push(ut);
+                        }
+                    }
+                    Some(v)
+                } else {
+                    None
+                }
+            };
+            let mut seen_files: HashSet<String> = HashSet::new();
+            for (op_idx, op) in rep.usage.tool_ops.iter().enumerate() {
+                let fp = op.path.trim();
+                if fp.is_empty() || seen_files.len() >= 24 {
+                    continue;
+                }
+                if seen_files.insert(fp.to_string()) {
+                    let user_turn = expanded_user_turns
+                        .as_ref()
+                        .and_then(|v| v.get(op_idx).copied())
+                        .or_else(|| {
+                            rep.usage
+                                .turn_stats
+                                .iter()
+                                .find(|ts| ts.turn == op.turn)
+                                .or_else(|| rep.usage.turn_stats.get(op.turn.max(0) as usize))
+                                .and_then(|ts| ts.user_turn)
+                                .map(|u| u.max(1) as usize)
+                        })
+                        .unwrap_or(1);
+                    files.push(GlobalFileHitDto {
+                        file_path: fp.to_string(),
+                        turn_index: user_turn,
+                        tool: op.tool.clone(),
+                        source: entry.project_ref.source.clone(),
+                        icon_key: entry.icon_key.clone(),
+                        plane: entry.plane,
+                        workspace_name: ws_name.clone(),
+                        project_ref: entry.project_ref.clone(),
+                        session_id: rep.meta.session_id.clone(),
+                        session_path: path_str.clone(),
+                        session_title: title.clone(),
+                        cost_usd: rep.cost,
+                    });
+                }
+            }
+        }
+    }
+
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.base.ended_at.unwrap_or(0)));
+
+    let built = Arc::new(GlobalSearchIndex {
+        workspaces,
+        sessions,
+        files,
+    });
+    if let Ok(mut guard) = state.cached_global_index.lock() {
+        *guard = Some((fp, built.clone()));
+    }
+    built
+}
+
+/// Raycast-grade cross-workspace instant search across all 7 sources (workspaces, sessions/prompts, touched files).
+pub fn global_search_inner(
+    state: &DesktopState,
+    query: &str,
+    limit: usize,
+) -> GlobalSearchResultsDto {
+    let q_trim = query.trim();
+    let cap = limit.clamp(4, 40);
+    let idx = build_or_get_global_search_index(state);
+
+    if q_trim.is_empty() {
+        return GlobalSearchResultsDto {
+            workspaces: idx.workspaces.iter().take(6).cloned().collect(),
+            sessions: idx
+                .sessions
+                .iter()
+                .take(8)
+                .map(|s| s.base.clone())
+                .collect(),
+            files: Vec::new(),
+        };
+    }
+
+    let terms: Vec<String> = q_trim
+        .split_whitespace()
+        .map(|t| t.to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut ws_hits: Vec<(i32, GlobalWorkspaceHitDto)> = Vec::new();
+    for ws in &idx.workspaces {
+        let name_l = ws.display_name.to_lowercase();
+        let cwd_l = ws.cwd.as_deref().unwrap_or("").to_lowercase();
+        let src_l = ws.sources.join(" ").to_lowercase();
+        if terms
+            .iter()
+            .all(|t| name_l.contains(t) || cwd_l.contains(t) || src_l.contains(t))
+        {
+            let score = if name_l == q_trim.to_lowercase() {
+                100
+            } else if name_l.starts_with(&terms[0]) {
+                80
+            } else if name_l.contains(&terms[0]) {
+                60
+            } else {
+                30
+            };
+            ws_hits.push((score, ws.clone()));
+        }
+    }
+    ws_hits.sort_by(|a, b| {
+        b.0.cmp(&a.0).then_with(|| {
+            b.1.latest_activity_ms
+                .unwrap_or(0)
+                .cmp(&a.1.latest_activity_ms.unwrap_or(0))
+        })
+    });
+
+    let mut sess_hits: Vec<(i32, GlobalSessionHitDto)> = Vec::new();
+    for s in &idx.sessions {
+        let mut matched_prompt: Option<String> = None;
+        let all_match = terms.iter().all(|t| {
+            if s.title_lower.contains(t)
+                || s.ws_lower.contains(t)
+                || s.model_lower.contains(t)
+                || s.id_lower.contains(t)
+                || s.base.source.to_lowercase().contains(t)
+            {
+                return true;
+            }
+            if let Some(p) = s.prompts.iter().find(|p| p.to_lowercase().contains(t)) {
+                if matched_prompt.is_none() {
+                    matched_prompt = Some(p.clone());
+                }
+                return true;
+            }
+            false
+        });
+        if !all_match {
+            continue;
+        }
+        let mut hit = s.base.clone();
+        let score = if terms.iter().all(|t| s.title_lower.contains(t)) {
+            hit.match_kind = "标题".to_string();
+            90
+        } else if let Some(snip) = matched_prompt {
+            hit.match_kind = "提问".to_string();
+            hit.match_snippet = Some(snip);
+            75
+        } else if terms.iter().any(|t| !s.id_lower.is_empty() && s.id_lower.contains(t)) {
+            hit.match_kind = "会话 ID".to_string();
+            70
+        } else {
+            hit.match_kind = "模型 / 工作区".to_string();
+            50
+        };
+        sess_hits.push((score, hit));
+    }
+    sess_hits.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.ended_at.unwrap_or(0).cmp(&a.1.ended_at.unwrap_or(0)))
+    });
+
+    let mut file_hits: Vec<(i32, GlobalFileHitDto)> = Vec::new();
+    for f in &idx.files {
+        let fp_l = f.file_path.to_lowercase();
+        let base_name = fp_l.rsplit(['/', '\\']).next().unwrap_or(&fp_l);
+        let ws_l = f.workspace_name.to_lowercase();
+        if terms.iter().all(|t| fp_l.contains(t) || ws_l.contains(t))
+            && terms.iter().any(|t| fp_l.contains(t))
+        {
+            let score = if base_name == terms[0] {
+                95
+            } else if base_name.contains(&terms[0]) {
+                80
+            } else {
+                55
+            };
+            file_hits.push((score, f.clone()));
+        }
+    }
+    file_hits.sort_by(|a, b| b.0.cmp(&a.0));
+
+    GlobalSearchResultsDto {
+        workspaces: ws_hits.into_iter().take(6).map(|(_, w)| w).collect(),
+        sessions: sess_hits.into_iter().take(cap).map(|(_, s)| s).collect(),
+        files: file_hits.into_iter().take(8).map(|(_, f)| f).collect(),
+    }
 }
 
 pub fn update_transcript_view_inner(
@@ -3010,12 +4461,35 @@ pub fn export_report_inner(
         let analysis = guard
             .as_ref()
             .ok_or_else(|| "请先选择并分析一个项目后再导出".to_string())?;
-        let proj_name = analysis
+        let raw_proj = analysis
             .project_ref
             .as_ref()
             .map(|r| r.display_name.as_str())
             .unwrap_or(&analysis.project_hash);
-        let src_lbl = source_display_label(&analysis.source);
+        let proj_base = Path::new(raw_proj)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_proj);
+        let mut distinct_srcs: Vec<&'static str> = Vec::new();
+        for r in &analysis.reports {
+            let lbl = source_display_label(&r.meta.source);
+            if !distinct_srcs.contains(&lbl) {
+                distinct_srcs.push(lbl);
+            }
+        }
+        let proj_src_lbl: String = if distinct_srcs.len() <= 1 {
+            source_display_label(&analysis.source).to_string()
+        } else if distinct_srcs.len() <= 3 {
+            distinct_srcs.join(" / ")
+        } else {
+            format!(
+                "{} / {} 等 {} 源",
+                distinct_srcs[0],
+                distinct_srcs[1],
+                distinct_srcs.len()
+            )
+        };
 
         match (kind, format) {
             ("session", "html") => {
@@ -3029,10 +4503,11 @@ pub fn export_report_inner(
                     rep.meta.session_id.as_deref().unwrap_or("session"),
                     "html",
                 );
+                let sess_src = source_display_label(&rep.meta.source);
                 (
                     fname,
                     "text/html; charset=utf-8".to_string(),
-                    html_report::render_session_html(rep, proj_name, src_lbl),
+                    html_report::render_session_html(rep, proj_base, sess_src),
                 )
             }
             ("session", "json") => {
@@ -3053,36 +4528,36 @@ pub fn export_report_inner(
                 )
             }
             (_, "html") => (
-                format!("tcer-{proj_name}.html"),
+                format!("tcer-{proj_base}.html"),
                 "text/html; charset=utf-8".to_string(),
                 html_report::render_project_html(
                     &analysis.reports,
                     &analysis.aggregate,
-                    proj_name,
-                    src_lbl,
+                    proj_base,
+                    &proj_src_lbl,
                     Some(analysis.n_sessions),
                     analysis.n_subagents,
                     None,
                 ),
             ),
             (_, "csv") => (
-                format!("tcer-{proj_name}.csv"),
+                format!("tcer-{proj_base}.csv"),
                 "text/csv; charset=utf-8".to_string(),
                 export::to_csv(&analysis.reports),
             ),
             (_, "json") => (
-                format!("tcer-{proj_name}.json"),
+                format!("tcer-{proj_base}.json"),
                 "application/json; charset=utf-8".to_string(),
                 export::to_json(&analysis.reports, &analysis.aggregate, analysis.n_sessions),
             ),
             (_, "md") => (
-                format!("tcer-{proj_name}.md"),
+                format!("tcer-{proj_base}.md"),
                 "text/markdown; charset=utf-8".to_string(),
                 export::to_markdown(
                     &analysis.reports,
                     &analysis.aggregate,
                     analysis.n_sessions,
-                    proj_name,
+                    proj_base,
                 ),
             ),
             _ => return Err(format!("不支持的导出格式：{kind}/{format}")),
@@ -4638,6 +6113,40 @@ pub async fn apply_project_rule_cmd(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn list_session_subagents_cmd(
+    source: String,
+    path: String,
+    session_id: Option<String>,
+) -> Result<Vec<SubagentEntryDto>, String> {
+    tokio::task::spawn_blocking(move || list_session_subagents_inner(&source, &path, session_id))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn session_context_anatomy_cmd(
+    source: String,
+    path: String,
+    session_id: Option<String>,
+) -> Result<ContextBloatAnatomyDto, String> {
+    tokio::task::spawn_blocking(move || session_context_anatomy_inner(&source, &path, session_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn global_search_cmd(
+    state: State<'_, Arc<DesktopState>>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<GlobalSearchResultsDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || global_search_inner(&st, &query, limit.unwrap_or(16)))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // ---------------------------------------------------------------------------
 // Optional Loopback Dev/Preview Bridge (`--web-bridge 127.0.0.1:1421`)
 // ---------------------------------------------------------------------------
@@ -4724,6 +6233,23 @@ pub fn dispatch_web_bridge_rpc(
                 &rule_markdown,
                 confirmed,
             )?)
+        }
+        "list_session_subagents_cmd" => {
+            let source: String = arg_req(args, "source", "source")?;
+            let path: String = arg_req(args, "path", "path")?;
+            let session_id: Option<String> = arg_opt(args, "sessionId", "session_id")?;
+            to_val(list_session_subagents_inner(&source, &path, session_id))
+        }
+        "session_context_anatomy_cmd" => {
+            let source: String = arg_req(args, "source", "source")?;
+            let path: String = arg_req(args, "path", "path")?;
+            let session_id: Option<String> = arg_opt(args, "sessionId", "session_id")?;
+            to_val(session_context_anatomy_inner(&source, &path, session_id)?)
+        }
+        "global_search_cmd" => {
+            let query: String = arg_opt(args, "query", "query")?.unwrap_or_default();
+            let limit: usize = arg_opt(args, "limit", "limit")?.unwrap_or(16);
+            to_val(global_search_inner(state, &query, limit))
         }
         "cancel_analysis_cmd" => {
             let guard = state
@@ -5755,6 +7281,159 @@ mod tests {
                 .expect("preview duplicate rule");
         assert!(prev2.exists);
         assert!(prev2.already_present);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_subagent_forensics_context_anatomy_and_period_comparison() {
+        use serde_json::json;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tcer_sub_anatomy_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let sub_dir = tmp_dir.join("sess-parent-1").join("subagents");
+        fs::create_dir_all(&sub_dir).expect("create subagent dir");
+
+        let parent_path = tmp_dir.join("sess-parent-1.jsonl");
+        let sub_path = sub_dir.join("agent-explore-1.jsonl");
+
+        let big_stdout = "warning: noisy test log line 1234567890\n".repeat(45);
+        let parent_lines = [
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "sessionId": "sess-parent-1",
+                "cwd": "/workspace/TCER",
+                "timestamp": "2026-12-25T10:00:00Z",
+                "message": {"role": "user", "content": "请派子代理检查架构并跑一次全量测试"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "timestamp": "2026-12-25T10:00:03Z",
+                "message": {
+                    "id": "mp1",
+                    "role": "assistant",
+                    "model": "claude-opus-4-6",
+                    "usage": {"input_tokens": 2500, "cache_read_input_tokens": 8000, "output_tokens": 220},
+                    "content": [
+                        {"type": "tool_use", "id": "tu_agent", "name": "Agent", "input": {"subagent_type": "Explore", "description": "架构依赖普查", "prompt": "扫描 crates/tcer-core 模块"}},
+                        {"type": "tool_use", "id": "tu_bash", "name": "Bash", "input": {"command": "cargo test --workspace"}}
+                    ]
+                }
+            }),
+            json!({
+                "type": "user",
+                "timestamp": "2026-12-25T10:00:12Z",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_agent", "content": "子代理已完成扫描"},
+                        {"type": "tool_result", "tool_use_id": "tu_bash", "content": big_stdout}
+                    ]
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "timestamp": "2026-12-25T10:00:16Z",
+                "message": {
+                    "id": "mp2",
+                    "role": "assistant",
+                    "model": "claude-opus-4-6",
+                    "usage": {"input_tokens": 4200, "cache_read_input_tokens": 10000, "output_tokens": 180},
+                    "content": [{"type": "text", "text": "已完成架构检查与测试验证。"}]
+                }
+            }),
+        ];
+
+        let sub_lines = [
+            json!({
+                "type": "user",
+                "uuid": "su1",
+                "sessionId": "agent-explore-1",
+                "cwd": "/workspace/TCER",
+                "timestamp": "2026-12-25T10:00:04Z",
+                "message": {"role": "user", "content": "<system-reminder>subagent</system-reminder>扫描 crates/tcer-core 模块"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "sa1",
+                "timestamp": "2026-12-25T10:00:08Z",
+                "message": {
+                    "id": "ms1",
+                    "role": "assistant",
+                    "model": "claude-haiku-4-5",
+                    "usage": {"input_tokens": 900, "cache_read_input_tokens": 3100, "output_tokens": 150},
+                    "content": [{"type": "text", "text": "已核查 tcer-core 共 24 个核心模块。"}]
+                }
+            }),
+        ];
+
+        fs::write(
+            &parent_path,
+            parent_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        fs::write(
+            &sub_path,
+            sub_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let parent_str = parent_path.to_string_lossy().into_owned();
+        let subs = list_session_subagents_inner("claude", &parent_str, Some("sess-parent-1".into()));
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].total_tokens, 4150);
+        assert_eq!(subs[0].agent_type.as_deref(), Some("Explore"));
+
+        // Verify loading subagent transcript directly shows ONLY subagent's own 4150 tokens (not folded parent!)
+        let st = DesktopState::default();
+        let sub_bundle = load_session_transcript_inner(
+            &st,
+            "claude",
+            &subs[0].path,
+            subs[0].session_id.clone(),
+            None,
+            true,
+            false,
+        )
+        .expect("load subagent transcript");
+        assert_eq!(sub_bundle.transcript.total_tokens, Some(4150));
+        assert!(!sub_bundle.rows.is_empty());
+
+        // Verify Context Bloat Anatomy finds the noisy Bash command output culprit
+        let anatomy =
+            session_context_anatomy_inner("claude", &parent_str, Some("sess-parent-1".into()))
+                .expect("compute context bloat anatomy");
+        assert!(anatomy.peak_context_tokens >= 14_200);
+        assert_eq!(anatomy.categories.len(), 4);
+        assert!(!anatomy.culprits.is_empty());
+        assert_eq!(anatomy.culprits[0].category, "命令输出载荷");
+        assert_eq!(anatomy.culprits[0].turn_index, 1);
+
+        // Verify PeriodComparison window math (7-day window -> previous 7-day window)
+        let mut agg = SessionReport::default();
+        agg.cost = 2.50;
+        agg.net_loc = Some(180);
+        let pc = compute_period_comparison(&[], &agg, 5, Some("2026-12-19"), Some("2026-12-25"))
+            .expect("compute 7-day period comparison");
+        assert_eq!(pc.window_days, 7);
+        assert_eq!(pc.prev_since, "2026-12-12");
+        assert_eq!(pc.prev_until, "2026-12-18");
+        assert_eq!(pc.sessions_delta, 5);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

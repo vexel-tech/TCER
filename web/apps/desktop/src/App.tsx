@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Activity,
   Archive,
+  ArrowDownWideNarrow,
   ArrowLeft,
   BookOpen,
   Calendar,
@@ -51,7 +53,11 @@ import {
   sourceDisplayName,
   type AnalyzedProjectDto,
   type CommandItem,
+  type ContextBloatAnatomyDto,
   type CrossSourceModelRow,
+  type GlobalFileHitDto,
+  type GlobalSessionHitDto,
+  type GlobalWorkspaceHitDto,
   type ModelTransitionDto,
   type ProjectEntryDto,
   type ProjectRef,
@@ -324,13 +330,21 @@ function extractT3Origin(
   return null;
 }
 
+function workspacePinKey(wsId: string, ref: ProjectRef): string {
+  const cwdKey = normPathKey(ref.cwd || ref.display_name);
+  return cwdKey ? `cwd:${cwdKey}` : wsId;
+}
+
 interface SidebarWorkspaceItem {
   id: string;
+  pinKey: string;
   primaryRef: ProjectRef;
   memberEntries: ProjectEntryDto[];
   memberRefs: ProjectRef[];
   distinctIcons: { source: string; iconKey?: string; label: string }[];
   hasSessions: boolean;
+  approxSessions: number;
+  pinned: boolean;
   latestActivityMs: number | null;
   isMultiSource: boolean;
   baseName: string;
@@ -356,6 +370,10 @@ export function App() {
   const [flagOnly, setFlagOnly] = useState<boolean>(false);
   const [pinnedSessions, setPinnedSessions] = useState<string[]>([]);
   const [flaggedSessions, setFlaggedSessions] = useState<string[]>([]);
+  const [pinnedWorkspaces, setPinnedWorkspaces] = useState<string[]>([]);
+  const [workspaceSort, setWorkspaceSort] = useState<"recent" | "volume">(
+    "recent",
+  );
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(296);
   const [resizingSidebar, setResizingSidebar] = useState<boolean>(false);
@@ -377,6 +395,8 @@ export function App() {
   );
   const [stageTab, setStageTab] = useState<StageTab>("overview");
   const [jumpTurn, setJumpTurn] = useState<number | null>(null);
+  const [contextAnatomy, setContextAnatomy] =
+    useState<ContextBloatAnatomyDto | null>(null);
   const [drillDownFilter, setDrillDownFilter] = useState<{
     indices: number[];
     label: string;
@@ -396,11 +416,14 @@ export function App() {
   const stageTabRef = useRef<StageTab>("overview");
   stageTabRef.current = stageTab;
 
-  // Pending deep-link jump from Orchestration Reconciliation -> Native Harness session
+  // Pending deep-link jump from Orchestration Reconciliation or Global Spotlight -> Session / Turn
   const pendingJumpRef = useRef<{
     source: string;
     projectRef: ProjectRef;
     sessionId: string;
+    sessionPath?: string;
+    targetTab?: StageTab;
+    turnZeroBased?: number;
   } | null>(null);
 
   // Pending reverse jump from Native Harness session (`t3_origin`) -> Orchestration Flow DAG
@@ -420,6 +443,7 @@ export function App() {
   const projectPaneRef = useRef<HTMLDivElement | null>(null);
   const projectSearchInputRef = useRef<HTMLInputElement | null>(null);
   const sessionSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionScrollRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Modals & Drawers
@@ -438,6 +462,34 @@ export function App() {
   const activeSource = route === "orchestration" ? orchSource : nativeSource;
   const showExplorer = route === "native" || route === "orchestration";
   const isUnifiedAllNative = route === "native" && nativeSource === "native";
+
+  const pinnedWorkspaceSet = useMemo(
+    () => new Set(pinnedWorkspaces),
+    [pinnedWorkspaces],
+  );
+
+  const toggleWorkspaceSort = useCallback(() => {
+    setWorkspaceSort((prev) => {
+      const next = prev === "recent" ? "volume" : "recent";
+      desktopApi.saveUiPrefs({ workspace_sort: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const togglePinWorkspace = useCallback(
+    (ws: SidebarWorkspaceItem, e: React.MouseEvent) => {
+      e.stopPropagation();
+      e.preventDefault();
+      const currently =
+        pinnedWorkspaceSet.has(ws.pinKey) || pinnedWorkspaceSet.has(ws.id);
+      const next = currently
+        ? pinnedWorkspaces.filter((k) => k !== ws.pinKey && k !== ws.id)
+        : [...pinnedWorkspaces, ws.pinKey];
+      setPinnedWorkspaces(next);
+      desktopApi.saveUiPrefs({ pinned_workspaces: next }).catch(() => {});
+    },
+    [pinnedWorkspaceSet, pinnedWorkspaces],
+  );
 
   const toggleLiveWatch = useCallback(() => {
     setLiveWatch((prev) => {
@@ -459,12 +511,36 @@ export function App() {
   // Group ProjectEntryDto items by physical workspace in `[全部]` mode, or 1-to-1 in single-source tabs
   const allWorkspaces: SidebarWorkspaceItem[] = useMemo(() => {
     const srcOrder = ["claude", "ccswitch", "codex", "opencode", "omp", "pi", "antigravity", "t3"];
+    const sortList = (items: SidebarWorkspaceItem[]) =>
+      items.sort((a, b) => {
+        if (a.hasSessions !== b.hasSessions) {
+          return Number(b.hasSessions) - Number(a.hasSessions);
+        }
+        if (a.pinned !== b.pinned) {
+          return Number(b.pinned) - Number(a.pinned);
+        }
+        if (workspaceSort === "volume" && b.approxSessions !== a.approxSessions) {
+          return b.approxSessions - a.approxSessions;
+        }
+        if ((b.latestActivityMs ?? 0) !== (a.latestActivityMs ?? 0)) {
+          return (b.latestActivityMs ?? 0) - (a.latestActivityMs ?? 0);
+        }
+        if (b.approxSessions !== a.approxSessions) {
+          return b.approxSessions - a.approxSessions;
+        }
+        return a.baseName.localeCompare(b.baseName);
+      });
+
     if (!isUnifiedAllNative) {
-      return projects.map((entry) => {
+      const single = projects.map((entry) => {
         const uid = projectRefUid(entry.project_ref);
+        const pinKey = workspacePinKey(uid, entry.project_ref);
         const parsed = parseProjectDisplay(entry.project_ref, entry.icon_key);
+        const approxSessions =
+          entry.approx_sessions ?? (entry.has_sessions ? 1 : 0);
         return {
           id: uid,
+          pinKey,
           primaryRef: entry.project_ref,
           memberEntries: [entry],
           memberRefs: [entry.project_ref],
@@ -476,6 +552,8 @@ export function App() {
             },
           ],
           hasSessions: entry.has_sessions,
+          approxSessions,
+          pinned: pinnedWorkspaceSet.has(pinKey) || pinnedWorkspaceSet.has(uid),
           latestActivityMs: entry.latest_activity_ms,
           isMultiSource: false,
           baseName: parsed.baseName,
@@ -483,6 +561,7 @@ export function App() {
           rootBadge: parsed.rootBadge,
         };
       });
+      return sortList(single);
     }
 
     const groups = new Map<string, ProjectEntryDto[]>();
@@ -510,6 +589,10 @@ export function App() {
         ? sorted.filter((e) => e.has_sessions)
         : sorted;
       const memberRefs = activeEntries.map((e) => e.project_ref);
+      const approxSessions = activeEntries.reduce(
+        (sum, e) => sum + (e.approx_sessions ?? (e.has_sessions ? 1 : 0)),
+        0,
+      );
       let latestMs: number | null = null;
       for (const e of sorted) {
         if (
@@ -550,14 +633,19 @@ export function App() {
         displaySeed,
         activeEntries.length === 1 ? primary.icon_key : undefined,
       );
+      const wsId = `ws:${gk}`;
+      const pinKey = workspacePinKey(wsId, displaySeed);
 
       out.push({
-        id: `ws:${gk}`,
+        id: wsId,
+        pinKey,
         primaryRef: primary.project_ref,
         memberEntries: sorted,
         memberRefs,
         distinctIcons,
         hasSessions,
+        approxSessions,
+        pinned: pinnedWorkspaceSet.has(pinKey) || pinnedWorkspaceSet.has(wsId),
         latestActivityMs: latestMs,
         isMultiSource: memberRefs.length > 1,
         baseName: parsed.baseName,
@@ -566,17 +654,8 @@ export function App() {
       });
     }
 
-    out.sort((a, b) => {
-      if (a.hasSessions !== b.hasSessions) {
-        return Number(b.hasSessions) - Number(a.hasSessions);
-      }
-      if ((b.latestActivityMs ?? 0) !== (a.latestActivityMs ?? 0)) {
-        return (b.latestActivityMs ?? 0) - (a.latestActivityMs ?? 0);
-      }
-      return a.baseName.localeCompare(b.baseName);
-    });
-    return out;
-  }, [projects, isUnifiedAllNative]);
+    return sortList(out);
+  }, [projects, isUnifiedAllNative, pinnedWorkspaceSet, workspaceSort]);
 
   const activeWorkspace = useMemo(() => {
     if (!selectedRef) return null;
@@ -610,6 +689,17 @@ export function App() {
         }
         if (Array.isArray(b.ui_prefs.flagged_sessions)) {
           setFlaggedSessions(b.ui_prefs.flagged_sessions.map((x) => String(x)));
+        }
+        if (Array.isArray(b.ui_prefs.pinned_workspaces)) {
+          setPinnedWorkspaces(
+            b.ui_prefs.pinned_workspaces.map((x) => String(x)),
+          );
+        }
+        if (
+          b.ui_prefs.workspace_sort === "volume" ||
+          b.ui_prefs.workspace_sort === "recent"
+        ) {
+          setWorkspaceSort(b.ui_prefs.workspace_sort);
         }
         if (typeof b.ui_prefs.live_watch === "boolean") {
           setLiveWatch(b.ui_prefs.live_watch);
@@ -766,8 +856,9 @@ export function App() {
       const pending = pendingJumpRef.current;
       if (
         pending &&
-        route === "native" &&
-        (activeSource === "native" || pending.source === activeSource)
+        ((route === "native" &&
+          (activeSource === "native" || pending.source === activeSource)) ||
+          (route === "orchestration" && pending.source === "t3"))
       ) {
         refreshProjects(activeSource, pending.projectRef);
       } else {
@@ -817,7 +908,7 @@ export function App() {
         .then((res) => {
           setAnalysis(res);
 
-          // Forward jump: T3 -> Native session (works seamlessly in both unified workspace & single-source modes)
+          // Forward jump: T3 -> Native session OR Global Spotlight -> Session / Exact File Turn
           const pending = pendingJumpRef.current;
           if (
             pending &&
@@ -827,13 +918,27 @@ export function App() {
             const hitIdx = res.sessions.findIndex(
               (s) =>
                 s.report.meta.source === pending.source &&
-                (s.report.meta.session_id === pending.sessionId ||
-                  s.report.meta.path.includes(pending.sessionId)),
+                ((pending.sessionPath &&
+                  s.report.meta.path === pending.sessionPath) ||
+                  (pending.sessionId &&
+                    (s.report.meta.session_id === pending.sessionId ||
+                      s.report.meta.path.includes(pending.sessionId)))),
             );
             pendingJumpRef.current = null;
             if (hitIdx >= 0) {
               setSelectedSessionIdx(hitIdx);
-              setStageTab("transcript");
+              const destTab = pending.targetTab ?? "transcript";
+              if (
+                destTab === "transcript" &&
+                pending.turnZeroBased !== undefined
+              ) {
+                const targetTurn = Math.max(0, pending.turnZeroBased);
+                setJumpTurn(null);
+                window.requestAnimationFrame(() => {
+                  setJumpTurn(targetTurn);
+                });
+              }
+              setStageTab(destTab);
               return;
             }
           }
@@ -1094,6 +1199,192 @@ export function App() {
     [],
   );
 
+  const handleGlobalSearch = useCallback(
+    (q: string) => desktopApi.globalSearch(q, 18),
+    [],
+  );
+
+  const handlePickGlobalWorkspace = useCallback(
+    (ws: GlobalWorkspaceHitDto) => {
+      const targetRoute: ActivityRoute =
+        ws.plane === "orchestration_flow" ? "orchestration" : "native";
+      const uid = projectRefUid(ws.primary_ref);
+      savedLastProjectRef.current = uid;
+      desktopApi.saveUiPrefs({ last_project: uid }).catch(() => {});
+      setSelectedSessionIdx(null);
+      setStageTab(
+        targetRoute === "orchestration" ? "orchestration_dag" : "overview",
+      );
+      if (targetRoute === "orchestration") {
+        setSelectedRef(ws.primary_ref);
+        if (route === "orchestration") {
+          refreshProjects("t3", ws.primary_ref);
+        } else {
+          setRoute("orchestration");
+        }
+        return;
+      }
+      const nextSrc =
+        nativeSource === "native" || ws.sources.includes(nativeSource)
+          ? nativeSource
+          : "native";
+      const sameRouteAndSrc = route === "native" && nativeSource === nextSrc;
+      if (nextSrc !== nativeSource) {
+        setNativeSource(nextSrc);
+        desktopApi.saveUiPrefs({ last_source: nextSrc }).catch(() => {});
+      }
+      setSelectedRef(ws.primary_ref);
+      if (route !== "native") {
+        setRoute("native");
+      } else if (sameRouteAndSrc) {
+        refreshProjects(nextSrc, ws.primary_ref);
+      }
+    },
+    [route, nativeSource, refreshProjects],
+  );
+
+  const handlePickGlobalSession = useCallback(
+    (sess: GlobalSessionHitDto) => {
+      const needClearDate =
+        Boolean(since) &&
+        (!sess.ended_at ||
+          new Date(sess.ended_at).toISOString().slice(0, 10) < since);
+      if (needClearDate) {
+        applyQuickRange("all");
+      }
+      const targetRoute: ActivityRoute =
+        sess.plane === "orchestration_flow" ? "orchestration" : "native";
+      const destTab: StageTab =
+        targetRoute === "orchestration" ? "orchestration_dag" : "overview";
+
+      if (!needClearDate && analysis) {
+        const existingIdx = analysis.sessions.findIndex(
+          (s) =>
+            s.report.meta.source === sess.source &&
+            (s.report.meta.path === sess.path ||
+              (sess.session_id &&
+                s.report.meta.session_id === sess.session_id)),
+        );
+        if (existingIdx >= 0) {
+          if (route !== targetRoute) setRoute(targetRoute);
+          setSelectedSessionIdx(existingIdx);
+          setStageTab(destTab);
+          return;
+        }
+      }
+
+      const uid = projectRefUid(sess.project_ref);
+      savedLastProjectRef.current = uid;
+      desktopApi.saveUiPrefs({ last_project: uid }).catch(() => {});
+      pendingJumpRef.current = {
+        source: sess.source,
+        projectRef: sess.project_ref,
+        sessionId: sess.session_id || "",
+        sessionPath: sess.path,
+        targetTab: destTab,
+      };
+      setSelectedRef(sess.project_ref);
+      if (targetRoute === "orchestration") {
+        if (route === "orchestration") {
+          refreshProjects("t3", sess.project_ref);
+        } else {
+          setRoute("orchestration");
+        }
+        return;
+      }
+      const nextSrc =
+        nativeSource === "native" || nativeSource === sess.source
+          ? nativeSource
+          : "native";
+      const sameRouteAndSrc = route === "native" && nativeSource === nextSrc;
+      if (nextSrc !== nativeSource) {
+        setNativeSource(nextSrc);
+        desktopApi.saveUiPrefs({ last_source: nextSrc }).catch(() => {});
+      }
+      if (route !== "native") {
+        setRoute("native");
+      } else if (sameRouteAndSrc) {
+        refreshProjects(nextSrc, sess.project_ref);
+      }
+    },
+    [since, applyQuickRange, analysis, route, nativeSource, refreshProjects],
+  );
+
+  const handlePickGlobalFile = useCallback(
+    (file: GlobalFileHitDto) => {
+      if (since) {
+        applyQuickRange("all");
+      }
+      const targetRoute: ActivityRoute =
+        file.plane === "orchestration_flow" ? "orchestration" : "native";
+      const zeroBasedTurn = Math.max(0, (file.turn_index || 1) - 1);
+
+      if (!since && analysis) {
+        const existingIdx = analysis.sessions.findIndex(
+          (s) =>
+            s.report.meta.source === file.source &&
+            (s.report.meta.path === file.session_path ||
+              (file.session_id &&
+                s.report.meta.session_id === file.session_id)),
+        );
+        if (existingIdx >= 0) {
+          if (route !== targetRoute) setRoute(targetRoute);
+          setSelectedSessionIdx(existingIdx);
+          jumpToTranscriptTurn(
+            analysis.sessions[existingIdx],
+            zeroBasedTurn,
+            true,
+          );
+          return;
+        }
+      }
+
+      const uid = projectRefUid(file.project_ref);
+      savedLastProjectRef.current = uid;
+      desktopApi.saveUiPrefs({ last_project: uid }).catch(() => {});
+      pendingJumpRef.current = {
+        source: file.source,
+        projectRef: file.project_ref,
+        sessionId: file.session_id || "",
+        sessionPath: file.session_path,
+        targetTab: "transcript",
+        turnZeroBased: zeroBasedTurn,
+      };
+      setSelectedRef(file.project_ref);
+      if (targetRoute === "orchestration") {
+        if (route === "orchestration") {
+          refreshProjects("t3", file.project_ref);
+        } else {
+          setRoute("orchestration");
+        }
+        return;
+      }
+      const nextSrc =
+        nativeSource === "native" || nativeSource === file.source
+          ? nativeSource
+          : "native";
+      const sameRouteAndSrc = route === "native" && nativeSource === nextSrc;
+      if (nextSrc !== nativeSource) {
+        setNativeSource(nextSrc);
+        desktopApi.saveUiPrefs({ last_source: nextSrc }).catch(() => {});
+      }
+      if (route !== "native") {
+        setRoute("native");
+      } else if (sameRouteAndSrc) {
+        refreshProjects(nextSrc, file.project_ref);
+      }
+    },
+    [
+      since,
+      applyQuickRange,
+      analysis,
+      route,
+      nativeSource,
+      jumpToTranscriptTurn,
+      refreshProjects,
+    ],
+  );
+
   const pinnedSet = useMemo(() => new Set(pinnedSessions), [pinnedSessions]);
   const flaggedSet = useMemo(() => new Set(flaggedSessions), [flaggedSessions]);
 
@@ -1201,6 +1492,29 @@ export function App() {
       });
     return items.sort((a, b) => Number(b.pinned) - Number(a.pinned));
   }, [analysis, sessionQuery, flagOnly, isSessionPinned, isSessionFlagged]);
+
+  const shouldVirtualizeSessions = visibleSessions.length > 36;
+  const sessionVirtualizer = useVirtualizer({
+    count: shouldVirtualizeSessions ? visibleSessions.length : 0,
+    getScrollElement: () => sessionScrollRef.current,
+    estimateSize: () => 74,
+    overscan: 8,
+  });
+
+  useEffect(() => {
+    if (selectedSessionIdx === null || !shouldVirtualizeSessions) return;
+    const vIdx = visibleSessions.findIndex(
+      (x) => x.origIdx === selectedSessionIdx,
+    );
+    if (vIdx >= 0) {
+      sessionVirtualizer.scrollToIndex(vIdx, { align: "auto" });
+    }
+  }, [
+    selectedSessionIdx,
+    shouldVirtualizeSessions,
+    visibleSessions,
+    sessionVirtualizer,
+  ]);
 
   // Chronologically sorted sessions for Project-Level Timeline Evolution (`origIdx` preserved!)
   const chronoSessions = useMemo(() => {
@@ -1336,6 +1650,38 @@ export function App() {
     if (selectedSessionIdx === null) return analysis.aggregate;
     return analysis.sessions[selectedSessionIdx] ?? analysis.aggregate;
   }, [analysis, selectedSessionIdx]);
+
+  const activeSessionMeta =
+    selectedSessionIdx !== null && analysis?.sessions[selectedSessionIdx]
+      ? analysis.sessions[selectedSessionIdx].report.meta
+      : null;
+
+  useEffect(() => {
+    if (!activeSessionMeta || !activeSessionMeta.path) {
+      setContextAnatomy(null);
+      return;
+    }
+    let cancelled = false;
+    desktopApi
+      .sessionContextAnatomy(
+        String(activeSessionMeta.source),
+        activeSessionMeta.path,
+        activeSessionMeta.session_id ?? null,
+      )
+      .then((res) => {
+        if (!cancelled) setContextAnatomy(res);
+      })
+      .catch(() => {
+        if (!cancelled) setContextAnatomy(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeSessionMeta?.source,
+    activeSessionMeta?.path,
+    activeSessionMeta?.session_id,
+  ]);
 
   const activeT3Origin = useMemo(
     () => (selectedSessionIdx !== null ? extractT3Origin(activeEnvelope) : null),
@@ -1924,6 +2270,20 @@ export function App() {
                       </span>
                     </div>
                     <div className="wb-pane-tools">
+                      <button
+                        type="button"
+                        className={`wb-pane-icon-btn ${
+                          workspaceSort === "volume" ? "active" : ""
+                        }`}
+                        title={
+                          workspaceSort === "volume"
+                            ? "当前按会话规模降序排列（点击切换为按最近活跃排序）"
+                            : "当前按最近活跃时间排列（点击切换为按会话规模排序）"
+                        }
+                        onClick={toggleWorkspaceSort}
+                      >
+                        <ArrowDownWideNarrow size={12} />
+                      </button>
                       <input
                         ref={projectSearchInputRef}
                         type="search"
@@ -1975,6 +2335,9 @@ export function App() {
                         const fullTip = [
                           `${ws.baseName} [${srcNames}]`,
                           ws.primaryRef.cwd || ws.primaryRef.display_name || ws.primaryRef.key,
+                          ws.approxSessions > 0
+                            ? `约 ${ws.approxSessions} 个会话`
+                            : "",
                           ws.distinctIcons.length > 1
                             ? `已聚合 ${ws.memberRefs.length} 个本地工具数据源`
                             : ws.primaryRef.config_root
@@ -2073,7 +2436,7 @@ export function App() {
                                       overflow: "hidden",
                                       textOverflow: "ellipsis",
                                       whiteSpace: "nowrap",
-                                      maxWidth: 64,
+                                      maxWidth: 56,
                                     }}
                                   >
                                     {ws.parentHint}
@@ -2095,23 +2458,46 @@ export function App() {
                                 </span>
                               )}
                             </div>
-                            {ws.latestActivityMs && (
+                            <span className="ws-row-actions">
                               <span
-                                className="tcer-num"
-                                style={{
-                                  fontSize: 10.5,
-                                  color: "var(--fg-muted)",
-                                  flexShrink: 0,
-                                }}
+                                role="button"
+                                tabIndex={-1}
+                                className={`ws-pin-btn ${
+                                  ws.pinned ? "pinned" : ""
+                                }`}
+                                title={
+                                  ws.pinned ? "取消置顶该工作区" : "置顶该工作区"
+                                }
+                                onClick={(e) => togglePinWorkspace(ws, e)}
                               >
-                                {new Date(
-                                  ws.latestActivityMs,
-                                ).toLocaleDateString("zh-CN", {
-                                  month: "2-digit",
-                                  day: "2-digit",
-                                })}
+                                <Pin size={10.5} />
                               </span>
-                            )}
+                              {ws.approxSessions > 0 && (
+                                <span
+                                  className="ws-count-pill tcer-num"
+                                  title={`约 ${ws.approxSessions} 个本地会话`}
+                                >
+                                  {ws.approxSessions}
+                                </span>
+                              )}
+                              {ws.latestActivityMs && (
+                                <span
+                                  className="tcer-num"
+                                  style={{
+                                    fontSize: 10.5,
+                                    color: "var(--fg-muted)",
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {new Date(
+                                    ws.latestActivityMs,
+                                  ).toLocaleDateString("zh-CN", {
+                                    month: "2-digit",
+                                    day: "2-digit",
+                                  })}
+                                </span>
+                              )}
+                            </span>
                           </button>
                         );
                       })
@@ -2199,6 +2585,7 @@ export function App() {
 
                   {/* Bottom scroll padding (`paddingBottom: 20`) prevents bottom session card clipping */}
                   <div
+                    ref={sessionScrollRef}
                     className="wb-pane-scroll"
                     style={{ paddingBottom: 20 }}
                   >
@@ -2250,183 +2637,225 @@ export function App() {
                         )}
                       </div>
                     ) : (
-                      visibleSessions.map((item) => {
-                        const { env: sEnv, origIdx, pinned, flagged } = item;
-                        const rep = sEnv.report;
-                        const m = rep.meta;
-                        const u = rep.usage;
-                        const isSelected = selectedSessionIdx === origIdx;
-                        const showHarnessIcon =
-                          (analysis.active_sources?.length ?? 0) > 1;
-                        const title =
-                          m.title ||
-                          m.session_id?.slice(0, 12) ||
-                          `会话 #${origIdx + 1}`;
-                        const timeLabel = fmtShortSessionTime(
-                          u.ended_at ?? u.started_at,
-                        );
-                        const domRawModel = dominantModelId(
-                          u.models,
-                          u.per_model,
-                        );
-                        const modelShort = prettyShortModel(domRawModel);
-                        const durShort = fmtCompactDuration(
-                          u.session_duration_ms,
-                          u.started_at,
-                          u.ended_at,
-                        );
-                        const costInfo = sessionCostText(sEnv);
-                        const netLoc = rep.net_loc ?? 0;
-                        const sT3Origin = extractT3Origin(sEnv);
-                        const tipLines = [
-                          title,
-                          `工具源: ${sourceDisplayName(String(m.source))}`,
-                          m.session_id ? `ID: ${m.session_id}` : "",
-                          u.models.length > 0
-                            ? `模型: ${u.models.join(", ")}`
-                            : "",
-                          `轮次: ${u.assistant_msgs}  提问: ${u.user_msgs}  净增: ${
-                            netLoc >= 0 ? `+${netLoc}` : netLoc
-                          } 行`,
-                          sT3Origin
-                            ? `T3 编排源: ${
-                                sT3Origin.t3_title ||
-                                sT3Origin.t3_thread_id ||
-                                "已关联"
-                              }`
-                            : "",
-                          "单击查看指标（再次单击返回项目汇总），双击阅读对话",
-                        ]
-                          .filter(Boolean)
-                          .join("\n");
+                      (() => {
+                        const renderSessionCard = (
+                          item: (typeof visibleSessions)[number],
+                        ) => {
+                          const { env: sEnv, origIdx, pinned, flagged } = item;
+                          const rep = sEnv.report;
+                          const m = rep.meta;
+                          const u = rep.usage;
+                          const isSelected = selectedSessionIdx === origIdx;
+                          const showHarnessIcon =
+                            (analysis.active_sources?.length ?? 0) > 1;
+                          const title =
+                            m.title ||
+                            m.session_id?.slice(0, 12) ||
+                            `会话 #${origIdx + 1}`;
+                          const timeLabel = fmtShortSessionTime(
+                            u.ended_at ?? u.started_at,
+                          );
+                          const domRawModel = dominantModelId(
+                            u.models,
+                            u.per_model,
+                          );
+                          const modelShort = prettyShortModel(domRawModel);
+                          const durShort = fmtCompactDuration(
+                            u.session_duration_ms,
+                            u.started_at,
+                            u.ended_at,
+                          );
+                          const costInfo = sessionCostText(sEnv);
+                          const netLoc = rep.net_loc ?? 0;
+                          const sT3Origin = extractT3Origin(sEnv);
+                          const tipLines = [
+                            title,
+                            `工具源: ${sourceDisplayName(String(m.source))}`,
+                            m.session_id ? `ID: ${m.session_id}` : "",
+                            u.models.length > 0
+                              ? `模型: ${u.models.join(", ")}`
+                              : "",
+                            `轮次: ${u.assistant_msgs}  提问: ${u.user_msgs}  净增: ${
+                              netLoc >= 0 ? `+${netLoc}` : netLoc
+                            } 行`,
+                            sT3Origin
+                              ? `T3 编排源: ${
+                                  sT3Origin.t3_title ||
+                                  sT3Origin.t3_thread_id ||
+                                  "已关联"
+                                }`
+                              : "",
+                            "单击查看指标（再次单击返回项目汇总），双击阅读对话",
+                          ]
+                            .filter(Boolean)
+                            .join("\n");
+
+                          return (
+                            <div
+                              key={`${m.path}-${m.session_id ?? origIdx}`}
+                              role="button"
+                              tabIndex={0}
+                              className={`session-card ${
+                                isSelected ? "active" : ""
+                              } ${route === "orchestration" ? "orch" : ""}`}
+                              title={tipLines}
+                              onClick={() =>
+                                setSelectedSessionIdx((prev) =>
+                                  prev === origIdx ? null : origIdx,
+                                )
+                              }
+                              onDoubleClick={() => {
+                                setSelectedSessionIdx(origIdx);
+                                setStageTab("transcript");
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  setSelectedSessionIdx((prev) =>
+                                    prev === origIdx ? null : origIdx,
+                                  );
+                                }
+                              }}
+                            >
+                              <div className="session-card-row1">
+                                <span
+                                  className="tcer-num"
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 5,
+                                  }}
+                                >
+                                  {showHarnessIcon && (
+                                    <SourceIcon
+                                      source={String(m.source)}
+                                      size={11.5}
+                                      title={sourceDisplayName(String(m.source))}
+                                    />
+                                  )}
+                                  <span>{timeLabel}</span>
+                                  {sT3Origin && (
+                                    <span
+                                      title="该原生会话由 T3 Code 编排委派触发"
+                                      style={{
+                                        color: "#22d3ee",
+                                        fontSize: 10,
+                                        fontWeight: 600,
+                                      }}
+                                    >
+                                      T3
+                                    </span>
+                                  )}
+                                </span>
+                                <span
+                                  className={`session-card-marks ${
+                                    pinned || flagged ? "has-mark" : ""
+                                  }`}
+                                >
+                                  <button
+                                    type="button"
+                                    className={`session-mark-btn ${
+                                      pinned ? "pinned" : ""
+                                    }`}
+                                    title={pinned ? "取消置顶" : "置顶该会话"}
+                                    onClick={(e) => togglePinSession(m, e)}
+                                  >
+                                    <Pin size={11} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={`session-mark-btn ${
+                                      flagged ? "flagged" : ""
+                                    }`}
+                                    title={flagged ? "取消红旗标记" : "标记红旗"}
+                                    onClick={(e) => toggleFlagSession(m, e)}
+                                  >
+                                    <Flag size={11} />
+                                  </button>
+                                </span>
+                              </div>
+
+                              <div className="session-card-title">{title}</div>
+
+                              <div className="session-card-row3">
+                                <span
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                  }}
+                                >
+                                  {domRawModel && (
+                                    <VendorIcon model={domRawModel} size={13} />
+                                  )}
+                                  {modelShort && <span>{modelShort}</span>}
+                                  {durShort && (
+                                    <span
+                                      className="tcer-num"
+                                      style={{ color: "var(--fg-muted)" }}
+                                    >
+                                      {durShort}
+                                    </span>
+                                  )}
+                                </span>
+                                <span
+                                  className="tcer-num"
+                                  style={{
+                                    color: costInfo.muted
+                                      ? "var(--fg-muted)"
+                                      : "var(--metric-cost)",
+                                    fontWeight: 600,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {costInfo.text}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        };
+
+                        if (!shouldVirtualizeSessions) {
+                          return visibleSessions.map(renderSessionCard);
+                        }
 
                         return (
                           <div
-                            key={`${m.path}-${m.session_id ?? origIdx}`}
-                            role="button"
-                            tabIndex={0}
-                            className={`session-card ${
-                              isSelected ? "active" : ""
-                            } ${route === "orchestration" ? "orch" : ""}`}
-                            title={tipLines}
-                            onClick={() =>
-                              setSelectedSessionIdx((prev) =>
-                                prev === origIdx ? null : origIdx,
-                              )
-                            }
-                            onDoubleClick={() => {
-                              setSelectedSessionIdx(origIdx);
-                              setStageTab("transcript");
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" || e.key === " ") {
-                                e.preventDefault();
-                                setSelectedSessionIdx((prev) =>
-                                  prev === origIdx ? null : origIdx,
-                                );
-                              }
+                            style={{
+                              height: `${sessionVirtualizer.getTotalSize()}px`,
+                              width: "100%",
+                              position: "relative",
                             }}
                           >
-                            <div className="session-card-row1">
-                              <span
-                                className="tcer-num"
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 5,
-                                }}
-                              >
-                                {showHarnessIcon && (
-                                  <SourceIcon
-                                    source={String(m.source)}
-                                    size={11.5}
-                                    title={sourceDisplayName(String(m.source))}
-                                  />
-                                )}
-                                <span>{timeLabel}</span>
-                                {sT3Origin && (
-                                  <span
-                                    title="该原生会话由 T3 Code 编排委派触发"
+                            {sessionVirtualizer
+                              .getVirtualItems()
+                              .map((vRow) => {
+                                const item = visibleSessions[vRow.index];
+                                if (!item) return null;
+                                return (
+                                  <div
+                                    key={vRow.key}
+                                    data-index={vRow.index}
+                                    ref={sessionVirtualizer.measureElement}
                                     style={{
-                                      color: "#22d3ee",
-                                      fontSize: 10,
-                                      fontWeight: 600,
+                                      position: "absolute",
+                                      top: 0,
+                                      left: 0,
+                                      width: "100%",
+                                      transform: `translateY(${vRow.start}px)`,
+                                      paddingBottom: 4,
                                     }}
                                   >
-                                    T3
-                                  </span>
-                                )}
-                              </span>
-                              <span
-                                className={`session-card-marks ${
-                                  pinned || flagged ? "has-mark" : ""
-                                }`}
-                              >
-                                <button
-                                  type="button"
-                                  className={`session-mark-btn ${
-                                    pinned ? "pinned" : ""
-                                  }`}
-                                  title={pinned ? "取消置顶" : "置顶该会话"}
-                                  onClick={(e) => togglePinSession(m, e)}
-                                >
-                                  <Pin size={11} />
-                                </button>
-                                <button
-                                  type="button"
-                                  className={`session-mark-btn ${
-                                    flagged ? "flagged" : ""
-                                  }`}
-                                  title={flagged ? "取消红旗标记" : "标记红旗"}
-                                  onClick={(e) => toggleFlagSession(m, e)}
-                                >
-                                  <Flag size={11} />
-                                </button>
-                              </span>
-                            </div>
-
-                            <div className="session-card-title">{title}</div>
-
-                            <div className="session-card-row3">
-                              <span
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 6,
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {domRawModel && (
-                                  <VendorIcon model={domRawModel} size={13} />
-                                )}
-                                {modelShort && <span>{modelShort}</span>}
-                                {durShort && (
-                                  <span
-                                    className="tcer-num"
-                                    style={{ color: "var(--fg-muted)" }}
-                                  >
-                                    {durShort}
-                                  </span>
-                                )}
-                              </span>
-                              <span
-                                className="tcer-num"
-                                style={{
-                                  color: costInfo.muted
-                                    ? "var(--fg-muted)"
-                                    : "var(--metric-cost)",
-                                  fontWeight: 600,
-                                  flexShrink: 0,
-                                }}
-                              >
-                                {costInfo.text}
-                              </span>
-                            </div>
+                                    {renderSessionCard(item)}
+                                  </div>
+                                );
+                              })}
                           </div>
                         );
-                      })
+                      })()
                     )}
                   </div>
                 </div>
@@ -2790,6 +3219,15 @@ export function App() {
                               jumpToTranscriptTurn(activeEnvelope, t);
                             }
                           }}
+                          onJumpUserTurn={(oneBasedTurn) => {
+                            if (selectedSessionIdx !== null) {
+                              jumpToTranscriptTurn(
+                                activeEnvelope,
+                                Math.max(0, oneBasedTurn - 1),
+                                true,
+                              );
+                            }
+                          }}
                           onOpenModels={() => setStageTab("models")}
                           onOpenInsights={() => setStageTab("insights")}
                           onJumpT3Origin={(origin) =>
@@ -2797,6 +3235,9 @@ export function App() {
                           }
                           drillDownFilter={drillDownFilter}
                           onClearDrillDown={() => setDrillDownFilter(null)}
+                          contextAnatomy={
+                            selectedSessionIdx !== null ? contextAnatomy : null
+                          }
                         />
                       )}
 
@@ -3468,6 +3909,10 @@ export function App() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         commands={commands}
+        onGlobalSearch={handleGlobalSearch}
+        onPickWorkspace={handlePickGlobalWorkspace}
+        onPickSession={handlePickGlobalSession}
+        onPickFile={handlePickGlobalFile}
       />
 
       <ExportModal

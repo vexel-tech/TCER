@@ -88,6 +88,7 @@ export interface ProjectEntryDto {
   icon_key?: string;
   workspace_key?: string;
   workspace_display?: string;
+  approx_sessions?: number;
 }
 
 export interface ModelUsage {
@@ -671,6 +672,132 @@ export interface AnalyzedProjectDto {
   member_refs?: ProjectRef[];
   active_sources?: string[];
   insight_session_matches?: Record<string, number[]>;
+  period_comparison?: PeriodComparisonDto | null;
+}
+
+export interface PeriodComparisonDto {
+  window_days: number;
+  prev_since: string;
+  prev_until: string;
+  prev_sessions: number;
+  prev_cost_usd: number;
+  prev_tokens: number;
+  prev_net_loc: number;
+  prev_tcer: number | null;
+  prev_chr_pct: number | null;
+  prev_rework_pct: number | null;
+  cost_delta_pct: number | null;
+  net_loc_delta_pct: number | null;
+  tcer_delta_pct: number | null;
+  chr_delta_pt: number | null;
+  sessions_delta: number;
+}
+
+export interface SubagentEntryDto {
+  id: string;
+  label: string;
+  agent_type: string | null;
+  source: string;
+  path: string;
+  session_id: string | null;
+  model: string | null;
+  turns: number;
+  tool_calls: number;
+  tool_errors: number;
+  total_tokens: number;
+  cost_usd: number;
+  net_loc: number;
+  duration_ms: number | null;
+  started_at: number | null;
+  is_killed: boolean;
+  prompt_preview: string | null;
+}
+
+export interface ContextCategoryShareDto {
+  key: string;
+  label: string;
+  color: string;
+  payload_chars: number;
+  est_tokens: number;
+  share_pct: number;
+}
+
+export interface ContextCulpritDto {
+  turn_index: number;
+  step_id: string | null;
+  category: string;
+  title: string;
+  detail: string;
+  payload_chars: number;
+  line_count: number;
+  impact_tokens: number;
+  share_pct: number;
+  turn_cost_usd: number;
+  advice: string;
+}
+
+export interface ContextBloatAnatomyDto {
+  peak_context_tokens: number;
+  peak_turn: number;
+  total_fresh_input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  compaction_count: number;
+  compaction_rebuild_cost_usd: number;
+  categories: ContextCategoryShareDto[];
+  culprits: ContextCulpritDto[];
+}
+
+export interface GlobalWorkspaceHitDto {
+  workspace_key: string;
+  display_name: string;
+  cwd: string | null;
+  plane: SourcePlane;
+  primary_ref: ProjectRef;
+  member_refs: ProjectRef[];
+  sources: string[];
+  icon_keys: string[];
+  session_count: number;
+  latest_activity_ms: number | null;
+}
+
+export interface GlobalSessionHitDto {
+  source: string;
+  icon_key: string;
+  plane: SourcePlane;
+  workspace_name: string;
+  project_ref: ProjectRef;
+  session_id: string | null;
+  path: string;
+  title: string;
+  model: string | null;
+  cost_usd: number;
+  net_loc: number;
+  total_tokens: number;
+  ended_at: number | null;
+  match_kind: string;
+  match_snippet: string | null;
+}
+
+export interface GlobalFileHitDto {
+  file_path: string;
+  turn_index: number;
+  tool: string;
+  source: string;
+  icon_key: string;
+  plane: SourcePlane;
+  workspace_name: string;
+  project_ref: ProjectRef;
+  session_id: string | null;
+  session_path: string;
+  session_title: string;
+  cost_usd: number;
+}
+
+export interface GlobalSearchResultsDto {
+  workspaces: GlobalWorkspaceHitDto[];
+  sessions: GlobalSessionHitDto[];
+  files: GlobalFileHitDto[];
 }
 
 /* Two-Plane RealProjects Rollup */

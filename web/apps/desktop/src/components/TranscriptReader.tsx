@@ -8,11 +8,14 @@ import React, {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertCircle,
+  ArrowLeft,
+  ArrowUpRight,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   FileCode2,
   Flame,
+  GitFork,
   Minimize2,
   Search,
   Sparkles,
@@ -31,6 +34,7 @@ import {
   VendorIcon,
   shortenModelId,
   type ContentRef,
+  type SubagentEntryDto,
   type ToolCallBlock,
   type TranscriptRow,
   type TranscriptStep,
@@ -354,6 +358,10 @@ export function TranscriptReader({
   const [rows, setRows] = useState<TranscriptRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [subagents, setSubagents] = useState<SubagentEntryDto[]>([]);
+  const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(
+    null,
+  );
 
   const [view, setView] = useState<SliceViewMode>("all");
   const [outlineFilter, setOutlineFilter] = useState<OutlineFilter>("all");
@@ -385,7 +393,37 @@ export function TranscriptReader({
   const requestedDiffsRef = useRef<Set<string>>(new Set());
   const latestSliceReqRef = useRef<number>(0);
 
-  // Initial load when session changes
+  // Discover folded child subagents whenever the parent session changes
+  useEffect(() => {
+    let cancelled = false;
+    setSelectedSubagentId(null);
+    setSubagents([]);
+    desktopApi
+      .listSessionSubagents(source, path, sessionId)
+      .then((subs) => {
+        if (!cancelled) setSubagents(subs);
+      })
+      .catch(() => {
+        if (!cancelled) setSubagents([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [source, path, sessionId]);
+
+  const activeSubagent = useMemo(
+    () =>
+      selectedSubagentId
+        ? (subagents.find((s) => s.id === selectedSubagentId) ?? null)
+        : null,
+    [subagents, selectedSubagentId],
+  );
+
+  const targetSource = activeSubagent ? activeSubagent.source : source;
+  const targetPath = activeSubagent ? activeSubagent.path : path;
+  const targetSessionId = activeSubagent ? activeSubagent.session_id : sessionId;
+
+  // Load transcript whenever parent or selected subagent changes
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -402,9 +440,9 @@ export function TranscriptReader({
 
     desktopApi
       .loadTranscript({
-        source,
-        path,
-        sessionId,
+        source: targetSource,
+        path: targetPath,
+        sessionId: targetSessionId,
         view: "all",
         expandAll: false,
         showInjected: false,
@@ -415,12 +453,15 @@ export function TranscriptReader({
         setRows(res.rows);
         setView("all");
         setExpandAll(false);
-        setShowInjected(false);
+        setShowInjected(Boolean(res.auto_show_injected));
         setSearchInput("");
         setActiveQuery("");
         setMatchCount(null);
         setSearchMatches([]);
         setActiveMatchIdx(0);
+        if (parentRef.current) {
+          parentRef.current.scrollTop = 0;
+        }
       })
       .catch((err) => {
         if (!cancelled) setError(String(err));
@@ -431,7 +472,7 @@ export function TranscriptReader({
     return () => {
       cancelled = true;
     };
-  }, [source, path, sessionId]);
+  }, [targetSource, targetPath, targetSessionId]);
 
   // Fast row re-flattening in Rust when filters/overrides/search change
   const refreshSlice = useCallback(
@@ -692,11 +733,27 @@ export function TranscriptReader({
     [rows, virtualizer],
   );
 
+  const pendingParentJumpRef = useRef<number | null>(null);
+
   useEffect(() => {
-    if (jumpToTurn !== undefined && jumpToTurn !== null && rows.length > 0) {
-      scrollToTurn(jumpToTurn);
+    if (jumpToTurn !== undefined && jumpToTurn !== null) {
+      pendingParentJumpRef.current = jumpToTurn;
+      setSelectedSubagentId(null);
     }
-  }, [jumpToTurn, rows.length, scrollToTurn]);
+  }, [jumpToTurn]);
+
+  useEffect(() => {
+    if (
+      pendingParentJumpRef.current !== null &&
+      selectedSubagentId === null &&
+      !loading &&
+      rows.length > 0
+    ) {
+      const target = pendingParentJumpRef.current;
+      pendingParentJumpRef.current = null;
+      scrollToTurn(target);
+    }
+  }, [selectedSubagentId, loading, rows.length, scrollToTurn]);
 
   const activeMatchedRowIdx = useMemo(() => {
     if (searchMatches.length === 0 || !activeQuery.trim()) return -1;
@@ -1186,6 +1243,48 @@ export function TranscriptReader({
               marginLeft: 8,
             }}
           >
+            {!activeSubagent &&
+              subagents.length > 0 &&
+              c &&
+              (c.kind === "agent" ||
+                c.raw_name === "Agent" ||
+                c.raw_name === "Task" ||
+                c.raw_name === "invoke_subagent" ||
+                c.raw_name === "delegate_task") &&
+              (() => {
+                const hay = `${c.title} ${c.detail || ""} ${c.input_preview || ""}`.toLowerCase();
+                const matched =
+                  subagents.find(
+                    (s) =>
+                      (s.id && hay.includes(s.id.toLowerCase())) ||
+                      (s.label && hay.includes(s.label.slice(0, 14).toLowerCase())) ||
+                      (s.agent_type && hay.includes(s.agent_type.toLowerCase())),
+                  ) ?? subagents[0];
+                return (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title={`切入子代理「${matched.label}」的独立对话与代码变更轨迹`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSelectedSubagentId(matched.id);
+                    }}
+                    style={{
+                      height: 21,
+                      padding: "0 7px",
+                      fontSize: 10.5,
+                      gap: 3,
+                      borderColor: "rgba(56, 189, 248, 0.38)",
+                      background: "rgba(56, 189, 248, 0.11)",
+                      color: "#7dd3fc",
+                    }}
+                  >
+                    <GitFork size={10} />
+                    <span>子代理轨迹</span>
+                    <ArrowUpRight size={10} />
+                  </button>
+                );
+              })()}
             {exitCode !== null && exitCode !== 0 && (
               <span style={{ fontSize: 11, color: "#fca5a5" }}>
                 退出码 {exitCode}
@@ -1757,6 +1856,126 @@ export function TranscriptReader({
           </button>
         </div>
       </div>
+
+      {/* Subagent / Swarm Forensic Topology Switcher Bar */}
+      {subagents.length > 0 && (
+        <div className="subagent-topology-bar">
+          <span className="subagent-topology-label">
+            <GitFork size={12} style={{ color: "#38bdf8" }} />
+            <span>执行拓扑 ({subagents.length + 1})</span>
+          </span>
+
+          <button
+            type="button"
+            className={`subagent-chip ${activeSubagent === null ? "active" : ""}`}
+            title="查看父会话主干对话与委派步骤"
+            onClick={() => setSelectedSubagentId(null)}
+          >
+            {activeSubagent !== null && <ArrowLeft size={11} />}
+            <span>父会话主干</span>
+          </button>
+
+          {subagents.map((sub, sIdx) => {
+            const isSel = activeSubagent?.id === sub.id;
+            const costText =
+              sub.cost_usd >= 0.01
+                ? `$${sub.cost_usd.toFixed(2)}`
+                : sub.cost_usd > 0
+                  ? `$${sub.cost_usd.toFixed(3)}`
+                  : "$0.00";
+            const tipParts = [
+              `子代理 #${sIdx + 1}: ${sub.label}`,
+              sub.agent_type ? `角色/类型: ${sub.agent_type}` : "",
+              sub.model ? `模型: ${sub.model}` : "",
+              `用量: ${(sub.total_tokens / 1000).toFixed(1)}K tok  成本: ${costText}  轮次: ${sub.turns}  净增: ${sub.net_loc >= 0 ? `+${sub.net_loc}` : sub.net_loc} 行`,
+              sub.tool_errors > 0 ? `工具报错: ${sub.tool_errors} 次` : "",
+              sub.is_killed ? "状态: 被中途终止的废弃执行体 (killed=1)" : "",
+              sub.prompt_preview ? `委派指令: ${sub.prompt_preview}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n");
+
+            return (
+              <button
+                key={sub.id}
+                type="button"
+                className={`subagent-chip ${isSel ? "active" : ""} ${
+                  sub.is_killed ? "killed" : ""
+                }`}
+                title={tipParts}
+                onClick={() => setSelectedSubagentId(sub.id)}
+              >
+                {sub.model && <VendorIcon model={sub.model} size={12} />}
+                <span className="tcer-num" style={{ opacity: 0.72 }}>
+                  #{sIdx + 1}
+                </span>
+                {sub.agent_type && (
+                  <span
+                    style={{
+                      fontSize: 10,
+                      padding: "0 5px",
+                      borderRadius: 4,
+                      background: "rgba(56, 189, 248, 0.14)",
+                      color: "#7dd3fc",
+                    }}
+                  >
+                    {sub.agent_type}
+                  </span>
+                )}
+                <span
+                  style={{
+                    maxWidth: 168,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {sub.label}
+                </span>
+                <span
+                  className="tcer-num"
+                  style={{ color: "var(--metric-cost)", fontSize: 11 }}
+                >
+                  {costText}
+                </span>
+                <span
+                  className="tcer-num"
+                  style={{ color: "var(--fg-muted)", fontSize: 10.5 }}
+                >
+                  {sub.turns}轮
+                </span>
+                {sub.tool_errors > 0 && (
+                  <span
+                    className="tcer-num"
+                    style={{
+                      fontSize: 10,
+                      padding: "0 4px",
+                      borderRadius: 4,
+                      background: "rgba(239, 68, 68, 0.18)",
+                      color: "#fca5a5",
+                    }}
+                  >
+                    错{sub.tool_errors}
+                  </span>
+                )}
+                {sub.is_killed && (
+                  <span
+                    style={{
+                      fontSize: 10,
+                      padding: "0 5px",
+                      borderRadius: 4,
+                      background: "rgba(239, 68, 68, 0.22)",
+                      color: "#fecaca",
+                      fontWeight: 600,
+                    }}
+                  >
+                    已终止
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Top Involved Files Churn Strip in `仅代码变更` (`changes`) Mode */}
       {view === "changes" && fileChangesSummary.sorted.length > 0 && (
