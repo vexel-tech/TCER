@@ -149,23 +149,59 @@ export function DiffViewer({
 }) {
   const [expandedGaps, setExpandedGaps] = useState<Record<number, boolean>>({});
 
-  const parsed = useMemo(() => {
-    if (lines && lines.length > 0) return lines;
-    if (rawDiff) return parseUnifiedDiffClient(rawDiff);
-    return [];
+  const { parsed, showOldCol, showNewCol } = useMemo(() => {
+    const raw =
+      lines && lines.length > 0
+        ? lines
+        : rawDiff
+          ? parseUnifiedDiffClient(rawDiff)
+          : [];
+    if (raw.length === 0) {
+      return { parsed: [] as DiffLine[], showOldCol: false, showNewCol: false };
+    }
+    const anyExplicitNo = raw.some(
+      (ln) =>
+        (ln.old_no !== null && ln.old_no !== undefined) ||
+        (ln.new_no !== null && ln.new_no !== undefined) ||
+        (ln.old_lineno !== null && ln.old_lineno !== undefined) ||
+        (ln.new_lineno !== null && ln.new_lineno !== undefined),
+    );
+    let norm = raw;
+    if (!anyExplicitNo) {
+      let o = 0;
+      let n = 0;
+      norm = raw.map((ln) => {
+        const k = diffKind(ln);
+        if (k === "add") {
+          n += 1;
+          return { ...ln, old_no: null, new_no: n };
+        }
+        if (k === "del") {
+          o += 1;
+          return { ...ln, old_no: o, new_no: null };
+        }
+        if (k === "context") {
+          o += 1;
+          n += 1;
+          return { ...ln, old_no: o, new_no: n };
+        }
+        return ln;
+      });
+    }
+    const hasOld = norm.some(
+      (ln) =>
+        diffKind(ln) === "del" ||
+        (ln.old_no !== null && ln.old_no !== undefined) ||
+        (ln.old_lineno !== null && ln.old_lineno !== undefined),
+    );
+    const hasNew = norm.some(
+      (ln) =>
+        diffKind(ln) === "add" ||
+        (ln.new_no !== null && ln.new_no !== undefined) ||
+        (ln.new_lineno !== null && ln.new_lineno !== undefined),
+    );
+    return { parsed: norm, showOldCol: hasOld, showNewCol: hasNew };
   }, [lines, rawDiff]);
-
-  const hasLineNumbers = useMemo(
-    () =>
-      parsed.some(
-        (ln) =>
-          (ln.old_no !== null && ln.old_no !== undefined) ||
-          (ln.new_no !== null && ln.new_no !== undefined) ||
-          (ln.old_lineno !== null && ln.old_lineno !== undefined) ||
-          (ln.new_lineno !== null && ln.new_lineno !== undefined),
-      ),
-    [parsed],
-  );
 
   // Precompute intra-line word/token highlights for adjacent del -> add blocks
   const intraMap = useMemo(() => {
@@ -223,15 +259,21 @@ export function DiffViewer({
     return { added, deleted };
   }, [parsed]);
 
-  // Group long unchanged context streaks (> 12 lines) into collapsible folds
+  // Group long unchanged context streaks (> 14 lines) AND huge pure-addition Write blocks (> 42 lines) into collapsible folds
   const renderItems = useMemo(() => {
     const out: (
       | { kind: "line"; idx: number; ln: DiffLine }
-      | { kind: "context_fold"; startIdx: number; lines: { idx: number; ln: DiffLine }[] }
+      | {
+          kind: "fold";
+          startIdx: number;
+          count: number;
+          label: string;
+        }
     )[] = [];
     let i = 0;
     while (i < parsed.length) {
-      if (diffKind(parsed[i]) === "context") {
+      const k0 = diffKind(parsed[i]);
+      if (k0 === "context") {
         const runStart = i;
         while (i < parsed.length && diffKind(parsed[i]) === "context") {
           i++;
@@ -241,11 +283,12 @@ export function DiffViewer({
           for (let j = runStart; j < runStart + 3; j++) {
             out.push({ kind: "line", idx: j, ln: parsed[j] });
           }
-          const hidden: { idx: number; ln: DiffLine }[] = [];
-          for (let j = runStart + 3; j < i - 3; j++) {
-            hidden.push({ idx: j, ln: parsed[j] });
-          }
-          out.push({ kind: "context_fold", startIdx: runStart, lines: hidden });
+          out.push({
+            kind: "fold",
+            startIdx: runStart,
+            count: runLen - 6,
+            label: `展开中间 ${runLen - 6} 行未改动上下文`,
+          });
           for (let j = i - 3; j < i; j++) {
             out.push({ kind: "line", idx: j, ln: parsed[j] });
           }
@@ -256,11 +299,36 @@ export function DiffViewer({
         }
         continue;
       }
+
+      if (k0 === "add" && !showOldCol) {
+        const runStart = i;
+        while (i < parsed.length && diffKind(parsed[i]) === "add") {
+          i++;
+        }
+        const runLen = i - runStart;
+        if (runLen > 42 && !expandedGaps[runStart]) {
+          for (let j = runStart; j < runStart + 26; j++) {
+            out.push({ kind: "line", idx: j, ln: parsed[j] });
+          }
+          out.push({
+            kind: "fold",
+            startIdx: runStart,
+            count: runLen - 26,
+            label: `已折叠剩余 ${runLen - 26} 行新增代码，点击展开完整文件`,
+          });
+          continue;
+        }
+        for (let j = runStart; j < i; j++) {
+          out.push({ kind: "line", idx: j, ln: parsed[j] });
+        }
+        continue;
+      }
+
       out.push({ kind: "line", idx: i, ln: parsed[i] });
       i++;
     }
     return out;
-  }, [parsed, expandedGaps]);
+  }, [parsed, expandedGaps, showOldCol]);
 
   return (
     <div className="diff-box">
@@ -283,9 +351,11 @@ export function DiffViewer({
           <span className="tcer-num" style={{ color: "#86efac", fontWeight: 600 }}>
             +{stats.added}
           </span>
-          <span className="tcer-num" style={{ color: "#fca5a5", fontWeight: 600 }}>
-            -{stats.deleted}
-          </span>
+          {stats.deleted > 0 && (
+            <span className="tcer-num" style={{ color: "#fca5a5", fontWeight: 600 }}>
+              -{stats.deleted}
+            </span>
+          )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
           {extractedNew && (
@@ -298,7 +368,7 @@ export function DiffViewer({
       </div>
       <div className="diff-scroll">
         {renderItems.map((item) => {
-          if (item.kind === "context_fold") {
+          if (item.kind === "fold") {
             return (
               <div
                 key={`fold-${item.startIdx}`}
@@ -315,7 +385,7 @@ export function DiffViewer({
                   }
                 }}
               >
-                展开 {item.lines.length} 行未改动上下文
+                {item.label}
               </div>
             );
           }
@@ -325,12 +395,8 @@ export function DiffViewer({
           if (k === "gap") {
             return (
               <div key={idx} className="diff-row diff-row-hunk">
-                {hasLineNumbers && (
-                  <>
-                    <span className="tcer-gutter tcer-gutter-num">⋯</span>
-                    <span className="tcer-gutter tcer-gutter-num">⋯</span>
-                  </>
-                )}
+                {showOldCol && <span className="tcer-gutter tcer-gutter-num">⋯</span>}
+                {showNewCol && <span className="tcer-gutter tcer-gutter-num">⋯</span>}
                 <span className="tcer-gutter tcer-gutter-sign" />
                 <span className="diff-code">⋯</span>
               </div>
@@ -339,12 +405,8 @@ export function DiffViewer({
           if (k === "file") {
             return (
               <div key={idx} className="diff-row diff-row-hunk">
-                {hasLineNumbers && (
-                  <>
-                    <span className="tcer-gutter tcer-gutter-num" />
-                    <span className="tcer-gutter tcer-gutter-num" />
-                  </>
-                )}
+                {showOldCol && <span className="tcer-gutter tcer-gutter-num" />}
+                {showNewCol && <span className="tcer-gutter tcer-gutter-num" />}
                 <span className="tcer-gutter tcer-gutter-sign" />
                 <span className="diff-code">{ln.path || ln.text}</span>
               </div>
@@ -366,15 +428,15 @@ export function DiffViewer({
 
           return (
             <div key={idx} className={rowClass}>
-              {hasLineNumbers && (
-                <>
-                  <span className="tcer-gutter tcer-gutter-num tcer-num">
-                    {oldNo}
-                  </span>
-                  <span className="tcer-gutter tcer-gutter-num tcer-num">
-                    {newNo}
-                  </span>
-                </>
+              {showOldCol && (
+                <span className="tcer-gutter tcer-gutter-num tcer-num">
+                  {oldNo}
+                </span>
+              )}
+              {showNewCol && (
+                <span className="tcer-gutter tcer-gutter-num tcer-num">
+                  {newNo}
+                </span>
               )}
               <span className="tcer-gutter tcer-gutter-sign">
                 {k === "hunk" || k === "meta" ? "" : prefix}

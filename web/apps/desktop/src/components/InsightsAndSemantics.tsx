@@ -25,6 +25,8 @@ import {
   VendorIcon,
   WaddingtonPhasePortrait,
   dominantModelId,
+  notifyToast,
+  prettifyHomePath,
   shortenModelId,
   type AnalyzedProjectDto,
   type Insight,
@@ -432,10 +434,15 @@ export function InsightsPanel({
       .applyProjectRule(codeDir, ruleTargetFile, ruleDraftMarkdown, true)
       .then((res) => {
         setRuleModalOpen(false);
-        setRuleSavedBanner(
+        const msg = res.already_present
+          ? `${res.target_file} 已包含相同规则章节，无需重复写入`
+          : `已成功写入 ${prettifyHomePath(res.target_path)}`;
+        setRuleSavedBanner(msg);
+        notifyToast(
           res.already_present
-            ? `${res.target_file} 已包含相同规则章节，无需重复写入`
-            : `已成功写入 ${res.target_path}`,
+            ? `${res.target_file} 已存在相同规则`
+            : `已写入 ${res.target_file}`,
+          "success",
         );
       })
       .catch((err) => setRuleError(String(err)))
@@ -548,7 +555,7 @@ export function InsightsPanel({
           </div>
 
           {insights.length > 0 && (
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <div className="pill-strip">
               {(
                 [
                   ["all", "全部", counts.all, undefined],
@@ -565,15 +572,8 @@ export function InsightsPanel({
                     <button
                       key={id}
                       type="button"
-                      className={`btn btn-sm ${active ? "btn-primary" : ""}`}
+                      className={`pill-btn ${active ? "pill-btn-active" : ""}`}
                       onClick={() => setFilterKind(id)}
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 5,
-                        padding: "3px 9px",
-                        fontSize: 11.5,
-                      }}
                     >
                       {dotColor && (
                         <span
@@ -587,9 +587,7 @@ export function InsightsPanel({
                         />
                       )}
                       <span>{lbl}</span>
-                      <span className="tcer-num" style={{ opacity: 0.85 }}>
-                        {cnt}
-                      </span>
+                      <span className="pill-count tcer-num">{cnt}</span>
                     </button>
                   );
                 })}
@@ -2463,20 +2461,24 @@ export function SemanticsAndDynamicsPanel({
           >
             <span>本地历史报告 ({savedReports.length})</span>
             {matchedCount > 0 && (
-              <div style={{ display: "flex", gap: 6 }}>
+              <div className="pill-strip">
                 <button
                   type="button"
-                  className={`btn btn-sm ${!onlySessionMatched ? "btn-primary" : ""}`}
+                  className={`pill-btn ${!onlySessionMatched ? "pill-btn-active" : ""}`}
                   onClick={() => setOnlySessionMatched(false)}
                 >
-                  全部报告 ({savedReports.length})
+                  <span>全部报告</span>
+                  <span className="pill-count tcer-num">
+                    {savedReports.length}
+                  </span>
                 </button>
                 <button
                   type="button"
-                  className={`btn btn-sm ${onlySessionMatched ? "btn-primary" : ""}`}
+                  className={`pill-btn ${onlySessionMatched ? "pill-btn-active" : ""}`}
                   onClick={() => setOnlySessionMatched(true)}
                 >
-                  当前匹配 ({matchedCount})
+                  <span>当前匹配</span>
+                  <span className="pill-count tcer-num">{matchedCount}</span>
                 </button>
               </div>
             )}
@@ -2547,7 +2549,7 @@ export function SemanticsAndDynamicsPanel({
                       <div style={{ display: "flex", gap: 6 }}>
                         <button
                           type="button"
-                          className={`btn btn-sm ${isSelected ? "btn-primary" : ""}`}
+                          className={`btn btn-sm ${isSelected ? "btn-subtle-accent" : ""}`}
                           onClick={() => setActiveSaved(r)}
                         >
                           {isSelected ? "当前展示中" : "加载报告"}

@@ -1883,8 +1883,13 @@ export function TranscriptReader({
                 : sub.cost_usd > 0
                   ? `$${sub.cost_usd.toFixed(3)}`
                   : "$0.00";
+            const shortMdl = sub.model ? shortenModelId(sub.model) : "";
+            const displayLabel =
+              sub.label && sub.label === sub.model
+                ? shortMdl || sub.label
+                : sub.label;
             const tipParts = [
-              `子代理 #${sIdx + 1}: ${sub.label}`,
+              `子代理 #${sIdx + 1}: ${displayLabel}`,
               sub.agent_type ? `角色/类型: ${sub.agent_type}` : "",
               sub.model ? `模型: ${sub.model}` : "",
               `用量: ${(sub.total_tokens / 1000).toFixed(1)}K tok  成本: ${costText}  轮次: ${sub.turns}  净增: ${sub.net_loc >= 0 ? `+${sub.net_loc}` : sub.net_loc} 行`,
@@ -1910,17 +1915,7 @@ export function TranscriptReader({
                   #{sIdx + 1}
                 </span>
                 {sub.agent_type && (
-                  <span
-                    style={{
-                      fontSize: 10,
-                      padding: "0 5px",
-                      borderRadius: 4,
-                      background: "rgba(56, 189, 248, 0.14)",
-                      color: "#7dd3fc",
-                    }}
-                  >
-                    {sub.agent_type}
-                  </span>
+                  <span className="subagent-role-pill">{sub.agent_type}</span>
                 )}
                 <span
                   style={{
@@ -1929,8 +1924,18 @@ export function TranscriptReader({
                     textOverflow: "ellipsis",
                   }}
                 >
-                  {sub.label}
+                  {displayLabel}
                 </span>
+                {shortMdl && displayLabel !== shortMdl && (
+                  <span
+                    style={{
+                      fontSize: 10.5,
+                      color: "var(--fg-muted)",
+                    }}
+                  >
+                    {shortMdl}
+                  </span>
+                )}
                 <span
                   className="tcer-num"
                   style={{ color: "var(--metric-cost)", fontSize: 11 }}

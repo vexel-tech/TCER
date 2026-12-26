@@ -8,6 +8,7 @@ import {
   SegmentedTabs,
   SourceBadge,
   SourceIcon,
+  prettifyHomePath,
   sourceDisplayName,
   type RealProjectRefRow,
   type RealProjectSummaryRow,
@@ -58,8 +59,12 @@ function formatWorkspaceLabel(display: string, key: string): {
   if (rawPath === title) {
     return { title, subtitle: null };
   }
-  const segs = rawPath.split(/[/\\]/).filter(Boolean);
-  const short = segs.length > 3 ? `…/${segs.slice(-3).join("/")}` : rawPath;
+  const homed = prettifyHomePath(rawPath);
+  if (homed.startsWith("~/")) {
+    return { title, subtitle: homed };
+  }
+  const segs = homed.split(/[/\\]/).filter(Boolean);
+  const short = segs.length > 3 ? `…/${segs.slice(-3).join("/")}` : homed;
   return { title, subtitle: short };
 }
 
@@ -1052,7 +1057,7 @@ export function RealProjectsView({
             <span style={{ fontWeight: 600, fontSize: 12.5 }}>
               跨源工作区明细表（点击列标题或右侧快捷按钮排序）
             </span>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <div className="pill-strip">
               {(
                 [
                   ["cost", "成本"],
@@ -1067,15 +1072,8 @@ export function RealProjectsView({
                   <button
                     key={field}
                     type="button"
-                    className={`btn btn-sm ${active ? "btn-primary" : ""}`}
+                    className={`pill-btn ${active ? "pill-btn-active" : ""}`}
                     onClick={() => toggleSort(field)}
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 3,
-                      padding: "2.5px 8px",
-                      fontSize: 11.5,
-                    }}
                   >
                     <span>{label}</span>
                     {active &&

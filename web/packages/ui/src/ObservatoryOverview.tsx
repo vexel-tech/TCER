@@ -153,6 +153,17 @@ function fmtUsd(v: number): string {
   return `${v < 0 ? "-" : ""}$${abs.toFixed(2)}`;
 }
 
+function fmtSmartDeltaPct(pct: number, pillMode = false): string {
+  if (pct >= 200) {
+    const mult = (1 + pct / 100).toFixed(1);
+    return pillMode ? `▲ ${mult}×` : `${mult}×`;
+  }
+  if (pillMode) {
+    return `${pct >= 0 ? "▲" : "▼"} ${Math.abs(pct).toFixed(0)}%`;
+  }
+  return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+}
+
 function insightChipTone(
   kind: string,
 ): "success" | "danger" | "warn" | "native" {
@@ -177,6 +188,8 @@ export function ObservatoryOverview({
   drillDownFilter,
   onClearDrillDown,
   contextAnatomy,
+  externalModelFilter,
+  onConsumeExternalModelFilter,
 }: {
   project: AnalyzedProjectDto;
   activeEnvelope: ReportEnvelopeDto;
@@ -192,6 +205,8 @@ export function ObservatoryOverview({
   drillDownFilter?: { indices: number[]; label: string } | null;
   onClearDrillDown?: () => void;
   contextAnatomy?: ContextBloatAnatomyDto | null;
+  externalModelFilter?: string | null;
+  onConsumeExternalModelFilter?: () => void;
 }) {
   // Linear Insights + Langfuse Unified Analytical Controls
   const [projMeasure, setProjMeasure] = useState<ProjectMeasure>("cost");
@@ -245,6 +260,14 @@ export function ObservatoryOverview({
     setCompareIdxB(null);
     setCompareOpen(false);
   }, [project.project_hash, project.n_sessions]);
+
+  useEffect(() => {
+    if (externalModelFilter) {
+      setModelFilter(externalModelFilter);
+      setCohortDim("model");
+      onConsumeExternalModelFilter?.();
+    }
+  }, [externalModelFilter, onConsumeExternalModelFilter]);
 
   const sourceCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -1859,6 +1882,7 @@ export function ObservatoryOverview({
             >
               {project.period_comparison.cost_delta_pct !== null && (
                 <span
+                  title={`成本环比 ${project.period_comparison.cost_delta_pct >= 0 ? "+" : ""}${project.period_comparison.cost_delta_pct.toFixed(1)}%`}
                   style={{
                     color:
                       project.period_comparison.cost_delta_pct <= 0
@@ -1867,12 +1891,12 @@ export function ObservatoryOverview({
                   }}
                 >
                   成本{" "}
-                  {project.period_comparison.cost_delta_pct >= 0 ? "+" : ""}
-                  {project.period_comparison.cost_delta_pct.toFixed(1)}%
+                  {fmtSmartDeltaPct(project.period_comparison.cost_delta_pct)}
                 </span>
               )}
               {project.period_comparison.net_loc_delta_pct !== null && (
                 <span
+                  title={`产出环比 ${project.period_comparison.net_loc_delta_pct >= 0 ? "+" : ""}${project.period_comparison.net_loc_delta_pct.toFixed(1)}%`}
                   style={{
                     color:
                       project.period_comparison.net_loc_delta_pct >= 0
@@ -1881,12 +1905,14 @@ export function ObservatoryOverview({
                   }}
                 >
                   产出{" "}
-                  {project.period_comparison.net_loc_delta_pct >= 0 ? "+" : ""}
-                  {project.period_comparison.net_loc_delta_pct.toFixed(1)}%
+                  {fmtSmartDeltaPct(
+                    project.period_comparison.net_loc_delta_pct,
+                  )}
                 </span>
               )}
               {project.period_comparison.tcer_delta_pct !== null && (
                 <span
+                  title={`TCER 环比 ${project.period_comparison.tcer_delta_pct >= 0 ? "+" : ""}${project.period_comparison.tcer_delta_pct.toFixed(1)}%`}
                   style={{
                     color:
                       project.period_comparison.tcer_delta_pct >= 0
@@ -1895,8 +1921,7 @@ export function ObservatoryOverview({
                   }}
                 >
                   TCER{" "}
-                  {project.period_comparison.tcer_delta_pct >= 0 ? "+" : ""}
-                  {project.period_comparison.tcer_delta_pct.toFixed(1)}%
+                  {fmtSmartDeltaPct(project.period_comparison.tcer_delta_pct)}
                 </span>
               )}
               {project.period_comparison.chr_delta_pt !== null && (
@@ -1946,10 +1971,13 @@ export function ObservatoryOverview({
                       ? "obs-kpi-pill-emerald"
                       : ""
                 }`}
-                title={`环比上一等长周期 (${project.period_comparison.prev_since} ~ ${project.period_comparison.prev_until}: ${fmtUsd(project.period_comparison.prev_cost_usd)})`}
+                title={`环比上一等长周期 (${project.period_comparison.prev_since} ~ ${project.period_comparison.prev_until}: ${fmtUsd(project.period_comparison.prev_cost_usd)}，变化 ${project.period_comparison.cost_delta_pct >= 0 ? "+" : ""}${project.period_comparison.cost_delta_pct.toFixed(1)}%)`}
               >
-                环比 {project.period_comparison.cost_delta_pct >= 0 ? "▲" : "▼"}{" "}
-                {Math.abs(project.period_comparison.cost_delta_pct).toFixed(0)}%
+                环比{" "}
+                {fmtSmartDeltaPct(
+                  project.period_comparison.cost_delta_pct,
+                  true,
+                )}
               </span>
             ) : isAggregate && costTrendPct !== null && !hasActiveProjFilter ? (
               <span
@@ -1960,9 +1988,9 @@ export function ObservatoryOverview({
                       ? "obs-kpi-pill-emerald"
                       : ""
                 }`}
-                title="近期半程单会话均摊成本相比前期半程的变化幅度"
+                title={`近期半程单会话均摊成本相比前期半程的变化幅度 (${costTrendPct >= 0 ? "+" : ""}${costTrendPct.toFixed(1)}%)`}
               >
-                {costTrendPct >= 0 ? "▲" : "▼"} {Math.abs(costTrendPct).toFixed(0)}%
+                {fmtSmartDeltaPct(costTrendPct, true)}
               </span>
             ) : (
               dv.cost_per_mt &&
@@ -2158,10 +2186,13 @@ export function ObservatoryOverview({
                       ? "obs-kpi-pill-amber"
                       : ""
                 }`}
-                title={`环比上一等长周期 (${project.period_comparison.prev_since} ~ ${project.period_comparison.prev_until}: TCER ${project.period_comparison.prev_tcer?.toFixed(1) ?? "-"})`}
+                title={`环比上一等长周期 (${project.period_comparison.prev_since} ~ ${project.period_comparison.prev_until}: TCER ${project.period_comparison.prev_tcer?.toFixed(1) ?? "-"}，变化 ${project.period_comparison.tcer_delta_pct >= 0 ? "+" : ""}${project.period_comparison.tcer_delta_pct.toFixed(1)}%)`}
               >
-                环比 {project.period_comparison.tcer_delta_pct >= 0 ? "▲" : "▼"}{" "}
-                {Math.abs(project.period_comparison.tcer_delta_pct).toFixed(0)}%
+                环比{" "}
+                {fmtSmartDeltaPct(
+                  project.period_comparison.tcer_delta_pct,
+                  true,
+                )}
               </span>
             ) : isAggregate && tcerTrendPct !== null && !hasActiveProjFilter ? (
               <span
@@ -2172,9 +2203,9 @@ export function ObservatoryOverview({
                       ? "obs-kpi-pill-amber"
                       : ""
                 }`}
-                title="近期半程聚合 TCER 相比前期半程的变化幅度"
+                title={`近期半程聚合 TCER 相比前期半程的变化幅度 (${tcerTrendPct >= 0 ? "+" : ""}${tcerTrendPct.toFixed(1)}%)`}
               >
-                {tcerTrendPct >= 0 ? "▲" : "▼"} {Math.abs(tcerTrendPct).toFixed(0)}%
+                {fmtSmartDeltaPct(tcerTrendPct, true)}
               </span>
             ) : (
               <span className="obs-kpi-pill obs-kpi-pill-amber">行/MT</span>

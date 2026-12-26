@@ -3335,6 +3335,18 @@ fn collect_claude_subagents_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn is_likely_raw_model_id(s: &str) -> bool {
+    let t = s.trim().to_ascii_lowercase();
+    (t.starts_with("claude-")
+        || t.starts_with("gpt-")
+        || t.starts_with("gemini-")
+        || t.starts_with("o1-")
+        || t.starts_with("o3-")
+        || t.starts_with("o4-")
+        || t.starts_with("deepseek-"))
+        && !t.contains(' ')
+}
+
 fn parse_agent_type_from_preview(preview: &str) -> Option<String> {
     for key in ["subagent_type", "agent_type", "TypeName", "role", "Role"] {
         if let Some(pos) = preview.find(key) {
@@ -3350,7 +3362,7 @@ fn parse_agent_type_from_preview(preview: &str) -> Option<String> {
                     .take_while(|&ch| ch != '"' && ch != ',' && ch != '\n' && ch != '}')
                     .collect();
                 let clean = token.trim();
-                if !clean.is_empty() {
+                if !clean.is_empty() && !is_likely_raw_model_id(clean) {
                     return Some(clean.to_string());
                 }
             }
@@ -3359,7 +3371,37 @@ fn parse_agent_type_from_preview(preview: &str) -> Option<String> {
     None
 }
 
-fn extract_parent_agent_calls(source: &str, path: &Path, session_id: Option<&str>) -> Vec<(Option<String>, String)> {
+fn extract_agent_role_and_title_from_json(v: &Value) -> (Option<String>, Option<String>) {
+    // Handle Antigravity `{ "Subagents": [ { "TypeName": ..., "Role": ..., "Prompt": ... } ] }`
+    if let Some(arr) = v.get("Subagents").and_then(|x| x.as_array()) {
+        if let Some(first) = arr.first() {
+            let (r, t) = extract_agent_role_and_title_from_json(first);
+            if r.is_some() || t.is_some() {
+                return (r, t);
+            }
+        }
+    }
+    let pick = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+                let clean = s.lines().next().unwrap_or("").trim();
+                if !clean.is_empty() && !is_likely_raw_model_id(clean) {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+        None
+    };
+    let role = pick(&["subagent_type", "agent_type", "TypeName", "agent"]);
+    let title = pick(&["description", "Role", "role", "title", "task", "prompt", "Prompt"]);
+    (role, title)
+}
+
+fn extract_parent_agent_calls(
+    source: &str,
+    path: &Path,
+    session_id: Option<&str>,
+) -> Vec<(Option<String>, String)> {
     let Ok(tr) = transcript::load_transcript(source, path, session_id, false, true, None) else {
         return Vec::new();
     };
@@ -3374,12 +3416,39 @@ fn extract_parent_agent_calls(source: &str, path: &Path, session_id: Option<&str
                             "Agent" | "Task" | "invoke_subagent" | "delegate_task"
                         )
                     {
-                        let role = c
-                            .detail
-                            .clone()
-                            .filter(|d| !d.trim().is_empty())
-                            .or_else(|| parse_agent_type_from_preview(&c.input_preview));
-                        let title = c.title.trim().to_string();
+                        let raw_input = if c.input_preview.chars().count() >= c.input_total_len {
+                            Some(c.input_preview.clone())
+                        } else {
+                            transcript::read_content(c.input_full.as_ref(), 64 * 1024)
+                                .or_else(|| Some(c.input_preview.clone()))
+                        };
+                        let (json_role, json_title) = raw_input
+                            .as_deref()
+                            .and_then(|txt| serde_json::from_str::<Value>(txt).ok())
+                            .map(|v| extract_agent_role_and_title_from_json(&v))
+                            .unwrap_or((None, None));
+
+                        let role = json_role
+                            .or_else(|| {
+                                c.detail
+                                    .clone()
+                                    .filter(|d| !d.trim().is_empty() && !is_likely_raw_model_id(d))
+                            })
+                            .or_else(|| {
+                                raw_input
+                                    .as_deref()
+                                    .and_then(parse_agent_type_from_preview)
+                            });
+                        let title = json_title
+                            .or_else(|| {
+                                let ct = c.title.trim();
+                                if !ct.is_empty() && !is_likely_raw_model_id(ct) {
+                                    Some(ct.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_default();
                         calls.push((role, title));
                     }
                 }
@@ -3435,9 +3504,14 @@ pub fn list_session_subagents_inner(
                 let agent_type = parent_hint.and_then(|(r, _)| r.clone());
                 let label = parent_hint
                     .map(|(_, t)| t.clone())
-                    .filter(|t| !t.is_empty() && t != "Agent" && t != "Task")
-                    .or(meta.title)
-                    .or(tr_title)
+                    .filter(|t| {
+                        !t.is_empty()
+                            && t != "Agent"
+                            && t != "Task"
+                            && !is_likely_raw_model_id(t)
+                    })
+                    .or_else(|| meta.title.filter(|t| !is_likely_raw_model_id(t)))
+                    .or_else(|| tr_title.filter(|t| !is_likely_raw_model_id(t)))
                     .or_else(|| first_prompt.clone())
                     .unwrap_or_else(|| format!("子代理 #{} ({})", idx + 1, stem));
                 let net_loc = loc_opt.map(|l| l.added - l.deleted).unwrap_or(0);

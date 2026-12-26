@@ -103,23 +103,116 @@ export function SourceBadge({
   );
 }
 
+export type ToastTone = "success" | "info" | "warn";
+
+interface ToastMessageItem {
+  id: number;
+  message: string;
+  tone: ToastTone;
+}
+
+let nextToastSeq = 1;
+const toastListeners = new Set<(item: ToastMessageItem) => void>();
+
+export function notifyToast(message: string, tone: ToastTone = "success"): void {
+  const clean = (message || "").trim();
+  if (!clean) return;
+  const item: ToastMessageItem = {
+    id: nextToastSeq++,
+    message: clean,
+    tone,
+  };
+  for (const fn of toastListeners) {
+    fn(item);
+  }
+}
+
+export function ToastHost() {
+  const [items, setItems] = useState<ToastMessageItem[]>([]);
+
+  useEffect(() => {
+    const onToast = (item: ToastMessageItem) => {
+      setItems((prev) => [...prev.slice(-2), item]);
+      window.setTimeout(() => {
+        setItems((prev) => prev.filter((x) => x.id !== item.id));
+      }, 2200);
+    };
+    toastListeners.add(onToast);
+    return () => {
+      toastListeners.delete(onToast);
+    };
+  }, []);
+
+  if (items.length === 0) return null;
+
+  return (
+    <div className="tcer-toast-host" aria-live="polite">
+      {items.map((t) => {
+        const dotColor =
+          t.tone === "warn"
+            ? "#f59e0b"
+            : t.tone === "info"
+              ? "#38bdf8"
+              : "#22c55e";
+        return (
+          <div key={t.id} className="tcer-toast-pill">
+            <span
+              className="tcer-toast-dot"
+              style={{ background: dotColor }}
+            />
+            <span>{t.message}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function Keycap({ children }: { children: React.ReactNode }) {
+  return <kbd className="tcer-kbd">{children}</kbd>;
+}
+
+/**
+ * Replaces noisy OS user/temp home prefixes (`/Users/foo/`, `/home/foo/`, `C:\Users\foo\`, `/tmp/*_home/`)
+ * with a crisp `~/` home shorthand for display while keeping full path available for tooltips.
+ */
+export function prettifyHomePath(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const norm = raw.trim().replace(/\\/g, "/");
+  return norm
+    .replace(/^\/tmp\/tcer_[A-Za-z0-9_]+_home(?=\/|$)/, "~")
+    .replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, "~")
+    .replace(/^[A-Za-z]:\/Users\/[^/]+(?=\/|$)/i, "~");
+}
+
 export function CopyButton({
   text,
   label = "复制",
   copiedLabel = "已复制",
+  toastMessage,
   className = "btn btn-sm",
 }: {
   text: string;
   label?: string;
   copiedLabel?: string;
+  toastMessage?: string;
   className?: string;
 }) {
   const [copied, setCopied] = useState(false);
-  const handleCopy = async () => {
+  const handleCopy = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const finish = () => {
+      setCopied(true);
+      notifyToast(
+        toastMessage ||
+          (label && label !== "复制" ? `已${label}` : "已复制到剪贴板"),
+        "success",
+      );
+      setTimeout(() => setCopied(false), 1600);
+    };
     try {
       await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      finish();
     } catch {
       const ta = document.createElement("textarea");
       ta.value = text;
@@ -127,8 +220,7 @@ export function CopyButton({
       ta.select();
       document.execCommand("copy");
       document.body.removeChild(ta);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      finish();
     }
   };
   return (

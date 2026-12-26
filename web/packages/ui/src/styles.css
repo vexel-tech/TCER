@@ -110,20 +110,27 @@ pre {
   font-family: var(--font-mono);
 }
 
-/* Custom slim scrollbars */
+/* Custom ultra-slim obsidian scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.13);
-  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.11);
+  border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.24);
+}
+
+button:focus-visible,
+[role="button"]:focus-visible,
+a:focus-visible {
+  outline: 1.5px solid rgba(96, 165, 250, 0.65);
+  outline-offset: 1px;
 }
 
 /* Custom dark checkboxes (eliminates jarring white OS squares) */
@@ -176,9 +183,23 @@ input[type="checkbox"]:checked::before {
   -webkit-user-select: none;
   color: var(--fg-muted);
   text-align: right;
-  padding-right: 10px;
-  min-width: 44px;
+  padding-right: 9px;
+  min-width: 40px;
   flex-shrink: 0;
+}
+
+.tcer-gutter-num {
+  font-size: 11px;
+  opacity: 0.72;
+  border-right: 1px solid rgba(255, 255, 255, 0.055);
+}
+
+.tcer-gutter-sign {
+  min-width: 20px;
+  text-align: center;
+  padding-right: 4px;
+  padding-left: 4px;
+  opacity: 0.85;
 }
 
 .metric-val-basic {
@@ -730,23 +751,38 @@ input[type="checkbox"]:checked::before {
 }
 
 .btn-primary {
-  background: #2563eb;
-  border-color: rgba(96, 165, 250, 0.45);
+  background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+  border-color: rgba(147, 197, 253, 0.38);
   color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 1px 2px rgba(0, 0, 0, 0.36);
 }
 .btn-primary:hover:not(:disabled) {
-  background: #1d4ed8;
-  border-color: rgba(147, 197, 253, 0.65);
+  background: linear-gradient(180deg, #4f8ff7 0%, #2b68ee 100%);
+  border-color: rgba(191, 219, 254, 0.6);
+}
+
+.btn-subtle-accent {
+  background: rgba(59, 130, 246, 0.11);
+  border-color: rgba(96, 165, 250, 0.26);
+  color: #93c5fd;
+}
+.btn-subtle-accent:hover:not(:disabled) {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.5);
+  color: #ffffff;
 }
 
 .btn-orch {
-  background: #0e7490;
-  border-color: rgba(34, 211, 238, 0.42);
+  background: linear-gradient(180deg, #0891b2 0%, #0e7490 100%);
+  border-color: rgba(34, 211, 238, 0.38);
   color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 1px 2px rgba(0, 0, 0, 0.34);
 }
 .btn-orch:hover:not(:disabled) {
-  background: #0891b2;
-  border-color: rgba(103, 232, 249, 0.6);
+  background: linear-gradient(180deg, #06b6d4 0%, #0891b2 100%);
+  border-color: rgba(103, 232, 249, 0.58);
 }
 
 .btn-danger {
@@ -804,10 +840,10 @@ input[type="checkbox"]:checked::before {
 .seg-tabs {
   display: inline-flex;
   align-items: center;
-  background: var(--bg-2);
+  background: var(--bg-1);
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  padding: 3px;
+  padding: 2.5px;
   gap: 2px;
 }
 
@@ -815,7 +851,7 @@ input[type="checkbox"]:checked::before {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 11px;
+  padding: 4.5px 11px;
   border-radius: 6px;
   border: none;
   background: transparent;
@@ -824,54 +860,77 @@ input[type="checkbox"]:checked::before {
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
   white-space: nowrap;
   user-select: none;
 }
 
 .seg-tab:hover {
   color: var(--fg-primary);
-  background: rgba(255, 255, 255, 0.03);
+  background: rgba(255, 255, 255, 0.035);
 }
 
 .seg-tab.active {
   background: var(--bg-4);
   color: var(--fg-white);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
-/* Compact quick-filter pills */
+/* Compact quick-filter pills (works both stretched in sidebar & inline in headers) */
 .pill-strip {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
-  background: var(--bg-2);
+  gap: 3px;
+  background: var(--bg-1);
   border: 1px solid var(--border-subtle);
   border-radius: 7px;
-  padding: 2px;
+  padding: 2.5px;
 }
 
 .pill-btn {
-  flex: 1;
+  flex: 1 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   border: none;
   background: transparent;
   color: var(--fg-secondary);
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
-  padding: 3.5px 6px;
+  padding: 3.5px 9px;
   border-radius: 5px;
   cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
   white-space: nowrap;
+  user-select: none;
 }
 
 .pill-btn:hover {
   color: var(--fg-primary);
+  background: rgba(255, 255, 255, 0.03);
 }
 
 .pill-btn.active {
   background: var(--bg-4);
+  color: var(--fg-white);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 1px 2px rgba(0, 0, 0, 0.32);
+}
+
+.pill-count {
+  font-size: 10.5px;
+  padding: 0 4.5px;
+  line-height: 15px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.075);
+  color: var(--fg-secondary);
+}
+
+.pill-btn.active .pill-count {
+  background: rgba(255, 255, 255, 0.14);
   color: var(--fg-white);
 }
 
@@ -3241,3 +3300,241 @@ input[type="checkbox"]:checked::before {
   color: var(--fg-secondary);
   line-height: 16px;
 }
+
+/* ==========================================================================
+   98-Point Tactile Polish: Floating Obsidian Toasts, Hardware Keycaps,
+   Model Frontier Analytical Footer & Subagent Role Pills
+   ========================================================================== */
+
+@keyframes wbToastSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.tcer-toast-host {
+  position: fixed;
+  right: 18px;
+  bottom: 36px;
+  z-index: 260;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 7px;
+  pointer-events: none;
+}
+
+.tcer-toast-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: rgba(21, 25, 34, 0.94);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55),
+    inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  color: var(--fg-white);
+  font-size: 12px;
+  font-weight: 500;
+  animation: wbToastSlideUp 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+  pointer-events: auto;
+}
+
+.tcer-toast-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.tcer-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: var(--bg-3);
+  border: 1px solid var(--border-default);
+  box-shadow: inset 0 -1.5px 0 rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.shortcut-section-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.shortcut-card {
+  background: rgba(255, 255, 255, 0.022);
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shortcut-card h4,
+.shortcut-card-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--fg-secondary);
+  letter-spacing: 0.02em;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.shortcut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+  color: var(--fg-primary);
+  padding: 2px 0;
+}
+
+.shortcut-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.guide-semantic-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.guide-swatch-card {
+  background: rgba(255, 255, 255, 0.024);
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.guide-swatch-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--fg-primary);
+}
+
+.guide-swatch-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.08);
+}
+
+.guide-swatch-card p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--fg-secondary);
+}
+
+@media (max-width: 680px) {
+  .shortcut-section-grid,
+  .guide-semantic-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Model Efficiency Frontier Bottom Analytical Summary Strip (Zero Dead Void) */
+.frontier-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 10px;
+  padding-top: 10px;
+  gap: 0;
+}
+
+.frontier-summary-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 10px;
+  min-width: 0;
+}
+
+.frontier-summary-cell:first-child {
+  padding-left: 2px;
+}
+
+.frontier-summary-cell + .frontier-summary-cell {
+  border-left: 1px solid var(--border-subtle);
+}
+
+.frontier-summary-label {
+  font-size: 10.5px;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.frontier-summary-val {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.frontier-summary-sub {
+  font-size: 11px;
+  color: var(--fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-role-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0.5px 6px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  letter-spacing: 0.01em;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+

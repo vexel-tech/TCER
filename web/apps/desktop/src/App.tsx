@@ -21,6 +21,8 @@ import {
   Keyboard,
   Layers,
   MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pin,
   RefreshCw,
   RotateCcw,
@@ -37,7 +39,9 @@ import {
   Drawer,
   EmptyState,
   ErrorBoundary,
+  Keycap,
   MeteringBadge,
+  Modal,
   ModelComparisonGrid,
   MultiSeriesLineChart,
   ObservatoryOverview,
@@ -45,10 +49,13 @@ import {
   SessionTrendChart,
   SourceBadge,
   SourceIcon,
+  ToastHost,
   TurnTimelineChart,
   VendorIcon,
   compactTelemetryNum,
   dominantModelId,
+  notifyToast,
+  prettifyHomePath,
   shortenModelId,
   sourceDisplayName,
   type AnalyzedProjectDto,
@@ -451,6 +458,12 @@ export function App() {
   const [exportOpen, setExportOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [pendingModelFilter, setPendingModelFilter] = useState<string | null>(
+    null,
+  );
   const [hiddenDrawerOpen, setHiddenDrawerOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{
     open: boolean;
@@ -468,10 +481,22 @@ export function App() {
     [pinnedWorkspaces],
   );
 
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      desktopApi.saveUiPrefs({ sidebar_collapsed: next }).catch(() => {});
+      return next;
+    });
+  }, []);
+
   const toggleWorkspaceSort = useCallback(() => {
     setWorkspaceSort((prev) => {
       const next = prev === "recent" ? "volume" : "recent";
       desktopApi.saveUiPrefs({ workspace_sort: next }).catch(() => {});
+      notifyToast(
+        next === "volume" ? "项目已按会话体量排序" : "项目已按最近活跃排序",
+        "info",
+      );
       return next;
     });
   }, []);
@@ -487,6 +512,10 @@ export function App() {
         : [...pinnedWorkspaces, ws.pinKey];
       setPinnedWorkspaces(next);
       desktopApi.saveUiPrefs({ pinned_workspaces: next }).catch(() => {});
+      notifyToast(
+        currently ? `已取消置顶 ${ws.baseName}` : `已置顶工作区 ${ws.baseName}`,
+        "info",
+      );
     },
     [pinnedWorkspaceSet, pinnedWorkspaces],
   );
@@ -495,6 +524,7 @@ export function App() {
     setLiveWatch((prev) => {
       const next = !prev;
       desktopApi.saveUiPrefs({ live_watch: next }).catch(() => {});
+      notifyToast(next ? "已开启实时跟随同步" : "已暂停实时跟随同步", "info");
       return next;
     });
   }, []);
@@ -703,6 +733,14 @@ export function App() {
         }
         if (typeof b.ui_prefs.live_watch === "boolean") {
           setLiveWatch(b.ui_prefs.live_watch);
+        }
+        if (
+          typeof (b.ui_prefs as Record<string, unknown>).sidebar_collapsed ===
+          "boolean"
+        ) {
+          setSidebarCollapsed(
+            Boolean((b.ui_prefs as Record<string, unknown>).sidebar_collapsed),
+          );
         }
         const savedRatio = Number(b.ui_prefs.sidebar_split_ratio);
         if (
@@ -1310,6 +1348,41 @@ export function App() {
     [since, applyQuickRange, analysis, route, nativeSource, refreshProjects],
   );
 
+  const handleJumpFromArtifact = useCallback(
+    (source: string, projectHint: string, sessionId: string) => {
+      if (sessionId) {
+        desktopApi
+          .globalSearch(sessionId, 12)
+          .then((res) => {
+            const hit =
+              res.sessions.find(
+                (s) => s.source === source && s.session_id === sessionId,
+              ) ?? res.sessions.find((s) => s.session_id === sessionId);
+            if (hit) {
+              handlePickGlobalSession(hit);
+              notifyToast("已跳转至对应会话工作区", "info");
+              return;
+            }
+            if (projectHint) {
+              handleOpenProjectFromRollup(source, projectHint);
+              notifyToast(`已打开所属项目 ${projectHint}`, "info");
+            }
+          })
+          .catch(() => {
+            if (projectHint) {
+              handleOpenProjectFromRollup(source, projectHint);
+            }
+          });
+        return;
+      }
+      if (projectHint) {
+        handleOpenProjectFromRollup(source, projectHint);
+        notifyToast(`已打开所属项目 ${projectHint}`, "info");
+      }
+    },
+    [handlePickGlobalSession, handleOpenProjectFromRollup],
+  );
+
   const handlePickGlobalFile = useCallback(
     (file: GlobalFileHitDto) => {
       if (since) {
@@ -1560,13 +1633,41 @@ export function App() {
     [chronoSessions],
   );
 
-  // Global keyboard ergonomics: Ctrl+K Command Palette, Ctrl+F Context Search, F5/Ctrl+R Refresh, Alt+Up/Down Session Stepping
+  // Global keyboard ergonomics: Ctrl+K Command Palette, Ctrl+B Sidebar Toggle, Ctrl+F Context Search, ? Shortcuts Modal, F5/Ctrl+R Refresh, Alt+Up/Down Session Stepping
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
         return;
+      }
+      if (
+        showExplorer &&
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "b"
+      ) {
+        e.preventDefault();
+        toggleSidebarCollapsed();
+        return;
+      }
+      if (
+        e.key === "?" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        const activeEl = document.activeElement as HTMLElement | null;
+        const tag = activeEl?.tagName ?? "";
+        if (
+          tag !== "INPUT" &&
+          tag !== "TEXTAREA" &&
+          tag !== "SELECT" &&
+          !activeEl?.isContentEditable
+        ) {
+          e.preventDefault();
+          setShortcutsOpen((v) => !v);
+          return;
+        }
       }
       if (
         showExplorer &&
@@ -1595,6 +1696,9 @@ export function App() {
           return;
         }
         e.preventDefault();
+        if (sidebarCollapsed) {
+          toggleSidebarCollapsed();
+        }
         if (
           activeEl &&
           projectPaneRef.current &&
@@ -1637,6 +1741,8 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [
     showExplorer,
+    sidebarCollapsed,
+    toggleSidebarCollapsed,
     visibleSessions,
     activeSource,
     selectedRef,
@@ -1714,6 +1820,25 @@ export function App() {
     [isOrchView, analysis?.models.length],
   );
 
+  // Alt+1..7 instantaneous stage sub-view tab switching
+  useEffect(() => {
+    const onTabKey = (e: KeyboardEvent) => {
+      if (!showExplorer || !analysis || !e.altKey || e.ctrlKey || e.metaKey) {
+        return;
+      }
+      if (/^[1-7]$/.test(e.key)) {
+        const idx = Number(e.key) - 1;
+        const target = stageTabs[idx];
+        if (target) {
+          e.preventDefault();
+          setStageTab(target.id);
+        }
+      }
+    };
+    window.addEventListener("keydown", onTabKey);
+    return () => window.removeEventListener("keydown", onTabKey);
+  }, [showExplorer, analysis, stageTabs]);
+
   // Enriched Dynamic CommandPalette items: Workbench Tabs, Active Sessions, Loaded Workspaces, Sources & Global Tools
   const commands: CommandItem[] = useMemo(() => {
     const list: CommandItem[] = [];
@@ -1741,11 +1866,12 @@ export function App() {
           onRun: () => handleJumpToT3Origin(activeT3Origin),
         });
       }
-      for (const tab of stageTabs) {
+      stageTabs.forEach((tab, idx) => {
         list.push({
           id: `tab-${tab.id}`,
           group: "视图页签",
           label: `切换视图：${tab.label}`,
+          shortcut: `Alt+${idx + 1}`,
           hint: stageTab === tab.id ? "当前页签" : undefined,
           onRun: () => {
             if (!showExplorer) {
@@ -1758,7 +1884,7 @@ export function App() {
             setStageTab(tab.id);
           },
         });
-      }
+      });
     }
 
     // 2. Global Navigation & Tools
@@ -1808,6 +1934,26 @@ export function App() {
         group: "工具",
         label: "打开「工作周报」",
         onRun: () => setRoute("weekly"),
+      },
+      {
+        id: "act-toggle-sidebar",
+        group: "布局与帮助",
+        label: sidebarCollapsed ? "展开左侧目录栏" : "折叠左侧目录栏（全宽画布）",
+        shortcut: "Ctrl+B",
+        onRun: () => toggleSidebarCollapsed(),
+      },
+      {
+        id: "act-shortcuts-modal",
+        group: "布局与帮助",
+        label: "查看键盘快捷键与高效操作速查",
+        shortcut: "?",
+        onRun: () => setShortcutsOpen(true),
+      },
+      {
+        id: "act-metering-guide",
+        group: "布局与帮助",
+        label: "查看 TCER 计量口径与颜色语义指南",
+        onRun: () => setGuideOpen(true),
       },
       {
         id: "act-toggle-live",
@@ -1952,6 +2098,8 @@ export function App() {
     stageTabs,
     stageTab,
     showExplorer,
+    sidebarCollapsed,
+    toggleSidebarCollapsed,
     liveWatch,
     toggleLiveWatch,
     refreshProjects,
@@ -2113,7 +2261,7 @@ export function App() {
         </aside>
 
         {/* Zone 2: Context Explorer Sidebar */}
-        {showExplorer && (
+        {showExplorer && !sidebarCollapsed && (
           <>
             <aside className="wb-sidebar" style={{ width: sidebarWidth }}>
               <div className="wb-sidebar-header">
@@ -2886,6 +3034,24 @@ export function App() {
                     overflow: "hidden",
                   }}
                 >
+                  <button
+                    type="button"
+                    className={`icon-btn ${sidebarCollapsed ? "active" : ""}`}
+                    title={
+                      sidebarCollapsed
+                        ? "展开左侧项目与会话目录栏 (Ctrl+B)"
+                        : "折叠左侧目录栏以释放全宽画布 (Ctrl+B)"
+                    }
+                    onClick={toggleSidebarCollapsed}
+                    style={{ flexShrink: 0 }}
+                  >
+                    {sidebarCollapsed ? (
+                      <PanelLeftOpen size={14} />
+                    ) : (
+                      <PanelLeftClose size={14} />
+                    )}
+                  </button>
+
                   {analysis && activeEnvelope ? (
                     <>
                       {selectedSessionIdx !== null ? (
@@ -2900,7 +3066,7 @@ export function App() {
                         activeWorkspace.distinctIcons.length > 1 ? (
                         <span
                           className="ws-source-stack"
-                          title={`物理工作区聚合来源：${activeWorkspace.distinctIcons.map((ic) => ic.label).join(" / ")}${analysis.code_dir ? `\n${analysis.code_dir}` : ""}`}
+                          title={`物理工作区聚合来源：${activeWorkspace.distinctIcons.map((ic) => ic.label).join(" / ")}${analysis.code_dir ? `\n${prettifyHomePath(analysis.code_dir)}` : ""}`}
                         >
                           {activeWorkspace.distinctIcons
                             .slice(0, 5)
@@ -2929,7 +3095,7 @@ export function App() {
                           iconKey={analysis.icon_key}
                           label={
                             analysis.code_dir
-                              ? `${sourceDisplayName(analysis.source, analysis.icon_key)}\n${analysis.code_dir}`
+                              ? `${sourceDisplayName(analysis.source, analysis.icon_key)}\n${prettifyHomePath(analysis.code_dir)}`
                               : sourceDisplayName(
                                   analysis.source,
                                   analysis.icon_key,
@@ -3238,6 +3404,10 @@ export function App() {
                           contextAnatomy={
                             selectedSessionIdx !== null ? contextAnatomy : null
                           }
+                          externalModelFilter={pendingModelFilter}
+                          onConsumeExternalModelFilter={() =>
+                            setPendingModelFilter(null)
+                          }
                         />
                       )}
 
@@ -3255,6 +3425,15 @@ export function App() {
                               ? activeEnvelope.report.usage.models
                               : undefined
                           }
+                          onSelectModel={(modelId) => {
+                            setPendingModelFilter(modelId);
+                            setSelectedSessionIdx(null);
+                            setStageTab("overview");
+                            notifyToast(
+                              `已按模型筛选：${prettyShortModel(modelId) || modelId}`,
+                              "info",
+                            );
+                          }}
                         />
                       )}
 
@@ -3691,8 +3870,12 @@ export function App() {
                   />
                 )}
                 {route === "termbase" && <TermbaseView />}
-                {route === "artifacts" && <ArtifactsView />}
-                {route === "weekly" && <WeeklyView />}
+                {route === "artifacts" && (
+                  <ArtifactsView onJumpToSession={handleJumpFromArtifact} />
+                )}
+                {route === "weekly" && (
+                  <WeeklyView onOpenProject={handleOpenProjectFromRollup} />
+                )}
               </ErrorBoundary>
             </div>
           )}
@@ -3736,7 +3919,9 @@ export function App() {
                   alignItems: "center",
                   gap: 6,
                 }}
-                title={analysis.code_dir || analysis.project_hash}
+                title={prettifyHomePath(
+                  analysis.code_dir || analysis.project_hash,
+                )}
               >
                 <SourceIcon
                   source={
@@ -3862,28 +4047,40 @@ export function App() {
               隐藏 {hiddenEntries.length}
             </button>
           )}
-          <span
+          <button
+            type="button"
+            className="btn-ghost"
+            title="键盘快捷键与高效操作速查 (?)"
             style={{
+              border: "none",
+              padding: "2px 6px",
+              borderRadius: 4,
               display: "inline-flex",
               alignItems: "center",
               color: "var(--fg-muted)",
-              cursor: "help",
+              cursor: "pointer",
             }}
-            title="快捷键：Ctrl+K 命令面板 | Ctrl+F 搜索 | Alt+↑↓ 切换会话 | F5 刷新"
+            onClick={() => setShortcutsOpen(true)}
           >
             <Keyboard size={13} />
-          </span>
-          <span
+          </button>
+          <button
+            type="button"
+            className="btn-ghost"
+            title="TCER 计量口径与颜色语义指南"
             style={{
+              border: "none",
+              padding: "2px 6px",
+              borderRadius: 4,
               display: "inline-flex",
               alignItems: "center",
               color: "var(--fg-muted)",
-              cursor: "help",
+              cursor: "pointer",
             }}
-            title="白色数值为本地实测真值；琥珀色数值含参考基准；鼠标悬停任意卡片查看完整公式与口径"
+            onClick={() => setGuideOpen(true)}
           >
             <HelpCircle size={13} />
-          </span>
+          </button>
           <button
             type="button"
             className="btn-ghost tcer-num"
@@ -3928,6 +4125,234 @@ export function App() {
       />
 
       <UpdateModal open={updateOpen} onClose={() => setUpdateOpen(false)} />
+
+      {/* Keyboard Shortcuts & Power Operations Cheat Sheet Modal */}
+      <Modal
+        open={shortcutsOpen}
+        title="键盘快捷键与高效操作速查"
+        onClose={() => setShortcutsOpen(false)}
+        large
+        footer={
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setShortcutsOpen(false)}
+          >
+            关闭
+          </button>
+        }
+      >
+        <div className="shortcut-section-grid">
+          <div className="shortcut-card">
+            <h4>全局导航与布局</h4>
+            <div className="shortcut-row">
+              <span>打开全局跨源搜索与命令面板</span>
+              <span style={{ display: "inline-flex", gap: 4 }}>
+                <Keycap>Ctrl</Keycap>
+                <Keycap>K</Keycap>
+              </span>
+            </div>
+            <div className="shortcut-row">
+              <span>折叠 / 展开左侧目录栏（全宽画布）</span>
+              <span style={{ display: "inline-flex", gap: 4 }}>
+                <Keycap>Ctrl</Keycap>
+                <Keycap>B</Keycap>
+              </span>
+            </div>
+            <div className="shortcut-row">
+              <span>刷新当前本地会话目录</span>
+              <Keycap>F5</Keycap>
+            </div>
+            <div className="shortcut-row">
+              <span>唤起本快捷键速查卡片</span>
+              <Keycap>?</Keycap>
+            </div>
+          </div>
+
+          <div className="shortcut-card">
+            <h4>侧栏与跨源检索</h4>
+            <div className="shortcut-row">
+              <span>聚焦项目或会话过滤搜索框</span>
+              <span style={{ display: "inline-flex", gap: 4 }}>
+                <Keycap>Ctrl</Keycap>
+                <Keycap>F</Keycap>
+              </span>
+            </div>
+            <div className="shortcut-row">
+              <span>上 / 下快速步进切换会话</span>
+              <span style={{ display: "inline-flex", gap: 4 }}>
+                <Keycap>Alt</Keycap>
+                <Keycap>↑ / ↓</Keycap>
+              </span>
+            </div>
+            <div className="shortcut-row">
+              <span>拖拽侧栏分割线后双击</span>
+              <Keycap>恢复默认比例</Keycap>
+            </div>
+            <div className="shortcut-row">
+              <span>点击侧栏图钉或排序按钮</span>
+              <Keycap>置顶 / 切体量排序</Keycap>
+            </div>
+          </div>
+
+          <div className="shortcut-card">
+            <h4>舞台页签与深度对比</h4>
+            <div className="shortcut-row">
+              <span>瞬切舞台子页签（概览 / 模型 / 趋势…）</span>
+              <span className="shortcut-keys">
+                <Keycap>Alt</Keycap>
+                <Keycap>1~7</Keycap>
+              </span>
+            </div>
+            <div className="shortcut-row">
+              <span>双会话并排效能与成本曲线对比</span>
+              <Keycap>点选两行 A/B</Keycap>
+            </div>
+            <div className="shortcut-row">
+              <span>按单模型筛选概览工作台</span>
+              <Keycap>点击模型行或气泡</Keycap>
+            </div>
+            <div className="shortcut-row">
+              <span>框选局部时间或回合峰值刷选</span>
+              <Keycap>拖拽脉搏条</Keycap>
+            </div>
+          </div>
+
+          <div className="shortcut-card">
+            <h4>转录取证与跨页联动</h4>
+            <div className="shortcut-row">
+              <span>跨工作区输入文件名直达编辑回合</span>
+              <span className="shortcut-keys">
+                <Keycap>Ctrl</Keycap>
+                <Keycap>K</Keycap>
+              </span>
+            </div>
+            <div className="shortcut-row">
+              <span>独立拆解折叠子代理对话轨迹</span>
+              <Keycap>点击执行拓扑芯片</Keycap>
+            </div>
+            <div className="shortcut-row">
+              <span>复制代码块或新建/修改补丁</span>
+              <Keycap>自动剥离行号</Keycap>
+            </div>
+            <div className="shortcut-row">
+              <span>关闭任意弹窗或抽屉面板</span>
+              <Keycap>Esc</Keycap>
+            </div>
+          </div>
+        </div>
+      </Modal>
+
+      {/* TCER Metering Semantics & Color Guide Modal */}
+      <Modal
+        open={guideOpen}
+        title="TCER 计量口径与颜色语义指南"
+        onClose={() => setGuideOpen(false)}
+        large
+        footer={
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setGuideOpen(false)}
+          >
+            明白了
+          </button>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+          <div>
+            <div
+              style={{
+                fontSize: 12,
+                fontWeight: 600,
+                color: "var(--fg-secondary)",
+                marginBottom: 8,
+              }}
+            >
+              1. 数值与徽标颜色语义（严格区分实测真值与拟合参考）
+            </div>
+            <div className="guide-semantic-grid">
+              <div className="guide-swatch-card">
+                <div className="guide-swatch-head">
+                  <span
+                    className="guide-swatch-dot"
+                    style={{ background: "#f3f4f6" }}
+                  />
+                  <span style={{ color: "#f3f4f6" }}>纯白真值 (Basic)</span>
+                </div>
+                <p>
+                  100% 来自本地会话原始日志回放的物理实测值（Token、净增代码行、逐模型真实成本、缓存命中率）。拿不准的字段宁可显示「不适用」或「-」，绝不编造。
+                </p>
+              </div>
+
+              <div className="guide-swatch-card">
+                <div className="guide-swatch-head">
+                  <span
+                    className="guide-swatch-dot"
+                    style={{ background: "#eab308" }}
+                  />
+                  <span style={{ color: "#eab308" }}>琥珀参考 (Compound)</span>
+                </div>
+                <p>
+                  含参考基准或复合比率的效率指标（如 TCER = 每百万计费 Token 净增代码行、效率衰减比），受任务类型（功能创建 / 维护调试 / 探索问答）影响，供横向对照参考。
+                </p>
+              </div>
+
+              <div className="guide-swatch-card">
+                <div className="guide-swatch-head">
+                  <span
+                    className="guide-swatch-dot"
+                    style={{ background: "#10b981" }}
+                  />
+                  <span style={{ color: "#6ee7b7" }}>反事实缓存净省</span>
+                </div>
+                <p>
+                  对比「假设所有上下文均按无缓存标准输入单价计费」的反事实账单，精确扣除缓存写入溢价（含 1h TTL +60% 溢价）后的真实净省美元金额。
+                </p>
+              </div>
+
+              <div className="guide-swatch-card">
+                <div className="guide-swatch-head">
+                  <span
+                    className="guide-swatch-dot"
+                    style={{ background: "#06b6d4" }}
+                  />
+                  <span style={{ color: "#67e8f9" }}>双平面强关联去重</span>
+                </div>
+                <p>
+                  编排流（T3 Code）委派本地原生工具执行时，项目聚合与周报通过强会话指纹自动核销重叠 Token 与成本；口径分歧会话（divergent）单列提示，绝不盲扣。
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+              gap: 10,
+            }}
+          >
+            <div className="guide-swatch-card">
+              <div className="guide-swatch-head">
+                <span>2. 纯离线代码产出回放（零 Git 依赖）</span>
+              </div>
+              <p>
+                代码净增行仅由会话内已被成功执行的编辑/写入工具回放计算（报错调用自动剔除）；首次覆盖未知旧文件时标记首写未知并在后续 originalFile 到达时自动回溯修正；子代理成本与产出完整折叠并入父会话。
+              </p>
+            </div>
+
+            <div className="guide-swatch-card">
+              <div className="guide-swatch-head">
+                <span>3. 零后台联网与双重外发门禁</span>
+              </div>
+              <p>
+                TCER 启动、多源扫描、实时跟随与离线诊断全程零网络请求。仅当您主动点击「团队上传」或「LLM / Jev 语义解读」时，才会在明文载荷确认框经您二次确认后发起单次请求。
+              </p>
+            </div>
+          </div>
+        </div>
+      </Modal>
 
       <DeleteModal
         open={deleteTarget.open}
@@ -3991,12 +4416,13 @@ export function App() {
                       <td className="num">
                         <button
                           type="button"
-                          className="btn btn-sm btn-primary"
+                          className="btn btn-sm btn-subtle-accent"
                           onClick={() => {
                             desktopApi
                               .unhideSession(h.source, h.key)
                               .then((next) => {
                                 setHiddenEntries(next);
+                                notifyToast("已恢复隐藏记录", "success");
                                 refreshProjects(activeSource, selectedRef);
                                 if (watchedRefs.length > 0) {
                                   runAnalyzeRefs(watchedRefs, {
@@ -4018,6 +4444,8 @@ export function App() {
           </div>
         )}
       </Drawer>
+
+      <ToastHost />
     </div>
   );
 }

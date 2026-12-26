@@ -1,12 +1,15 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpRight,
   Calendar,
   ChevronDown,
   ChevronRight,
   Clock,
+  ExternalLink,
   FileText,
+  Info,
   Layers,
   Plus,
   RefreshCw,
@@ -26,6 +29,8 @@ import {
   SourceBadge,
   SourceIcon,
   VendorIcon,
+  notifyToast,
+  prettifyHomePath,
   shortenModelId,
   sourceDisplayName,
   type Artifact,
@@ -470,8 +475,11 @@ export function TermbaseView() {
               flexWrap: "wrap",
             }}
           >
-            <span>
-              本地存储：<span className="tcer-mono">{bundle?.path || "-"}</span>
+            <span title={bundle?.path || undefined}>
+              本地存储：
+              <span className="tcer-mono">
+                {bundle?.path ? prettifyHomePath(bundle.path) : "-"}
+              </span>
             </span>
             <span className="tcer-num">共 {allTerms.length} 个标准词条</span>
           </div>
@@ -483,6 +491,7 @@ export function TermbaseView() {
             onClick={async () => {
               const res = await desktopApi.exportTermbaseMarkdown();
               triggerBrowserDownload(res.filename, res.mime_type, res.content);
+              notifyToast("已导出术语库 Markdown", "success");
             }}
           >
             导出 Markdown 术语表
@@ -689,60 +698,55 @@ export function TermbaseView() {
             style={{
               display: "flex",
               alignItems: "center",
-              gap: 6,
+              gap: 8,
               flexWrap: "wrap",
             }}
           >
-            {(
-              [
-                ["all", "全部状态", statusCounts.all],
-                ["active", "生效", statusCounts.active],
-                ["draft", "草稿", statusCounts.draft],
-                ["deprecated", "已废弃", statusCounts.deprecated],
-              ] as [string, string, number][]
-            )
-              .filter(([k, , cnt]) => k === "all" || cnt > 0)
-              .map(([k, lbl, cnt]) => (
-                <button
-                  key={`st-${k}`}
-                  type="button"
-                  className={`btn btn-sm ${statusFilter === k ? "btn-primary" : ""}`}
-                  style={{ padding: "2.5px 8px", fontSize: 11.5 }}
-                  onClick={() => setStatusFilter(k)}
-                >
-                  {lbl} <span className="tcer-num">{cnt}</span>
-                </button>
-              ))}
+            <div className="pill-strip">
+              {(
+                [
+                  ["all", "全部状态", statusCounts.all],
+                  ["active", "生效", statusCounts.active],
+                  ["draft", "草稿", statusCounts.draft],
+                  ["deprecated", "已废弃", statusCounts.deprecated],
+                ] as [string, string, number][]
+              )
+                .filter(([k, , cnt]) => k === "all" || cnt > 0)
+                .map(([k, lbl, cnt]) => (
+                  <button
+                    key={`st-${k}`}
+                    type="button"
+                    className={`pill-btn ${statusFilter === k ? "pill-btn-active" : ""}`}
+                    onClick={() => setStatusFilter(k)}
+                  >
+                    <span>{lbl}</span>
+                    <span className="pill-count tcer-num">{cnt}</span>
+                  </button>
+                ))}
+            </div>
 
-            <span
-              style={{
-                width: 1,
-                height: 16,
-                background: "var(--border-default)",
-                margin: "0 4px",
-              }}
-            />
-
-            {(
-              [
-                ["all", "全部层级", layerCounts.all],
-                ["mechanics", "机制层", layerCounts.mechanics],
-                ["dynamics", "动态层", layerCounts.dynamics],
-                ["aesthetics", "体验层", layerCounts.aesthetics],
-              ] as [string, string, number][]
-            )
-              .filter(([k, , cnt]) => k === "all" || cnt > 0)
-              .map(([k, lbl, cnt]) => (
-                <button
-                  key={`ly-${k}`}
-                  type="button"
-                  className={`btn btn-sm ${layerFilter === k ? "btn-primary" : ""}`}
-                  style={{ padding: "2.5px 8px", fontSize: 11.5 }}
-                  onClick={() => setLayerFilter(k)}
-                >
-                  {lbl} <span className="tcer-num">{cnt}</span>
-                </button>
-              ))}
+            <div className="pill-strip">
+              {(
+                [
+                  ["all", "全部层级", layerCounts.all],
+                  ["mechanics", "机制层", layerCounts.mechanics],
+                  ["dynamics", "动态层", layerCounts.dynamics],
+                  ["aesthetics", "体验层", layerCounts.aesthetics],
+                ] as [string, string, number][]
+              )
+                .filter(([k, , cnt]) => k === "all" || cnt > 0)
+                .map(([k, lbl, cnt]) => (
+                  <button
+                    key={`ly-${k}`}
+                    type="button"
+                    className={`pill-btn ${layerFilter === k ? "pill-btn-active" : ""}`}
+                    onClick={() => setLayerFilter(k)}
+                  >
+                    <span>{lbl}</span>
+                    <span className="pill-count tcer-num">{cnt}</span>
+                  </button>
+                ))}
+            </div>
           </div>
 
           <div style={{ position: "relative" }}>
@@ -1681,7 +1685,15 @@ function prettifyArtifactProject(rawProject: string): {
 
 type ArtifactSortField = "mtime" | "size";
 
-export function ArtifactsView() {
+export function ArtifactsView({
+  onJumpToSession,
+}: {
+  onJumpToSession?: (
+    source: string,
+    projectHint: string,
+    sessionId: string,
+  ) => void;
+} = {}) {
   const [items, setItems] = useState<Artifact[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState("");
@@ -1696,7 +1708,7 @@ export function ArtifactsView() {
     setSelected(a);
     if (a.count > 1) {
       setPreview(
-        `# 系统运行归档目录\n\n- **目录路径**：\`${a.path}\`\n- **聚合文件数**：${a.count} 个文件\n- **合计大小**：${fmtBytes(a.size)}\n- **最近更新**：${fmtMtimeNs(a.mtime_ns)}\n\n该条目为自动折叠的运行时归档子目录，避免海量分块日志淹没核心设计文档。`,
+        `# 系统运行归档目录\n\n- **目录路径**：\`${prettifyHomePath(a.path)}\`\n- **聚合文件数**：${a.count} 个文件\n- **合计大小**：${fmtBytes(a.size)}\n- **最近更新**：${fmtMtimeNs(a.mtime_ns)}\n\n该条目为自动折叠的运行时归档子目录，避免海量分块日志淹没核心设计文档。`,
       );
       return;
     }
@@ -1826,36 +1838,36 @@ export function ArtifactsView() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
-            <button
-              type="button"
-              className={`btn btn-sm ${sortBy === "mtime" ? "btn-primary" : ""}`}
-              onClick={() => toggleSort("mtime")}
-              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-            >
-              <Clock size={12} />
-              <span>更新时间</span>
-              {sortBy === "mtime" &&
-                (sortDir === "desc" ? (
-                  <ArrowDown size={11} />
-                ) : (
-                  <ArrowUp size={11} />
-                ))}
-            </button>
-            <button
-              type="button"
-              className={`btn btn-sm ${sortBy === "size" ? "btn-primary" : ""}`}
-              onClick={() => toggleSort("size")}
-              style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-            >
-              <FileText size={12} />
-              <span>文件大小</span>
-              {sortBy === "size" &&
-                (sortDir === "desc" ? (
-                  <ArrowDown size={11} />
-                ) : (
-                  <ArrowUp size={11} />
-                ))}
-            </button>
+            <div className="pill-strip">
+              <button
+                type="button"
+                className={`pill-btn ${sortBy === "mtime" ? "pill-btn-active" : ""}`}
+                onClick={() => toggleSort("mtime")}
+              >
+                <Clock size={12} />
+                <span>更新时间</span>
+                {sortBy === "mtime" &&
+                  (sortDir === "desc" ? (
+                    <ArrowDown size={11} />
+                  ) : (
+                    <ArrowUp size={11} />
+                  ))}
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${sortBy === "size" ? "pill-btn-active" : ""}`}
+                onClick={() => toggleSort("size")}
+              >
+                <FileText size={12} />
+                <span>文件大小</span>
+                {sortBy === "size" &&
+                  (sortDir === "desc" ? (
+                    <ArrowDown size={11} />
+                  ) : (
+                    <ArrowUp size={11} />
+                  ))}
+              </button>
+            </div>
             <button
               type="button"
               className="btn btn-sm"
@@ -1875,68 +1887,55 @@ export function ArtifactsView() {
             style={{
               display: "flex",
               alignItems: "center",
-              gap: 6,
+              gap: 8,
               flexWrap: "wrap",
               paddingTop: 6,
               borderTop: "1px solid var(--border-subtle)",
             }}
           >
-            <button
-              type="button"
-              className={`btn btn-sm ${sourceFilter === "all" ? "btn-primary" : ""}`}
-              style={{ padding: "2.5px 8px", fontSize: 11.5 }}
-              onClick={() => setSourceFilter("all")}
-            >
-              全部来源 <span className="tcer-num">{items.length}</span>
-            </button>
-            {sourceOptions.map(([src, cnt]) => (
+            <div className="pill-strip">
               <button
-                key={`src-${src}`}
                 type="button"
-                className={`btn btn-sm ${sourceFilter === src ? "btn-primary" : ""}`}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                  padding: "2.5px 8px",
-                  fontSize: 11.5,
-                }}
-                onClick={() => setSourceFilter(src)}
+                className={`pill-btn ${sourceFilter === "all" ? "pill-btn-active" : ""}`}
+                onClick={() => setSourceFilter("all")}
               >
-                <SourceIcon source={src} size={13} />
-                <span>{sourceDisplayName(src)}</span>
-                <span className="tcer-num">{cnt}</span>
+                <span>全部来源</span>
+                <span className="pill-count tcer-num">{items.length}</span>
               </button>
-            ))}
+              {sourceOptions.map(([src, cnt]) => (
+                <button
+                  key={`src-${src}`}
+                  type="button"
+                  className={`pill-btn ${sourceFilter === src ? "pill-btn-active" : ""}`}
+                  onClick={() => setSourceFilter(src)}
+                >
+                  <SourceIcon source={src} size={13} />
+                  <span>{sourceDisplayName(src)}</span>
+                  <span className="pill-count tcer-num">{cnt}</span>
+                </button>
+              ))}
+            </div>
 
-            <span
-              style={{
-                width: 1,
-                height: 16,
-                background: "var(--border-default)",
-                margin: "0 4px",
-              }}
-            />
-
-            <button
-              type="button"
-              className={`btn btn-sm ${kindFilter === "all" ? "btn-primary" : ""}`}
-              style={{ padding: "2.5px 8px", fontSize: 11.5 }}
-              onClick={() => setKindFilter("all")}
-            >
-              全部类型
-            </button>
-            {kindOptions.map(([k, cnt]) => (
+            <div className="pill-strip">
               <button
-                key={`kind-${k}`}
                 type="button"
-                className={`btn btn-sm ${kindFilter === k ? "btn-primary" : ""}`}
-                style={{ padding: "2.5px 8px", fontSize: 11.5 }}
-                onClick={() => setKindFilter(k)}
+                className={`pill-btn ${kindFilter === "all" ? "pill-btn-active" : ""}`}
+                onClick={() => setKindFilter("all")}
               >
-                {artifactKindLabel(k)} <span className="tcer-num">{cnt}</span>
+                <span>全部类型</span>
               </button>
-            ))}
+              {kindOptions.map(([k, cnt]) => (
+                <button
+                  key={`kind-${k}`}
+                  type="button"
+                  className={`pill-btn ${kindFilter === k ? "pill-btn-active" : ""}`}
+                  onClick={() => setKindFilter(k)}
+                >
+                  <span>{artifactKindLabel(k)}</span>
+                  <span className="pill-count tcer-num">{cnt}</span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
       </div>
@@ -1983,10 +1982,10 @@ export function ArtifactsView() {
                     (a.session_id ? a.session_id.slice(0, 12) : "-");
                   const hoverTip = [
                     projInfo.fullPathHint
-                      ? `项目路径：${projInfo.fullPathHint}`
+                      ? `项目路径：${prettifyHomePath(projInfo.fullPathHint)}`
                       : "",
                     a.session_title ? `会话：${a.session_title}` : "",
-                    `文件：${a.path}`,
+                    `文件：${prettifyHomePath(a.path)}`,
                   ]
                     .filter(Boolean)
                     .join("\n");
@@ -2103,9 +2102,9 @@ export function ArtifactsView() {
                     {selected.project && (
                       <Badge
                         tone="neutral"
-                        title={
-                          prettifyArtifactProject(selected.project).fullPathHint
-                        }
+                        title={prettifyHomePath(
+                          prettifyArtifactProject(selected.project).fullPathHint,
+                        )}
                       >
                         项目：{prettifyArtifactProject(selected.project).display}
                       </Badge>
@@ -2113,6 +2112,7 @@ export function ArtifactsView() {
                   </div>
                   <div
                     className="tcer-mono"
+                    title={selected.path}
                     style={{
                       fontSize: 11,
                       color: "var(--fg-muted)",
@@ -2120,10 +2120,39 @@ export function ArtifactsView() {
                       marginTop: 4,
                     }}
                   >
-                    {selected.path}
+                    {prettifyHomePath(selected.path)}
                   </div>
                 </div>
-                <CopyButton text={preview} label="复制全文" />
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    flexShrink: 0,
+                  }}
+                >
+                  {onJumpToSession &&
+                    (selected.session_id || selected.project) && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-subtle-accent"
+                        title="跳转至产生该产物的会话转录或所属工作区"
+                        onClick={() =>
+                          onJumpToSession(
+                            selected.source,
+                            prettifyArtifactProject(selected.project).display ||
+                              selected.project ||
+                              "",
+                            selected.session_id || "",
+                          )
+                        }
+                      >
+                        <span>跳转会话</span>
+                        <ArrowUpRight size={12} />
+                      </button>
+                    )}
+                  <CopyButton text={preview} label="复制全文" />
+                </div>
               </div>
               {isMarkdownPreview ? (
                 <MarkdownBlock text={preview} />
@@ -2228,7 +2257,11 @@ function projSessionCount(p: WeeklyProjectSummaryDto): number {
   return p.sessions?.length ?? p.session_count ?? 0;
 }
 
-export function WeeklyView() {
+export function WeeklyView({
+  onOpenProject,
+}: {
+  onOpenProject?: (source: string, projectName: string) => void;
+} = {}) {
   const [preset, setPreset] = useState("this_week");
   const [workdayOnly, setWorkdayOnly] = useState(false);
   const [source, setSource] = useState("all");
@@ -2243,6 +2276,11 @@ export function WeeklyView() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [autoFallbackNotice, setAutoFallbackNotice] = useState<string | null>(
+    null,
+  );
+  const initialAutoCheckedRef = useRef(false);
+  const skipNextPresetEffectRef = useRef(false);
 
   const generate = async () => {
     if (preset === "custom" && (!customSince || !customUntil)) {
@@ -2278,6 +2316,38 @@ export function WeeklyView() {
           });
         }
       }
+
+      // Smart initial-mount fallback: when opening on Saturday morning before
+      // any sessions in the new Sat..Fri cycle, seamlessly fall back to `last_week`
+      if (!initialAutoCheckedRef.current) {
+        initialAutoCheckedRef.current = true;
+        if (
+          preset === "this_week" &&
+          (res.aggregate.total_sessions ?? 0) === 0 &&
+          (res.aggregate.project_summaries?.length ?? 0) === 0
+        ) {
+          const lastRes = await desktopApi.collectWeekly({
+            preset: "last_week",
+            workdayOnly,
+            customSince: "",
+            customUntil: "",
+            source,
+          });
+          if (
+            (lastRes.aggregate.total_sessions ?? 0) > 0 ||
+            (lastRes.aggregate.project_summaries?.length ?? 0) > 0
+          ) {
+            skipNextPresetEffectRef.current = true;
+            setPreset("last_week");
+            setBundle(lastRes);
+            setAutoFallbackNotice(
+              "本周新周期（周六起算）尚无会话记录，已自动切换展示上一完整周报",
+            );
+            return;
+          }
+        }
+      }
+
       setBundle(res);
     } catch (err) {
       setError(String(err));
@@ -2287,6 +2357,10 @@ export function WeeklyView() {
   };
 
   useEffect(() => {
+    if (skipNextPresetEffectRef.current) {
+      skipNextPresetEffectRef.current = false;
+      return;
+    }
     if (preset !== "custom") {
       generate();
     }
@@ -2489,7 +2563,10 @@ export function WeeklyView() {
           <select
             className="select"
             value={preset}
-            onChange={(e) => setPreset(e.target.value)}
+            onChange={(e) => {
+              setAutoFallbackNotice(null);
+              setPreset(e.target.value);
+            }}
           >
             <option value="this_week">本周迭代（周六 ~ 周五）</option>
             <option value="last_week">上周迭代</option>
@@ -2578,13 +2655,14 @@ export function WeeklyView() {
               <button
                 type="button"
                 className="btn"
-                onClick={() =>
+                onClick={() => {
                   triggerBrowserDownload(
                     `tcer-weekly-${bundle?.aggregate.since || "report"}.md`,
                     "text/markdown; charset=utf-8",
                     activeMd,
-                  )
-                }
+                  );
+                  notifyToast("已下载周报 Markdown", "success");
+                }}
               >
                 下载 Markdown
               </button>
@@ -2602,6 +2680,47 @@ export function WeeklyView() {
           </button>
         </div>
       </div>
+
+      {autoFallbackNotice && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "8px 13px",
+            borderRadius: 8,
+            background: "rgba(59, 130, 246, 0.08)",
+            border: "1px solid rgba(96, 165, 250, 0.24)",
+            fontSize: 12,
+            color: "#bfdbfe",
+          }}
+        >
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+            <Info size={13} />
+            <span>{autoFallbackNotice}</span>
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className="btn btn-xs"
+              onClick={() => {
+                setAutoFallbackNotice(null);
+                setPreset("this_week");
+              }}
+            >
+              查看本周空周期
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => setAutoFallbackNotice(null)}
+            >
+              知道了
+            </button>
+          </div>
+        </div>
+      )}
 
       {error && (
         <div
@@ -2991,17 +3110,17 @@ export function WeeklyView() {
             />
 
             {contentMode === "markdown" && polishedMd && (
-              <div style={{ display: "flex", gap: 6 }}>
+              <div className="pill-strip">
                 <button
                   type="button"
-                  className={`btn btn-sm ${!showRawMd ? "btn-primary" : ""}`}
+                  className={`pill-btn ${!showRawMd ? "pill-btn-active" : ""}`}
                   onClick={() => setShowRawMd(false)}
                 >
                   智能润色稿
                 </button>
                 <button
                   type="button"
-                  className={`btn btn-sm ${showRawMd ? "btn-primary" : ""}`}
+                  className={`pill-btn ${showRawMd ? "pill-btn-active" : ""}`}
                   onClick={() => setShowRawMd(true)}
                 >
                   离线原始稿
@@ -3116,15 +3235,34 @@ export function WeeklyView() {
                             {pNet >= 0 ? "+" : ""}
                             {pNet.toLocaleString()} 行
                           </span>
+                          {onOpenProject && (p.sources?.length ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-subtle-accent"
+                              title="在工作台中打开该项目深度分析"
+                              onClick={() =>
+                                onOpenProject(
+                                  p.sources![0] === "t3"
+                                    ? "t3"
+                                    : p.sources![0],
+                                  p.name,
+                                )
+                              }
+                            >
+                              <span>打开工作区</span>
+                              <ArrowUpRight size={11} />
+                            </button>
+                          )}
                         </div>
                       </div>
 
                       {p.cwd && (
                         <div
                           className="tcer-mono"
+                          title={p.cwd}
                           style={{ fontSize: 11, color: "var(--fg-muted)" }}
                         >
-                          {p.cwd}
+                          {prettifyHomePath(p.cwd)}
                         </div>
                       )}
 

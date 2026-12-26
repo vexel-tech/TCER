@@ -1293,7 +1293,7 @@ export function OrchestrationFlowBoard({
                         <td className="num">
                           <button
                             type="button"
-                            className="btn btn-sm btn-primary"
+                            className="btn btn-sm btn-subtle-accent"
                             onClick={(e) => {
                               e.stopPropagation();
                               selectWorkflow(row.origIdx);
@@ -2035,7 +2035,7 @@ export function OrchestrationFlowBoard({
                         </button>
                         <button
                           type="button"
-                          className="btn btn-sm btn-primary"
+                          className="btn btn-sm btn-subtle-accent"
                           disabled={resolvingKey === r.key}
                           onClick={() => void handleJump(r)}
                         >

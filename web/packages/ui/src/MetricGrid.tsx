@@ -744,8 +744,19 @@ export function MetricGrid({
 
 /**
  * 2D Cost-vs-Output Efficiency Frontier SVG Scatter for Multi-Model Tradeoff Analysis.
+ * Includes multi-pass label collision repulsion + bottom analytical frontier summary strip (zero dead void).
  */
-function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
+function ModelEfficiencyFrontierChart({
+  models,
+  totalCost,
+  effPerMtOverall,
+  onSelectModel,
+}: {
+  models: ModelRowDto[];
+  totalCost: number;
+  effPerMtOverall: number | null;
+  onSelectModel?: (modelId: string) => void;
+}) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const frontier = useMemo(() => {
@@ -778,7 +789,7 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
         return {
           id: mc.model_id,
           name: shortenModelId(mc.model_id) || mc.display_name,
-          fullName: mc.display_name,
+          fullName: mc.display_name || shortenModelId(mc.model_id),
           x: Math.max(0, effPerMt),
           y: Math.max(0, yVal),
           cost: mc.cost,
@@ -786,6 +797,7 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
           tokShare: mc.token_share,
           chr: mc.cache_hit_ratio !== null ? mc.cache_hit_ratio * 100 : null,
           sessions: mc.session_count,
+          soloSessions: mc.solo_session_count,
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
@@ -802,13 +814,13 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
   const maxX = Math.max(...xs);
   const spanX = Math.max(0.05, maxX - minX);
   const loX = Math.max(0, minX - spanX * 0.22);
-  const hiX = maxX + spanX * 0.26;
+  const hiX = maxX + spanX * 0.28;
 
   const minY = Math.min(...ys);
   const maxY = Math.max(...ys);
   const spanY = Math.max(1, maxY - minY);
   const loY = Math.max(0, minY - spanY * 0.22);
-  const hiY = maxY + spanY * 0.25;
+  const hiY = maxY + spanY * 0.26;
 
   const sortedX = [...xs].sort((a, b) => a - b);
   const sortedY = [...ys].sort((a, b) => a - b);
@@ -816,11 +828,11 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
   const medY = sortedY[Math.floor(sortedY.length / 2)];
 
   const W = 440;
-  const H = 224;
+  const H = 252;
   const padL = 48;
   const padR = 20;
   const padT = 18;
-  const padB = 30;
+  const padB = 32;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
@@ -834,45 +846,134 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
     const cx = xAt(p.x);
     const cy = yAt(p.y);
     const r = Math.max(5.5, Math.min(14, 5 + Math.sqrt(Math.max(1, p.tokShare)) * 0.9));
-    const anchorLeft = cx > padL + plotW * 0.65;
-    return { cx, cy, r, anchorLeft, dy: 3.5, color: PALETTE[i % PALETTE.length] };
+    const estW = Math.max(38, p.name.length * 6.5 + 8);
+    const anchorLeft = cx + r + estW > W - 10 || cx > padL + plotW * 0.68;
+    return {
+      cx,
+      cy,
+      r,
+      estW,
+      anchorLeft,
+      labelY: cy + 3.5,
+      color: PALETTE[i % PALETTE.length],
+    };
   });
 
-  for (let i = 1; i < placed.length; i++) {
-    for (let j = 0; j < i; j++) {
-      if (
-        Math.abs(placed[i].cx - placed[j].cx) < 88 &&
-        Math.abs(placed[i].cy + placed[i].dy - (placed[j].cy + placed[j].dy)) < 14
-      ) {
-        placed[i].dy = placed[j].dy <= 0 ? 14 : -10;
+  // Multi-pass bounding-box anti-collision relaxation so close models (e.g. GPT-5.2 Codex & Sonnet 4.6) never overlap
+  const labelBox = (item: (typeof placed)[number]) => {
+    const x1 = item.anchorLeft
+      ? item.cx - item.r - 6 - item.estW
+      : item.cx + item.r + 6;
+    return {
+      x1,
+      x2: x1 + item.estW,
+      y1: item.labelY - 11,
+      y2: item.labelY + 3,
+    };
+  };
+
+  for (let pass = 0; pass < 6; pass++) {
+    // 1. Label-vs-Label repulsion
+    for (let i = 0; i < placed.length; i++) {
+      for (let j = i + 1; j < placed.length; j++) {
+        const bi = labelBox(placed[i]);
+        const bj = labelBox(placed[j]);
+        const overlapX = Math.min(bi.x2, bj.x2) - Math.max(bi.x1, bj.x1);
+        const overlapY = Math.min(bi.y2, bj.y2) - Math.max(bi.y1, bj.y1);
+        if (overlapX > -4 && overlapY > -3) {
+          if (
+            pass === 0 &&
+            placed[i].anchorLeft === placed[j].anchorLeft &&
+            !placed[i].anchorLeft &&
+            placed[i].cx - placed[i].r - 8 - placed[i].estW > padL + 4
+          ) {
+            placed[i].anchorLeft = true;
+            continue;
+          }
+          const push = (overlapY + 5) / 2;
+          if (placed[i].cy <= placed[j].cy) {
+            placed[i].labelY -= push;
+            placed[j].labelY += push;
+          } else {
+            placed[i].labelY += push;
+            placed[j].labelY -= push;
+          }
+          placed[i].labelY = Math.max(
+            padT + 11,
+            Math.min(padT + plotH - 5, placed[i].labelY),
+          );
+          placed[j].labelY = Math.max(
+            padT + 11,
+            Math.min(padT + plotH - 5, placed[j].labelY),
+          );
+        }
+      }
+    }
+    // 2. Label-vs-Neighbor-Bubble-Circle repulsion so no label touches an overlapping bubble's perimeter
+    for (let i = 0; i < placed.length; i++) {
+      for (let k = 0; k < placed.length; k++) {
+        if (i === k) continue;
+        const bi = labelBox(placed[i]);
+        const ck = placed[k];
+        const padR = ck.r + 3;
+        const overlapX = Math.min(bi.x2, ck.cx + padR) - Math.max(bi.x1, ck.cx - padR);
+        const overlapY = Math.min(bi.y2, ck.cy + padR) - Math.max(bi.y1, ck.cy - padR);
+        if (overlapX > 0 && overlapY > 0) {
+          const dir = placed[i].labelY >= ck.cy ? 1 : -1;
+          placed[i].labelY = Math.max(
+            padT + 11,
+            Math.min(padT + plotH - 5, placed[i].labelY + dir * (overlapY + 3)),
+          );
+        }
       }
     }
   }
+
+  const bestRoiPt = [...pts].sort((a, b) => b.y - a.y || a.x - b.x)[0];
+  const topBudgetRow = [...models].sort(
+    (a, b) => b.comparison.cost - a.comparison.cost,
+  )[0];
+  const soloCountTotal = models.filter((m) => !m.comparison.mixed_only).length;
 
   const hov = hoverIdx !== null ? pts[hoverIdx] : null;
   const hovLeftPct = hoverIdx !== null ? (placed[hoverIdx].cx / W) * 100 : 50;
 
   return (
-    <div className="card" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
+    <div
+      className="card"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+      }}
+    >
       <div className="card-header" style={{ marginBottom: 6 }}>
         <h3 className="card-title">成本 vs 产出效率前沿</h3>
         <span style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-          气泡大小 = Token 份额
+          {onSelectModel ? "点击气泡筛选对应会话" : "气泡大小 = Token 份额"}
         </span>
       </div>
 
-      <div style={{ position: "relative" }}>
+      <div
+        style={{
+          position: "relative",
+          flex: 1,
+          display: "flex",
+          flexDirection: "column",
+          justifyContent: "center",
+          minHeight: 244,
+        }}
+      >
         <svg
           viewBox={`0 0 ${W} ${H}`}
-          style={{ width: "100%", height: 224, display: "block" }}
+          style={{ width: "100%", height: "auto", maxHeight: 272, display: "block" }}
         >
           <rect
             x={padL}
             y={padT}
             width={plotW}
             height={plotH}
-            rx={5}
-            fill="rgba(10, 12, 16, 0.45)"
+            rx={6}
+            fill="rgba(10, 12, 16, 0.48)"
             stroke="rgba(255,255,255,0.065)"
           />
 
@@ -882,7 +983,7 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
             y={padT}
             width={Math.max(0, xAt(medX) - padL)}
             height={Math.max(0, yAt(medY) - padT)}
-            fill="rgba(34, 197, 94, 0.05)"
+            fill="rgba(34, 197, 94, 0.055)"
           />
 
           {/* P50 Quadrant Crosshairs */}
@@ -891,7 +992,7 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
             x2={xAt(medX)}
             y1={padT}
             y2={padT + plotH}
-            stroke="rgba(148, 163, 184, 0.25)"
+            stroke="rgba(148, 163, 184, 0.24)"
             strokeDasharray="3 3"
           />
           <line
@@ -899,12 +1000,22 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
             x2={padL + plotW}
             y1={yAt(medY)}
             y2={yAt(medY)}
-            stroke="rgba(148, 163, 184, 0.25)"
+            stroke="rgba(148, 163, 184, 0.24)"
             strokeDasharray="3 3"
           />
 
-          <text x={padL + 6} y={padT + 13} fill="#6ee7b7" fontSize={9.5} opacity={0.85}>
+          <text x={padL + 7} y={padT + 14} fill="#6ee7b7" fontSize={9.5} opacity={0.88}>
             ↖ 高效低耗区
+          </text>
+          <text
+            x={padL + plotW - 7}
+            y={padT + plotH - 7}
+            textAnchor="end"
+            fill="#9aa3b2"
+            fontSize={9}
+            opacity={0.55}
+          >
+            重度旗舰区 ↘
           </text>
 
           {[0, 0.5, 1].map((f) => {
@@ -926,7 +1037,7 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
                 </text>
                 <text
                   x={gx}
-                  y={padT + plotH + 13}
+                  y={padT + plotH + 14}
                   textAnchor={f === 0 ? "start" : f === 1 ? "end" : "middle"}
                   fill="#687282"
                   fontSize={9.5}
@@ -959,29 +1070,43 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
           </text>
 
           {pts.map((p, idx) => {
-            const { cx, cy, r, anchorLeft, dy, color } = placed[idx];
+            const { cx, cy, r, anchorLeft, labelY, color } = placed[idx];
             const isHov = hoverIdx === idx;
+            const lx = anchorLeft ? cx - r - 6 : cx + r + 6;
+            const needsLeader = Math.abs(labelY - (cy + 3.5)) > 7;
             return (
               <g
                 key={p.id}
                 style={{ cursor: "pointer" }}
                 onMouseEnter={() => setHoverIdx(idx)}
                 onMouseLeave={() => setHoverIdx(null)}
+                onClick={() => onSelectModel?.(p.id)}
               >
+                {needsLeader && (
+                  <line
+                    x1={anchorLeft ? cx - r - 1 : cx + r + 1}
+                    y1={cy}
+                    x2={anchorLeft ? lx + 2 : lx - 2}
+                    y2={labelY - 3}
+                    stroke="rgba(255,255,255,0.28)"
+                    strokeWidth={0.9}
+                    strokeDasharray="2 2"
+                  />
+                )}
                 <circle
                   cx={cx}
                   cy={cy}
-                  r={isHov ? r + 2.2 : r}
+                  r={isHov ? r + 2.4 : r}
                   fill={color}
-                  fillOpacity={isHov ? 0.92 : 0.72}
-                  stroke={isHov ? "#ffffff" : "rgba(255,255,255,0.55)"}
+                  fillOpacity={isHov ? 0.94 : 0.74}
+                  stroke={isHov ? "#ffffff" : "rgba(255,255,255,0.58)"}
                   strokeWidth={isHov ? 1.8 : 1.1}
                 />
                 <text
-                  x={anchorLeft ? cx - r - 5 : cx + r + 5}
-                  y={cy + dy}
+                  x={lx}
+                  y={labelY}
                   textAnchor={anchorLeft ? "end" : "start"}
-                  fill="#edf0f5"
+                  fill={isHov ? "#ffffff" : "#edf0f5"}
                   fontSize={10.5}
                   fontWeight={600}
                 >
@@ -1017,6 +1142,73 @@ function ModelEfficiencyFrontierChart({ models }: { models: ModelRowDto[] }) {
           </div>
         )}
       </div>
+
+      {/* Bottom Analytical Frontier Insight Footer (Zero Dead Space) */}
+      <div className="frontier-summary-strip tcer-num">
+        <div
+          className="frontier-summary-cell"
+          title={
+            bestRoiPt
+              ? `${bestRoiPt.fullName}：有效单价 $${bestRoiPt.x.toFixed(2)}/MT`
+              : undefined
+          }
+        >
+          <span className="frontier-summary-label">
+            {useCpd ? "最高产出性价比" : "最高缓存复用"}
+          </span>
+          <span className="frontier-summary-val">
+            {bestRoiPt && <VendorIcon model={bestRoiPt.id} size={12} />}
+            <span>{bestRoiPt ? bestRoiPt.name : "-"}</span>
+          </span>
+          <span className="frontier-summary-sub" style={{ color: "#6ee7b7" }}>
+            {bestRoiPt
+              ? useCpd
+                ? `${fmtCompactCount(bestRoiPt.y)} 行/$`
+                : `命中 ${bestRoiPt.y.toFixed(1)}%`
+              : "-"}
+          </span>
+        </div>
+
+        <div
+          className="frontier-summary-cell"
+          title={
+            topBudgetRow
+              ? `${topBudgetRow.comparison.display_name}：累计 ${fmtModelUsd(topBudgetRow.comparison.cost)}`
+              : undefined
+          }
+        >
+          <span className="frontier-summary-label">主力预算负载</span>
+          <span className="frontier-summary-val">
+            {topBudgetRow && (
+              <VendorIcon model={topBudgetRow.comparison.model_id} size={12} />
+            )}
+            <span>
+              {topBudgetRow
+                ? shortenModelId(topBudgetRow.comparison.model_id) ||
+                  topBudgetRow.comparison.display_name
+                : "-"}
+            </span>
+          </span>
+          <span className="frontier-summary-sub metric-val-cost">
+            {topBudgetRow
+              ? `${fmtModelUsd(topBudgetRow.comparison.cost)} (${topBudgetRow.comparison.cost_share.toFixed(0)}%)`
+              : "-"}
+          </span>
+        </div>
+
+        <div
+          className="frontier-summary-cell"
+          title={`全工作区 ${models.length} 个计费模型加权有效单价（独立评估 ${soloCountTotal} 个）`}
+        >
+          <span className="frontier-summary-label">全盘加权单价</span>
+          <span className="frontier-summary-val">
+            {effPerMtOverall !== null ? `$${effPerMtOverall.toFixed(2)}/MT` : "-"}
+          </span>
+          <span className="frontier-summary-sub">
+            总计 {fmtModelUsd(totalCost)} / {models.length} 模型
+          </span>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1028,6 +1220,7 @@ export function ModelComparisonGrid({
   modelTransitions,
   crossSourceModels,
   activeSessionModels,
+  onSelectModel,
 }: {
   schema: MetricSchemaBundle;
   models: ModelRowDto[];
@@ -1035,6 +1228,7 @@ export function ModelComparisonGrid({
   modelTransitions?: ModelTransitionDto[];
   crossSourceModels?: CrossSourceModelRow[];
   activeSessionModels?: string[];
+  onSelectModel?: (modelId: string) => void;
 }) {
   if (models.length === 0) {
     return (
@@ -1163,11 +1357,14 @@ export function ModelComparisonGrid({
                 <div
                   key={mc.model_id}
                   className={`model-econ-row ${isActiveSess ? "is-active-session" : ""}`}
+                  style={onSelectModel ? { cursor: "pointer" } : undefined}
+                  onClick={() => onSelectModel?.(mc.model_id)}
                   title={[
                     `${mc.display_name} (${mc.model_id})`,
                     `参与 ${mc.session_count} 会话（独立 ${mc.solo_session_count}${row.turn_count ? ` / ${row.turn_count} 回合` : ""}）`,
                     `Token 构成：缓存读 ${fmtCompactCount(mc.cache_read_tokens)} / 缓存写 ${fmtCompactCount(mc.cache_creation_tokens)} / 输入 ${fmtCompactCount(mc.input_tokens)} / 输出 ${fmtCompactCount(mc.output_tokens)}`,
                     row.pricing_note ? `计价说明：${cleanMiddleDots(row.pricing_note)}` : "",
+                    onSelectModel ? "点击在概览工作台中筛选该模型参与的会话" : "",
                   ]
                     .filter(Boolean)
                     .join("\n")}
@@ -1311,7 +1508,14 @@ export function ModelComparisonGrid({
           </div>
         </div>
 
-        {multiModel && <ModelEfficiencyFrontierChart models={models} />}
+        {multiModel && (
+          <ModelEfficiencyFrontierChart
+            models={models}
+            totalCost={summary.totalCost}
+            effPerMtOverall={summary.effPerMt}
+            onSelectModel={onSelectModel}
+          />
+        )}
       </div>
 
       {/* Optional Model Routing & Switch Dynamics Strip */}

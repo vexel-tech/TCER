@@ -1209,15 +1209,12 @@ export function WaddingtonPhasePortrait({
 
         <div
           ref={turnStripRef}
+          className="pill-strip"
           style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 5,
             flex: 1,
             minWidth: 0,
             overflowX: "auto",
             flexWrap: "nowrap",
-            padding: "2px 1px",
           }}
         >
           {trajectory.map((pt, idx) => {
@@ -1230,12 +1227,10 @@ export function WaddingtonPhasePortrait({
                 key={`${pt.turn}-${idx}`}
                 type="button"
                 data-turn-idx={idx}
-                className={`btn btn-xs tcer-num ${isAct ? "btn-primary" : ""}`}
+                className={`pill-btn tcer-num ${isAct ? "pill-btn-active" : ""}`}
                 style={{
                   flexShrink: 0,
-                  gap: 5,
-                  background: isAct ? undefined : "var(--bg-1)",
-                  borderColor: isAct ? undefined : "var(--border-subtle)",
+                  padding: "3px 8px",
                 }}
                 onClick={() => setSelectedIdx(idx)}
               >
@@ -1244,7 +1239,7 @@ export function WaddingtonPhasePortrait({
                     width: 6,
                     height: 6,
                     borderRadius: "50%",
-                    background: isAct ? "#ffffff" : dotColor,
+                    background: dotColor,
                     flexShrink: 0,
                   }}
                 />
@@ -1252,7 +1247,7 @@ export function WaddingtonPhasePortrait({
                   T{pt.turn}
                   {pt.user_turn ? ` (U${pt.user_turn})` : ""}
                 </span>
-                <span style={{ opacity: isAct ? 0.92 : 0.7 }}>{convPct}%</span>
+                <span className="pill-count">{convPct}%</span>
               </button>
             );
           })}
