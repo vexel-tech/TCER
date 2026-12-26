@@ -86,6 +86,8 @@ export interface ProjectEntryDto {
   plane: SourcePlane;
   source_label: string;
   icon_key?: string;
+  workspace_key?: string;
+  workspace_display?: string;
 }
 
 export interface ModelUsage {
@@ -666,6 +668,9 @@ export interface AnalyzedProjectDto {
   horizon_suggestions: Recommendation[];
   reconciliation_ledger: ReconciliationLedger | null;
   analytics?: ProjectAnalyticsDto;
+  member_refs?: ProjectRef[];
+  active_sources?: string[];
+  insight_session_matches?: Record<string, number[]>;
 }
 
 /* Two-Plane RealProjects Rollup */

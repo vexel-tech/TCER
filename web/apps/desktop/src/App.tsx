@@ -324,12 +324,26 @@ function extractT3Origin(
   return null;
 }
 
+interface SidebarWorkspaceItem {
+  id: string;
+  primaryRef: ProjectRef;
+  memberEntries: ProjectEntryDto[];
+  memberRefs: ProjectRef[];
+  distinctIcons: { source: string; iconKey?: string; label: string }[];
+  hasSessions: boolean;
+  latestActivityMs: number | null;
+  isMultiSource: boolean;
+  baseName: string;
+  parentHint: string | null;
+  rootBadge: string | null;
+}
+
 export function App() {
   const [bootstrap, setBootstrap] = useState<BootstrapBundleDto | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
 
   const [route, setRoute] = useState<ActivityRoute>("native");
-  // Default to "native" (全部原生来源) so projects across all tools appear together with brand icons
+  // Default to "native" (全部原生来源) so projects across all tools appear together unified by physical workspace
   const [nativeSource, setNativeSource] = useState<string>("native");
   const [orchSource] = useState<string>("t3");
 
@@ -363,6 +377,24 @@ export function App() {
   );
   const [stageTab, setStageTab] = useState<StageTab>("overview");
   const [jumpTurn, setJumpTurn] = useState<number | null>(null);
+  const [drillDownFilter, setDrillDownFilter] = useState<{
+    indices: number[];
+    label: string;
+  } | null>(null);
+
+  // Live Copilot File Watcher state (100% local stat() FNV-1a fingerprint, zero network)
+  const [liveWatch, setLiveWatch] = useState<boolean>(true);
+  const [liveSyncedPulse, setLiveSyncedPulse] = useState<boolean>(false);
+  const [lastLiveSyncTime, setLastLiveSyncTime] = useState<string | null>(null);
+  const liveFingerprintRef = useRef<{ key: string; fp: string } | null>(null);
+  const livePollingBusyRef = useRef<boolean>(false);
+
+  const analysisRef = useRef<AnalyzedProjectDto | null>(null);
+  analysisRef.current = analysis;
+  const selectedSessionIdxRef = useRef<number | null>(null);
+  selectedSessionIdxRef.current = selectedSessionIdx;
+  const stageTabRef = useRef<StageTab>("overview");
+  stageTabRef.current = stageTab;
 
   // Pending deep-link jump from Orchestration Reconciliation -> Native Harness session
   const pendingJumpRef = useRef<{
@@ -405,6 +437,15 @@ export function App() {
 
   const activeSource = route === "orchestration" ? orchSource : nativeSource;
   const showExplorer = route === "native" || route === "orchestration";
+  const isUnifiedAllNative = route === "native" && nativeSource === "native";
+
+  const toggleLiveWatch = useCallback(() => {
+    setLiveWatch((prev) => {
+      const next = !prev;
+      desktopApi.saveUiPrefs({ live_watch: next }).catch(() => {});
+      return next;
+    });
+  }, []);
 
   const applyQuickRange = useCallback((r: QuickRange) => {
     setQuickRange(r);
@@ -414,6 +455,137 @@ export function App() {
     else if (r === "7d") setSince(isoDateDaysAgo(7));
     else if (r === "30d") setSince(isoDateDaysAgo(30));
   }, []);
+
+  // Group ProjectEntryDto items by physical workspace in `[全部]` mode, or 1-to-1 in single-source tabs
+  const allWorkspaces: SidebarWorkspaceItem[] = useMemo(() => {
+    const srcOrder = ["claude", "ccswitch", "codex", "opencode", "omp", "pi", "antigravity", "t3"];
+    if (!isUnifiedAllNative) {
+      return projects.map((entry) => {
+        const uid = projectRefUid(entry.project_ref);
+        const parsed = parseProjectDisplay(entry.project_ref, entry.icon_key);
+        return {
+          id: uid,
+          primaryRef: entry.project_ref,
+          memberEntries: [entry],
+          memberRefs: [entry.project_ref],
+          distinctIcons: [
+            {
+              source: entry.project_ref.source,
+              iconKey: entry.icon_key,
+              label: sourceDisplayName(entry.project_ref.source, entry.icon_key),
+            },
+          ],
+          hasSessions: entry.has_sessions,
+          latestActivityMs: entry.latest_activity_ms,
+          isMultiSource: false,
+          baseName: parsed.baseName,
+          parentHint: parsed.parentHint,
+          rootBadge: parsed.rootBadge,
+        };
+      });
+    }
+
+    const groups = new Map<string, ProjectEntryDto[]>();
+    for (const entry of projects) {
+      const rawKey =
+        entry.workspace_key ||
+        entry.project_ref.cwd ||
+        projectRefUid(entry.project_ref);
+      const gk = normPathKey(rawKey) || projectRefUid(entry.project_ref);
+      const list = groups.get(gk) ?? [];
+      list.push(entry);
+      groups.set(gk, list);
+    }
+
+    const out: SidebarWorkspaceItem[] = [];
+    for (const [gk, entries] of groups.entries()) {
+      const sorted = [...entries].sort((a, b) => {
+        if (a.has_sessions !== b.has_sessions) {
+          return Number(b.has_sessions) - Number(a.has_sessions);
+        }
+        return (b.latest_activity_ms ?? 0) - (a.latest_activity_ms ?? 0);
+      });
+      const hasSessions = sorted.some((e) => e.has_sessions);
+      const activeEntries = hasSessions
+        ? sorted.filter((e) => e.has_sessions)
+        : sorted;
+      const memberRefs = activeEntries.map((e) => e.project_ref);
+      let latestMs: number | null = null;
+      for (const e of sorted) {
+        if (
+          e.latest_activity_ms &&
+          (latestMs === null || e.latest_activity_ms > latestMs)
+        ) {
+          latestMs = e.latest_activity_ms;
+        }
+      }
+
+      const iconMap = new Map<
+        string,
+        { source: string; iconKey?: string; label: string }
+      >();
+      for (const e of activeEntries) {
+        const ik = e.icon_key || e.project_ref.source;
+        if (!iconMap.has(ik)) {
+          iconMap.set(ik, {
+            source: e.project_ref.source,
+            iconKey: e.icon_key,
+            label: sourceDisplayName(e.project_ref.source, e.icon_key),
+          });
+        }
+      }
+      const distinctIcons = Array.from(iconMap.entries())
+        .sort((a, b) => {
+          const ia = srcOrder.indexOf(a[0]);
+          const ib = srcOrder.indexOf(b[0]);
+          return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+        })
+        .map(([, v]) => v);
+
+      const primary = activeEntries[0] ?? sorted[0];
+      const displaySeed: ProjectRef = primary.workspace_display
+        ? { ...primary.project_ref, display_name: primary.workspace_display }
+        : primary.project_ref;
+      const parsed = parseProjectDisplay(
+        displaySeed,
+        activeEntries.length === 1 ? primary.icon_key : undefined,
+      );
+
+      out.push({
+        id: `ws:${gk}`,
+        primaryRef: primary.project_ref,
+        memberEntries: sorted,
+        memberRefs,
+        distinctIcons,
+        hasSessions,
+        latestActivityMs: latestMs,
+        isMultiSource: memberRefs.length > 1,
+        baseName: parsed.baseName,
+        parentHint: parsed.parentHint,
+        rootBadge: activeEntries.length === 1 ? parsed.rootBadge : null,
+      });
+    }
+
+    out.sort((a, b) => {
+      if (a.hasSessions !== b.hasSessions) {
+        return Number(b.hasSessions) - Number(a.hasSessions);
+      }
+      if ((b.latestActivityMs ?? 0) !== (a.latestActivityMs ?? 0)) {
+        return (b.latestActivityMs ?? 0) - (a.latestActivityMs ?? 0);
+      }
+      return a.baseName.localeCompare(b.baseName);
+    });
+    return out;
+  }, [projects, isUnifiedAllNative]);
+
+  const activeWorkspace = useMemo(() => {
+    if (!selectedRef) return null;
+    return (
+      allWorkspaces.find((ws) =>
+        ws.memberEntries.some((e) => sameProjectRef(e.project_ref, selectedRef)),
+      ) ?? null
+    );
+  }, [allWorkspaces, selectedRef]);
 
   // 1. Bootstrap initial SSOT schema & local preferences (100% offline)
   useEffect(() => {
@@ -438,6 +610,9 @@ export function App() {
         }
         if (Array.isArray(b.ui_prefs.flagged_sessions)) {
           setFlaggedSessions(b.ui_prefs.flagged_sessions.map((x) => String(x)));
+        }
+        if (typeof b.ui_prefs.live_watch === "boolean") {
+          setLiveWatch(b.ui_prefs.live_watch);
         }
         const savedRatio = Number(b.ui_prefs.sidebar_split_ratio);
         if (
@@ -531,7 +706,8 @@ export function App() {
                 (pendingRollup.source === "all" ||
                   pendingRollup.source === "native" ||
                   p.project_ref.source === pendingRollup.source) &&
-                (normPathKey(p.project_ref.cwd) === wantNorm ||
+                (normPathKey(p.workspace_key) === wantNorm ||
+                  normPathKey(p.project_ref.cwd) === wantNorm ||
                   normPathKey(p.project_ref.key) === wantNorm ||
                   normPathKey(p.project_ref.display_name) === wantNorm),
             );
@@ -543,12 +719,23 @@ export function App() {
           }
 
           if (keepRef) {
-            const matched = list.find((p) =>
-              sameProjectRef(p.project_ref, keepRef),
-            );
-            setSelectedRef(matched ? matched.project_ref : keepRef);
-            return;
+            const keepWsNorm = normPathKey(keepRef.cwd || keepRef.display_name);
+            const matched =
+              list.find((p) => sameProjectRef(p.project_ref, keepRef)) ??
+              (keepWsNorm
+                ? list.find(
+                    (p) =>
+                      p.has_sessions &&
+                      (normPathKey(p.workspace_key) === keepWsNorm ||
+                        normPathKey(p.project_ref.cwd) === keepWsNorm),
+                  )
+                : undefined);
+            if (matched) {
+              setSelectedRef(matched.project_ref);
+              return;
+            }
           }
+
           const savedUid = savedLastProjectRef.current;
           if (savedUid) {
             const restored = list.find(
@@ -589,27 +776,59 @@ export function App() {
     }
   }, [bootstrap !== null, route, activeSource, refreshProjects]);
 
-  // 3. Run Rust parallel project analysis when selectedRef or date range changes
-  const runAnalyze = useCallback(
-    (refToRun: ProjectRef | null) => {
-      if (!refToRun) {
+  // 3. Run Rust parallel project/workspace analysis (supports silent flicker-free in-place refresh)
+  const runAnalyzeRefs = useCallback(
+    (
+      refsToRun: ProjectRef[],
+      opts?: { silent?: boolean; preserveSelection?: boolean },
+    ) => {
+      if (!refsToRun || refsToRun.length === 0) {
         setAnalysis(null);
         return;
       }
-      setAnalyzing(true);
+      const prevIdx = selectedSessionIdxRef.current;
+      const prevAnalysis = analysisRef.current;
+      const prevMeta =
+        opts?.preserveSelection &&
+        prevIdx !== null &&
+        prevAnalysis?.sessions[prevIdx]
+          ? prevAnalysis.sessions[prevIdx].report.meta
+          : null;
+
+      if (!opts?.silent) {
+        setAnalyzing(true);
+      }
       setAnalyzeError(null);
-      desktopApi
-        .analyzeProject(refToRun, since || undefined, until || undefined)
+
+      const req =
+        refsToRun.length > 1
+          ? desktopApi.analyzeWorkspace(
+              refsToRun,
+              since || undefined,
+              until || undefined,
+            )
+          : desktopApi.analyzeProject(
+              refsToRun[0],
+              since || undefined,
+              until || undefined,
+            );
+
+      req
         .then((res) => {
           setAnalysis(res);
 
-          // Forward jump: T3 -> Native session
+          // Forward jump: T3 -> Native session (works seamlessly in both unified workspace & single-source modes)
           const pending = pendingJumpRef.current;
-          if (pending && pending.source === res.source) {
+          if (
+            pending &&
+            (pending.source === res.source ||
+              (res.active_sources ?? []).includes(pending.source))
+          ) {
             const hitIdx = res.sessions.findIndex(
               (s) =>
-                s.report.meta.session_id === pending.sessionId ||
-                s.report.meta.path.includes(pending.sessionId),
+                s.report.meta.source === pending.source &&
+                (s.report.meta.session_id === pending.sessionId ||
+                  s.report.meta.path.includes(pending.sessionId)),
             );
             pendingJumpRef.current = null;
             if (hitIdx >= 0) {
@@ -644,12 +863,27 @@ export function App() {
             return;
           }
 
+          if (opts?.preserveSelection) {
+            if (prevMeta) {
+              const matchedIdx = res.sessions.findIndex(
+                (s) =>
+                  s.report.meta.source === prevMeta.source &&
+                  ((prevMeta.session_id &&
+                    s.report.meta.session_id === prevMeta.session_id) ||
+                    s.report.meta.path === prevMeta.path),
+              );
+              setSelectedSessionIdx(matchedIdx >= 0 ? matchedIdx : null);
+            }
+            return;
+          }
+
           setSelectedSessionIdx(null);
-          if (res.plane === "orchestration_flow" && stageTab === "overview") {
+          const curTab = stageTabRef.current;
+          if (res.plane === "orchestration_flow" && curTab === "overview") {
             setStageTab("orchestration_dag");
           } else if (
             res.plane === "native_harness" &&
-            stageTab === "orchestration_dag"
+            curTab === "orchestration_dag"
           ) {
             setStageTab("overview");
           }
@@ -660,16 +894,122 @@ export function App() {
             setAnalyzeError(msg);
           }
         })
-        .finally(() => setAnalyzing(false));
+        .finally(() => {
+          if (!opts?.silent) {
+            setAnalyzing(false);
+          }
+        });
     },
-    [since, until, stageTab],
+    [since, until],
+  );
+
+  const activeWorkspaceKey = activeWorkspace
+    ? `${activeWorkspace.id}::${activeWorkspace.memberRefs.map(projectRefUid).join("|")}`
+    : selectedRef
+      ? projectRefUid(selectedRef)
+      : "";
+
+  const lastAnalyzedKeyRef = useRef<string>("");
+
+  useEffect(() => {
+    if (!showExplorer) return;
+    const refsToRun = activeWorkspace
+      ? activeWorkspace.memberRefs
+      : selectedRef
+        ? [selectedRef]
+        : [];
+    if (refsToRun.length === 0) return;
+
+    const fullRunKey = `${activeWorkspaceKey}::${since}::${until}`;
+    const isSameWorkspaceRefresh =
+      lastAnalyzedKeyRef.current === fullRunKey && analysisRef.current !== null;
+    if (!isSameWorkspaceRefresh) {
+      setDrillDownFilter(null);
+    }
+    lastAnalyzedKeyRef.current = fullRunKey;
+    runAnalyzeRefs(refsToRun, {
+      preserveSelection: isSameWorkspaceRefresh,
+    });
+  }, [activeWorkspaceKey, since, until, showExplorer, runAnalyzeRefs]);
+
+  // 4. Real-Time Local File Watcher ("Live Copilot Pulse" — zero-read stat() FNV-1a delta polling)
+  const watchedRefs = useMemo(() => {
+    if (analysis?.member_refs && analysis.member_refs.length > 0) {
+      return analysis.member_refs;
+    }
+    if (activeWorkspace && activeWorkspace.memberRefs.length > 0) {
+      return activeWorkspace.memberRefs;
+    }
+    return analysis?.project_ref ? [analysis.project_ref] : [];
+  }, [analysis?.member_refs, analysis?.project_ref, activeWorkspace]);
+
+  const watchedKey = useMemo(
+    () => watchedRefs.map(projectRefUid).sort().join("|"),
+    [watchedRefs],
   );
 
   useEffect(() => {
-    if (selectedRef && (route === "native" || route === "orchestration")) {
-      runAnalyze(selectedRef);
-    }
-  }, [selectedRef, since, until]);
+    liveFingerprintRef.current = null;
+  }, [watchedKey]);
+
+  useEffect(() => {
+    if (!liveWatch || !showExplorer || watchedRefs.length === 0) return;
+    let pulseTimer: number | null = null;
+
+    const checkDelta = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.hidden
+      ) {
+        return;
+      }
+      if (livePollingBusyRef.current) return;
+      livePollingBusyRef.current = true;
+      desktopApi
+        .pollLiveTelemetry(watchedRefs)
+        .then((tick) => {
+          const prev = liveFingerprintRef.current;
+          if (!prev || prev.key !== watchedKey) {
+            liveFingerprintRef.current = {
+              key: watchedKey,
+              fp: tick.fingerprint,
+            };
+            return;
+          }
+          if (tick.fingerprint !== prev.fp) {
+            liveFingerprintRef.current = {
+              key: watchedKey,
+              fp: tick.fingerprint,
+            };
+            const now = new Date();
+            const hh = String(now.getHours()).padStart(2, "0");
+            const mm = String(now.getMinutes()).padStart(2, "0");
+            const ss = String(now.getSeconds()).padStart(2, "0");
+            setLastLiveSyncTime(`${hh}:${mm}:${ss}`);
+            setLiveSyncedPulse(true);
+            if (pulseTimer) window.clearTimeout(pulseTimer);
+            pulseTimer = window.setTimeout(() => {
+              setLiveSyncedPulse(false);
+            }, 1800);
+            runAnalyzeRefs(watchedRefs, {
+              silent: true,
+              preserveSelection: true,
+            });
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          livePollingBusyRef.current = false;
+        });
+    };
+
+    checkDelta();
+    const timer = window.setInterval(checkDelta, 2500);
+    return () => {
+      window.clearInterval(timer);
+      if (pulseTimer) window.clearTimeout(pulseTimer);
+    };
+  }, [liveWatch, showExplorer, watchedRefs, watchedKey, runAnalyzeRefs]);
 
   const handleJumpToNative = useCallback(
     (target: NativeSessionTargetDto) => {
@@ -804,24 +1144,27 @@ export function App() {
   };
 
   const nonEmptyCount = useMemo(
-    () => projects.filter((p) => p.has_sessions).length,
-    [projects],
+    () => allWorkspaces.filter((ws) => ws.hasSessions).length,
+    [allWorkspaces],
   );
 
-  const filteredProjects = useMemo(() => {
+  const filteredWorkspaces = useMemo(() => {
     const q = projectQuery.trim().toLowerCase();
-    return projects.filter((p) => {
-      if (hideEmptyProjects && !p.has_sessions) return false;
+    return allWorkspaces.filter((ws) => {
+      if (hideEmptyProjects && !ws.hasSessions) return false;
       if (!q) return true;
-      return (
-        p.project_ref.display_name.toLowerCase().includes(q) ||
-        p.project_ref.key.toLowerCase().includes(q) ||
-        p.source_label.toLowerCase().includes(q) ||
-        (p.project_ref.cwd ?? "").toLowerCase().includes(q) ||
-        (p.project_ref.config_root ?? "").toLowerCase().includes(q)
+      if (ws.baseName.toLowerCase().includes(q)) return true;
+      if ((ws.parentHint ?? "").toLowerCase().includes(q)) return true;
+      return ws.memberEntries.some(
+        (p) =>
+          p.project_ref.display_name.toLowerCase().includes(q) ||
+          p.project_ref.key.toLowerCase().includes(q) ||
+          p.source_label.toLowerCase().includes(q) ||
+          (p.project_ref.cwd ?? "").toLowerCase().includes(q) ||
+          (p.project_ref.config_root ?? "").toLowerCase().includes(q),
       );
     });
-  }, [projects, hideEmptyProjects, projectQuery]);
+  }, [allWorkspaces, hideEmptyProjects, projectQuery]);
 
   const visibleSessions = useMemo(() => {
     if (!analysis) return [];
@@ -840,6 +1183,7 @@ export function App() {
         const u = item.env.report.usage;
         if ((m.title ?? "").toLowerCase().includes(q)) return true;
         if ((m.session_id ?? "").toLowerCase().includes(q)) return true;
+        if (String(m.source ?? "").toLowerCase().includes(q)) return true;
         if (u.models.some((mod) => mod.toLowerCase().includes(q))) return true;
         const orchUnits = item.env.report.orchestration?.units ?? [];
         if (
@@ -917,6 +1261,9 @@ export function App() {
       ) {
         e.preventDefault();
         refreshProjects(activeSource, selectedRef);
+        if (watchedRefs.length > 0) {
+          runAnalyzeRefs(watchedRefs, { preserveSelection: true });
+        }
         return;
       }
       if (
@@ -974,7 +1321,15 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [showExplorer, visibleSessions, activeSource, selectedRef, refreshProjects]);
+  }, [
+    showExplorer,
+    visibleSessions,
+    activeSource,
+    selectedRef,
+    refreshProjects,
+    watchedRefs,
+    runAnalyzeRefs,
+  ]);
 
   const activeEnvelope = useMemo(() => {
     if (!analysis) return null;
@@ -1013,7 +1368,7 @@ export function App() {
     [isOrchView, analysis?.models.length],
   );
 
-  // Enriched Dynamic CommandPalette items: Workbench Tabs, Active Sessions, Loaded Projects, Sources & Global Tools
+  // Enriched Dynamic CommandPalette items: Workbench Tabs, Active Sessions, Loaded Workspaces, Sources & Global Tools
   const commands: CommandItem[] = useMemo(() => {
     const list: CommandItem[] = [];
 
@@ -1109,11 +1464,23 @@ export function App() {
         onRun: () => setRoute("weekly"),
       },
       {
+        id: "act-toggle-live",
+        group: "系统",
+        label: liveWatch ? "暂停实时跟随自动同步" : "开启实时跟随自动同步",
+        hint: liveWatch ? "实时开启中" : "已暂停",
+        onRun: () => toggleLiveWatch(),
+      },
+      {
         id: "act-refresh",
         group: "系统",
         label: "刷新本地项目与会话目录",
         shortcut: "F5",
-        onRun: () => refreshProjects(activeSource, selectedRef),
+        onRun: () => {
+          refreshProjects(activeSource, selectedRef);
+          if (watchedRefs.length > 0) {
+            runAnalyzeRefs(watchedRefs, { preserveSelection: true });
+          }
+        },
       },
       {
         id: "act-export",
@@ -1166,36 +1533,32 @@ export function App() {
       });
     }
 
-    // 5. Loaded Projects
-    for (const entry of projects.filter((p) => p.has_sessions)) {
-      const parsed = parseProjectDisplay(entry.project_ref, entry.icon_key);
-      const srcName = sourceDisplayName(
-        entry.project_ref.source,
-        entry.icon_key,
-      );
-      const uid = projectRefUid(entry.project_ref);
+    // 5. Loaded Workspaces / Projects
+    for (const ws of allWorkspaces.filter((w) => w.hasSessions)) {
+      const hintLabel = ws.distinctIcons.map((ic) => ic.label).join(" / ");
+      const uid = projectRefUid(ws.primaryRef);
       list.push({
-        id: `proj-${uid}`,
+        id: `proj-${ws.id}`,
         group: "项目切换",
-        label: parsed.rootBadge
-          ? `${parsed.baseName} (${parsed.rootBadge})`
-          : parsed.baseName,
-        hint: srcName,
-        keywords: `${entry.project_ref.display_name} ${entry.project_ref.cwd ?? ""} ${entry.project_ref.key} ${srcName}`,
+        label: ws.rootBadge ? `${ws.baseName} (${ws.rootBadge})` : ws.baseName,
+        hint: hintLabel,
+        keywords: `${ws.baseName} ${ws.parentHint ?? ""} ${hintLabel} ${ws.memberEntries.map((e) => `${e.project_ref.display_name} ${e.project_ref.cwd ?? ""}`).join(" ")}`,
         icon: (
           <SourceIcon
-            source={entry.project_ref.source}
-            iconKey={entry.icon_key}
+            source={ws.primaryRef.source}
+            iconKey={ws.distinctIcons[0]?.iconKey}
             size={14}
           />
         ),
         onRun: () => {
           const targetRoute: ActivityRoute =
-            entry.plane === "orchestration_flow" ? "orchestration" : "native";
+            ws.memberEntries[0]?.plane === "orchestration_flow"
+              ? "orchestration"
+              : "native";
           if (route !== targetRoute) {
             setRoute(targetRoute);
           }
-          setSelectedRef(entry.project_ref);
+          setSelectedRef(ws.primaryRef);
           savedLastProjectRef.current = uid;
           desktopApi.saveUiPrefs({ last_project: uid }).catch(() => {});
         },
@@ -1243,12 +1606,16 @@ export function App() {
     stageTabs,
     stageTab,
     showExplorer,
+    liveWatch,
+    toggleLiveWatch,
     refreshProjects,
+    watchedRefs,
+    runAnalyzeRefs,
     activeSource,
     selectedRef,
     quickRange,
     applyQuickRange,
-    projects,
+    allWorkspaces,
     route,
   ]);
 
@@ -1503,8 +1870,8 @@ export function App() {
                     className={`icon-btn ${hideEmptyProjects ? "active" : ""}`}
                     title={
                       hideEmptyProjects
-                        ? `已隐藏无会话空项目（当前显示 ${nonEmptyCount} / 共 ${projects.length}），点击显示全部`
-                        : `显示全部项目（共 ${projects.length}），点击隐藏无会话空项目`
+                        ? `已隐藏无会话空项目（当前显示 ${nonEmptyCount} / 共 ${allWorkspaces.length}），点击显示全部`
+                        : `显示全部项目（共 ${allWorkspaces.length}），点击隐藏无会话空项目`
                     }
                     onClick={() => setHideEmptyProjects((v) => !v)}
                   >
@@ -1518,8 +1885,13 @@ export function App() {
                   <button
                     type="button"
                     className="icon-btn"
-                    title="刷新本地目录 (F5)"
-                    onClick={() => refreshProjects(activeSource, selectedRef)}
+                    title="刷新本地目录与当前工作区 (F5)"
+                    onClick={() => {
+                      refreshProjects(activeSource, selectedRef);
+                      if (watchedRefs.length > 0) {
+                        runAnalyzeRefs(watchedRefs, { preserveSelection: true });
+                      }
+                    }}
                   >
                     <RefreshCw size={13} />
                   </button>
@@ -1528,7 +1900,7 @@ export function App() {
 
               {/* Separated Two-Pane Split: Upper = Projects, Lower = Sessions */}
               <div ref={splitContainerRef} className="wb-sidebar-split">
-                {/* Upper Pane: Projects */}
+                {/* Upper Pane: Projects / Unified Physical Workspaces */}
                 <div
                   ref={projectPaneRef}
                   className="wb-pane"
@@ -1546,9 +1918,9 @@ export function App() {
                       <span>项目</span>
                       <span
                         className="wb-pane-count tcer-num"
-                        title={`当前显示 ${filteredProjects.length} / 共 ${projects.length}`}
+                        title={`当前显示 ${filteredWorkspaces.length} / 共 ${allWorkspaces.length}`}
                       >
-                        {filteredProjects.length}
+                        {filteredWorkspaces.length}
                       </span>
                     </div>
                     <div className="wb-pane-tools">
@@ -1574,7 +1946,7 @@ export function App() {
                     className="wb-pane-scroll"
                     style={{ paddingBottom: 14 }}
                   >
-                    {loadingProjects ? (
+                    {loadingProjects && filteredWorkspaces.length === 0 ? (
                       <div
                         style={{
                           padding: "14px 10px",
@@ -1584,7 +1956,7 @@ export function App() {
                       >
                         正在扫描目录…
                       </div>
-                    ) : filteredProjects.length === 0 ? (
+                    ) : filteredWorkspaces.length === 0 ? (
                       <div
                         style={{
                           padding: "14px 10px",
@@ -1595,40 +1967,31 @@ export function App() {
                         暂无匹配的非空项目
                       </div>
                     ) : (
-                      filteredProjects.map((entry) => {
-                        const isSelectedProj = sameProjectRef(
-                          selectedRef,
-                          entry.project_ref,
-                        );
-                        const srcTip = sourceDisplayName(
-                          entry.project_ref.source,
-                          entry.icon_key,
-                        );
-                        const parsed = parseProjectDisplay(
-                          entry.project_ref,
-                          entry.icon_key,
-                        );
+                      filteredWorkspaces.map((ws) => {
+                        const isSelectedProj = activeWorkspace?.id === ws.id;
+                        const srcNames = ws.distinctIcons
+                          .map((ic) => ic.label)
+                          .join(" / ");
                         const fullTip = [
-                          `${parsed.baseName} [${srcTip}]`,
-                          entry.project_ref.display_name !== parsed.baseName
-                            ? `标识：${entry.project_ref.display_name}`
-                            : "",
-                          entry.project_ref.cwd || entry.project_ref.key,
-                          entry.project_ref.config_root
-                            ? `配置根：${entry.project_ref.config_root}`
-                            : "",
+                          `${ws.baseName} [${srcNames}]`,
+                          ws.primaryRef.cwd || ws.primaryRef.display_name || ws.primaryRef.key,
+                          ws.distinctIcons.length > 1
+                            ? `已聚合 ${ws.memberRefs.length} 个本地工具数据源`
+                            : ws.primaryRef.config_root
+                              ? `配置根：${ws.primaryRef.config_root}`
+                              : "",
                         ]
                           .filter(Boolean)
                           .join("\n");
 
                         return (
                           <button
-                            key={projectRefUid(entry.project_ref)}
+                            key={ws.id}
                             type="button"
                             className={`tree-item ${
                               isSelectedProj ? "active" : ""
                             } ${route === "orchestration" ? "orch" : ""} ${
-                              !entry.has_sessions ? "empty" : ""
+                              !ws.hasSessions ? "empty" : ""
                             }`}
                             title={fullTip}
                             onClick={() => {
@@ -1636,11 +1999,13 @@ export function App() {
                                 if (selectedSessionIdx !== null) {
                                   setSelectedSessionIdx(null);
                                 } else {
-                                  runAnalyze(entry.project_ref);
+                                  runAnalyzeRefs(ws.memberRefs, {
+                                    preserveSelection: false,
+                                  });
                                 }
                               } else {
-                                setSelectedRef(entry.project_ref);
-                                const uid = projectRefUid(entry.project_ref);
+                                setSelectedRef(ws.primaryRef);
+                                const uid = projectRefUid(ws.primaryRef);
                                 savedLastProjectRef.current = uid;
                                 desktopApi
                                   .saveUiPrefs({ last_project: uid })
@@ -1657,12 +2022,38 @@ export function App() {
                                 overflow: "hidden",
                               }}
                             >
-                              <SourceIcon
-                                source={entry.project_ref.source}
-                                iconKey={entry.icon_key}
-                                size={15}
-                                title={srcTip}
-                              />
+                              {ws.distinctIcons.length > 1 ? (
+                                <span
+                                  className="ws-source-stack"
+                                  title={`包含工具源：${srcNames}`}
+                                >
+                                  {ws.distinctIcons.slice(0, 4).map((ic, idx) => (
+                                    <span
+                                      key={`${ic.source}-${ic.iconKey ?? idx}`}
+                                      className="ws-source-chip"
+                                    >
+                                      <SourceIcon
+                                        source={ic.source}
+                                        iconKey={ic.iconKey}
+                                        size={11.5}
+                                        title={ic.label}
+                                      />
+                                    </span>
+                                  ))}
+                                  {ws.distinctIcons.length > 4 && (
+                                    <span className="ws-source-more tcer-num">
+                                      +{ws.distinctIcons.length - 4}
+                                    </span>
+                                  )}
+                                </span>
+                              ) : (
+                                <SourceIcon
+                                  source={ws.primaryRef.source}
+                                  iconKey={ws.distinctIcons[0]?.iconKey}
+                                  size={15}
+                                  title={srcNames}
+                                />
+                              )}
                               <span
                                 style={{
                                   overflow: "hidden",
@@ -1671,10 +2062,10 @@ export function App() {
                                   fontWeight: isSelectedProj ? 650 : 500,
                                 }}
                               >
-                                {parsed.baseName}
+                                {ws.baseName}
                               </span>
-                              {parsed.parentHint &&
-                                parsed.parentHint !== parsed.baseName && (
+                              {ws.parentHint &&
+                                ws.parentHint !== ws.baseName && (
                                   <span
                                     style={{
                                       fontSize: 10.5,
@@ -1682,13 +2073,13 @@ export function App() {
                                       overflow: "hidden",
                                       textOverflow: "ellipsis",
                                       whiteSpace: "nowrap",
-                                      maxWidth: 72,
+                                      maxWidth: 64,
                                     }}
                                   >
-                                    {parsed.parentHint}
+                                    {ws.parentHint}
                                   </span>
                                 )}
-                              {parsed.rootBadge && (
+                              {ws.rootBadge && (
                                 <span
                                   className="tcer-mono"
                                   style={{
@@ -1700,11 +2091,11 @@ export function App() {
                                     flexShrink: 0,
                                   }}
                                 >
-                                  {parsed.rootBadge}
+                                  {ws.rootBadge}
                                 </span>
                               )}
                             </div>
-                            {entry.latest_activity_ms && (
+                            {ws.latestActivityMs && (
                               <span
                                 className="tcer-num"
                                 style={{
@@ -1714,7 +2105,7 @@ export function App() {
                                 }}
                               >
                                 {new Date(
-                                  entry.latest_activity_ms,
+                                  ws.latestActivityMs,
                                 ).toLocaleDateString("zh-CN", {
                                   month: "2-digit",
                                   day: "2-digit",
@@ -1793,7 +2184,7 @@ export function App() {
                         type="search"
                         className="wb-pane-search"
                         placeholder="搜会话…"
-                        title="按标题、会话 ID 或模型过滤（Ctrl+F 聚焦，Esc 清空）"
+                        title="按标题、会话 ID、来源或模型过滤（Ctrl+F 聚焦，Esc 清空）"
                         value={sessionQuery}
                         onChange={(e) => setSessionQuery(e.target.value)}
                         onKeyDown={(e) => {
@@ -1865,6 +2256,8 @@ export function App() {
                         const m = rep.meta;
                         const u = rep.usage;
                         const isSelected = selectedSessionIdx === origIdx;
+                        const showHarnessIcon =
+                          (analysis.active_sources?.length ?? 0) > 1;
                         const title =
                           m.title ||
                           m.session_id?.slice(0, 12) ||
@@ -1887,6 +2280,7 @@ export function App() {
                         const sT3Origin = extractT3Origin(sEnv);
                         const tipLines = [
                           title,
+                          `工具源: ${sourceDisplayName(String(m.source))}`,
                           m.session_id ? `ID: ${m.session_id}` : "",
                           u.models.length > 0
                             ? `模型: ${u.models.join(", ")}`
@@ -1942,6 +2336,13 @@ export function App() {
                                   gap: 5,
                                 }}
                               >
+                                {showHarnessIcon && (
+                                  <SourceIcon
+                                    source={String(m.source)}
+                                    size={11.5}
+                                    title={sourceDisplayName(String(m.source))}
+                                  />
+                                )}
                                 <span>{timeLabel}</span>
                                 {sT3Origin && (
                                   <span
@@ -2058,19 +2459,56 @@ export function App() {
                 >
                   {analysis && activeEnvelope ? (
                     <>
-                      <SourceBadge
-                        source={analysis.source}
-                        iconKey={analysis.icon_key}
-                        label={
-                          analysis.code_dir
-                            ? `${sourceDisplayName(analysis.source, analysis.icon_key)}\n${analysis.code_dir}`
-                            : sourceDisplayName(
-                                analysis.source,
-                                analysis.icon_key,
-                              )
-                        }
-                        iconOnly
-                      />
+                      {selectedSessionIdx !== null ? (
+                        <SourceBadge
+                          source={String(activeEnvelope.report.meta.source)}
+                          label={sourceDisplayName(
+                            String(activeEnvelope.report.meta.source),
+                          )}
+                          iconOnly
+                        />
+                      ) : activeWorkspace &&
+                        activeWorkspace.distinctIcons.length > 1 ? (
+                        <span
+                          className="ws-source-stack"
+                          title={`物理工作区聚合来源：${activeWorkspace.distinctIcons.map((ic) => ic.label).join(" / ")}${analysis.code_dir ? `\n${analysis.code_dir}` : ""}`}
+                        >
+                          {activeWorkspace.distinctIcons
+                            .slice(0, 5)
+                            .map((ic, idx) => (
+                              <span
+                                key={`${ic.source}-${ic.iconKey ?? idx}`}
+                                className="ws-source-chip"
+                              >
+                                <SourceIcon
+                                  source={ic.source}
+                                  iconKey={ic.iconKey}
+                                  size={12}
+                                  title={ic.label}
+                                />
+                              </span>
+                            ))}
+                          {activeWorkspace.distinctIcons.length > 5 && (
+                            <span className="ws-source-more tcer-num">
+                              +{activeWorkspace.distinctIcons.length - 5}
+                            </span>
+                          )}
+                        </span>
+                      ) : (
+                        <SourceBadge
+                          source={analysis.source}
+                          iconKey={analysis.icon_key}
+                          label={
+                            analysis.code_dir
+                              ? `${sourceDisplayName(analysis.source, analysis.icon_key)}\n${analysis.code_dir}`
+                              : sourceDisplayName(
+                                  analysis.source,
+                                  analysis.icon_key,
+                                )
+                          }
+                          iconOnly
+                        />
+                      )}
                       {selectedSessionIdx !== null ? (
                         <button
                           type="button"
@@ -2088,29 +2526,34 @@ export function App() {
                           }}
                           onClick={() => setSelectedSessionIdx(null)}
                         >
-                          {activeParsedProj?.baseName || analysis.project_hash}
+                          {activeWorkspace?.baseName ||
+                            activeParsedProj?.baseName ||
+                            analysis.project_hash}
                         </button>
                       ) : (
                         <strong style={{ fontSize: 14, flexShrink: 0 }}>
-                          {activeParsedProj?.baseName || analysis.project_hash}
+                          {activeWorkspace?.baseName ||
+                            activeParsedProj?.baseName ||
+                            analysis.project_hash}
                         </strong>
                       )}
 
-                      {activeParsedProj?.rootBadge && (
-                        <span
-                          className="tcer-mono"
-                          style={{
-                            fontSize: 10.5,
-                            padding: "1px 6px",
-                            borderRadius: 4,
-                            background: "rgba(6, 182, 212, 0.14)",
-                            color: "#67e8f9",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {activeParsedProj.rootBadge}
-                        </span>
-                      )}
+                      {!activeWorkspace?.isMultiSource &&
+                        activeParsedProj?.rootBadge && (
+                          <span
+                            className="tcer-mono"
+                            style={{
+                              fontSize: 10.5,
+                              padding: "1px 6px",
+                              borderRadius: 4,
+                              background: "rgba(6, 182, 212, 0.14)",
+                              color: "#67e8f9",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {activeParsedProj.rootBadge}
+                          </span>
+                        )}
 
                       <span style={{ color: "var(--fg-muted)" }}>/</span>
 
@@ -2191,7 +2634,7 @@ export function App() {
                   )}
                 </div>
 
-                {/* Right Topbar: Segmented Sub-view Tabs + Icon-Only Actions */}
+                {/* Right Topbar: Segmented Sub-view Tabs + Live Copilot Watcher + Icon-Only Actions */}
                 <div
                   style={{
                     display: "flex",
@@ -2212,6 +2655,26 @@ export function App() {
                     <div
                       style={{ display: "flex", alignItems: "center", gap: 6 }}
                     >
+                      <button
+                        type="button"
+                        className={`live-pulse-btn ${liveWatch ? "active" : ""} ${
+                          liveSyncedPulse ? "synced" : ""
+                        }`}
+                        title={
+                          liveWatch
+                            ? `实时跟随已开启：每 2.5 秒轻量检测本地会话日志变更并无闪烁自动同步${
+                                lastLiveSyncTime
+                                  ? `（最近同步 ${lastLiveSyncTime}）`
+                                  : ""
+                              }，点击暂停`
+                            : "实时跟随已暂停，点击开启本地会话增量自动同步"
+                        }
+                        onClick={toggleLiveWatch}
+                      >
+                        <span className="live-dot" />
+                        <span>{liveSyncedPulse ? "已同步" : "实时"}</span>
+                      </button>
+
                       <button
                         type="button"
                         className="icon-btn"
@@ -2332,6 +2795,8 @@ export function App() {
                           onJumpT3Origin={(origin) =>
                             handleJumpToT3Origin(origin)
                           }
+                          drillDownFilter={drillDownFilter}
+                          onClearDrillDown={() => setDrillDownFilter(null)}
                         />
                       )}
 
@@ -2661,6 +3126,18 @@ export function App() {
                                           overflow: "hidden",
                                         }}
                                       >
+                                        {(analysis.active_sources?.length ??
+                                          0) > 1 && (
+                                          <SourceIcon
+                                            source={String(
+                                              s.report.meta.source,
+                                            )}
+                                            size={13}
+                                            title={sourceDisplayName(
+                                              String(s.report.meta.source),
+                                            )}
+                                          />
+                                        )}
                                         {dm && (
                                           <VendorIcon model={dm} size={14} />
                                         )}
@@ -2723,6 +3200,17 @@ export function App() {
                           activeEnvelope={activeEnvelope}
                           isAggregate={selectedSessionIdx === null}
                           schema={bootstrap.schema}
+                          onSelectSession={(idx, openTranscript) => {
+                            setSelectedSessionIdx(idx);
+                            setStageTab(
+                              openTranscript ? "transcript" : "overview",
+                            );
+                          }}
+                          onDrillDownSessions={(indices, label) => {
+                            setDrillDownFilter({ indices, label });
+                            setSelectedSessionIdx(null);
+                            setStageTab("overview");
+                          }}
                         />
                       )}
 
@@ -2810,12 +3298,20 @@ export function App() {
                 title={analysis.code_dir || analysis.project_hash}
               >
                 <SourceIcon
-                  source={analysis.source}
-                  iconKey={analysis.icon_key}
+                  source={
+                    selectedSessionIdx !== null
+                      ? String(activeEnvelope.report.meta.source)
+                      : analysis.source
+                  }
+                  iconKey={
+                    selectedSessionIdx !== null ? undefined : analysis.icon_key
+                  }
                   size={12}
                 />
                 <span>
-                  {activeParsedProj?.baseName || analysis.project_hash}
+                  {activeWorkspace?.baseName ||
+                    activeParsedProj?.baseName ||
+                    analysis.project_hash}
                 </span>
               </span>
 
@@ -2997,7 +3493,9 @@ export function App() {
         onClose={() => {
           setDeleteTarget({ ...deleteTarget, open: false });
           refreshProjects(activeSource, selectedRef);
-          if (selectedRef) runAnalyze(selectedRef);
+          if (watchedRefs.length > 0) {
+            runAnalyzeRefs(watchedRefs, { preserveSelection: false });
+          }
         }}
         onCompleted={(nextHidden) => {
           setHiddenEntries(nextHidden);
@@ -3055,7 +3553,11 @@ export function App() {
                               .then((next) => {
                                 setHiddenEntries(next);
                                 refreshProjects(activeSource, selectedRef);
-                                if (selectedRef) runAnalyze(selectedRef);
+                                if (watchedRefs.length > 0) {
+                                  runAnalyzeRefs(watchedRefs, {
+                                    preserveSelection: true,
+                                  });
+                                }
                               })
                               .catch(() => {});
                           }}

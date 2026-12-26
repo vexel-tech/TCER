@@ -26,9 +26,9 @@
   --bg-active: rgba(59, 130, 246, 0.13);
   --bg-orch-active: rgba(6, 182, 212, 0.14);
 
-  --border-subtle: rgba(255, 255, 255, 0.065);
-  --border-default: rgba(255, 255, 255, 0.105);
-  --border-strong: rgba(255, 255, 255, 0.175);
+  --border-subtle: rgba(255, 255, 255, 0.055);
+  --border-default: rgba(255, 255, 255, 0.092);
+  --border-strong: rgba(255, 255, 255, 0.165);
 
   --fg-primary: #edf0f5;
   --fg-white: #ffffff;
@@ -996,19 +996,113 @@ input[type="checkbox"]:checked::before {
   border-color: rgba(239, 68, 68, 0.28);
 }
 
-/* Metric Grid — Quiet Chrome Borderless Luminance Tiles + Accordion Groups */
-.metric-groups-stack {
+/* Metric Grid — Borderless Typographic Telemetry Ledger & Collapsible Forensic Bar */
+.forensic-ledger-shell {
+  background: var(--bg-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  gap: 0;
+}
+
+.forensic-ledger-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  min-height: 42px;
+  background: rgba(255, 255, 255, 0.012);
+  flex-wrap: wrap;
+}
+
+.forensic-ledger-bar.open {
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.forensic-ledger-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  padding: 2px 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.forensic-ledger-toggle:hover .forensic-ledger-title {
+  color: var(--fg-white);
+}
+
+.forensic-ledger-chevron {
+  width: 12px;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  display: inline-block;
+}
+
+.forensic-ledger-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+  transition: color 0.12s ease;
+}
+
+.forensic-ledger-bar.open .forensic-ledger-title {
+  color: var(--fg-primary);
+}
+
+.forensic-ledger-count {
+  font-size: 11px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--fg-secondary);
+}
+
+.forensic-ledger-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.forensic-ledger-body {
+  padding: 12px 16px 14px;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
+.forensic-ledger-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.metric-groups-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .metric-group-card {
-  background: var(--bg-2);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  box-shadow: var(--shadow-card);
+  background: transparent;
+  border: none;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  border-radius: 0;
+  overflow: visible;
+  box-shadow: none;
+}
+
+.metric-groups-stack > .metric-group-card:first-child {
+  border-top: none;
 }
 
 .metric-group-header {
@@ -1016,27 +1110,23 @@ input[type="checkbox"]:checked::before {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 9px 14px;
-  background: rgba(255, 255, 255, 0.02);
+  padding: 8px 4px;
+  background: transparent;
   border: none;
-  border-bottom: 1px solid transparent;
   color: var(--fg-primary);
   font-family: var(--font-sans);
   cursor: pointer;
   text-align: left;
+  border-radius: 5px;
   transition: background 0.12s ease;
 }
 
-.metric-group-header.open {
-  border-bottom-color: var(--border-subtle);
-}
-
 .metric-group-header:hover {
-  background: rgba(255, 255, 255, 0.045);
+  background: rgba(255, 255, 255, 0.03);
 }
 
 .metric-group-body {
-  padding: 12px 14px 14px;
+  padding: 2px 0 12px;
 }
 
 .metric-matrix-section {
@@ -1057,37 +1147,39 @@ input[type="checkbox"]:checked::before {
   font-size: 11px;
   font-weight: 600;
   color: var(--fg-muted);
-  margin-bottom: 7px;
+  margin-bottom: 6px;
   padding-left: 2px;
   letter-spacing: 0.01em;
 }
 
 .metric-subgrid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(188px, 1fr));
+  column-gap: 20px;
+  row-gap: 2px;
 }
 
 .metric-cell {
-  background: var(--bg-tile);
-  border: 1px solid transparent;
-  border-radius: 7px;
-  padding: 9px 12px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.038);
+  border-radius: 0;
+  padding: 7px 8px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   position: relative;
-  transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  transition: background 0.11s ease, opacity 0.11s ease;
 }
 
 .metric-cell:hover,
 .metric-cell.inspected {
-  background: var(--bg-tile-hover);
-  border-color: var(--border-default);
+  background: rgba(255, 255, 255, 0.038);
+  border-radius: 6px;
 }
 
 .metric-cell-dim {
-  opacity: 0.48;
+  opacity: 0.45;
 }
 
 .metric-cell-dim:hover {
@@ -1118,7 +1210,7 @@ input[type="checkbox"]:checked::before {
 }
 
 .metric-cell-val {
-  font-size: 16px;
+  font-size: 15.5px;
   font-weight: 650;
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
@@ -1626,26 +1718,41 @@ input[type="checkbox"]:checked::before {
 
 .obs-kpi-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(176px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0;
+  background: var(--bg-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+
+@media (max-width: 1040px) {
+  .obs-kpi-strip {
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  }
 }
 
 .obs-kpi-tile {
-  background: var(--bg-2);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  padding: 13px 15px;
+  background: transparent;
+  border: none;
+  border-right: 1px solid rgba(255, 255, 255, 0.052);
+  border-radius: 0;
+  padding: 13px 17px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 10px;
-  box-shadow: var(--shadow-card);
-  transition: border-color 0.14s ease, background 0.14s ease;
+  gap: 9px;
+  box-shadow: none;
+  transition: background 0.14s ease;
+}
+
+.obs-kpi-tile:last-child {
+  border-right: none;
 }
 
 .obs-kpi-tile:hover {
-  border-color: var(--border-default);
-  background: rgba(24, 29, 40, 0.92);
+  background: rgba(255, 255, 255, 0.022);
 }
 
 .obs-kpi-head {
@@ -2729,4 +2836,173 @@ input[type="checkbox"]:checked::before {
   background: rgba(6, 182, 212, 0.045);
   border-top: 1px dashed rgba(255, 255, 255, 0.11);
 }
+
+/* De-box KPI foot hairline inside unified 5-column ribbon */
+.obs-kpi-foot {
+  border-top: none;
+  padding-top: 0;
+}
+
+/* Unified Physical Workspace Harness Filter Bar (`[全部]` Mode) */
+.ws-harness-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.018);
+  border: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.ws-harness-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  white-space: nowrap;
+}
+
+.ws-harness-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.ws-harness-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.ws-harness-pill:hover {
+  background: rgba(255, 255, 255, 0.075);
+  color: var(--fg-white);
+}
+
+.ws-harness-pill.active {
+  background: var(--bg-active);
+  border-color: rgba(59, 130, 246, 0.42);
+  color: var(--fg-white);
+}
+
+.ws-harness-pill small {
+  font-size: 10.5px;
+  color: var(--fg-muted);
+}
+
+.ws-harness-pill.active small {
+  color: #93c5fd;
+}
+
+/* Sidebar Unified Workspace Brand Icon Stack */
+.ws-source-stack {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.ws-source-chip {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: var(--bg-2);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: -4px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.ws-source-chip:first-child {
+  margin-left: 0;
+}
+
+.ws-source-more {
+  height: 18px;
+  padding: 0 4px;
+  margin-left: -3px;
+  border-radius: 5px;
+  background: var(--bg-3);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: var(--fg-secondary);
+  font-size: 9.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Live Copilot Telemetry Watcher Pulse Button */
+@keyframes livePulseRing {
+  0% {
+    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 5px rgba(34, 197, 94, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0);
+  }
+}
+
+.live-pulse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--fg-secondary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.live-pulse-btn:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fg-white);
+}
+
+.live-pulse-btn.active {
+  background: rgba(16, 185, 129, 0.11);
+  border-color: rgba(16, 185, 129, 0.34);
+  color: #a7f3d0;
+}
+
+.live-pulse-btn.synced {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: rgba(52, 211, 153, 0.58);
+  color: #ecfdf5;
+}
+
+.live-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--fg-muted);
+  flex-shrink: 0;
+}
+
+.live-pulse-btn.active .live-dot {
+  background: #22c55e;
+  animation: livePulseRing 2.2s infinite;
+}
+
 

@@ -380,46 +380,66 @@ interface PlacedAxisTick {
   right: number;
 }
 
+function extractTimeHint(sub?: string): string | null {
+  if (!sub) return null;
+  const m = /(\d{1,2}:\d{2})/.exec(sub);
+  return m ? m[1] : null;
+}
+
+function makePlacedAxisTick(
+  idx: number,
+  x: number,
+  anchor: "start" | "middle" | "end",
+  label: string,
+): PlacedAxisTick {
+  const w = estimateSvgTextWidth(label, 10);
+  const left = anchor === "start" ? x : anchor === "end" ? x - w : x - w / 2;
+  const right = anchor === "start" ? x + w : anchor === "end" ? x : x + w / 2;
+  return { idx, x, label, anchor, left, right };
+}
+
 function selectNonCollidingAxisTicks(
   count: number,
   getRawLabel: (i: number) => string,
   xAt: (i: number) => number,
   plotW: number,
   maxTicks?: number,
+  getSubtitle?: (i: number) => string | undefined,
 ): PlacedAxisTick[] {
   if (count <= 0) return [];
   if (count === 1) {
     const label = shortAxisLabel(getRawLabel(0), 0, 18);
-    const w = estimateSvgTextWidth(label, 10);
-    const x = xAt(0);
-    return [
-      {
-        idx: 0,
-        x,
-        label,
-        anchor: "middle",
-        left: x - w / 2,
-        right: x + w / 2,
-      },
-    ];
+    return [makePlacedAxisTick(0, xAt(0), "middle", label)];
   }
 
   const maxCols = count > 8 ? 11 : 13;
+  const baseLabels: string[] = [];
+  for (let i = 0; i < count; i++) {
+    baseLabels.push(shortAxisLabel(getRawLabel(i), i, maxCols));
+  }
+  const distinctBaseCount = new Set(baseLabels).size;
+  const useIntraDayTime = Boolean(getSubtitle) && distinctBaseCount <= 2;
+
   const candidates: PlacedAxisTick[] = [];
   let totalW = 0;
 
   for (let i = 0; i < count; i++) {
-    const label = shortAxisLabel(getRawLabel(i), i, maxCols);
-    const w = estimateSvgTextWidth(label, 10);
-    totalW += w;
-    const x = xAt(i);
+    let label = baseLabels[i];
+    if (useIntraDayTime) {
+      const hint = extractTimeHint(getSubtitle?.(i));
+      if (hint) {
+        if (distinctBaseCount === 1) {
+          label = i === 0 ? `${label} ${hint}` : hint;
+        } else {
+          label = `${label} ${hint}`;
+        }
+      }
+    }
     const anchor: "start" | "middle" | "end" =
       i === 0 ? "start" : i === count - 1 ? "end" : "middle";
-    const left =
-      anchor === "start" ? x : anchor === "end" ? x - w : x - w / 2;
-    const right =
-      anchor === "start" ? x + w : anchor === "end" ? x : x + w / 2;
-    candidates.push({ idx: i, x, label, anchor, left, right });
+    const tick = makePlacedAxisTick(i, xAt(i), anchor, label);
+    totalW += tick.right - tick.left;
+    candidates.push(tick);
   }
 
   const avgW = totalW / count;
@@ -443,6 +463,10 @@ function selectNonCollidingAxisTicks(
     if (i < nextTarget) continue;
     const cand = candidates[i];
     const prev = selected[selected.length - 1];
+    // Never place two adjacent ticks with the exact same rendered label (e.g. "12/25" "12/25")
+    if (cand.label === prev.label) {
+      continue;
+    }
     if (cand.left >= prev.right + minGapPx) {
       selected.push(cand);
       nextTarget = i + stride;
@@ -451,11 +475,19 @@ function selectNonCollidingAxisTicks(
 
   const last = candidates[count - 1];
   const prev = selected[selected.length - 1];
-  if (last.left >= prev.right + minGapPx) {
+  if (last.label === prev.label) {
+    // Move the duplicate date label to the rightmost endpoint if it fits cleanly
+    if (selected.length > 1) {
+      const beforePrev = selected[selected.length - 2];
+      if (last.left >= beforePrev.right + minGapPx) {
+        selected[selected.length - 1] = last;
+      }
+    }
+  } else if (last.left >= prev.right + minGapPx) {
     selected.push(last);
   } else if (selected.length > 1) {
     const beforePrev = selected[selected.length - 2];
-    if (last.left >= beforePrev.right + minGapPx) {
+    if (last.label !== beforePrev.label && last.left >= beforePrev.right + minGapPx) {
       selected[selected.length - 1] = last;
     }
   }
@@ -647,6 +679,7 @@ export function MultiSeriesLineChart({
     xAt,
     plotW,
     maxTicks,
+    (i) => points[i]?.subtitle,
   );
 
   const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {

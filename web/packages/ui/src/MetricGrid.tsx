@@ -148,11 +148,15 @@ export function MetricGrid({
   displayValues,
   onSelectMetric,
   defaultBrief = true,
+  collapsibleLedger = false,
+  defaultLedgerOpen = false,
 }: {
   schema: MetricSchemaBundle;
   displayValues: Record<string, string>;
   onSelectMetric?: (metric: MetricDef) => void;
   defaultBrief?: boolean;
+  collapsibleLedger?: boolean;
+  defaultLedgerOpen?: boolean;
 }) {
   const [activeGroup, setActiveGroup] = useState<string>("all");
   const [search, setSearch] = useState<string>("");
@@ -160,12 +164,32 @@ export function MetricGrid({
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [notesOpen, setNotesOpen] = useState<boolean>(false);
   const [hovered, setHovered] = useState<HoveredMetricState | null>(null);
+  const [ledgerOpen, setLedgerOpen] = useState<boolean>(defaultLedgerOpen);
 
   const q = search.trim().toLowerCase();
+  const isLedgerExpanded = !collapsibleLedger || ledgerOpen || q.length > 0;
   const approxSet = useMemo(() => new Set(schema.approx_keys), [schema.approx_keys]);
 
   const isEmptyVal = (val: string) =>
     !val || val === "-" || val === schema.unsupported_label || val === "不适用";
+
+  const ledgerCounts = useMemo(() => {
+    let total = 0;
+    let active = 0;
+    for (const g of schema.groups) {
+      const ms =
+        g.subgroups && g.subgroups.length > 0
+          ? g.subgroups.flatMap((sg) => sg.metrics)
+          : g.metrics;
+      for (const m of ms) {
+        total += 1;
+        if (!isEmptyVal(displayValues[m.key] ?? "-")) {
+          active += 1;
+        }
+      }
+    }
+    return { total, active };
+  }, [schema.groups, schema.unsupported_label, displayValues]);
 
   // Flatten subgroups per doc/gui-notes.md §52 while retaining subgroup context for hover tooltips
   const filteredGroups = useMemo(() => {
@@ -322,90 +346,43 @@ export function MetricGrid({
     : 0;
   const showBelow = hovered ? hovered.y < 130 : false;
 
-  return (
-    <div className="metric-matrix-section">
-      <div className="metric-matrix-toolbar">
-        <div className="seg-tabs" style={{ flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className={`seg-tab ${activeGroup === "all" ? "active" : ""}`}
-            onClick={() => setActiveGroup("all")}
-          >
-            全部指标
-          </button>
-          {schema.groups.map((g) => (
-            <button
-              key={g.id}
-              type="button"
-              className={`seg-tab ${activeGroup === g.id ? "active" : ""}`}
-              onClick={() => setActiveGroup(g.id)}
-            >
-              {cleanMiddleDots(g.name)}
-            </button>
-          ))}
+  const groupTabsEl = (
+    <div className="seg-tabs" style={{ flexWrap: "wrap" }}>
+      <button
+        type="button"
+        className={`seg-tab ${activeGroup === "all" ? "active" : ""}`}
+        onClick={() => setActiveGroup("all")}
+      >
+        全部指标
+      </button>
+      {schema.groups.map((g) => (
+        <button
+          key={g.id}
+          type="button"
+          className={`seg-tab ${activeGroup === g.id ? "active" : ""}`}
+          onClick={() => setActiveGroup(g.id)}
+        >
+          {cleanMiddleDots(g.name)}
+        </button>
+      ))}
+    </div>
+  );
+
+  const ledgerBodyEl = (
+    <div className="metric-groups-stack">
+      {filteredGroups.length === 0 ? (
+        <div
+          style={{
+            padding: "18px 14px",
+            textAlign: "center",
+            color: "var(--fg-muted)",
+            fontSize: 12.5,
+          }}
+        >
+          未找到匹配的指标项
         </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-          <div
-            className="pill-strip"
-            title="简要模式默认隐藏未触发或不适用的空项；全部模式展示完整 89 项指标槽位"
-          >
-            <button
-              type="button"
-              className={`pill-btn ${hideEmpty ? "active" : ""}`}
-              onClick={() => setHideEmpty(true)}
-            >
-              简要
-            </button>
-            <button
-              type="button"
-              className={`pill-btn ${!hideEmpty ? "active" : ""}`}
-              onClick={() => setHideEmpty(false)}
-            >
-              全部
-            </button>
-          </div>
-
-          <input
-            type="search"
-            className="input"
-            placeholder="搜指标…"
-            title="按指标名或口径关键词筛选"
-            style={{ width: 136, padding: "4px 8px", fontSize: 12 }}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
-
-          <button
-            type="button"
-            className="icon-btn"
-            title={allCollapsed ? "展开全部分组" : "折叠全部分组"}
-            aria-label={allCollapsed ? "展开全部分组" : "折叠全部分组"}
-            onClick={toggleAllCollapse}
-          >
-            {allCollapsed ? (
-              <ChevronsUpDown size={14} />
-            ) : (
-              <ChevronsDownUp size={14} />
-            )}
-          </button>
-
-          {schema.concept_notes && schema.concept_notes.length > 0 && (
-            <button
-              type="button"
-              className="icon-btn"
-              title="查看统计口径词典与颜色说明（白色=实测真值，琥珀色=含参考基准）"
-              aria-label="统计口径说明"
-              onClick={() => setNotesOpen(true)}
-            >
-              <HelpCircle size={14} />
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="metric-groups-stack">
-        {filteredGroups.map((g) => {
+      ) : (
+        filteredGroups.map((g) => {
           const isCollapsed = Boolean(collapsedGroups[g.id]);
           return (
             <div key={g.id} className="metric-group-card">
@@ -425,7 +402,7 @@ export function MetricGrid({
                   >
                     {isCollapsed ? "▸" : "▾"}
                   </span>
-                  <span style={{ fontWeight: 600, fontSize: 13 }}>
+                  <span style={{ fontWeight: 600, fontSize: 12.5, color: "var(--fg-primary)" }}>
                     {cleanMiddleDots(g.name)}
                   </span>
                 </div>
@@ -449,8 +426,208 @@ export function MetricGrid({
               )}
             </div>
           );
-        })}
-      </div>
+        })
+      )}
+    </div>
+  );
+
+  return (
+    <div className={`metric-matrix-section ${collapsibleLedger ? "forensic-ledger-shell" : ""}`}>
+      {collapsibleLedger ? (
+        <>
+          <div className={`forensic-ledger-bar ${isLedgerExpanded ? "open" : ""}`}>
+            <button
+              type="button"
+              className="forensic-ledger-toggle"
+              onClick={() => {
+                if (q.length > 0 && isLedgerExpanded && !ledgerOpen) {
+                  setSearch("");
+                  setLedgerOpen(false);
+                } else {
+                  setLedgerOpen((v) => !v);
+                }
+              }}
+            >
+              <span className="forensic-ledger-chevron">
+                {isLedgerExpanded ? "▾" : "▸"}
+              </span>
+              <span className="forensic-ledger-title">
+                底层 {ledgerCounts.total} 项完整计量字典
+              </span>
+              <span
+                className="forensic-ledger-count tcer-num"
+                title="本地原始会话回放已采集的有效实测指标数 / 唯一真理源总指标数"
+              >
+                已采集 {ledgerCounts.active} / {ledgerCounts.total} 项
+              </span>
+            </button>
+
+            <div className="forensic-ledger-actions">
+              {isLedgerExpanded && (
+                <div
+                  className="pill-strip"
+                  title="简要模式默认隐藏未触发或不适用的空项；全部模式展示完整 89 项指标槽位"
+                >
+                  <button
+                    type="button"
+                    className={`pill-btn ${hideEmpty ? "active" : ""}`}
+                    onClick={() => setHideEmpty(true)}
+                  >
+                    简要
+                  </button>
+                  <button
+                    type="button"
+                    className={`pill-btn ${!hideEmpty ? "active" : ""}`}
+                    onClick={() => setHideEmpty(false)}
+                  >
+                    全部
+                  </button>
+                </div>
+              )}
+
+              <input
+                type="search"
+                className="input"
+                placeholder="搜底层指标…"
+                title="输入指标名称、英文键名或口径关键词立即展开检索"
+                style={{ width: 142, padding: "4px 8px", fontSize: 12, height: 26 }}
+                value={search}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSearch(val);
+                  if (val.trim().length > 0 && !ledgerOpen) {
+                    setLedgerOpen(true);
+                  }
+                }}
+              />
+
+              {isLedgerExpanded && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 26, height: 26 }}
+                  title={allCollapsed ? "展开全部分组" : "折叠全部分组"}
+                  aria-label={allCollapsed ? "展开全部分组" : "折叠全部分组"}
+                  onClick={toggleAllCollapse}
+                >
+                  {allCollapsed ? (
+                    <ChevronsUpDown size={13} />
+                  ) : (
+                    <ChevronsDownUp size={13} />
+                  )}
+                </button>
+              )}
+
+              {schema.concept_notes && schema.concept_notes.length > 0 && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 26, height: 26 }}
+                  title="查看统计口径词典与颜色说明（白色=实测真值，琥珀色=含参考基准）"
+                  aria-label="统计口径说明"
+                  onClick={() => setNotesOpen(true)}
+                >
+                  <HelpCircle size={13.5} />
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost tcer-num"
+                onClick={() => {
+                  if (isLedgerExpanded) {
+                    setSearch("");
+                    setLedgerOpen(false);
+                  } else {
+                    setLedgerOpen(true);
+                  }
+                }}
+              >
+                {isLedgerExpanded ? "收起字典" : "展开字典"}
+              </button>
+            </div>
+          </div>
+
+          {isLedgerExpanded && (
+            <div className="forensic-ledger-body">
+              <div className="forensic-ledger-subbar">
+                {groupTabsEl}
+                <span style={{ fontSize: 11, color: "var(--fg-muted)" }}>
+                  <span style={{ color: "var(--metric-basic)", marginRight: 4 }}>●</span>
+                  实测真值
+                  <span style={{ color: "var(--metric-compound)", margin: "0 4px 0 12px" }}>●</span>
+                  参考基准
+                </span>
+              </div>
+              {ledgerBodyEl}
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="metric-matrix-toolbar">
+            {groupTabsEl}
+            <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+              <div
+                className="pill-strip"
+                title="简要模式默认隐藏未触发或不适用的空项；全部模式展示完整 89 项指标槽位"
+              >
+                <button
+                  type="button"
+                  className={`pill-btn ${hideEmpty ? "active" : ""}`}
+                  onClick={() => setHideEmpty(true)}
+                >
+                  简要
+                </button>
+                <button
+                  type="button"
+                  className={`pill-btn ${!hideEmpty ? "active" : ""}`}
+                  onClick={() => setHideEmpty(false)}
+                >
+                  全部
+                </button>
+              </div>
+
+              <input
+                type="search"
+                className="input"
+                placeholder="搜指标…"
+                title="按指标名或口径关键词筛选"
+                style={{ width: 136, padding: "4px 8px", fontSize: 12 }}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+
+              <button
+                type="button"
+                className="icon-btn"
+                title={allCollapsed ? "展开全部分组" : "折叠全部分组"}
+                aria-label={allCollapsed ? "展开全部分组" : "折叠全部分组"}
+                onClick={toggleAllCollapse}
+              >
+                {allCollapsed ? (
+                  <ChevronsUpDown size={14} />
+                ) : (
+                  <ChevronsDownUp size={14} />
+                )}
+              </button>
+
+              {schema.concept_notes && schema.concept_notes.length > 0 && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="查看统计口径词典与颜色说明（白色=实测真值，琥珀色=含参考基准）"
+                  aria-label="统计口径说明"
+                  onClick={() => setNotesOpen(true)}
+                >
+                  <HelpCircle size={14} />
+                </button>
+              )}
+            </div>
+          </div>
+          {ledgerBodyEl}
+        </>
+      )}
 
       {/* Viewport-Clamped Floating Hover Tooltip (Zero Layout Reflow) */}
       {hovered && (

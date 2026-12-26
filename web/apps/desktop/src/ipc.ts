@@ -335,6 +335,31 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
   return body.data as T;
 }
 
+export interface LiveTelemetryTickDto {
+  fingerprint: string;
+  file_count: number;
+  total_bytes: number;
+  latest_mtime_ms: number | null;
+}
+
+export interface ProjectRulePreviewDto {
+  target_path: string;
+  target_file: string;
+  exists: boolean;
+  already_present: boolean;
+  added_sections: string[];
+  diff_lines: DiffLine[];
+  proposed_content: string;
+}
+
+export interface ProjectRuleApplyDto {
+  target_path: string;
+  target_file: string;
+  bytes_written: number;
+  created_new: boolean;
+  already_present: boolean;
+}
+
 export const desktopApi = {
   getBootstrap: () => call<BootstrapBundleDto>("get_bootstrap_bundle"),
   listProjects: (source: string) =>
@@ -348,6 +373,40 @@ export const desktopApi = {
       projectRef,
       since: since || null,
       until: until || null,
+    }),
+  analyzeWorkspace: (
+    projectRefs: ProjectRef[],
+    since?: string,
+    until?: string,
+  ) =>
+    call<AnalyzedProjectDto>("analyze_workspace_cmd", {
+      projectRefs,
+      since: since || null,
+      until: until || null,
+    }),
+  pollLiveTelemetry: (watchedRefs: ProjectRef[]) =>
+    call<LiveTelemetryTickDto>("poll_live_telemetry_cmd", { watchedRefs }),
+  previewProjectRule: (
+    codeDir: string,
+    targetFile: "CLAUDE.md" | "AGENTS.md",
+    ruleMarkdown: string,
+  ) =>
+    call<ProjectRulePreviewDto>("preview_project_rule_cmd", {
+      codeDir,
+      targetFile,
+      ruleMarkdown,
+    }),
+  applyProjectRule: (
+    codeDir: string,
+    targetFile: "CLAUDE.md" | "AGENTS.md",
+    ruleMarkdown: string,
+    confirmed: boolean,
+  ) =>
+    call<ProjectRuleApplyDto>("apply_project_rule_cmd", {
+      codeDir,
+      targetFile,
+      ruleMarkdown,
+      confirmed,
     }),
   cancelAnalysis: () => call<boolean>("cancel_analysis_cmd"),
   scanRealProjects: (since?: string, until?: string) =>

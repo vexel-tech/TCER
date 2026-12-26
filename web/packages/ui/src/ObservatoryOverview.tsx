@@ -1,9 +1,10 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ArrowUpRight, GitBranch, GitFork } from "lucide-react";
 import {
   SourceIcon,
   VendorIcon,
   dominantModelId,
+  formatProviderLabel,
   shortenModelId,
 } from "./BrandIcons";
 import { MetricGrid, buildMetricLookup } from "./MetricGrid";
@@ -164,6 +165,8 @@ export function ObservatoryOverview({
   onOpenModels,
   onOpenInsights,
   onJumpT3Origin,
+  drillDownFilter,
+  onClearDrillDown,
 }: {
   project: AnalyzedProjectDto;
   activeEnvelope: ReportEnvelopeDto;
@@ -175,6 +178,8 @@ export function ObservatoryOverview({
   onOpenModels?: () => void;
   onOpenInsights?: () => void;
   onJumpT3Origin?: (origin: T3OriginLinkDto) => void;
+  drillDownFilter?: { indices: number[]; label: string } | null;
+  onClearDrillDown?: () => void;
 }) {
   // Linear Insights + Langfuse Unified Analytical Controls
   const [projMeasure, setProjMeasure] = useState<ProjectMeasure>("cost");
@@ -188,6 +193,7 @@ export function ObservatoryOverview({
   );
 
   // Interactive Slice Facet Filters (Linear Insights click-to-filter)
+  const [sourceFilter, setSourceFilter] = useState<string | null>(null);
   const [taskFilter, setTaskFilter] = useState<string | null>(null);
   const [scaleFilter, setScaleFilter] = useState<string | null>(null);
   const [healthFilter, setHealthFilter] = useState<"healthy" | "anomaly" | null>(
@@ -212,6 +218,41 @@ export function ObservatoryOverview({
 
   const [listSort, setListSort] = useState<SessionListSort>("recent");
   const [showAllRows, setShowAllRows] = useState(false);
+
+  const sourceCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const s of project.sessions) {
+      const src = s.report.meta.source;
+      map.set(src, (map.get(src) ?? 0) + 1);
+    }
+    const order = ["claude", "codex", "opencode", "omp", "pi", "antigravity", "t3"];
+    return Array.from(map.entries())
+      .map(([source, count]) => ({ source, count }))
+      .sort((a, b) => {
+        const ia = order.indexOf(a.source);
+        const ib = order.indexOf(b.source);
+        return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || b.count - a.count;
+      });
+  }, [project.sessions]);
+
+  const isMultiSourceWorkspace = sourceCounts.length > 1;
+
+  useEffect(() => {
+    if (
+      sourceFilter &&
+      !sourceCounts.some((entry) => entry.source === sourceFilter)
+    ) {
+      setSourceFilter(null);
+    }
+  }, [sourceFilter, sourceCounts]);
+
+  const drillDownSet = useMemo(
+    () =>
+      drillDownFilter && drillDownFilter.indices.length > 0
+        ? new Set(drillDownFilter.indices)
+        : null,
+    [drillDownFilter],
+  );
 
   const lookup = useMemo(
     () => buildMetricLookup(schema.groups),
@@ -271,9 +312,12 @@ export function ObservatoryOverview({
 
   const p90CostThreshold = analytics?.distributions?.cost?.p90 ?? Infinity;
 
-  // Apply Unified Facet Filters + Pulse Brush to Chronological Sessions
+  // Apply Unified Facet Filters + Pulse Brush + Diagnostic Drill-Down to Chronological Sessions
   const filteredChronoSessions = useMemo(() => {
     return chronoSessions.filter((item, chronoIdx) => {
+      if (drillDownSet && !drillDownSet.has(item.origIdx)) {
+        return false;
+      }
       if (
         projPulseRange &&
         (chronoIdx < projPulseRange[0] || chronoIdx > projPulseRange[1])
@@ -282,6 +326,7 @@ export function ObservatoryOverview({
       }
       const ec = item.env.economics;
       const r = item.env.report;
+      if (sourceFilter && r.meta.source !== sourceFilter) return false;
       if (taskFilter && ec?.inferred_task_category !== taskFilter) return false;
       if (scaleFilter && ec?.size_bucket !== scaleFilter) return false;
       if (healthFilter === "anomaly" && !(ec && ec.anomaly_flags.length > 0))
@@ -302,7 +347,9 @@ export function ObservatoryOverview({
     });
   }, [
     chronoSessions,
+    drillDownSet,
     projPulseRange,
+    sourceFilter,
     taskFilter,
     scaleFilter,
     healthFilter,
@@ -312,7 +359,9 @@ export function ObservatoryOverview({
   ]);
 
   const hasActiveProjFilter = Boolean(
-    projPulseRange ||
+    drillDownSet ||
+      sourceFilter ||
+      projPulseRange ||
       taskFilter ||
       scaleFilter ||
       healthFilter ||
@@ -332,12 +381,25 @@ export function ObservatoryOverview({
     let rew = 0;
     let prompt = 0;
     let cr = 0;
+    let cw = 0;
+    let inp = 0;
+    let out = 0;
     let prompts = 0;
     let anomalies = 0;
+    let activeMinutes = 0;
+    let minStart: number | null = null;
+    let maxEnd: number | null = null;
+    const costVals: number[] = [];
+    const tcerVals: number[] = [];
+    const chrVals: number[] = [];
+
     for (const { env } of filteredChronoSessions) {
       const r = env.report;
       const u2 = r.usage;
       cost += r.cost;
+      costVals.push(r.cost);
+      if (r.tcer !== null && Number.isFinite(r.tcer)) tcerVals.push(r.tcer);
+      if (r.chr !== null && Number.isFinite(r.chr)) chrVals.push(r.chr * 100);
       uncached += env.economics?.uncached_cost_usd ?? r.cost;
       savings += env.economics?.cache_net_savings_usd ?? 0;
       tok +=
@@ -353,8 +415,18 @@ export function ObservatoryOverview({
         u2.input_tokens +
         u2.cache_creation_input_tokens +
         u2.cache_read_input_tokens;
-      cr += u2.cache_read_input_tokens;
+      cr += Math.max(0, u2.cache_read_input_tokens || 0);
+      cw += Math.max(0, u2.cache_creation_input_tokens || 0);
+      inp += Math.max(0, u2.input_tokens || 0);
+      out += Math.max(0, u2.output_tokens || 0);
       prompts += u2.user_msgs;
+      if (r.active_duration_minutes && r.active_duration_minutes > 0) {
+        activeMinutes += r.active_duration_minutes;
+      }
+      const st = u2.started_at ?? u2.ended_at ?? null;
+      const en = u2.ended_at ?? u2.started_at ?? null;
+      if (st && st > 0 && (minStart === null || st < minStart)) minStart = st;
+      if (en && en > 0 && (maxEnd === null || en > maxEnd)) maxEnd = en;
       if ((env.economics?.anomaly_flags.length ?? 0) > 0) anomalies += 1;
     }
     const tcer = tok > 0 ? net / (tok / 1_000_000) : null;
@@ -363,6 +435,11 @@ export function ObservatoryOverview({
     const churn = add > 0 ? (rew / add) * 100 : null;
     const savPct = uncached > 1e-9 ? (savings / uncached) * 100 : null;
     const costPerPrompt = prompts > 0 && cost > 0 ? cost / prompts : null;
+    const costPerMt = tok > 0 && cost > 0 ? cost / (tok / 1_000_000) : null;
+    const spanHours =
+      minStart !== null && maxEnd !== null && maxEnd >= minStart
+        ? (maxEnd - minStart) / 3_600_000
+        : null;
     return {
       count: filteredChronoSessions.length,
       cost,
@@ -370,6 +447,11 @@ export function ObservatoryOverview({
       savings,
       savPct,
       tok,
+      cr,
+      cw,
+      inp,
+      out,
+      prompts,
       net,
       add,
       del,
@@ -378,6 +460,12 @@ export function ObservatoryOverview({
       chr,
       churn,
       costPerPrompt,
+      costPerMt,
+      activeMinutes,
+      spanHours,
+      costDist: calcQuantiles(costVals),
+      tcerDist: calcQuantiles(tcerVals),
+      chrDist: calcQuantiles(chrVals),
       anomalies,
     };
   }, [filteredChronoSessions]);
@@ -984,12 +1072,17 @@ export function ObservatoryOverview({
     linkedTurnIdx,
   ]);
 
-  // Token Composition Stacked Segments
+  // Token Composition Stacked Segments (Slice-Aware when Filtering)
   const tokenSegments = useMemo(() => {
-    const cr = Math.max(0, u.cache_read_input_tokens || 0);
-    const cw = Math.max(0, u.cache_creation_input_tokens || 0);
-    const inp = Math.max(0, u.input_tokens || 0);
-    const out = Math.max(0, u.output_tokens || 0);
+    const useSlice = isAggregate && hasActiveProjFilter;
+    const cr = useSlice
+      ? sliceSummary.cr
+      : Math.max(0, u.cache_read_input_tokens || 0);
+    const cw = useSlice
+      ? sliceSummary.cw
+      : Math.max(0, u.cache_creation_input_tokens || 0);
+    const inp = useSlice ? sliceSummary.inp : Math.max(0, u.input_tokens || 0);
+    const out = useSlice ? sliceSummary.out : Math.max(0, u.output_tokens || 0);
     const sum = cr + cw + inp + out;
     if (sum <= 0) return [];
     return [
@@ -1022,7 +1115,7 @@ export function ObservatoryOverview({
         color: "#38bdf8",
       },
     ];
-  }, [u]);
+  }, [u, isAggregate, hasActiveProjFilter, sliceSummary]);
 
   // Single-session / Project Model Ranked List
   const modelList = useMemo(() => {
@@ -1277,9 +1370,18 @@ export function ObservatoryOverview({
   const locSum = addedLines + deletedLines;
   const addBarPct = locSum > 0 ? (addedLines / locSum) * 100 : 100;
 
-  const costDist = analytics?.distributions?.cost;
-  const tcerDist = analytics?.distributions?.tcer;
-  const chrDist = analytics?.distributions?.chr;
+  const costDist =
+    isAggregate && hasActiveProjFilter
+      ? sliceSummary.costDist
+      : analytics?.distributions?.cost;
+  const tcerDist =
+    isAggregate && hasActiveProjFilter
+      ? sliceSummary.tcerDist
+      : analytics?.distributions?.tcer;
+  const chrDist =
+    isAggregate && hasActiveProjFilter
+      ? sliceSummary.chrDist
+      : analytics?.distributions?.chr;
   const costTrendPct = analytics?.recent_vs_prior_cost_pct ?? null;
   const tcerTrendPct = analytics?.recent_vs_prior_tcer_pct ?? null;
 
@@ -1360,20 +1462,72 @@ export function ObservatoryOverview({
 
   const clearAllProjFilters = () => {
     setProjPulseRange(null);
+    setSourceFilter(null);
     setTaskFilter(null);
     setScaleFilter(null);
     setHealthFilter(null);
     setModelFilter(null);
     setTailOnly(false);
+    onClearDrillDown?.();
   };
 
   return (
     <div className="obs-overview-stack">
+      {/* Multi-Harness Unified Workspace Filter Bar (`[全部]` Mode) */}
+      {isAggregate && isMultiSourceWorkspace && (
+        <div className="ws-harness-strip">
+          <span className="ws-harness-label">聚合工具源</span>
+          <div className="ws-harness-pills">
+            <button
+              type="button"
+              className={`ws-harness-pill ${sourceFilter === null ? "active" : ""}`}
+              onClick={() => setSourceFilter(null)}
+            >
+              <span>全部</span>
+              <small className="tcer-num">{project.sessions.length}</small>
+            </button>
+            {sourceCounts.map(({ source, count }) => (
+              <button
+                key={source}
+                type="button"
+                className={`ws-harness-pill ${sourceFilter === source ? "active" : ""}`}
+                title={`点击只看 ${formatProviderLabel(source)} 在本工作区的会话`}
+                onClick={() =>
+                  setSourceFilter((prev) => (prev === source ? null : source))
+                }
+              >
+                <SourceIcon source={source} size={13} />
+                <span>{formatProviderLabel(source)}</span>
+                <small className="tcer-num">{count}</small>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Active Facet Filter Strip (Linear Insights / Langfuse Unified Query Bar) */}
       {isAggregate && hasActiveProjFilter && (
         <div className="active-slice-bar">
           <div className="active-slice-chips">
             <span className="active-slice-label">切片筛选</span>
+            {drillDownFilter && drillDownSet && (
+              <button
+                type="button"
+                className="filter-chip"
+                onClick={() => onClearDrillDown?.()}
+              >
+                诊断证据：{drillDownFilter.label} ×
+              </button>
+            )}
+            {sourceFilter && (
+              <button
+                type="button"
+                className="filter-chip"
+                onClick={() => setSourceFilter(null)}
+              >
+                来源：{formatProviderLabel(sourceFilter)} ×
+              </button>
+            )}
             {taskFilter && (
               <button
                 type="button"
@@ -1861,9 +2015,34 @@ export function ObservatoryOverview({
         >
           <div className="obs-kpi-head">
             <span>{isAggregate ? "吞吐与分诊" : "轮次与状态"}</span>
-            {isAggregate &&
-            rep.active_duration_minutes !== null &&
-            rep.active_duration_minutes > 0 ? (
+            {isAggregate && hasActiveProjFilter ? (
+              sliceSummary.activeMinutes > 0 ? (
+                <span
+                  className="obs-kpi-pill tcer-num"
+                  title="当前切片各会话累计活跃时长"
+                >
+                  活跃{" "}
+                  {sliceSummary.activeMinutes >= 60
+                    ? `${(sliceSummary.activeMinutes / 60).toFixed(1)}h`
+                    : sliceSummary.activeMinutes >= 1
+                      ? `${Math.round(sliceSummary.activeMinutes)}m`
+                      : `${Math.max(1, Math.round(sliceSummary.activeMinutes * 60))}s`}
+                </span>
+              ) : sliceSummary.spanHours !== null ? (
+                <span
+                  className="obs-kpi-pill tcer-num"
+                  title="当前切片首末会话起止时间跨度"
+                >
+                  跨度{" "}
+                  {sliceSummary.spanHours < 0.1
+                    ? "<0.1"
+                    : sliceSummary.spanHours.toFixed(1)}{" "}
+                  小时
+                </span>
+              ) : null
+            ) : isAggregate &&
+              rep.active_duration_minutes !== null &&
+              rep.active_duration_minutes > 0 ? (
               <span
                 className="obs-kpi-pill tcer-num"
                 title={`各会话累计活跃时长${
@@ -1875,7 +2054,9 @@ export function ObservatoryOverview({
                 活跃{" "}
                 {rep.active_duration_minutes >= 60
                   ? `${(rep.active_duration_minutes / 60).toFixed(1)}h`
-                  : `${Math.round(rep.active_duration_minutes)}m`}
+                  : rep.active_duration_minutes >= 1
+                    ? `${Math.round(rep.active_duration_minutes)}m`
+                    : `${Math.max(1, Math.round(rep.active_duration_minutes * 60))}s`}
               </span>
             ) : (
               dv.duration &&
@@ -1940,7 +2121,10 @@ export function ObservatoryOverview({
                       ? fmtUsd(econ.cost_per_prompt_usd)
                       : "-"}
                 </span>
-                <span>提问 {u.user_msgs}</span>
+                <span>
+                  提问{" "}
+                  {hasActiveProjFilter ? sliceSummary.prompts : u.user_msgs}
+                </span>
               </>
             ) : (
               <>
@@ -2576,6 +2760,13 @@ export function ObservatoryOverview({
                     >
                       <td>
                         <div className="wb-table-session-cell">
+                          {isMultiSourceWorkspace && (
+                            <SourceIcon
+                              source={r.meta.source}
+                              size={13}
+                              title={formatProviderLabel(r.meta.source)}
+                            />
+                          )}
                           <VendorIcon model={domModel} size={14} />
                           <span
                             className="wb-table-session-title"
@@ -3208,8 +3399,14 @@ export function ObservatoryOverview({
         </div>
       )}
 
-      {/* Layer 5: Full SSOT 89-Metric Matrix (Default Brief Mode, Hover Formulas) */}
-      <MetricGrid schema={schema} displayValues={dv} defaultBrief />
+      {/* Layer 5: On-Demand Collapsible SSOT 89-Metric Forensic Ledger */}
+      <MetricGrid
+        schema={schema}
+        displayValues={dv}
+        defaultBrief
+        collapsibleLedger
+        defaultLedgerOpen={false}
+      />
     </div>
   );
 }

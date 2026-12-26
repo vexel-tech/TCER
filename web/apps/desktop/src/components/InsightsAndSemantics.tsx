@@ -2,7 +2,12 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowUpRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  FilePlus2,
+  Filter,
   GitCommit,
   Sliders,
   Sparkles,
@@ -11,11 +16,16 @@ import {
   Badge,
   CodeBlock,
   CopyButton,
+  DiffViewer,
   Drawer,
   EmptyState,
   MarkdownBlock,
   Modal,
+  SourceIcon,
+  VendorIcon,
   WaddingtonPhasePortrait,
+  dominantModelId,
+  shortenModelId,
   type AnalyzedProjectDto,
   type Insight,
   type MetricSchemaBundle,
@@ -26,6 +36,7 @@ import {
   type ExecutedOutboundResultDto,
   type LlmPrefs,
   type PreparedOutboundRequestDto,
+  type ProjectRulePreviewDto,
   type TypesafeUsageStats,
 } from "../ipc";
 
@@ -300,18 +311,136 @@ function splitFilePath(fullPath: string): { file: string; dir: string | null } {
   };
 }
 
+function formatSessionEvidenceMetric(
+  sEnv: ReportEnvelopeDto,
+  metricKey: string,
+): string | null {
+  const dv = sEnv.display_values || {};
+  const rep = sEnv.report;
+  const direct = dv[metricKey];
+  if (direct && direct !== "-" && direct !== "不适用") {
+    return direct;
+  }
+  switch (metricKey) {
+    case "churn":
+    case "churn_ratio":
+    case "cost_churn":
+      return rep.churn_ratio !== null
+        ? `${(rep.churn_ratio * 100).toFixed(1)}%`
+        : null;
+    case "read_before_write":
+      return rep.read_before_write !== null
+        ? `${(rep.read_before_write * 100).toFixed(0)}%`
+        : null;
+    case "chr":
+      return rep.chr !== null ? `${(rep.chr * 100).toFixed(1)}%` : null;
+    case "edit_verify_ratio":
+      return rep.edit_verify_ratio !== null
+        ? `${(rep.edit_verify_ratio * 100).toFixed(0)}%`
+        : null;
+    case "tool_error_rate":
+      return rep.usage.tool_errors > 0
+        ? `错 ${rep.usage.tool_errors} 次`
+        : null;
+    case "turn_cost_max_share":
+    case "turn_cost_share":
+      return rep.turn_cost_max_share !== null
+        ? `峰值 ${(rep.turn_cost_max_share * 100).toFixed(0)}%`
+        : null;
+    case "tcer":
+      return rep.tcer !== null ? `${Math.round(rep.tcer)}` : null;
+    case "cpe":
+      return rep.cpe !== null ? `$${rep.cpe.toFixed(2)}` : null;
+    default:
+      return null;
+  }
+}
+
 export function InsightsPanel({
   project,
   activeEnvelope,
   isAggregate,
   schema,
+  onSelectSession,
+  onDrillDownSessions,
 }: {
   project: AnalyzedProjectDto;
   activeEnvelope: ReportEnvelopeDto;
   isAggregate: boolean;
   schema?: MetricSchemaBundle;
+  onSelectSession?: (sessionIdx: number, openTranscript?: boolean) => void;
+  onDrillDownSessions?: (sessionIndices: number[], label: string) => void;
 }) {
   const [filterKind, setFilterKind] = useState<InsightFilterKind>("all");
+  const [expandedEvidenceKey, setExpandedEvidenceKey] = useState<string | null>(
+    null,
+  );
+
+  // Local Project Rule Writer Modal State (`CLAUDE.md` / `AGENTS.md`)
+  const [ruleModalOpen, setRuleModalOpen] = useState<boolean>(false);
+  const [ruleTargetFile, setRuleTargetFile] = useState<
+    "CLAUDE.md" | "AGENTS.md"
+  >("CLAUDE.md");
+  const [ruleDraftMarkdown, setRuleDraftMarkdown] = useState<string>("");
+  const [rulePreview, setRulePreview] =
+    useState<ProjectRulePreviewDto | null>(null);
+  const [ruleLoading, setRuleLoading] = useState<boolean>(false);
+  const [ruleError, setRuleError] = useState<string | null>(null);
+  const [ruleSavedBanner, setRuleSavedBanner] = useState<string | null>(null);
+
+  const codeDir = (project.code_dir || "").trim();
+
+  useEffect(() => {
+    setExpandedEvidenceKey(null);
+    setRuleSavedBanner(null);
+  }, [project.project_hash, project.source, isAggregate]);
+
+  useEffect(() => {
+    if (!ruleModalOpen || !codeDir || !ruleDraftMarkdown.trim()) return;
+    let cancelled = false;
+    setRuleLoading(true);
+    setRuleError(null);
+    desktopApi
+      .previewProjectRule(codeDir, ruleTargetFile, ruleDraftMarkdown)
+      .then((res) => {
+        if (!cancelled) setRulePreview(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setRuleError(String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setRuleLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ruleModalOpen, codeDir, ruleTargetFile, ruleDraftMarkdown]);
+
+  const openRuleWriter = (markdown: string) => {
+    if (!codeDir || !markdown.trim()) return;
+    setRuleDraftMarkdown(markdown);
+    setRulePreview(null);
+    setRuleError(null);
+    setRuleModalOpen(true);
+  };
+
+  const handleConfirmRuleWrite = () => {
+    if (!codeDir || !ruleDraftMarkdown.trim()) return;
+    setRuleLoading(true);
+    setRuleError(null);
+    desktopApi
+      .applyProjectRule(codeDir, ruleTargetFile, ruleDraftMarkdown, true)
+      .then((res) => {
+        setRuleModalOpen(false);
+        setRuleSavedBanner(
+          res.already_present
+            ? `${res.target_file} 已包含相同规则章节，无需重复写入`
+            : `已成功写入 ${res.target_path}`,
+        );
+      })
+      .catch((err) => setRuleError(String(err)))
+      .finally(() => setRuleLoading(false));
+  };
 
   const insights: Insight[] = isAggregate
     ? project.project_insights
@@ -405,7 +534,7 @@ export function InsightsPanel({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Offline Rule-Based Insights with 3px Semantic Rails & Category Filter Pills */}
+      {/* Offline Rule-Based Insights with 3px Semantic Rails & Interactive Session Drill-Down */}
       <div className="card">
         <div
           className="card-header"
@@ -476,7 +605,7 @@ export function InsightsPanel({
           <div
             style={{
               display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
+              gridTemplateColumns: "repeat(auto-fit, minmax(330px, 1fr))",
               gap: 10,
             }}
           >
@@ -484,14 +613,24 @@ export function InsightsPanel({
               const t = insightTone(ins.kind);
               const actionText = (ins.action || "").trim();
               const metricLabel = localizeMetricKey(ins.metric, schema);
+              const cardKey = `${ins.kind}:${ins.metric}:${i}`;
+              const matchMap = project.insight_session_matches || {};
+              const matchedIndices = isAggregate
+                ? matchMap[`${ins.kind}:${ins.metric}`] ??
+                  matchMap[ins.metric] ??
+                  []
+                : [];
+              const isExpanded = expandedEvidenceKey === cardKey;
+              const multiSourceWorkspace =
+                (project.active_sources?.length ?? 0) > 1;
+
               return (
                 <div
-                  key={`${ins.kind}-${ins.metric}-${i}`}
+                  key={cardKey}
                   style={{
                     padding: "12px 14px",
                     borderRadius: 8,
-                    background: "rgba(11, 13, 18, 0.58)",
-                    border: "1px solid var(--border-subtle)",
+                    background: "rgba(255, 255, 255, 0.024)",
                     borderLeft: `3px solid ${t.railColor}`,
                     display: "flex",
                     flexDirection: "column",
@@ -532,6 +671,211 @@ export function InsightsPanel({
                       改进动作：{actionText}
                     </div>
                   )}
+
+                  {/* Interactive Closed-Loop Drill-Down Footer */}
+                  {isAggregate && matchedIndices.length > 0 && (
+                    <div
+                      style={{
+                        marginTop: 4,
+                        paddingTop: 7,
+                        borderTop: "1px solid rgba(255, 255, 255, 0.05)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="btn-link tcer-num"
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            padding: "2px 6px",
+                            color: isExpanded
+                              ? "var(--fg-white)"
+                              : "var(--fg-secondary)",
+                          }}
+                          onClick={() =>
+                            setExpandedEvidenceKey((prev) =>
+                              prev === cardKey ? null : cardKey,
+                            )
+                          }
+                        >
+                          {isExpanded ? (
+                            <ChevronUp size={12} />
+                          ) : (
+                            <ChevronDown size={12} />
+                          )}
+                          <span>
+                            {isExpanded ? "收起证据会话" : "展开证据会话"} (
+                            {matchedIndices.length})
+                          </span>
+                        </button>
+
+                        {onDrillDownSessions && (
+                          <button
+                            type="button"
+                            className="btn-link tcer-num"
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                              color: "#93c5fd",
+                            }}
+                            title="跳转至概览工作台并仅筛选出触发该诊断的会话集合"
+                            onClick={() =>
+                              onDrillDownSessions(
+                                matchedIndices,
+                                `${metricLabel}（${t.shortLabel}）`,
+                              )
+                            }
+                          >
+                            <Filter size={11} />
+                            <span>在概览中筛选</span>
+                          </button>
+                        )}
+                      </div>
+
+                      {isExpanded && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 3,
+                            paddingTop: 2,
+                          }}
+                        >
+                          {matchedIndices.slice(0, 6).map((sIdx) => {
+                            const sEnv = project.sessions[sIdx];
+                            if (!sEnv) return null;
+                            const sRep = sEnv.report;
+                            const domMdl = dominantModelId(
+                              sRep.usage.models,
+                              sRep.usage.per_model,
+                            );
+                            const evVal = formatSessionEvidenceMetric(
+                              sEnv,
+                              ins.metric,
+                            );
+                            const sTitle =
+                              sRep.meta.title ||
+                              sRep.meta.session_id?.slice(0, 12) ||
+                              `会话 #${sIdx + 1}`;
+                            return (
+                              <div
+                                key={`${cardKey}-s-${sIdx}`}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  padding: "4px 7px",
+                                  borderRadius: 5,
+                                  background: "rgba(10, 12, 16, 0.55)",
+                                  fontSize: 11.5,
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  className="btn-link"
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                    minWidth: 0,
+                                    flex: 1,
+                                    textAlign: "left",
+                                    padding: 0,
+                                    color: "var(--fg-primary)",
+                                  }}
+                                  title="点击查看该会话概览"
+                                  onClick={() =>
+                                    onSelectSession?.(sIdx, false)
+                                  }
+                                >
+                                  {multiSourceWorkspace && (
+                                    <SourceIcon
+                                      source={sRep.meta.source || "claude"}
+                                      size={12}
+                                    />
+                                  )}
+                                  {domMdl && (
+                                    <VendorIcon model={domMdl} size={12} />
+                                  )}
+                                  <span
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {sTitle}
+                                  </span>
+                                </button>
+
+                                <div
+                                  className="tcer-num"
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 8,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {evVal && (
+                                    <span style={{ color: t.railColor }}>
+                                      {evVal}
+                                    </span>
+                                  )}
+                                  <span className="metric-val-cost">
+                                    ${sRep.cost.toFixed(2)}
+                                  </span>
+                                  {domMdl && (
+                                    <span
+                                      style={{
+                                        color: "var(--fg-muted)",
+                                        fontSize: 10.5,
+                                      }}
+                                    >
+                                      {shortenModelId(domMdl)}
+                                    </span>
+                                  )}
+                                  {onSelectSession && (
+                                    <button
+                                      type="button"
+                                      className="btn-link"
+                                      style={{
+                                        padding: "1px 4px",
+                                        color: "#93c5fd",
+                                        display: "inline-flex",
+                                        alignItems: "center",
+                                      }}
+                                      title="直接打开该会话对话取证流"
+                                      onClick={() =>
+                                        onSelectSession(sIdx, true)
+                                      }
+                                    >
+                                      <ArrowUpRight size={12} />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -539,21 +883,44 @@ export function InsightsPanel({
         )}
       </div>
 
-      {/* Copyable CLAUDE.md / AGENTS.md Rule Suggestions */}
+      {/* Actionable CLAUDE.md / AGENTS.md Rule Suggestions with 1-Click Local Diff Preview & Write */}
       {project.claude_md_suggestions.length > 0 && (
         <div className="card">
           <div
             className="card-header"
             style={{ flexWrap: "wrap", gap: 10, marginBottom: 10 }}
           >
-            <h3 className="card-title">
-              可一键写入项目规则文件（CLAUDE.md / AGENTS.md）的工程约束建议
-            </h3>
-            <CopyButton
-              text={allClaudeRulesText}
-              label="复制全部 CLAUDE.md 规则"
-              className="btn btn-sm btn-primary"
-            />
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <h3 className="card-title">
+                项目工程约束建议（CLAUDE.md / AGENTS.md）
+              </h3>
+              {ruleSavedBanner && (
+                <Badge tone="success">{ruleSavedBanner}</Badge>
+              )}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {codeDir && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                  }}
+                  title={`预览并幂等追加至 ${codeDir} 下的 CLAUDE.md 或 AGENTS.md`}
+                  onClick={() => openRuleWriter(allClaudeRulesText)}
+                >
+                  <FilePlus2 size={13} />
+                  <span>写入项目规则文件…</span>
+                </button>
+              )}
+              <CopyButton
+                text={allClaudeRulesText}
+                label="复制全部规则"
+                className={codeDir ? "btn btn-sm" : "btn btn-sm btn-primary"}
+              />
+            </div>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {project.claude_md_suggestions.map((s, idx) => (
@@ -562,8 +929,7 @@ export function InsightsPanel({
                 style={{
                   padding: "11px 14px",
                   borderRadius: 8,
-                  background: "var(--bg-1)",
-                  border: "1px solid var(--border-subtle)",
+                  background: "rgba(255, 255, 255, 0.024)",
                   borderLeft: "3px solid var(--accent-native)",
                 }}
               >
@@ -592,7 +958,24 @@ export function InsightsPanel({
                       触发依据：{s.evidence}
                     </span>
                   </div>
-                  <CopyButton text={s.rule} label="复制规则条目" />
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {codeDir && (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                        }}
+                        onClick={() => openRuleWriter(s.rule)}
+                      >
+                        <FilePlus2 size={12} />
+                        <span>写入本地…</span>
+                      </button>
+                    )}
+                    <CopyButton text={s.rule} label="复制条目" />
+                  </div>
                 </div>
                 <pre
                   className="tcer-mono"
@@ -610,6 +993,117 @@ export function InsightsPanel({
           </div>
         </div>
       )}
+
+      {/* Local Project Rule Diff Preview & Write Confirmation Modal */}
+      <Modal
+        open={ruleModalOpen}
+        title="写入本地项目工程约束预览"
+        onClose={() => setRuleModalOpen(false)}
+        large
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setRuleModalOpen(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={ruleLoading || Boolean(ruleError)}
+              onClick={
+                rulePreview?.already_present
+                  ? () => setRuleModalOpen(false)
+                  : handleConfirmRuleWrite
+              }
+            >
+              {rulePreview?.already_present
+                ? "规则已存在（完成）"
+                : `确认写入 ${ruleTargetFile}`}
+            </button>
+          </>
+        }
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+                目标文件：
+              </span>
+              <div className="seg-tabs">
+                {(["CLAUDE.md", "AGENTS.md"] as const).map((tf) => (
+                  <button
+                    key={tf}
+                    type="button"
+                    className={`seg-tab ${ruleTargetFile === tf ? "active" : ""}`}
+                    onClick={() => setRuleTargetFile(tf)}
+                  >
+                    {tf}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {rulePreview && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <Badge
+                  tone={
+                    rulePreview.already_present
+                      ? "neutral"
+                      : rulePreview.exists
+                        ? "native"
+                        : "success"
+                  }
+                >
+                  {rulePreview.already_present
+                    ? "幂等检测：章节已存在"
+                    : rulePreview.exists
+                      ? `向现有文件追加 ${rulePreview.added_sections.length || 1} 节`
+                      : "新建规则文件"}
+                </Badge>
+              </div>
+            )}
+          </div>
+
+          {rulePreview && (
+            <div
+              className="tcer-mono"
+              style={{
+                fontSize: 11.5,
+                color: "var(--fg-secondary)",
+                padding: "6px 10px",
+                borderRadius: 6,
+                background: "var(--bg-1)",
+              }}
+            >
+              {rulePreview.target_path}
+            </div>
+          )}
+
+          {ruleError ? (
+            <div style={{ color: "#fca5a5", fontSize: 12.5 }}>{ruleError}</div>
+          ) : ruleLoading && !rulePreview ? (
+            <div style={{ color: "var(--fg-muted)", fontSize: 12.5 }}>
+              正在生成本地文件变更预览…
+            </div>
+          ) : rulePreview ? (
+            <DiffViewer
+              lines={rulePreview.diff_lines}
+              title={`${rulePreview.target_file} 变更预览（纯本地磁盘写入，零联网）`}
+            />
+          ) : null}
+        </div>
+      </Modal>
 
       {/* Workflow & Horizon Recommendations */}
       {(cleanFeatureSuggestions.length > 0 ||
@@ -633,8 +1127,7 @@ export function InsightsPanel({
                     style={{
                       padding: "10px 12px",
                       borderRadius: 7,
-                      background: "var(--bg-1)",
-                      border: "1px solid var(--border-subtle)",
+                      background: "rgba(255, 255, 255, 0.024)",
                     }}
                   >
                     <div
@@ -685,8 +1178,7 @@ export function InsightsPanel({
                     style={{
                       padding: "10px 12px",
                       borderRadius: 7,
-                      background: "var(--bg-1)",
-                      border: "1px solid var(--border-subtle)",
+                      background: "rgba(255, 255, 255, 0.024)",
                     }}
                   >
                     <div

@@ -117,6 +117,10 @@ pub struct ProjectEntryDto {
     pub plane: SourcePlane,
     pub source_label: String,
     pub icon_key: String,
+    #[serde(default)]
+    pub workspace_key: String,
+    #[serde(default)]
+    pub workspace_display: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -300,6 +304,40 @@ pub struct AnalyzedProjectDto {
     pub horizon_suggestions: Vec<Recommendation>,
     pub reconciliation_ledger: Option<ReconciliationLedger>,
     pub analytics: ProjectAnalyticsDto,
+    #[serde(default)]
+    pub member_refs: Vec<ProjectRef>,
+    #[serde(default)]
+    pub active_sources: Vec<String>,
+    #[serde(default)]
+    pub insight_session_matches: BTreeMap<String, Vec<usize>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveTelemetryTickDto {
+    pub fingerprint: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub latest_mtime_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectRulePreviewDto {
+    pub target_path: String,
+    pub target_file: String,
+    pub exists: bool,
+    pub already_present: bool,
+    pub added_sections: Vec<String>,
+    pub diff_lines: Vec<DiffLine>,
+    pub proposed_content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectRuleApplyDto {
+    pub target_path: String,
+    pub target_file: String,
+    pub bytes_written: usize,
+    pub created_new: bool,
+    pub already_present: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1385,12 +1423,39 @@ fn resolve_report_t3_origin(report: &SessionReport) -> Option<T3OriginLink> {
     None
 }
 
+fn apply_cross_day_time_display(
+    report: &SessionReport,
+    display_values: &mut BTreeMap<String, String>,
+) {
+    if let (Some(s_ms), Some(e_ms)) = (report.usage.started_at, report.usage.ended_at) {
+        if s_ms > 0 && e_ms > 0 {
+            use chrono::{Datelike, Local, TimeZone};
+            if let (Some(sdt), Some(edt)) = (
+                Local.timestamp_millis_opt(s_ms).single(),
+                Local.timestamp_millis_opt(e_ms).single(),
+            ) {
+                if sdt.date_naive() != edt.date_naive() {
+                    let fmt_str = if sdt.year() != edt.year() {
+                        "%Y-%m-%d %H:%M"
+                    } else {
+                        "%m-%d %H:%M"
+                    };
+                    display_values.insert("started".to_string(), sdt.format(fmt_str).to_string());
+                    display_values.insert("last_time".to_string(), edt.format(fmt_str).to_string());
+                }
+            }
+        }
+    }
+}
+
 pub fn wrap_report_envelope(
     report: SessionReport,
     schema: &MetricSchemaBundle,
     include_session_insights: bool,
 ) -> ReportEnvelopeDto {
-    let display_values = metric_defs::report_values(&report);
+    let mut display_values = metric_defs::report_values(&report);
+    apply_cross_day_time_display(&report, &mut display_values);
+
     let mut raw_values = BTreeMap::new();
     for g in &schema.groups {
         for m in &g.metrics {
@@ -1458,6 +1523,48 @@ pub fn wrap_report_envelope(
         t3_origin,
         orchestration_analytics,
     }
+}
+
+fn wrap_multi_source_aggregate_envelope(
+    mut report: SessionReport,
+    raw_sources: &[String],
+    schema: &MetricSchemaBundle,
+) -> ReportEnvelopeDto {
+    let orig_source = report.meta.source.clone();
+    let mut env = wrap_report_envelope(report.clone(), schema, false);
+    if raw_sources.len() > 1 {
+        let mut all_keys: Vec<String> = Vec::new();
+        for g in &schema.groups {
+            for m in &g.metrics {
+                all_keys.push(m.key.clone());
+            }
+            if let Some(ref sgs) = g.subgroups {
+                for sg in sgs {
+                    for m in &sg.metrics {
+                        all_keys.push(m.key.clone());
+                    }
+                }
+            }
+        }
+        for key in all_keys {
+            if metric_defs::is_supported(&report, &key) {
+                continue;
+            }
+            for cand_src in raw_sources {
+                report.meta.source = cand_src.clone();
+                if metric_defs::is_supported(&report, &key) {
+                    env.display_values
+                        .insert(key.clone(), metric_defs::display(&report, &key));
+                    env.raw_values
+                        .insert(key.clone(), metric_defs::raw_value(&report, &key));
+                    break;
+                }
+            }
+            report.meta.source = orig_source.clone();
+        }
+        apply_cross_day_time_display(&report, &mut env.display_values);
+    }
+    env
 }
 
 pub fn wrap_model_row(mc: ModelComparison, schema: &MetricSchemaBundle) -> ModelRowDto {
@@ -1675,6 +1782,67 @@ fn active_termbase_path() -> PathBuf {
         .unwrap_or_else(termbase::default_termbase_path)
 }
 
+fn is_substantive_for_project_insight(report: &SessionReport) -> bool {
+    report.usage.total() > 0
+        || report.usage.assistant_msgs > 0
+        || report.net_loc.unwrap_or(0) != 0
+        || !report.usage.tool_calls.is_empty()
+}
+
+fn compute_insight_session_matches(
+    reports: &[SessionReport],
+    project_insights: &[Insight],
+) -> BTreeMap<String, Vec<usize>> {
+    let per_session: Vec<Vec<Insight>> = reports
+        .iter()
+        .map(|r| {
+            if is_substantive_for_project_insight(r) {
+                insights::session_insights(r)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
+
+    let mut out: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for ins in project_insights {
+        let tool_focus = ins.title.strip_prefix("工具失败集中在 ").map(str::trim);
+        let matched: Vec<usize> = reports
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, r)| {
+                let hit = if let Some(tool_name) = tool_focus {
+                    r.usage
+                        .tool_errors_by_tool
+                        .get(tool_name)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0
+                } else {
+                    per_session[idx]
+                        .iter()
+                        .any(|it| it.kind == ins.kind && it.metric == ins.metric)
+                };
+                if hit { Some(idx) } else { None }
+            })
+            .collect();
+        if !matched.is_empty() {
+            out.insert(format!("{}:{}", ins.kind, ins.metric), matched.clone());
+            out.entry(ins.metric.clone()).or_insert(matched);
+        }
+    }
+    out
+}
+
+fn ref_lookup_uid(r: &ProjectRef) -> String {
+    let cfg = r
+        .config_root
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("{}:{}:{}", r.source, cfg, r.key)
+}
+
 // ---------------------------------------------------------------------------
 // Inner Pure-Rust Command Implementations (Headless Testable)
 // ---------------------------------------------------------------------------
@@ -1731,6 +1899,14 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
         source.trim()
     };
     let refs = paths::list_project_refs(src);
+    let real_groups = analyze::real_projects(&refs);
+    let mut ws_by_ref: HashMap<String, (String, String)> = HashMap::with_capacity(refs.len());
+    for g in real_groups {
+        for r in &g.refs {
+            ws_by_ref.insert(ref_lookup_uid(r), (g.key.clone(), g.display.clone()));
+        }
+    }
+
     let (empty_set, latest_map) = paths::scan_projects_status(&refs);
     let mut entries: Vec<ProjectEntryDto> = refs
         .into_iter()
@@ -1739,6 +1915,16 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
             let plane = source_plane(&r.source);
             let lbl = source_display_label(&r.source).to_string();
             let icon_key = project_icon_key(&r);
+            let (workspace_key, workspace_display) = ws_by_ref
+                .remove(&ref_lookup_uid(&r))
+                .unwrap_or_else(|| {
+                    let disp = if r.display_name.is_empty() {
+                        r.key.clone()
+                    } else {
+                        r.display_name.clone()
+                    };
+                    (format!("ref:{}:{}", r.source, r.key), disp)
+                });
             ProjectEntryDto {
                 project_ref: r,
                 has_sessions: !empty_set.contains(&idx),
@@ -1746,6 +1932,8 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
                 plane,
                 source_label: lbl,
                 icon_key,
+                workspace_key,
+                workspace_display,
             }
         })
         .collect();
@@ -1823,6 +2011,8 @@ pub fn analyze_project_inner(
     let model_switch_stats = analyze::model_switch_stats(&analysis.reports);
     let tool_profile = analyze::tool_profile(&analysis.reports);
     let project_insights = insights::project_insights(&analysis.reports);
+    let insight_session_matches =
+        compute_insight_session_matches(&analysis.reports, &project_insights);
     let activity_overview = insights::activity_overview(&analysis.reports);
     let claude_md_suggestions = insights::claude_md_suggestions(&analysis.reports);
     let feature_suggestions = insights::feature_suggestions(&analysis.reports);
@@ -1858,7 +2048,7 @@ pub fn analyze_project_inner(
         project_hash: analysis.project_hash.clone(),
         source: analysis.source.clone(),
         source_label: source_display_label(&analysis.source).to_string(),
-        icon_key,
+        icon_key: icon_key.clone(),
         plane: analysis.plane,
         project_ref: analysis.project_ref.clone(),
         code_dir: analysis
@@ -1882,6 +2072,9 @@ pub fn analyze_project_inner(
         horizon_suggestions,
         reconciliation_ledger,
         analytics: project_analytics,
+        member_refs: vec![project_ref],
+        active_sources: vec![icon_key],
+        insight_session_matches,
     };
 
     if let Ok(mut tr_guard) = state.loaded_transcript.lock() {
@@ -1894,6 +2087,585 @@ pub fn analyze_project_inner(
     *last_guard = Some(analysis);
 
     Ok(dto)
+}
+
+/// Analyze and merge multiple native harness `ProjectRef`s belonging to the same physical workspace
+/// into one unified, chronologically interleaved `AnalyzedProjectDto` (`Σnumerator / Σdenominator`).
+pub fn analyze_workspace_inner(
+    state: &DesktopState,
+    project_refs: Vec<ProjectRef>,
+    since: Option<String>,
+    until: Option<String>,
+) -> Result<AnalyzedProjectDto, String> {
+    if project_refs.is_empty() {
+        return Err("未指定要分析的工作区项目".to_string());
+    }
+    if project_refs.len() == 1 {
+        return analyze_project_inner(
+            state,
+            project_refs.into_iter().next().unwrap(),
+            since,
+            until,
+        );
+    }
+
+    let cancel_flag = {
+        let mut guard = state
+            .analysis_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.store(true, Ordering::Relaxed);
+        let next = Arc::new(AtomicBool::new(false));
+        *guard = next.clone();
+        next
+    };
+
+    let since_clean = since.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let until_clean = until.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    use rayon::prelude::*;
+    let sub_results: Vec<(ProjectRef, Result<ProjectAnalysis, analyze::AnalyzeError>)> =
+        project_refs
+            .par_iter()
+            .map(|pref| {
+                let src = if pref.source.is_empty() {
+                    "claude"
+                } else {
+                    pref.source.as_str()
+                };
+                let hidden = hidden_store::hidden_keys(src);
+                let res = analyze::analyze_project(
+                    &pref.key,
+                    &AnalyzeOptions {
+                        source: src,
+                        project_ref: Some(pref),
+                        task_type: Some("auto"),
+                        since: since_clean,
+                        until: until_clean,
+                        cancel_flag: Some(&cancel_flag),
+                        exclude_keys: if hidden.is_empty() {
+                            None
+                        } else {
+                            Some(&hidden)
+                        },
+                        ..Default::default()
+                    },
+                );
+                (pref.clone(), res)
+            })
+            .collect();
+
+    let mut analyses: Vec<(ProjectRef, ProjectAnalysis)> = Vec::new();
+    let mut last_err: Option<String> = None;
+    for (pref, res) in sub_results {
+        match res {
+            Ok(a) => analyses.push((pref, a)),
+            Err(analyze::AnalyzeError::Cancelled) => return Err("cancelled".to_string()),
+            Err(e) => last_err = Some(e.to_string()),
+        }
+    }
+
+    if analyses.is_empty() {
+        return Err(last_err.unwrap_or_else(|| "当前时间范围内该工作区暂无会话记录".to_string()));
+    }
+    if analyses.len() == 1 {
+        let (only_ref, _) = analyses.into_iter().next().unwrap();
+        return analyze_project_inner(state, only_ref, since, until);
+    }
+
+    let mut merged_reports: Vec<SessionReport> = Vec::new();
+    let mut n_subagents = 0usize;
+    let mut n_killed_subagents = 0i64;
+    let mut code_dir: Option<PathBuf> = None;
+    let mut active_icons: Vec<String> = Vec::new();
+    let mut raw_sources: Vec<String> = Vec::new();
+    let mut member_refs: Vec<ProjectRef> = Vec::new();
+    let mut merged_memory_files: BTreeMap<String, ()> = BTreeMap::new();
+    let mut merged_churn_map: BTreeMap<String, i64> = BTreeMap::new();
+
+    let mut has_loc = false;
+    let mut sum_added = 0i64;
+    let mut sum_deleted = 0i64;
+    let mut sum_reworked = 0i64;
+    let mut sum_net = 0i64;
+    let mut sum_test_net = 0i64;
+    let mut sum_doc_net = 0i64;
+    let mut sum_unseen = 0i64;
+    let mut subagent_names_acc: Vec<String> = Vec::new();
+
+    for (pref, a) in analyses {
+        let ik = project_icon_key(&pref);
+        if !active_icons.contains(&ik) {
+            active_icons.push(ik);
+        }
+        if !raw_sources.contains(&a.source) {
+            raw_sources.push(a.source.clone());
+        }
+        if code_dir.is_none() {
+            code_dir = a
+                .code_dir
+                .clone()
+                .or_else(|| pref.cwd.as_ref().map(PathBuf::from));
+        }
+        n_subagents += a.n_subagents;
+        n_killed_subagents += a.n_killed_subagents;
+        if let Some(ref mf) = a.aggregate.memory_files {
+            for f in mf {
+                merged_memory_files.insert(f.clone(), ());
+            }
+        }
+        for mut rep in a.reports {
+            if rep.meta.source.is_empty() {
+                rep.meta.source = a.source.clone();
+            }
+            if let Some(nl) = rep.net_loc {
+                has_loc = true;
+                sum_net += nl;
+                sum_added += rep.code_added.unwrap_or(0);
+                sum_deleted += rep.code_deleted.unwrap_or(0);
+                sum_reworked += rep.code_reworked.unwrap_or(rep.code_deleted.unwrap_or(0));
+                sum_test_net += rep.test_net_loc.unwrap_or(0);
+                sum_doc_net += rep.doc_net_loc.unwrap_or(0);
+            }
+            sum_unseen += rep.unseen_writes;
+            for sname in &rep.subagent_names {
+                if subagent_names_acc.len() < 16 && !subagent_names_acc.contains(sname) {
+                    subagent_names_acc.push(sname.clone());
+                }
+            }
+            if let Some(ref hcd) = rep.high_churn_details {
+                for (fp, &cnt) in hcd {
+                    *merged_churn_map.entry(fp.clone()).or_insert(0) += cnt;
+                }
+            }
+            merged_reports.push(rep);
+        }
+        member_refs.push(pref);
+    }
+
+    // Sort newest first across all harnesses so the unified session stream reads chronologically
+    merged_reports.sort_by(|a, b| {
+        let ta = a.usage.ended_at.or(a.usage.started_at).unwrap_or(0);
+        let tb = b.usage.ended_at.or(b.usage.started_at).unwrap_or(0);
+        tb.cmp(&ta)
+    });
+
+    // Respect Invariant #17: only treat aggregate `turn_duration` as active compute time if EVERY source is omp/pi
+    let all_omp_or_pi = raw_sources
+        .iter()
+        .all(|s| matches!(s.as_str(), "omp" | "pi"));
+    let agg_source = if all_omp_or_pi {
+        raw_sources
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "omp".to_string())
+    } else if raw_sources.iter().any(|s| s == "claude") {
+        "claude".to_string()
+    } else {
+        raw_sources
+            .iter()
+            .find(|s| !matches!(s.as_str(), "omp" | "pi"))
+            .cloned()
+            .unwrap_or_else(|| "claude".to_string())
+    };
+
+    let agg_u = tcer_core::models::TokenUsage::merge_many(merged_reports.iter().map(|r| &r.usage));
+    let agg_tt = if !merged_reports.is_empty() {
+        Some(metrics::majority_task_type(
+            merged_reports.iter().map(|r| r.task_type.as_deref()),
+        ))
+    } else {
+        None
+    };
+    let pb = metrics::resolve_baselines(None, Some(&agg_source));
+    let high_churn_files_cnt = merged_churn_map.values().filter(|&&c| c >= 3).count() as i64;
+    let primary_ref = member_refs[0].clone();
+    let ws_name = code_dir
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| primary_ref.display_name.clone());
+
+    let mut agg_rep = metrics::compute(
+        tcer_core::models::SessionMeta {
+            session_id: Some("(workspace-aggregate)".to_string()),
+            cwd: code_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            title: Some(ws_name.clone()),
+            path: code_dir
+                .clone()
+                .or_else(|| primary_ref.path.clone())
+                .unwrap_or_default(),
+            is_subagent: false,
+            source: agg_source.clone(),
+            ..Default::default()
+        },
+        agg_u,
+        if has_loc { Some(sum_net) } else { None },
+        &metrics::ComputeOptions {
+            task_type: agg_tt,
+            code_added: if has_loc { Some(sum_added) } else { None },
+            code_deleted: if has_loc { Some(sum_deleted) } else { None },
+            code_reworked: if has_loc { Some(sum_reworked) } else { None },
+            high_churn_files: high_churn_files_cnt,
+            test_net_loc: if has_loc { Some(sum_test_net) } else { None },
+            doc_net_loc: if has_loc { Some(sum_doc_net) } else { None },
+            tcer_baseline: Some(pb.tcer),
+            cpe_baseline: Some(pb.cpe),
+        },
+    );
+    agg_rep.unseen_writes = sum_unseen;
+    agg_rep.subagent_count = n_subagents as i64;
+    agg_rep.killed_subagent_count = n_killed_subagents;
+    agg_rep.subagent_names = subagent_names_acc;
+    if !merged_churn_map.is_empty() {
+        agg_rep.high_churn_details = Some(merged_churn_map);
+    }
+    if !merged_memory_files.is_empty() {
+        agg_rep.memory_files = Some(merged_memory_files.into_keys().collect());
+    }
+
+    let schema = metric_defs::schema_bundle();
+    let models = metrics::compare_models(&merged_reports)
+        .into_iter()
+        .map(|mc| wrap_model_row_with_reports(mc, &schema, &merged_reports))
+        .collect();
+    let cross_source_models = analyze::cross_source_models(&merged_reports);
+    let file_hotspots = analyze::file_hotspots(&merged_reports, 30);
+    let model_switch_stats = analyze::model_switch_stats(&merged_reports);
+    let tool_profile = analyze::tool_profile(&merged_reports);
+    let project_insights = insights::project_insights(&merged_reports);
+    let insight_session_matches =
+        compute_insight_session_matches(&merged_reports, &project_insights);
+    let activity_overview = insights::activity_overview(&merged_reports);
+    let claude_md_suggestions = insights::claude_md_suggestions(&merged_reports);
+    let feature_suggestions = insights::feature_suggestions(&merged_reports);
+    let horizon_suggestions = insights::horizon_suggestions(&merged_reports);
+
+    let aggregate_env =
+        wrap_multi_source_aggregate_envelope(agg_rep.clone(), &raw_sources, &schema);
+    let session_envs: Vec<ReportEnvelopeDto> = merged_reports
+        .iter()
+        .cloned()
+        .map(|r| wrap_report_envelope(r, &schema, true))
+        .collect();
+    let project_analytics = compute_project_analytics(&session_envs);
+
+    let mut synth_ref = primary_ref.clone();
+    synth_ref.display_name = ws_name.clone();
+    if let Some(ref cd) = code_dir {
+        synth_ref.cwd = Some(cd.to_string_lossy().into_owned());
+    }
+
+    let n_sessions = merged_reports.len();
+    let source_label = format!("跨 {} 个工具统一归并", active_icons.len());
+    let primary_icon = active_icons
+        .first()
+        .cloned()
+        .unwrap_or_else(|| agg_source.clone());
+
+    let dto = AnalyzedProjectDto {
+        project_hash: ws_name.clone(),
+        source: agg_source.clone(),
+        source_label,
+        icon_key: primary_icon,
+        plane: SourcePlane::NativeHarness,
+        project_ref: Some(synth_ref.clone()),
+        code_dir: code_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        n_sessions,
+        n_subagents,
+        n_killed_subagents,
+        aggregate: aggregate_env,
+        sessions: session_envs,
+        models,
+        cross_source_models,
+        file_hotspots,
+        model_switch_stats,
+        tool_profile,
+        project_insights,
+        activity_overview,
+        claude_md_suggestions,
+        feature_suggestions,
+        horizon_suggestions,
+        reconciliation_ledger: None,
+        analytics: project_analytics,
+        member_refs,
+        active_sources: active_icons,
+        insight_session_matches,
+    };
+
+    let merged_analysis = ProjectAnalysis {
+        project_hash: ws_name,
+        reports: merged_reports,
+        aggregate: agg_rep,
+        code_dir,
+        n_sessions,
+        n_subagents,
+        n_killed_subagents,
+        source: agg_source,
+        plane: SourcePlane::NativeHarness,
+        project_ref: Some(synth_ref),
+    };
+
+    if let Ok(mut tr_guard) = state.loaded_transcript.lock() {
+        *tr_guard = None;
+    }
+    let mut last_guard = state
+        .last_analysis
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *last_guard = Some(merged_analysis);
+
+    Ok(dto)
+}
+
+/// Zero-read-IO stat fingerprint across watched `ProjectRef`s (`mtime` + `len` metadata only).
+pub fn poll_live_telemetry_inner(watched_refs: &[ProjectRef]) -> LiveTelemetryTickDto {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |val: u64| {
+        for b in val.to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut latest_mtime_ms: Option<i64> = None;
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+
+    let mut inspect_file = |p: &Path| {
+        if !visited.insert(p.to_path_buf()) {
+            return;
+        }
+        if let Ok(meta) = fs::metadata(p) {
+            let len = meta.len();
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            file_count += 1;
+            total_bytes = total_bytes.saturating_add(len);
+            if mtime_ms > 0 {
+                latest_mtime_ms = Some(latest_mtime_ms.map_or(mtime_ms, |cur| cur.max(mtime_ms)));
+            }
+            mix(len);
+            mix(mtime_ms as u64);
+        }
+    };
+
+    for r in watched_refs {
+        for sp in &r.session_paths {
+            inspect_file(sp);
+        }
+        if let Some(ref p) = r.path {
+            if p.is_file() {
+                inspect_file(p);
+                // Also inspect SQLite WAL/SHM companions for OpenCode / Antigravity / T3
+                let s = p.to_string_lossy();
+                let wal = PathBuf::from(format!("{s}-wal"));
+                let shm = PathBuf::from(format!("{s}-shm"));
+                if wal.exists() {
+                    inspect_file(&wal);
+                }
+                if shm.exists() {
+                    inspect_file(&shm);
+                }
+            } else if p.is_dir() {
+                inspect_file(p);
+                if let Ok(rd) = fs::read_dir(p) {
+                    for entry in rd.flatten().take(512) {
+                        let ep = entry.path();
+                        if ep.is_file() {
+                            inspect_file(&ep);
+                        } else if ep.is_dir() {
+                            // 1-level subagent directory mtime check (Claude/OMP subagents)
+                            inspect_file(&ep);
+                            if let Ok(sub_rd) = fs::read_dir(&ep) {
+                                for sub_e in sub_rd.flatten().take(64) {
+                                    let sp = sub_e.path();
+                                    if sp.is_file() {
+                                        inspect_file(&sp);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mix(file_count as u64);
+    LiveTelemetryTickDto {
+        fingerprint: format!("{hash:016x}:{file_count}:{total_bytes}"),
+        file_count,
+        total_bytes,
+        latest_mtime_ms,
+    }
+}
+
+fn validate_rule_target_file(target_file: &str) -> Result<&'static str, String> {
+    match target_file.trim() {
+        "CLAUDE.md" => Ok("CLAUDE.md"),
+        "AGENTS.md" => Ok("AGENTS.md"),
+        other => Err(format!(
+            "仅允许写入项目根目录下的 CLAUDE.md 或 AGENTS.md（拒绝目标：{other}）"
+        )),
+    }
+}
+
+pub fn preview_project_rule_inner(
+    code_dir: &str,
+    target_file: &str,
+    rule_markdown: &str,
+) -> Result<ProjectRulePreviewDto, String> {
+    let safe_file = validate_rule_target_file(target_file)?;
+    let dir = Path::new(code_dir.trim());
+    if code_dir.trim().is_empty() || !dir.is_dir() {
+        return Err(format!("本地项目目录不存在或不可访问：{code_dir}"));
+    }
+    let full_path = dir.join(safe_file);
+    let exists = full_path.is_file();
+    let existing = if exists {
+        fs::read_to_string(&full_path).map_err(|e| format!("读取 {safe_file} 失败：{e}"))?
+    } else {
+        String::new()
+    };
+
+    // Split incoming rules into `## ...` blocks for idempotent deduplication
+    let mut blocks: Vec<(String, String)> = Vec::new();
+    let mut cur_heading = String::new();
+    let mut cur_lines: Vec<&str> = Vec::new();
+    for line in rule_markdown.trim().lines() {
+        if line.trim_start().starts_with("## ") {
+            if !cur_lines.is_empty() {
+                blocks.push((cur_heading.clone(), cur_lines.join("\n").trim().to_string()));
+                cur_lines.clear();
+            }
+            cur_heading = line.trim().to_string();
+        }
+        cur_lines.push(line);
+    }
+    if !cur_lines.is_empty() {
+        blocks.push((cur_heading, cur_lines.join("\n").trim().to_string()));
+    }
+
+    let mut missing_blocks: Vec<String> = Vec::new();
+    let mut added_sections: Vec<String> = Vec::new();
+    for (heading, body) in blocks {
+        if body.is_empty() {
+            continue;
+        }
+        let dup = if !heading.is_empty() {
+            existing.lines().any(|l| l.trim() == heading)
+        } else {
+            existing.contains(&body)
+        };
+        if !dup {
+            if !heading.is_empty() {
+                added_sections.push(heading.trim_start_matches('#').trim().to_string());
+            }
+            missing_blocks.push(body);
+        }
+    }
+
+    let already_present = missing_blocks.is_empty();
+    let proposed_content = if already_present {
+        existing.clone()
+    } else if existing.trim().is_empty() {
+        format!(
+            "# AI 编程协作工程约束\n\n{}\n",
+            missing_blocks.join("\n\n")
+        )
+    } else {
+        let mut base = existing.trim_end().to_string();
+        if !base.contains("<!-- TCER 实测工程约束 -->") {
+            base.push_str("\n\n<!-- TCER 实测工程约束 -->");
+        }
+        base.push_str("\n\n");
+        base.push_str(&missing_blocks.join("\n\n"));
+        base.push('\n');
+        base
+    };
+
+    // Build compact unified diff preview lines
+    let mut diff_lines: Vec<DiffLine> = Vec::new();
+    if already_present {
+        diff_lines.push(DiffLine {
+            line_type: "context".to_string(),
+            path: safe_file.to_string(),
+            old_no: None,
+            new_no: None,
+            text: format!("{safe_file} 中已包含相同的规则章节，无需重复追加。"),
+        });
+    } else {
+        let existing_lines: Vec<&str> = existing.lines().collect();
+        let old_line_count = existing_lines.len();
+        let tail_start = old_line_count.saturating_sub(3);
+        for (idx, &l) in existing_lines.iter().enumerate().skip(tail_start) {
+            diff_lines.push(DiffLine {
+                line_type: "context".to_string(),
+                path: safe_file.to_string(),
+                old_no: Some((idx + 1) as i64),
+                new_no: Some((idx + 1) as i64),
+                text: l.to_string(),
+            });
+        }
+        let added_part = if existing.trim().is_empty() {
+            proposed_content.as_str()
+        } else {
+            &proposed_content[existing.trim_end().len()..]
+        };
+        let mut next_no = (old_line_count + 1) as i64;
+        for l in added_part.lines() {
+            if next_no == (old_line_count + 1) as i64 && l.is_empty() && old_line_count > 0 {
+                continue;
+            }
+            diff_lines.push(DiffLine {
+                line_type: "add".to_string(),
+                path: safe_file.to_string(),
+                old_no: None,
+                new_no: Some(next_no),
+                text: l.to_string(),
+            });
+            next_no += 1;
+        }
+    }
+
+    Ok(ProjectRulePreviewDto {
+        target_path: full_path.to_string_lossy().into_owned(),
+        target_file: safe_file.to_string(),
+        exists,
+        already_present,
+        added_sections,
+        diff_lines,
+        proposed_content,
+    })
+}
+
+pub fn apply_project_rule_inner(
+    code_dir: &str,
+    target_file: &str,
+    rule_markdown: &str,
+    confirmed: bool,
+) -> Result<ProjectRuleApplyDto, String> {
+    if !confirmed {
+        return Err("写入本地项目规则文件需要显式确认（confirmed=true）".to_string());
+    }
+    let preview = preview_project_rule_inner(code_dir, target_file, rule_markdown)?;
+    if !preview.already_present {
+        fs::write(&preview.target_path, preview.proposed_content.as_bytes())
+            .map_err(|e| format!("写入 {} 失败：{e}", preview.target_path))?;
+    }
+    Ok(ProjectRuleApplyDto {
+        target_path: preview.target_path,
+        target_file: preview.target_file,
+        bytes_written: preview.proposed_content.len(),
+        created_new: !preview.exists && !preview.already_present,
+        already_present: preview.already_present,
+    })
 }
 
 pub fn scan_real_projects_inner(
@@ -3817,6 +4589,55 @@ pub async fn save_exported_file_cmd(filename: String, content: String) -> Result
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn analyze_workspace_cmd(
+    state: State<'_, Arc<DesktopState>>,
+    project_refs: Vec<ProjectRef>,
+    since: Option<String>,
+    until: Option<String>,
+) -> Result<AnalyzedProjectDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || analyze_workspace_inner(&st, project_refs, since, until))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn poll_live_telemetry_cmd(
+    watched_refs: Vec<ProjectRef>,
+) -> Result<LiveTelemetryTickDto, String> {
+    tokio::task::spawn_blocking(move || poll_live_telemetry_inner(&watched_refs))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn preview_project_rule_cmd(
+    code_dir: String,
+    target_file: String,
+    rule_markdown: String,
+) -> Result<ProjectRulePreviewDto, String> {
+    tokio::task::spawn_blocking(move || {
+        preview_project_rule_inner(&code_dir, &target_file, &rule_markdown)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn apply_project_rule_cmd(
+    code_dir: String,
+    target_file: String,
+    rule_markdown: String,
+    confirmed: bool,
+) -> Result<ProjectRuleApplyDto, String> {
+    tokio::task::spawn_blocking(move || {
+        apply_project_rule_inner(&code_dir, &target_file, &rule_markdown, confirmed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 // ---------------------------------------------------------------------------
 // Optional Loopback Dev/Preview Bridge (`--web-bridge 127.0.0.1:1421`)
 // ---------------------------------------------------------------------------
@@ -3870,6 +4691,39 @@ pub fn dispatch_web_bridge_rpc(
             let since: Option<String> = arg_opt(args, "since", "since")?;
             let until: Option<String> = arg_opt(args, "until", "until")?;
             to_val(analyze_project_inner(state, project_ref, since, until)?)
+        }
+        "analyze_workspace_cmd" => {
+            let project_refs: Vec<ProjectRef> = arg_req(args, "projectRefs", "project_refs")?;
+            let since: Option<String> = arg_opt(args, "since", "since")?;
+            let until: Option<String> = arg_opt(args, "until", "until")?;
+            to_val(analyze_workspace_inner(state, project_refs, since, until)?)
+        }
+        "poll_live_telemetry_cmd" => {
+            let watched_refs: Vec<ProjectRef> =
+                arg_opt(args, "watchedRefs", "watched_refs")?.unwrap_or_default();
+            to_val(poll_live_telemetry_inner(&watched_refs))
+        }
+        "preview_project_rule_cmd" => {
+            let code_dir: String = arg_req(args, "codeDir", "code_dir")?;
+            let target_file: String = arg_req(args, "targetFile", "target_file")?;
+            let rule_markdown: String = arg_req(args, "ruleMarkdown", "rule_markdown")?;
+            to_val(preview_project_rule_inner(
+                &code_dir,
+                &target_file,
+                &rule_markdown,
+            )?)
+        }
+        "apply_project_rule_cmd" => {
+            let code_dir: String = arg_req(args, "codeDir", "code_dir")?;
+            let target_file: String = arg_req(args, "targetFile", "target_file")?;
+            let rule_markdown: String = arg_req(args, "ruleMarkdown", "rule_markdown")?;
+            let confirmed: bool = arg_opt(args, "confirmed", "confirmed")?.unwrap_or(false);
+            to_val(apply_project_rule_inner(
+                &code_dir,
+                &target_file,
+                &rule_markdown,
+                confirmed,
+            )?)
         }
         "cancel_analysis_cmd" => {
             let guard = state
@@ -4794,5 +5648,114 @@ mod tests {
         let nav = resolve_native_session_inner("claudeAgent_default", "nonexistent-uuid-xyz", None);
         assert_eq!(nav.source, "claude");
         assert_eq!(nav.source_label, "Claude Code");
+    }
+
+    #[test]
+    fn test_cross_day_time_rule_writer_and_live_fingerprint() {
+        let schema = metric_defs::schema_bundle();
+        // 1. Cross-day span includes MM-DD date prefix, while same-day stays HH:MM
+        let base_ms: i64 = 1_766_230_000_000; // fixed epoch
+        let mut u_same = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            assistant_msgs: 2,
+            started_at: Some(base_ms),
+            ended_at: Some(base_ms + 60_000),
+            ..Default::default()
+        };
+        u_same.models.insert("claude-sonnet-4-6".into());
+        let rep_same = metrics::compute(
+            SessionMeta {
+                source: "claude".into(),
+                ..Default::default()
+            },
+            u_same,
+            Some(10),
+            &metrics::ComputeOptions::default(),
+        );
+        let env_same = wrap_report_envelope(rep_same, &schema, true);
+        assert_eq!(env_same.display_values.get("started").unwrap().len(), 5);
+
+        let mut u_cross = TokenUsage {
+            input_tokens: 1000,
+            output_tokens: 500,
+            assistant_msgs: 2,
+            started_at: Some(base_ms),
+            ended_at: Some(base_ms + 4 * 86_400_000), // +4 days
+            ..Default::default()
+        };
+        u_cross.models.insert("claude-sonnet-4-6".into());
+        let rep_cross = metrics::compute(
+            SessionMeta {
+                source: "claude".into(),
+                ..Default::default()
+            },
+            u_cross,
+            Some(10),
+            &metrics::ComputeOptions::default(),
+        );
+        let env_cross = wrap_report_envelope(rep_cross, &schema, false);
+        assert!(
+            env_cross.display_values.get("started").unwrap().contains('-'),
+            "multi-day aggregate must include date prefix in started"
+        );
+        assert!(
+            env_cross.display_values.get("last_time").unwrap().contains('-'),
+            "multi-day aggregate must include date prefix in last_time"
+        );
+
+        // 2. Local rule preview, traversal rejection, confirmed gate, idempotent dedup, & live fingerprint
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tcer_rule_test_{}_{}",
+            std::process::id(),
+            base_ms
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp rule dir");
+        let dir_str = tmp_dir.to_string_lossy().into_owned();
+
+        assert!(preview_project_rule_inner(&dir_str, "../evil.md", "## 先读后改\n- rule").is_err());
+        assert!(
+            apply_project_rule_inner(&dir_str, "CLAUDE.md", "## 先读后改\n- 先读", false).is_err()
+        );
+
+        let prev1 =
+            preview_project_rule_inner(&dir_str, "CLAUDE.md", "## 先读后改\n- 修改前先 Read")
+                .expect("preview new CLAUDE.md");
+        assert!(!prev1.exists);
+        assert!(!prev1.already_present);
+        assert_eq!(prev1.added_sections, vec!["先读后改".to_string()]);
+
+        let pref_watch = ProjectRef {
+            source: "claude".into(),
+            key: "rule-test".into(),
+            display_name: "rule-test".into(),
+            path: Some(tmp_dir.clone()),
+            cwd: Some(dir_str.clone()),
+            config_root: None,
+            session_paths: Vec::new(),
+        };
+        let tick_before = poll_live_telemetry_inner(std::slice::from_ref(&pref_watch));
+
+        let app1 =
+            apply_project_rule_inner(&dir_str, "CLAUDE.md", "## 先读后改\n- 修改前先 Read", true)
+                .expect("apply new CLAUDE.md");
+        assert!(app1.created_new);
+        assert!(!app1.already_present);
+
+        let tick_after = poll_live_telemetry_inner(std::slice::from_ref(&pref_watch));
+        assert_ne!(
+            tick_before.fingerprint, tick_after.fingerprint,
+            "stat fingerprint must detect new/modified file without content read"
+        );
+
+        // Second preview of identical section heading must detect `already_present`
+        let prev2 =
+            preview_project_rule_inner(&dir_str, "CLAUDE.md", "## 先读后改\n- 修改前先 Read")
+                .expect("preview duplicate rule");
+        assert!(prev2.exists);
+        assert!(prev2.already_present);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
