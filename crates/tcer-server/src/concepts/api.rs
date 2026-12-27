@@ -62,6 +62,13 @@ impl ApiError {
             message: msg.into(),
         }
     }
+
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            status: 500,
+            message: msg.into(),
+        }
+    }
 }
 
 impl From<GovError> for ApiError {
@@ -103,7 +110,8 @@ pub fn handle_get(
                 return Err(ApiError::forbidden("个人视图仅本人或本人授权的账号可见"));
             }
             if subject != user {
-                disclosure::log_access(db, user, "personal", Some(subject));
+                disclosure::log_access(db, user, "personal", Some(subject))
+                    .map_err(ApiError::internal)?;
             }
             let mut data = views::personal(db, subject);
             if let Some(obj) = data.as_object_mut() {
@@ -130,7 +138,8 @@ pub fn handle_get(
         }
         "/diagnosis" => {
             need_role(db, user, "manager")?;
-            disclosure::log_access(db, user, "diagnosis", None);
+            disclosure::log_access(db, user, "diagnosis", None)
+                .map_err(ApiError::internal)?;
             Ok(views::diagnosis(db))
         }
         "/proposals" => {
@@ -180,6 +189,8 @@ pub fn handle_get(
             let proj = qs_one(qs, "project");
             let items = governance::list_interventions(db, proj);
             let effects = if rbac::has_role(db, Some(user), "manager") {
+                disclosure::log_access(db, user, "context_interventions", proj)
+                    .map_err(ApiError::internal)?;
                 views::context_intervention_effects(db, proj, true)
             } else {
                 Vec::new()
@@ -191,6 +202,8 @@ pub fn handle_get(
         }
         "/profiles" => {
             need_role(db, user, "admin")?;
+            disclosure::log_access(db, user, "profiles", None)
+                .map_err(ApiError::internal)?;
             let profiles: Vec<Value> = profile::all_profiles(db)
                 .values()
                 .map(|p| p.to_json())
@@ -208,6 +221,8 @@ pub fn handle_get(
         }
         "/roles" => {
             need_role(db, user, "admin")?;
+            disclosure::log_access(db, user, "roles", None)
+                .map_err(ApiError::internal)?;
             let users = rbac::list_role_assignments(db).unwrap_or_default();
             Ok(json!({
                 "users": users,
@@ -220,10 +235,14 @@ pub fn handle_get(
         })),
         "/members" => {
             need_role(db, user, "admin")?;
+            disclosure::log_access(db, user, "members", None)
+                .map_err(ApiError::internal)?;
             Ok(members_payload(db))
         }
         "/stopwords" => {
             need_role(db, user, "admin")?;
+            disclosure::log_access(db, user, "stopwords", None)
+                .map_err(ApiError::internal)?;
             let mut words = Vec::new();
             if let Ok(conn) = db.connect() {
                 if let Ok(mut stmt) =
@@ -339,8 +358,14 @@ pub fn handle_post(
             let on = body.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
             let n = profile::set_consent(db, user, on)
                 .map_err(|e| ApiError::bad_request(e.to_string()))?;
-            pipeline.schedule(db.clone());
-            Ok(json!({ "ok": true, "updated": n }))
+            if !on {
+                let stats = pipeline.rebuild(db, false).map_err(ApiError::internal)?;
+                let purged = stats.get("purged").and_then(|v| v.as_u64()).unwrap_or(0);
+                Ok(json!({ "ok": true, "updated": n, "purged": purged }))
+            } else {
+                pipeline.schedule(db.clone());
+                Ok(json!({ "ok": true, "updated": n }))
+            }
         }
         "/my-profile" => {
             let persons = profile::persons_of_user(db, user);

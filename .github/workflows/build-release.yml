@@ -112,6 +112,11 @@ jobs:
             sips -z 256 256   "$SRC" --out logo.iconset/icon_256x256.png
             sips -z 512 512   "$SRC" --out logo.iconset/icon_256x256@2x.png
             iconutil -c icns logo.iconset -o "$APP_DIR/Contents/Resources/icon.icns"
+            if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+              APP_VERSION="${GITHUB_REF_NAME#v}"
+            else
+              APP_VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+            fi
             cat > "$APP_DIR/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -130,7 +135,7 @@ jobs:
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
-            <string>${GITHUB_REF_NAME#v}</string>
+            <string>${APP_VERSION}</string>
             <key>NSHighResolutionCapable</key>
             <true/>
           </dict>

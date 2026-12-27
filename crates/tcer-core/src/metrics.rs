@@ -1955,8 +1955,16 @@ pub fn compute(
 // ============================================================
 
 pub fn compute_waddington_potential(ds: f64, cost_fraction: f64) -> f64 {
-    let ds_val = ds.clamp(0.0, 1.0);
-    let cost_val = cost_fraction.max(0.0);
+    let ds_val = if ds.is_finite() {
+        ds.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let cost_val = if cost_fraction.is_finite() {
+        cost_fraction.max(0.0)
+    } else {
+        0.0
+    };
 
     let v_dirac: f64 = 1.0;
     let d_target: f64 = 0.05;
@@ -2743,7 +2751,7 @@ pub fn compute_session_forensics(u: &TokenUsage) -> SessionForensics {
         });
     }
 
-    // Retry spans with tool + path attribution (consecutive identical `(tool, path)` runs >= 3)
+    // Retry spans with tool + path attribution (consecutive identical `(tool, non-empty path)` runs >= 3)
     let mut retry_spans = Vec::new();
     let ops = &u.tool_ops;
     let mut idx = 0usize;
@@ -2754,7 +2762,7 @@ pub fn compute_session_forensics(u: &TokenUsage) -> SessionForensics {
             end += 1;
         }
         let run_len = (end - idx) as i64;
-        if run_len >= 3 {
+        if run_len >= 3 && !base.path.is_empty() {
             retry_spans.push(RetrySpanDiagnostic {
                 start_turn: base.turn,
                 end_turn: ops[end - 1].turn,
@@ -2768,13 +2776,13 @@ pub fn compute_session_forensics(u: &TokenUsage) -> SessionForensics {
 
     // Exact Simpson-summable workflow discipline numerators & denominators
     let mut first_op_by_file: BTreeMap<String, String> = BTreeMap::new();
-    let mut search_turns: Vec<i64> = Vec::new();
-    let mut edit_turns: Vec<i64> = Vec::new();
-    let mut verify_turns: Vec<i64> = Vec::new();
+    let mut search_positions: Vec<(usize, i64)> = Vec::new();
+    let mut edit_positions: Vec<(usize, i64)> = Vec::new();
+    let mut verify_positions: Vec<(usize, i64)> = Vec::new();
     let mut edit_calls = 0i64;
     let mut write_calls = 0i64;
 
-    for op in ops {
+    for (pos, op) in ops.iter().enumerate() {
         let t = op.tool.as_str();
         if !op.path.is_empty() && is_file_op_tool(t) {
             first_op_by_file
@@ -2782,13 +2790,13 @@ pub fn compute_session_forensics(u: &TokenUsage) -> SessionForensics {
                 .or_insert_with(|| op.tool.clone());
         }
         if is_search_op_tool(t) {
-            search_turns.push(op.turn);
+            search_positions.push((pos, op.turn));
         }
         if is_edit_mutation_tool(t) {
-            edit_turns.push(op.turn);
+            edit_positions.push((pos, op.turn));
         }
         if is_bash_verify_tool(t) {
-            verify_turns.push(op.turn);
+            verify_positions.push((pos, op.turn));
         }
         if matches!(t, "Edit" | "MultiEdit" | "NotebookEdit" | "edit" | "ast_edit" | "apply_patch") {
             edit_calls += 1;
@@ -2817,16 +2825,24 @@ pub fn compute_session_forensics(u: &TokenUsage) -> SessionForensics {
         }
     }
 
-    let total_searches = search_turns.len() as i64;
-    let searches_with_edit = search_turns
+    let total_searches = search_positions.len() as i64;
+    let searches_with_edit = search_positions
         .iter()
-        .filter(|&&st| edit_turns.iter().any(|&et| et >= st && et <= st + 3))
+        .filter(|&&(s_pos, st)| {
+            edit_positions
+                .iter()
+                .any(|&(e_pos, et)| e_pos > s_pos && et >= st && et <= st + 3)
+        })
         .count() as i64;
 
-    let total_edits = edit_turns.len() as i64;
-    let edits_with_verify = edit_turns
+    let total_edits = edit_positions.len() as i64;
+    let edits_with_verify = edit_positions
         .iter()
-        .filter(|&&et| verify_turns.iter().any(|&vt| vt >= et && vt <= et + 3))
+        .filter(|&&(e_pos, et)| {
+            verify_positions
+                .iter()
+                .any(|&(v_pos, vt)| v_pos > e_pos && vt >= et && vt <= et + 3)
+        })
         .count() as i64;
 
     let tool_reliability = build_tool_reliability_map(&u.tool_calls, &u.tool_errors_by_tool);
@@ -2862,7 +2878,13 @@ fn is_read_op_tool(tool: &str) -> bool {
 }
 
 fn is_search_op_tool(tool: &str) -> bool {
-    matches!(tool, "Grep" | "Glob" | "grep" | "glob" | "search" | "find")
+    matches!(
+        tool,
+        "Grep" | "Glob" | "grep" | "glob" | "search" | "find" | "SearchTool" | "MemorySearch"
+    ) || ((tool.starts_with("mcp__") || tool.starts_with("mcp_"))
+        && (tool.to_lowercase().contains("search")
+            || tool.to_lowercase().contains("grep")
+            || tool.to_lowercase().contains("find")))
 }
 
 fn is_edit_mutation_tool(tool: &str) -> bool {
@@ -2878,6 +2900,9 @@ fn is_edit_mutation_tool(tool: &str) -> bool {
             | "ast_edit"
             | "replace"
             | "search_replace"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_to_file"
     )
 }
 
@@ -2886,7 +2911,10 @@ fn is_file_op_tool(tool: &str) -> bool {
 }
 
 fn is_bash_verify_tool(tool: &str) -> bool {
-    matches!(tool, "Bash" | "bash" | "eval" | "ssh" | "run_command")
+    matches!(
+        tool,
+        "Bash" | "bash" | "PowerShell" | "powershell" | "eval" | "ssh" | "run_command"
+    )
 }
 
 #[cfg(test)]

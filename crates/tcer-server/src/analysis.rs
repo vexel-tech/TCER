@@ -503,6 +503,8 @@ pub struct GroupComparison {
     pub ci_high: Option<f64>,
     pub stratified: bool,
     pub strata_used: usize,
+    pub effective_n_a: usize,
+    pub effective_n_b: usize,
 }
 
 pub fn compare_groups(
@@ -539,10 +541,15 @@ pub fn compare_groups(
                 ci_high: None,
                 stratified: false,
                 strata_used: 0,
+                effective_n_a: 0,
+                effective_n_b: 0,
             };
         }
         usable = vec![(flat_a, flat_b)];
     }
+
+    let effective_n_a: usize = usable.iter().map(|(a, _)| a.len()).sum();
+    let effective_n_b: usize = usable.iter().map(|(_, b)| b.len()).sum();
 
     let Some(point) = pooled_diff(&usable) else {
         return GroupComparison {
@@ -551,6 +558,8 @@ pub fn compare_groups(
             ci_high: None,
             stratified,
             strata_used: usable.len(),
+            effective_n_a,
+            effective_n_b,
         };
     };
 
@@ -577,6 +586,8 @@ pub fn compare_groups(
             ci_high: None,
             stratified,
             strata_used: usable.len(),
+            effective_n_a,
+            effective_n_b,
         };
     }
 
@@ -587,6 +598,8 @@ pub fn compare_groups(
         ci_high: Some(quantile(&draws, 1.0 - CI_ALPHA / 2.0)),
         stratified,
         strata_used: usable.len(),
+        effective_n_a,
+        effective_n_b,
     }
 }
 
@@ -594,13 +607,26 @@ pub fn grade(n_a: usize, n_b: usize, cmp: &GroupComparison) -> &'static str {
     if n_a < MIN_COHORT_SESSIONS || n_b < MIN_COHORT_SESSIONS {
         return "insufficient";
     }
+    let eff_a = if cmp.effective_n_a > 0 {
+        cmp.effective_n_a
+    } else {
+        n_a
+    };
+    let eff_b = if cmp.effective_n_b > 0 {
+        cmp.effective_n_b
+    } else {
+        n_b
+    };
+    if cmp.stratified && eff_a.min(eff_b) < MIN_COHORT_SESSIONS {
+        return "weak";
+    }
     let (Some(lo), Some(hi)) = (cmp.ci_low, cmp.ci_high) else {
         return "weak";
     };
     if lo <= 0.0 && 0.0 <= hi {
         return "none";
     }
-    if !cmp.stratified || n_a.min(n_b) < 10 {
+    if !cmp.stratified || eff_a.min(eff_b) < 10 {
         return "moderate";
     }
     "strong"
@@ -634,8 +660,15 @@ fn by_stratum_indices(
     out
 }
 
+pub fn session_only_rows(rows: &[UploadRow]) -> Vec<UploadRow> {
+    rows.iter()
+        .filter(|r| r.kind == "session")
+        .cloned()
+        .collect()
+}
+
 pub fn compare(
-    rows: &[UploadRow],
+    raw_rows: &[UploadRow],
     dimension_key: &str,
     metric_key: &str,
 ) -> Result<Value, String> {
@@ -643,6 +676,9 @@ pub fn compare(
         .ok_or_else(|| format!("unknown dimension: {dimension_key}"))?;
     let metric =
         find_metric(metric_key).ok_or_else(|| format!("unknown metric: {metric_key}"))?;
+
+    let filtered = session_only_rows(raw_rows);
+    let rows: &[UploadRow] = &filtered;
 
     let bands = size_bands(rows);
     let mut members: HashMap<String, Vec<usize>> = HashMap::new();

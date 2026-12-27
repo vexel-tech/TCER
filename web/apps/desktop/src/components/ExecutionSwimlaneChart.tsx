@@ -49,6 +49,8 @@ interface SubagentSwimlaneTrack {
   anchorX: number; // dispatch point in [0, 1]
   x0: number;
   x1: number;
+  logicX0: number;
+  logicX1: number;
 }
 
 const CAT_COLORS: Record<AtomicSpanItem["category"], string> = {
@@ -363,6 +365,10 @@ export function ExecutionSwimlaneChart({
       turnSpans.reduce((acc, ts) => acc + ts.costUsd, 0) || 0.05;
     const totalParentTok =
       turnSpans.reduce((acc, ts) => acc + ts.tokens, 0) || 10_000;
+    const totalParentDur = Math.max(
+      1,
+      turnSpans.reduce((acc, ts) => acc + ts.durationMs, 0),
+    );
 
     const rowEndCursor: number[] = [];
     const subTracks: SubagentSwimlaneTrack[] = subagents.map((sub, sIdx) => {
@@ -404,7 +410,26 @@ export function ExecutionSwimlaneChart({
       const rawFrac =
         axisMode === "cost" && sub.cost_usd > 0
           ? sub.cost_usd / Math.max(totalParentCost, sub.cost_usd * 1.35)
-          : sub.total_tokens / Math.max(totalParentTok, sub.total_tokens * 1.35);
+          : axisMode === "duration" && sub.duration_ms && sub.duration_ms > 0
+            ? sub.duration_ms / Math.max(totalParentDur, sub.duration_ms * 1.35)
+            : sub.total_tokens / Math.max(totalParentTok, sub.total_tokens * 1.35);
+
+      const logicX0 = matchedStep
+        ? matchedStep.x0
+        : hostTurn
+          ? hostTurn.x0
+          : Math.max(0, anchorX - 0.01);
+      const logicX1 = Math.min(
+        1,
+        Math.max(
+          logicX0 + 0.008,
+          matchedStep
+            ? matchedStep.x1
+            : hostTurn
+              ? Math.min(hostTurn.x1, logicX0 + Math.max(0.015, Math.min(0.48, rawFrac)))
+              : logicX0 + Math.max(0.015, Math.min(0.48, rawFrac)),
+        ),
+      );
 
       const widthNorm = Math.max(0.165, Math.min(0.48, rawFrac));
       const x0 = Math.max(
@@ -444,6 +469,8 @@ export function ExecutionSwimlaneChart({
         anchorX,
         x0,
         x1,
+        logicX0,
+        logicX1,
       };
     });
 
@@ -479,7 +506,7 @@ export function ExecutionSwimlaneChart({
     );
     if (hitTurns.length === 0) return null;
     const hitSubs = layout.subTracks.filter(
-      (st) => st.x1 > b0 + 0.002 && st.x0 < b1 - 0.002,
+      (st) => st.logicX1 > b0 + 0.002 && st.logicX0 < b1 - 0.002,
     );
     const cost = hitTurns.reduce((a, t) => a + t.costUsd, 0);
     const tokens = hitTurns.reduce((a, t) => a + t.tokens, 0);

@@ -38,11 +38,16 @@ use crate::config::ServerConfig;
 use crate::db::{CommonFilters, Db, SessionDetailResult};
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+pub const ANON_MAX_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB cap for unauthenticated uploads
+const ANON_UPLOAD_MAX_PER_MIN: usize = 30;
+const ANON_UPLOAD_WINDOW_SEC: u64 = 60;
+const OAUTH_NONCE_COOKIE: &str = "tcer_oauth_nonce";
 
 pub struct ServerState {
     pub cfg: ServerConfig,
     pub db: Db,
     pub rate_limiter: LoginRateLimiter,
+    pub anon_upload_limiter: LoginRateLimiter,
     pub concepts_pipeline: Arc<ConceptPipeline>,
     /// Set `false` in tests to skip the 500ms failed-login brute-force tarpit sleep.
     pub login_fail_delay: bool,
@@ -55,6 +60,10 @@ impl ServerState {
             cfg,
             db,
             rate_limiter: LoginRateLimiter::default(),
+            anon_upload_limiter: LoginRateLimiter::with_limits(
+                ANON_UPLOAD_MAX_PER_MIN,
+                ANON_UPLOAD_WINDOW_SEC,
+            ),
             concepts_pipeline: Arc::new(ConceptPipeline::new()),
             login_fail_delay: true,
         })
@@ -66,6 +75,10 @@ impl ServerState {
             cfg,
             db,
             rate_limiter: LoginRateLimiter::default(),
+            anon_upload_limiter: LoginRateLimiter::with_limits(
+                ANON_UPLOAD_MAX_PER_MIN,
+                ANON_UPLOAD_WINDOW_SEC,
+            ),
             concepts_pipeline: Arc::new(ConceptPipeline::new()),
             login_fail_delay: false,
         })
@@ -146,8 +159,34 @@ fn json_resp(status: u16, val: Value) -> Response {
         .into_response()
 }
 
-fn redirect_resp(location: &str) -> Response {
-    (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
+fn redirect_with_cookie_resp(location: &str, set_cookie: &str) -> Response {
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, location),
+            (header::SET_COOKIE, set_cookie),
+        ],
+    )
+        .into_response()
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                if k.trim() == name {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn unauthorized() -> Response {
@@ -208,13 +247,44 @@ fn parse_json_object(body: &Bytes) -> Option<Map<String, Value>> {
     }
 }
 
-fn extract_client_ip(req_ext_addr: Option<SocketAddr>, headers: &HeaderMap) -> String {
-    if let Some(addr) = req_ext_addr {
-        return addr.ip().to_string();
-    }
+fn is_trusted_proxy(peer_ip: &str) -> bool {
+    let Ok(raw) = std::env::var("TCER_TRUSTED_PROXIES") else {
+        return false;
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|entry| entry == "*" || entry == peer_ip)
+}
+
+fn forwarded_ip(headers: &HeaderMap) -> Option<String> {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
-            return first.to_string();
+            return Some(first.to_string());
+        }
+    }
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = real_ip.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn extract_client_ip(req_ext_addr: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    if let Some(addr) = req_ext_addr {
+        let peer = addr.ip().to_string();
+        if is_trusted_proxy(&peer) {
+            if let Some(fwd) = forwarded_ip(headers) {
+                return fwd;
+            }
+        }
+        return peer;
+    }
+    if is_trusted_proxy("127.0.0.1") {
+        if let Some(fwd) = forwarded_ip(headers) {
+            return fwd;
         }
     }
     "127.0.0.1".to_string()
@@ -324,10 +394,15 @@ async fn h_feishu_start(State(st): State<Arc<ServerState>>, headers: HeaderMap) 
     if !feishu::feishu_login_enabled(&st.cfg) {
         return json_resp(404, json!({ "error": "飞书登录未启用" }));
     }
-    let state_tok = auth::issue_token(&st.cfg.secret, "feishu-oauth-state", 600, OAUTH_STATE);
+    let nonce = auth::random_hex(16);
+    let subject = format!("feishu-oauth-state:{nonce}");
+    let state_tok = auth::issue_token(&st.cfg.secret, &subject, 600, OAUTH_STATE);
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
     let redirect = feishu::redirect_uri(&st.cfg, host);
-    redirect_resp(&feishu::authorize_url(&st.cfg, &state_tok, &redirect))
+    let cookie = format!(
+        "{OAUTH_NONCE_COOKIE}={nonce}; Path=/api/auth/feishu; HttpOnly; SameSite=Lax; Max-Age=600"
+    );
+    redirect_with_cookie_resp(&feishu::authorize_url(&st.cfg, &state_tok, &redirect), &cookie)
 }
 
 async fn h_feishu_callback(
@@ -341,17 +416,24 @@ async fn h_feishu_callback(
     let qs = parse_query_map(raw_q.as_deref());
     let code = qs_one(&qs, "code").unwrap_or("");
     let state_param = qs_one(&qs, "state").unwrap_or("");
+    let cookie_nonce = cookie_value(&headers, OAUTH_NONCE_COOKIE).unwrap_or("");
+    let clear_cookie =
+        format!("{OAUTH_NONCE_COOKIE}=; Path=/api/auth/feishu; HttpOnly; SameSite=Lax; Max-Age=0");
 
+    let verified_sub = auth::verify_token(&st.cfg.secret, state_param, OAUTH_STATE);
     let valid_state = !state_param.is_empty()
-        && auth::verify_token(&st.cfg.secret, state_param, OAUTH_STATE).as_deref()
-            == Some("feishu-oauth-state");
+        && !cookie_nonce.is_empty()
+        && verified_sub
+            .as_deref()
+            .and_then(|s| s.strip_prefix("feishu-oauth-state:"))
+            == Some(cookie_nonce);
     if !valid_state {
         let enc: String = form_urlencoded::byte_serialize("登录校验失败，请重试".as_bytes()).collect();
-        return redirect_resp(&format!("/?feishu_error={enc}"));
+        return redirect_with_cookie_resp(&format!("/?feishu_error={enc}"), &clear_cookie);
     }
     if code.is_empty() {
         let enc: String = form_urlencoded::byte_serialize("未收到授权码".as_bytes()).collect();
-        return redirect_resp(&format!("/?feishu_error={enc}"));
+        return redirect_with_cookie_resp(&format!("/?feishu_error={enc}"), &clear_cookie);
     }
 
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
@@ -360,14 +442,14 @@ async fn h_feishu_callback(
         Ok(t) => t,
         Err(e) => {
             let enc: String = form_urlencoded::byte_serialize(e.as_bytes()).collect();
-            return redirect_resp(&format!("/?feishu_error={enc}"));
+            return redirect_with_cookie_resp(&format!("/?feishu_error={enc}"), &clear_cookie);
         }
     };
     let info = match feishu::fetch_user_info(&tok).await {
         Ok(i) => i,
         Err(e) => {
             let enc: String = form_urlencoded::byte_serialize(e.as_bytes()).collect();
-            return redirect_resp(&format!("/?feishu_error={enc}"));
+            return redirect_with_cookie_resp(&format!("/?feishu_error={enc}"), &clear_cookie);
         }
     };
 
@@ -380,18 +462,74 @@ async fn h_feishu_callback(
         .append_pair("token", &login_token)
         .append_pair("name", &info.name)
         .finish();
-    redirect_resp(&format!("/#feishu={frag}"))
+    redirect_with_cookie_resp(&format!("/#feishu={frag}"), &clear_cookie)
 }
 
 async fn h_upload(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-    body: Bytes,
+    req: axum::extract::Request,
 ) -> Response {
+    let user = st.auth_user(&headers);
+    let ext_addr = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+
+    let body = if user.is_none() {
+        let allow_anon = std::env::var("TCER_ALLOW_ANONYMOUS_UPLOAD")
+            .ok()
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            })
+            .unwrap_or(true);
+        if !allow_anon {
+            return unauthorized();
+        }
+        if let Ok(expected_key) = std::env::var("TCER_UPLOAD_KEY") {
+            let expected_trimmed = expected_key.trim();
+            if !expected_trimmed.is_empty() {
+                let supplied = headers
+                    .get("x-tcer-upload-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if supplied != expected_trimmed {
+                    return unauthorized();
+                }
+            }
+        }
+        let ip = extract_client_ip(ext_addr, &headers);
+        if !st.anon_upload_limiter.check_and_record(&ip) {
+            return json_resp(
+                429,
+                json!({ "error": "匿名上传过于频繁，请稍后再试" }),
+            );
+        }
+        match axum::body::to_bytes(req.into_body(), ANON_MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(_) => {
+                return json_resp(
+                    413,
+                    json!({ "error": "匿名上传载荷超出 4 MiB 上限" }),
+                );
+            }
+        }
+    } else {
+        match axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(_) => {
+                return json_resp(413, json!({ "error": "invalid or too-large body" }));
+            }
+        }
+    };
+
     let Some(data) = parse_json_object(&body) else {
         return json_resp(400, json!({ "error": "invalid or too-large body" }));
     };
-    let user = st.auth_user(&headers);
     let anonymous = data
         .get("anonymous")
         .and_then(|v| v.as_bool())
@@ -400,30 +538,51 @@ async fn h_upload(
         return unauthorized();
     }
 
+    let consent = data
+        .get("semantic_consent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        && user.is_some()
+        && !anonymous;
+
     let payload_user = data
         .get("user")
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty());
-    let person_opt: Option<String> = match payload_user {
-        Some(u) => Some(u.to_string()),
-        None => {
+
+    let person_opt: Option<String> = match &user {
+        None => payload_user.map(ToString::to_string),
+        Some(auth_u) => {
             if anonymous {
-                None
+                payload_user.map(ToString::to_string)
+            } else if consent || !concepts::rbac::has_role(&st.db, Some(auth_u), "admin") {
+                // Redline R3 & anti-spoofing: bind non-admin or semantic-consenting uploads
+                // directly to the authenticated account so one account cannot spoof 5 persons.
+                Some(auth_u.clone())
             } else {
-                user.clone()
+                Some(payload_user.unwrap_or(auth_u.as_str()).to_string())
             }
         }
     };
 
-    if user.is_none() {
+    if anonymous {
         let valid_anon = person_opt
             .as_deref()
             .is_some_and(|p| p.starts_with("匿名-"));
-        if !valid_anon {
+        if !valid_anon && user.is_none() {
             return json_resp(
                 400,
                 json!({ "error": "anonymous uploads must use an 匿名- pseudonym" }),
             );
+        }
+        if let Some(ref p) = person_opt {
+            if !p.starts_with("匿名-") {
+                return json_resp(
+                    400,
+                    json!({ "error": "anonymous uploads must use an 匿名- pseudonym" }),
+                );
+            }
         }
     }
 
@@ -434,10 +593,16 @@ async fn h_upload(
     let aggregate = data.get("aggregate").and_then(|v| v.as_object());
 
     let mut sessions_vec: Vec<Map<String, Value>> = Vec::new();
+    let strip_convo = anonymous || !consent;
     if let Some(arr) = data.get("sessions").and_then(|v| v.as_array()) {
         for item in arr {
             if let Some(obj) = item.as_object() {
-                sessions_vec.push(obj.clone());
+                let mut cloned = obj.clone();
+                if strip_convo && anonymous {
+                    cloned.remove("conversation");
+                    cloned.remove("transcript");
+                }
+                sessions_vec.push(cloned);
             } else {
                 return json_resp(
                     400,
@@ -446,7 +611,12 @@ async fn h_upload(
             }
         }
     } else if let Some(single) = data.get("session").and_then(|v| v.as_object()) {
-        sessions_vec.push(single.clone());
+        let mut cloned = single.clone();
+        if strip_convo && anonymous {
+            cloned.remove("conversation");
+            cloned.remove("transcript");
+        }
+        sessions_vec.push(cloned);
     }
 
     let generated_at = data.get("generated_at").and_then(|v| {
@@ -455,14 +625,11 @@ async fn h_upload(
             .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
     });
 
-    let consent = data
-        .get("semantic_consent")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        && user.is_some()
-        && !anonymous;
-
-    let uploaded_by = user.as_deref().unwrap_or("anonymous");
+    let uploaded_by = if anonymous {
+        "anonymous"
+    } else {
+        user.as_deref().unwrap_or("anonymous")
+    };
     let sessions_slice = if sessions_vec.is_empty() {
         None
     } else {
@@ -479,7 +646,7 @@ async fn h_upload(
         consent,
     ) {
         Ok(n) => {
-            if !sessions_vec.is_empty() {
+            if consent && !sessions_vec.is_empty() {
                 st.concepts_pipeline.schedule(st.db.clone());
             }
             json_resp(200, json!({ "inserted": n }))
@@ -708,8 +875,11 @@ async fn h_set_alias(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if st.auth_user(&headers).is_none() {
+    let Some(user) = st.auth_user(&headers) else {
         return unauthorized();
+    };
+    if !concepts::rbac::has_role(&st.db, Some(&user), "admin") {
+        return json_resp(403, json!({ "error": "需要「系统管理员」权限" }));
     }
     let Some(data) = parse_json_object(&body) else {
         return json_resp(400, json!({ "error": "kind and raw/raws required" }));

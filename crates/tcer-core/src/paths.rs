@@ -77,14 +77,19 @@ pub fn projects_dir() -> PathBuf {
 
 /// True if `project_path` (`<root>/projects/<hash>`) lives under a non-canonical Claude config root.
 pub fn is_custom_claude_root(project_path: &Path) -> bool {
-    let Some(root_name) = project_path
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.file_name())
-    else {
+    let Some(root) = project_path.parent().and_then(|p| p.parent()) else {
         return false;
     };
-    Some(root_name) != claude_dir().file_name()
+    let canon_target = fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let canon_default = fs::canonicalize(claude_dir())
+        .unwrap_or_else(|_| claude_dir())
+        .to_string_lossy()
+        .into_owned();
+    crate::parse_util::normcase_path(&canon_target)
+        != crate::parse_util::normcase_path(&canon_default)
 }
 
 /// Config root owning a Claude `ProjectRef`.
@@ -226,11 +231,19 @@ pub fn opencode_dir() -> PathBuf {
     home_dir().join(".local").join("share").join("opencode")
 }
 
-/// Oh My Pi (`omp`) config root (`$HOME/$PI_CONFIG_DIR` or `$OMP_HOME` or `~/.omp`).
+/// Oh My Pi (`omp`) config root (`$HOME/$OMP_CONFIG_DIR` or `$OMP_HOME` or `~/.omp`).
 pub fn omp_dir() -> PathBuf {
-    if let Ok(cfg) = std::env::var("PI_CONFIG_DIR") {
-        if !cfg.is_empty() {
-            return home_dir().join(cfg);
+    for env in ["OMP_CONFIG_DIR", "PI_CONFIG_DIR"] {
+        if let Ok(cfg) = std::env::var(env) {
+            if !cfg.is_empty() {
+                let cand = home_dir().join(&cfg);
+                let pi_root = home_dir().join(".pi");
+                if crate::parse_util::normcase_path(&cand.to_string_lossy())
+                    != crate::parse_util::normcase_path(&pi_root.to_string_lossy())
+                {
+                    return cand;
+                }
+            }
         }
     }
     if let Ok(v) = std::env::var("OMP_HOME") {
@@ -242,16 +255,25 @@ pub fn omp_dir() -> PathBuf {
 }
 
 pub fn omp_agent_dir() -> PathBuf {
-    if let Ok(v) = std::env::var("PI_CODING_AGENT_DIR") {
-        if !v.is_empty() {
-            return PathBuf::from(v);
+    for env in ["OMP_CODING_AGENT_DIR", "OMP_AGENT_DIR"] {
+        if let Ok(v) = std::env::var(env) {
+            if !v.is_empty() {
+                return PathBuf::from(v);
+            }
         }
     }
     omp_dir().join("agent")
 }
 
 pub fn omp_sessions_dir() -> PathBuf {
-    omp_agent_dir().join("sessions")
+    let omp_s = omp_agent_dir().join("sessions");
+    let pi_s = pi_sessions_dir();
+    if crate::parse_util::normcase_path(&omp_s.to_string_lossy())
+        == crate::parse_util::normcase_path(&pi_s.to_string_lossy())
+    {
+        return omp_dir().join("__dedup_shared_with_pi__");
+    }
+    omp_s
 }
 
 /// Pi (`earendil-works/pi`) config root (`~/.pi`).
@@ -585,8 +607,15 @@ pub fn scan_projects_status(refs: &[ProjectRef]) -> (BTreeSet<usize>, BTreeMap<u
     (empty, activity)
 }
 
-static PEEK_CWD_CACHE: Lazy<Mutex<HashMap<PathBuf, Option<String>>>> =
+static PEEK_CWD_CACHE: Lazy<Mutex<HashMap<PathBuf, (Vec<(String, i128, u64)>, Option<String>)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Clear cached Claude project CWD peeks (called by `cache::clear()`).
+pub fn reset_peek_cwd_cache() {
+    if let Ok(mut guard) = PEEK_CWD_CACHE.lock() {
+        guard.clear();
+    }
+}
 
 fn extract_cwd_from_chunk(text: &str) -> Option<String> {
     let mut search = text;
@@ -625,42 +654,55 @@ fn extract_cwd_from_chunk(text: &str) -> Option<String> {
 
 fn peek_claude_project_cwd(dir: &Path) -> Option<String> {
     use std::io::Read;
-    if let Ok(guard) = PEEK_CWD_CACHE.lock() {
-        if let Some(cached) = guard.get(dir) {
-            return cached.clone();
-        }
-    }
-    let mut found: Option<String> = None;
+    let mut candidates: Vec<(PathBuf, String, i128, u64)> = Vec::new();
     if let Ok(rd) = fs::read_dir(dir) {
-        let mut checked = 0usize;
         for entry in rd.flatten() {
             let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let fname = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
             if !fname.ends_with(".jsonl") || fname == "journal.jsonl" {
                 continue;
             }
-            let Ok(f) = fs::File::open(&p) else {
-                continue;
-            };
-            checked += 1;
-            let mut buf = Vec::with_capacity(16_384);
-            if f.take(16_384).read_to_end(&mut buf).is_ok() {
-                let chunk = String::from_utf8_lossy(&buf);
-                if let Some(cwd) = extract_cwd_from_chunk(&chunk) {
-                    found = Some(cwd);
-                    break;
+            if let Some((mt, sz)) = crate::cache::stat_signature(&p) {
+                if p.is_file() {
+                    candidates.push((p, fname, mt, sz));
                 }
             }
-            if checked >= 2 {
+        }
+    }
+    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+    let sig: Vec<(String, i128, u64)> = candidates
+        .iter()
+        .take(4)
+        .map(|(_, f, mt, sz)| (f.clone(), *mt, *sz))
+        .collect();
+
+    if let Ok(guard) = PEEK_CWD_CACHE.lock() {
+        if let Some((cached_sig, cached_cwd)) = guard.get(dir) {
+            if cached_sig == &sig {
+                return cached_cwd.clone();
+            }
+        }
+    }
+    let mut found: Option<String> = None;
+    for (p, _, _, _) in candidates.iter().take(4) {
+        let Ok(f) = fs::File::open(p) else {
+            continue;
+        };
+        let mut buf = Vec::with_capacity(16_384);
+        if f.take(16_384).read_to_end(&mut buf).is_ok() {
+            let chunk = String::from_utf8_lossy(&buf);
+            if let Some(cwd) = extract_cwd_from_chunk(&chunk) {
+                found = Some(cwd);
                 break;
             }
         }
     }
     if let Ok(mut guard) = PEEK_CWD_CACHE.lock() {
-        guard.insert(dir.to_path_buf(), found.clone());
+        guard.insert(dir.to_path_buf(), (sig, found.clone()));
     }
     found
 }
@@ -694,12 +736,14 @@ pub fn list_project_refs(source: &str) -> Vec<ProjectRef> {
             let config_root = d.parent().and_then(|p| p.parent()).map(Path::to_path_buf);
             let cwd = peek_claude_project_cwd(&d);
             let display_name = match cwd.as_deref() {
-                Some(c) => Path::new(c)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&name)
-                    .to_string(),
+                Some(c) => {
+                    let base = crate::parse_util::basename_of(c);
+                    if base.is_empty() {
+                        name.clone()
+                    } else {
+                        base
+                    }
+                }
                 None => humanize_claude_slug(&name),
             };
             claude_refs.push(ProjectRef {
@@ -719,13 +763,13 @@ pub fn list_project_refs(source: &str) -> Vec<ProjectRef> {
         for r in &mut claude_refs {
             if counts.get(&r.display_name.to_lowercase()).copied().unwrap_or(0) > 1 {
                 if let Some(ref c) = r.cwd {
-                    if let Some(parent) = Path::new(c)
-                        .parent()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        r.display_name = format!("{parent}/{}", r.display_name);
+                    let norm_c = crate::parse_util::norm_path(c);
+                    let trimmed = norm_c.trim_end_matches(['/', '\\']);
+                    if let Some((parent_part, _)) = trimmed.rsplit_once(['/', '\\']) {
+                        let parent = crate::parse_util::basename_of(parent_part);
+                        if !parent.is_empty() {
+                            r.display_name = format!("{parent}/{}", r.display_name);
+                        }
                     }
                 }
             }

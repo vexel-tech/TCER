@@ -42,6 +42,31 @@ import type {
   T3OriginLinkDto,
 } from "./types";
 
+/**
+ * Convert a 0-based API request turn index (`TurnStat.turn`) into a 0-based
+ * user prompt turn index (`U1..Un` -> `0..n-1`) using `TurnStat.user_turn`,
+ * clamped to valid user turns when `user_msgs > 0`.
+ */
+export function apiTurnToUserTurnZero(
+  usage: ReportEnvelopeDto["report"]["usage"] | null | undefined,
+  apiTurnZero: number | null | undefined,
+): number {
+  const stats = usage?.turn_stats || [];
+  const rawIdx =
+    apiTurnZero !== null && apiTurnZero !== undefined && Number.isFinite(apiTurnZero)
+      ? Math.max(0, Math.floor(apiTurnZero))
+      : 0;
+  const ts = stats.find((t) => t.turn === rawIdx) ?? stats[rawIdx];
+  const maxUserZero =
+    usage?.user_msgs && usage.user_msgs > 0
+      ? usage.user_msgs - 1
+      : Number.MAX_SAFE_INTEGER;
+  if (ts && ts.user_turn !== null && ts.user_turn !== undefined && ts.user_turn > 0) {
+    return Math.max(0, Math.min(maxUserZero, ts.user_turn - 1));
+  }
+  return Math.max(0, Math.min(maxUserZero, rawIdx));
+}
+
 function cleanText(s: string | undefined | null): string {
   if (!s) return "";
   return s.replace(/\s*\u00b7\s*/g, " / ");
@@ -469,9 +494,13 @@ export function ObservatoryOverview({
     const aggGroup = (list: typeof chronoSessions) => {
       let cost = 0;
       let tok = 0;
+      let locTok = 0;
+      let locCost = 0;
+      let hasLoc = false;
       let net = 0;
       let prompt = 0;
       let cr = 0;
+      let hasCodeAdded = false;
       let add = 0;
       let rew = 0;
       let turns = 0;
@@ -489,14 +518,22 @@ export function ObservatoryOverview({
           u2.cache_read_input_tokens +
           u2.output_tokens;
         tok += stTok;
-        net += r.net_loc ?? 0;
+        if (r.net_loc !== null && r.net_loc !== undefined) {
+          hasLoc = true;
+          net += r.net_loc;
+          locTok += stTok;
+          locCost += r.cost;
+        }
         prompt +=
           u2.input_tokens +
           u2.cache_creation_input_tokens +
           u2.cache_read_input_tokens;
         cr += Math.max(0, u2.cache_read_input_tokens || 0);
-        add += Math.max(0, r.code_added ?? 0);
-        rew += Math.max(0, r.code_reworked ?? 0);
+        if (r.code_added !== null && r.code_added !== undefined) {
+          hasCodeAdded = true;
+          add += Math.max(0, r.code_added);
+          rew += Math.max(0, r.code_reworked ?? 0);
+        }
         turns += Math.max(1, u2.assistant_msgs || u2.turn_stats.length || 1);
         const calls = Object.values(u2.tool_calls || {}).reduce(
           (a, b) => a + Number(b || 0),
@@ -504,9 +541,24 @@ export function ObservatoryOverview({
         );
         toolCalls += calls;
         toolErrs += Math.max(0, u2.tool_errors || 0);
-        const dm = dominantModelId(u2.models, u2.per_model);
-        if (dm) {
-          modelTok.set(dm, (modelTok.get(dm) ?? 0) + Math.max(1, stTok));
+        const pmEntries = Object.entries(u2.per_model || {});
+        if (pmEntries.length > 0) {
+          for (const [mKey, mu] of pmEntries) {
+            if (!mKey) continue;
+            const mTok =
+              (mu.input_tokens || 0) +
+              (mu.cache_creation_input_tokens || 0) +
+              (mu.cache_read_input_tokens || 0) +
+              (mu.output_tokens || 0);
+            if (mTok > 0) {
+              modelTok.set(mKey, (modelTok.get(mKey) ?? 0) + mTok);
+            }
+          }
+        } else {
+          const dm = dominantModelId(u2.models, u2.per_model);
+          if (dm) {
+            modelTok.set(dm, (modelTok.get(dm) ?? 0) + Math.max(1, stTok));
+          }
         }
       }
 
@@ -529,9 +581,10 @@ export function ObservatoryOverview({
         meanCost: cost / list.length,
         meanTurns: turns / list.length,
         meanTok: tok / list.length,
-        tcer: tok > 0 ? net / (tok / 1_000_000) : null,
+        locCost,
+        tcer: hasLoc && locTok > 0 ? net / (locTok / 1_000_000) : null,
         chr: prompt > 0 ? (cr / prompt) * 100 : null,
-        churn: add > 0 ? (rew / add) * 100 : null,
+        churn: hasCodeAdded && add > 0 ? (rew / add) * 100 : null,
         errRate: toolCalls > 0 ? (toolErrs / toolCalls) * 100 : 0,
         topModel,
         topModelShare:
@@ -646,13 +699,17 @@ export function ObservatoryOverview({
     chronoSessions,
   ]);
 
-  // Simpson-Safe Recomputed Aggregate over Filtered Slice (`Σ分子 ÷ Σ分母`)
+  // Simpson-Safe Recomputed Aggregate over Filtered Slice (`Σ分子 ÷ Σ分母` on valid subsets)
   const sliceSummary = useMemo(() => {
     let cost = 0;
     let uncached = 0;
     let savings = 0;
     let tok = 0;
+    let hasLoc = false;
+    let locTok = 0;
+    let locCost = 0;
     let net = 0;
+    let hasAdded = false;
     let add = 0;
     let del = 0;
     let rew = 0;
@@ -679,15 +736,24 @@ export function ObservatoryOverview({
       if (r.chr !== null && Number.isFinite(r.chr)) chrVals.push(r.chr * 100);
       uncached += env.economics?.uncached_cost_usd ?? r.cost;
       savings += env.economics?.cache_net_savings_usd ?? 0;
-      tok +=
+      const sTok =
         u2.input_tokens +
         u2.cache_creation_input_tokens +
         u2.cache_read_input_tokens +
         u2.output_tokens;
-      net += r.net_loc ?? 0;
-      add += Math.max(0, r.code_added ?? 0);
+      tok += sTok;
+      if (r.net_loc !== null && r.net_loc !== undefined) {
+        hasLoc = true;
+        net += r.net_loc;
+        locTok += sTok;
+        locCost += r.cost;
+      }
+      if (r.code_added !== null && r.code_added !== undefined) {
+        hasAdded = true;
+        add += Math.max(0, r.code_added);
+        rew += Math.max(0, r.code_reworked ?? 0);
+      }
       del += Math.max(0, r.code_deleted ?? 0);
-      rew += Math.max(0, r.code_reworked ?? 0);
       prompt +=
         u2.input_tokens +
         u2.cache_creation_input_tokens +
@@ -706,10 +772,10 @@ export function ObservatoryOverview({
       if (en && en > 0 && (maxEnd === null || en > maxEnd)) maxEnd = en;
       if ((env.economics?.anomaly_flags.length ?? 0) > 0) anomalies += 1;
     }
-    const tcer = tok > 0 ? net / (tok / 1_000_000) : null;
-    const cpe = net > 0 && cost > 0 ? cost / (net / 1000) : null;
+    const tcer = hasLoc && locTok > 0 ? net / (locTok / 1_000_000) : null;
+    const cpe = hasLoc && net > 0 && locCost > 0 ? locCost / (net / 1000) : null;
     const chr = prompt > 0 ? (cr / prompt) * 100 : null;
-    const churn = add > 0 ? (rew / add) * 100 : null;
+    const churn = hasAdded && add > 0 ? (rew / add) * 100 : null;
     const savPct = uncached > 1e-9 ? (savings / uncached) * 100 : null;
     const costPerPrompt = prompts > 0 && cost > 0 ? cost / prompts : null;
     const costPerMt = tok > 0 && cost > 0 ? cost / (tok / 1_000_000) : null;
@@ -729,6 +795,7 @@ export function ObservatoryOverview({
       inp,
       out,
       prompts,
+      hasLoc,
       net,
       add,
       del,
@@ -838,6 +905,7 @@ export function ObservatoryOverview({
         cw += t.cache_write;
         errs += t.errors || 0;
       }
+      const peakApiTurnZero = u.turn_stats[peakIdx]?.turn ?? peakIdx;
       return {
         n: idxs.length,
         totalCost: cost,
@@ -846,7 +914,8 @@ export function ObservatoryOverview({
         chr: ctx > 0 ? (cr / ctx) * 100 : null,
         cwShare: ctx > 0 ? (cw / ctx) * 100 : 0,
         errs,
-        peakTurnZero: u.turn_stats[peakIdx]?.turn ?? peakIdx,
+        peakTurnZero: peakApiTurnZero,
+        peakUserTurnZero: apiTurnToUserTurnZero(u, peakApiTurnZero),
       };
     };
 
@@ -869,7 +938,7 @@ export function ObservatoryOverview({
     isAggregate,
     sessPulseRange,
     visibleTurnIndices,
-    u.turn_stats,
+    u,
     turnCosts,
   ]);
 
@@ -1107,11 +1176,16 @@ export function ObservatoryOverview({
             if (projMeasure === "cost" || projMeasure === "net_loc" || projMeasure === "savings") {
               yVal = rawVals.reduce((a, b) => a + b, 0);
             } else if (projMeasure === "tcer") {
-              const sLoc = items.reduce(
+              const locItems = items.filter(
+                (x) =>
+                  x.env.report.net_loc !== null &&
+                  x.env.report.net_loc !== undefined,
+              );
+              const sLoc = locItems.reduce(
                 (a, x) => a + (x.env.report.net_loc ?? 0),
                 0,
               );
-              const sTok = items.reduce(
+              const sTok = locItems.reduce(
                 (a, x) =>
                   a +
                   x.env.report.usage.input_tokens +
@@ -1744,6 +1818,19 @@ export function ObservatoryOverview({
     rep.turn_cost_spike_turn,
   ]);
 
+  const waterfallScrollRef = useRef<HTMLDivElement | null>(null);
+  const displayedWaterfallRows = useMemo(
+    () => (showAllRows ? turnWaterfallRows : turnWaterfallRows.slice(0, 14)),
+    [showAllRows, turnWaterfallRows],
+  );
+  const useWaterfallVirtual = showAllRows && displayedWaterfallRows.length > 50;
+  const waterfallVirtualizer = useVirtualizer({
+    count: useWaterfallVirtual ? displayedWaterfallRows.length : 0,
+    getScrollElement: () => waterfallScrollRef.current,
+    estimateSize: () => 40,
+    overscan: 14,
+  });
+
   // Tool Calls & Session Files for secondary tab / panel
   const toolRows = useMemo(() => {
     const calls = u.tool_calls || {};
@@ -1802,13 +1889,19 @@ export function ObservatoryOverview({
         );
   const kpiNetVal =
     isAggregate && hasActiveProjFilter
-      ? sliceSummary.net.toLocaleString()
+      ? sliceSummary.hasLoc
+        ? sliceSummary.net.toLocaleString()
+        : dv.net_loc === "不适用"
+          ? "不适用"
+          : "-"
       : (dv.net_loc ?? "-");
   const kpiTcerVal =
     isAggregate && hasActiveProjFilter
       ? sliceSummary.tcer !== null
         ? sliceSummary.tcer.toFixed(1)
-        : "-"
+        : dv.tcer === "不适用"
+          ? "不适用"
+          : "-"
       : (dv.tcer ?? "-");
 
   const effSavings =
@@ -3047,14 +3140,15 @@ export function ObservatoryOverview({
                     onClick={() =>
                       onInspectTarget({
                         sessionOrigIdx: activeSessionOrigIdx,
-                        turnZeroIdx: turnBrushAttribution.sub.peakTurnZero,
+                        turnZeroIdx: turnBrushAttribution.sub.peakUserTurnZero,
                       })
                     }
                   >
                     <PanelRightOpen size={11} />
                     <span>
                       同屏检视峰值轮 #
-                      {turnBrushAttribution.sub.peakTurnZero + 1}
+                      {turnBrushAttribution.sub.peakTurnZero + 1} (U
+                      {turnBrushAttribution.sub.peakUserTurnZero + 1})
                     </span>
                   </button>
                 )}
@@ -3636,15 +3730,23 @@ export function ObservatoryOverview({
                   <th style={{ width: 126 }} title="缓存读(绿) / 缓存写(橙) / 输入(蓝) / 输出(青)">
                     Token 构成
                   </th>
-                  <th className="num">代码变更</th>
-                  <th className="num" title="缓存命中率与相对无缓存原价的净节省金额">
+                  <th className="num" style={{ width: 96 }}>
+                    代码变更
+                  </th>
+                  <th
+                    className="num"
+                    style={{ width: 96 }}
+                    title="缓存命中率与相对无缓存原价的净节省金额"
+                  >
                     缓存净省
                   </th>
-                  <th className="num">TCER</th>
+                  <th className="num" style={{ width: 82 }}>
+                    TCER
+                  </th>
                   <th className="num" style={{ width: 138 }}>
                     计费成本
                   </th>
-                  <th style={{ width: 64 }} />
+                  <th style={{ width: 72 }} />
                 </tr>
               </thead>
               <tbody>
@@ -3751,7 +3853,10 @@ export function ObservatoryOverview({
                             onContextMenu={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
-                              const spikeTurn = r.turn_cost_spike_turn ?? 0;
+                              const spikeUserTurn = apiTurnToUserTurnZero(
+                                u2,
+                                r.turn_cost_spike_turn,
+                              );
                               openContextMenu(
                                 e.clientX,
                                 e.clientY,
@@ -3765,7 +3870,7 @@ export function ObservatoryOverview({
                                           onSelect: () =>
                                             onInspectTarget({
                                               sessionOrigIdx: origIdx,
-                                              turnZeroIdx: spikeTurn,
+                                              turnZeroIdx: spikeUserTurn,
                                             }),
                                         },
                                       ]
@@ -4008,8 +4113,10 @@ export function ObservatoryOverview({
                                       } else {
                                         onInspectTarget({
                                           sessionOrigIdx: origIdx,
-                                          turnZeroIdx:
-                                            r.turn_cost_spike_turn ?? 0,
+                                          turnZeroIdx: apiTurnToUserTurnZero(
+                                            u2,
+                                            r.turn_cost_spike_turn,
+                                          ),
                                         });
                                       }
                                     }}
@@ -4427,7 +4534,14 @@ export function ObservatoryOverview({
           </div>
 
           {sessTableTab === "waterfall" ? (
-            <div style={{ overflowX: "auto" }}>
+            <div
+              ref={waterfallScrollRef}
+              style={{
+                overflowX: "auto",
+                maxHeight: useWaterfallVirtual ? 540 : undefined,
+                overflowY: useWaterfallVirtual ? "auto" : undefined,
+              }}
+            >
               <table className="data-table linked-telemetry-table">
                 <thead>
                   <tr>
@@ -4436,240 +4550,307 @@ export function ObservatoryOverview({
                     <th title="条长代表该轮上下文总规模；绿=缓存读，橙=缓存写，蓝=非缓存输入，青=输出">
                       上下文增长瀑布
                     </th>
-                    <th className="num">代码变更</th>
-                    <th className="num">工具</th>
-                    <th className="num">耗时</th>
-                    <th className="num">单轮成本 / 占比</th>
+                    <th className="num" style={{ width: 92 }}>
+                      代码变更
+                    </th>
+                    <th className="num" style={{ width: 76 }}>
+                      工具
+                    </th>
+                    <th className="num" style={{ width: 82 }}>
+                      耗时
+                    </th>
+                    <th className="num" style={{ width: 132 }}>
+                      单轮成本 / 占比
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
-                  {(showAllRows
-                    ? turnWaterfallRows
-                    : turnWaterfallRows.slice(0, 14)
-                  ).map((row) => {
-                    const t = row.turn;
-                    const userTurnZero =
-                      t.user_turn !== null &&
-                      t.user_turn !== undefined &&
-                      t.user_turn > 0
-                        ? t.user_turn - 1
-                        : t.turn;
-                    const isLinked = linkedTurnIdx === row.idx;
-                    const isInspectedTurn = Boolean(
-                      inspectedTarget &&
-                        (activeSessionOrigIdx === null ||
-                          activeSessionOrigIdx === undefined ||
-                          inspectedTarget.sessionOrigIdx ===
-                            activeSessionOrigIdx) &&
-                        inspectedTarget.turnZeroIdx === userTurnZero,
-                    );
+                  {(() => {
+                    const wfVItems = useWaterfallVirtual
+                      ? waterfallVirtualizer.getVirtualItems()
+                      : null;
+                    const wfPadTop =
+                      wfVItems && wfVItems.length > 0 ? wfVItems[0].start : 0;
+                    const wfPadBottom =
+                      wfVItems && wfVItems.length > 0
+                        ? Math.max(
+                            0,
+                            waterfallVirtualizer.getTotalSize() -
+                              wfVItems[wfVItems.length - 1].end,
+                          )
+                        : 0;
+                    const wfToRender = wfVItems
+                      ? wfVItems.map((vi) => displayedWaterfallRows[vi.index])
+                      : displayedWaterfallRows;
                     return (
-                      <tr
-                        key={`${t.turn}-${row.idx}`}
-                        className={[
-                          isLinked ? "is-linked-hover" : "",
-                          isInspectedTurn ? "is-inspected-row" : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" ")}
-                        style={{
-                          cursor:
-                            onInspectTarget || onJumpTurn
-                              ? "pointer"
-                              : "default",
-                        }}
-                        title="点击在右侧同屏检视该回合取证细节（J/K 步进，全屏可切对话标签）"
-                        onMouseEnter={() => setLinkedTurnIdx(row.idx)}
-                        onMouseLeave={() => setLinkedTurnIdx(null)}
-                        onClick={() => {
-                          if (
-                            onInspectTarget &&
-                            activeSessionOrigIdx !== null &&
-                            activeSessionOrigIdx !== undefined
-                          ) {
-                            onInspectTarget({
-                              sessionOrigIdx: activeSessionOrigIdx,
-                              turnZeroIdx: userTurnZero,
-                            });
-                          } else {
-                            onJumpTurn?.(t.turn);
-                          }
-                        }}
-                      >
-                        <td className="tcer-num">
-                          <span style={{ fontWeight: 600 }}>#{t.turn + 1}</span>
-                          {t.user_turn !== null && (
-                            <span
+                      <>
+                        {wfPadTop > 0 && (
+                          <tr aria-hidden="true">
+                            <td
+                              colSpan={7}
                               style={{
-                                marginLeft: 5,
-                                fontSize: 10.5,
-                                color: "var(--fg-muted)",
+                                height: wfPadTop,
+                                padding: 0,
+                                border: "none",
+                              }}
+                            />
+                          </tr>
+                        )}
+                        {wfToRender.map((row) => {
+                          if (!row) return null;
+                          const t = row.turn;
+                          const userTurnZero = apiTurnToUserTurnZero(u, t.turn);
+                          const isLinked = linkedTurnIdx === row.idx;
+                          const isInspectedTurn = Boolean(
+                            inspectedTarget &&
+                              (activeSessionOrigIdx === null ||
+                                activeSessionOrigIdx === undefined ||
+                                inspectedTarget.sessionOrigIdx ===
+                                  activeSessionOrigIdx) &&
+                              inspectedTarget.turnZeroIdx === userTurnZero,
+                          );
+                          return (
+                            <tr
+                              key={`${t.turn}-${row.idx}`}
+                              className={[
+                                isLinked ? "is-linked-hover" : "",
+                                isInspectedTurn ? "is-inspected-row" : "",
+                              ]
+                                .filter(Boolean)
+                                .join(" ")}
+                              style={{
+                                cursor:
+                                  onInspectTarget || onJumpTurn
+                                    ? "pointer"
+                                    : "default",
+                              }}
+                              title="点击在右侧同屏检视该回合取证细节（J/K 步进，全屏可切对话标签）"
+                              onMouseEnter={() => setLinkedTurnIdx(row.idx)}
+                              onMouseLeave={() => setLinkedTurnIdx(null)}
+                              onClick={() => {
+                                if (
+                                  onInspectTarget &&
+                                  activeSessionOrigIdx !== null &&
+                                  activeSessionOrigIdx !== undefined
+                                ) {
+                                  onInspectTarget({
+                                    sessionOrigIdx: activeSessionOrigIdx,
+                                    turnZeroIdx: userTurnZero,
+                                  });
+                                } else {
+                                  onJumpTurn?.(t.turn);
+                                }
                               }}
                             >
-                              U{t.user_turn}
-                            </span>
-                          )}
-                          {row.isCompaction && (
-                            <span className="p90-tail-tag" style={{ marginLeft: 5, color: "#67e8f9", background: "rgba(6,182,212,0.16)" }}>
-                              压缩
-                            </span>
-                          )}
-                          {row.isSpike && (
-                            <span className="p90-tail-tag" style={{ marginLeft: 5 }}>
-                              峰值
-                            </span>
-                          )}
-                        </td>
-
-                        <td>
-                          <div
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 6,
-                            }}
-                          >
-                            {t.model && <VendorIcon model={t.model} size={13} />}
-                            <span style={{ fontSize: 12 }}>
-                              {shortenModelId(t.model) || "-"}
-                            </span>
-                          </div>
-                        </td>
-
-                        <td>
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 8,
-                            }}
-                            title={`总计 ${row.tot.toLocaleString()} (缓存读 ${compactTelemetryNum(t.cache_read)} / 缓存写 ${compactTelemetryNum(t.cache_write)} / 输入 ${compactTelemetryNum(t.input_tokens)} / 输出 ${compactTelemetryNum(t.output_tokens)})`}
-                          >
-                            <div
-                              className="mini-waterfall-bar"
-                              style={{
-                                width: `${Math.max(8, row.barScalePct * 0.78)}%`,
-                                minWidth: 16,
-                                maxWidth: 220,
-                              }}
-                            >
-                              {row.crPct > 0 && (
-                                <i
-                                  style={{
-                                    width: `${row.crPct}%`,
-                                    background: "#10b981",
-                                  }}
-                                />
-                              )}
-                              {row.cwPct > 0 && (
-                                <i
-                                  style={{
-                                    width: `${row.cwPct}%`,
-                                    background: "#f59e0b",
-                                  }}
-                                />
-                              )}
-                              {row.inPct > 0 && (
-                                <i
-                                  style={{
-                                    width: `${row.inPct}%`,
-                                    background: "#3b82f6",
-                                  }}
-                                />
-                              )}
-                              {row.outPct > 0 && (
-                                <i
-                                  style={{
-                                    width: `${row.outPct}%`,
-                                    background: "#38bdf8",
-                                  }}
-                                />
-                              )}
-                            </div>
-                            <span
-                              className="tcer-num"
-                              style={{
-                                fontSize: 11,
-                                color: "var(--fg-secondary)",
-                              }}
-                            >
-                              {compactTelemetryNum(row.tot)}
-                            </span>
-                          </div>
-                        </td>
-
-                        <td className="num">
-                          {row.locAdd > 0 || row.locDel > 0 ? (
-                            <span>
-                              <span style={{ color: "#86efac" }}>
-                                +{row.locAdd}
-                              </span>
-                              {row.locDel > 0 && (
-                                <span style={{ color: "#fca5a5" }}>
-                                  {" "}
-                                  -{row.locDel}
+                              <td className="tcer-num">
+                                <span style={{ fontWeight: 600 }}>
+                                  #{t.turn + 1}
                                 </span>
-                              )}
-                            </span>
-                          ) : (
-                            <span style={{ color: "var(--fg-muted)" }}>-</span>
-                          )}
-                        </td>
+                                {t.user_turn !== null && (
+                                  <span
+                                    style={{
+                                      marginLeft: 5,
+                                      fontSize: 10.5,
+                                      color: "var(--fg-muted)",
+                                    }}
+                                  >
+                                    U{t.user_turn}
+                                  </span>
+                                )}
+                                {row.isCompaction && (
+                                  <span
+                                    className="p90-tail-tag"
+                                    style={{
+                                      marginLeft: 5,
+                                      color: "#67e8f9",
+                                      background: "rgba(6,182,212,0.16)",
+                                    }}
+                                  >
+                                    压缩
+                                  </span>
+                                )}
+                                {row.isSpike && (
+                                  <span
+                                    className="p90-tail-tag"
+                                    style={{ marginLeft: 5 }}
+                                  >
+                                    峰值
+                                  </span>
+                                )}
+                              </td>
 
-                        <td className="num">
-                          {t.tool_calls > 0 ? (
-                            <span>
-                              {t.tool_calls}
-                              {t.errors > 0 && (
-                                <span
-                                  className="tool-err-dot"
-                                  style={{ marginLeft: 5 }}
+                              <td>
+                                <div
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                  }}
                                 >
-                                  错 {t.errors}
+                                  {t.model && (
+                                    <VendorIcon model={t.model} size={13} />
+                                  )}
+                                  <span style={{ fontSize: 12 }}>
+                                    {shortenModelId(t.model) || "-"}
+                                  </span>
+                                </div>
+                              </td>
+
+                              <td>
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 8,
+                                  }}
+                                  title={`总计 ${row.tot.toLocaleString()} (缓存读 ${compactTelemetryNum(t.cache_read)} / 缓存写 ${compactTelemetryNum(t.cache_write)} / 输入 ${compactTelemetryNum(t.input_tokens)} / 输出 ${compactTelemetryNum(t.output_tokens)})`}
+                                >
+                                  <div
+                                    className="mini-waterfall-bar"
+                                    style={{
+                                      width: `${Math.max(8, row.barScalePct * 0.78)}%`,
+                                      minWidth: 16,
+                                      maxWidth: 220,
+                                    }}
+                                  >
+                                    {row.crPct > 0 && (
+                                      <i
+                                        style={{
+                                          width: `${row.crPct}%`,
+                                          background: "#10b981",
+                                        }}
+                                      />
+                                    )}
+                                    {row.cwPct > 0 && (
+                                      <i
+                                        style={{
+                                          width: `${row.cwPct}%`,
+                                          background: "#f59e0b",
+                                        }}
+                                      />
+                                    )}
+                                    {row.inPct > 0 && (
+                                      <i
+                                        style={{
+                                          width: `${row.inPct}%`,
+                                          background: "#3b82f6",
+                                        }}
+                                      />
+                                    )}
+                                    {row.outPct > 0 && (
+                                      <i
+                                        style={{
+                                          width: `${row.outPct}%`,
+                                          background: "#38bdf8",
+                                        }}
+                                      />
+                                    )}
+                                  </div>
+                                  <span
+                                    className="tcer-num"
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--fg-secondary)",
+                                    }}
+                                  >
+                                    {compactTelemetryNum(row.tot)}
+                                  </span>
+                                </div>
+                              </td>
+
+                              <td className="num">
+                                {row.locAdd > 0 || row.locDel > 0 ? (
+                                  <span>
+                                    <span style={{ color: "#86efac" }}>
+                                      +{row.locAdd}
+                                    </span>
+                                    {row.locDel > 0 && (
+                                      <span style={{ color: "#fca5a5" }}>
+                                        {" "}
+                                        -{row.locDel}
+                                      </span>
+                                    )}
+                                  </span>
+                                ) : (
+                                  <span style={{ color: "var(--fg-muted)" }}>
+                                    -
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="num">
+                                {t.tool_calls > 0 ? (
+                                  <span>
+                                    {t.tool_calls}
+                                    {t.errors > 0 && (
+                                      <span
+                                        className="tool-err-dot"
+                                        style={{ marginLeft: 5 }}
+                                      >
+                                        错 {t.errors}
+                                      </span>
+                                    )}
+                                  </span>
+                                ) : (
+                                  <span style={{ color: "var(--fg-muted)" }}>
+                                    -
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="num">
+                                {row.durS !== null ? (
+                                  <span
+                                    style={{
+                                      color: row.isSlowTail
+                                        ? "#fcd34d"
+                                        : "var(--fg-secondary)",
+                                    }}
+                                  >
+                                    {row.durS.toFixed(1)}s
+                                  </span>
+                                ) : (
+                                  <span style={{ color: "var(--fg-muted)" }}>
+                                    -
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="num">
+                                <span
+                                  className="metric-val-cost"
+                                  style={{ fontWeight: 600 }}
+                                >
+                                  {fmtUsd(row.cost)}
                                 </span>
-                              )}
-                            </span>
-                          ) : (
-                            <span style={{ color: "var(--fg-muted)" }}>-</span>
-                          )}
-                        </td>
-
-                        <td className="num">
-                          {row.durS !== null ? (
-                            <span
+                                <span
+                                  style={{
+                                    marginLeft: 6,
+                                    fontSize: 11,
+                                    color: "var(--fg-muted)",
+                                  }}
+                                >
+                                  {row.costShare.toFixed(0)}%
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {wfPadBottom > 0 && (
+                          <tr aria-hidden="true">
+                            <td
+                              colSpan={7}
                               style={{
-                                color: row.isSlowTail
-                                  ? "#fcd34d"
-                                  : "var(--fg-secondary)",
+                                height: wfPadBottom,
+                                padding: 0,
+                                border: "none",
                               }}
-                            >
-                              {row.durS.toFixed(1)}s
-                            </span>
-                          ) : (
-                            <span style={{ color: "var(--fg-muted)" }}>-</span>
-                          )}
-                        </td>
-
-                        <td className="num">
-                          <span
-                            className="metric-val-cost"
-                            style={{ fontWeight: 600 }}
-                          >
-                            {fmtUsd(row.cost)}
-                          </span>
-                          <span
-                            style={{
-                              marginLeft: 6,
-                              fontSize: 11,
-                              color: "var(--fg-muted)",
-                            }}
-                          >
-                            {row.costShare.toFixed(0)}%
-                          </span>
-                        </td>
-                      </tr>
+                            />
+                          </tr>
+                        )}
+                      </>
                     );
-                  })}
+                  })()}
 
                   {/* Accounting Reconciliation Row: Folded Subagents / 1h Cache TTL Premium */}
                   {(() => {
@@ -4896,14 +5077,14 @@ export function ObservatoryOverview({
                   return acc;
                 });
               }
-              return [env.report.cost];
+              return [];
             }
             if (stats.length > 0) {
               return stats.map(
                 (t) => t.input_tokens + t.cache_write + t.cache_read,
               );
             }
-            return [env.report.usage.peak_input_tokens || env.report.usage.input_tokens];
+            return [];
           };
 
           const curveA = buildCurve(envA);
@@ -4914,18 +5095,20 @@ export function ObservatoryOverview({
           const svgH = 148;
           const padX = 16;
           const padY = 16;
+          const ptCoords = (v: number, idx: number, len: number) => ({
+            x:
+              len <= 1
+                ? padX
+                : padX + (idx / Math.max(1, maxTurns - 1)) * (svgW - padX * 2),
+            y:
+              svgH -
+              padY -
+              Math.min(1, Math.max(0, v / maxY)) * (svgH - padY * 2),
+          });
           const toPoly = (vals: number[]) =>
             vals
               .map((v, idx) => {
-                const x =
-                  vals.length === 1
-                    ? padX
-                    : padX +
-                      (idx / Math.max(1, maxTurns - 1)) * (svgW - padX * 2);
-                const y =
-                  svgH -
-                  padY -
-                  Math.min(1, Math.max(0, v / maxY)) * (svgH - padY * 2);
+                const { x, y } = ptCoords(v, idx, vals.length);
                 return `${x.toFixed(1)},${y.toFixed(1)}`;
               })
               .join(" ");
@@ -5205,54 +5388,85 @@ export function ObservatoryOverview({
                       </button>
                     </div>
                   </div>
-                  <svg
-                    viewBox={`0 0 ${svgW} ${svgH}`}
-                    width="100%"
-                    height={svgH}
-                    style={{ display: "block", overflow: "visible" }}
-                  >
-                    <line
-                      x1={padX}
-                      y1={svgH - padY}
-                      x2={svgW - padX}
-                      y2={svgH - padY}
-                      stroke="rgba(255,255,255,0.08)"
-                      strokeWidth="1"
-                    />
-                    <line
-                      x1={padX}
-                      y1={padY}
-                      x2={svgW - padX}
-                      y2={padY}
-                      stroke="rgba(255,255,255,0.05)"
-                      strokeDasharray="3 3"
-                      strokeWidth="1"
-                    />
-                    <polyline
-                      fill="none"
-                      stroke="#22d3ee"
-                      strokeWidth="2.2"
-                      points={toPoly(curveA)}
-                    />
-                    <polyline
-                      fill="none"
-                      stroke="#f59e0b"
-                      strokeWidth="2.2"
-                      points={toPoly(curveB)}
-                    />
-                    <text
-                      x={svgW - padX}
-                      y={padY - 4}
-                      textAnchor="end"
-                      fill="rgba(156,163,175,0.75)"
-                      fontSize="10.5"
+                  {curveA.length < 2 && curveB.length < 2 ? (
+                    <div
+                      style={{
+                        padding: "24px 12px",
+                        textAlign: "center",
+                        fontSize: 12,
+                        color: "var(--fg-muted)",
+                      }}
                     >
-                      峰值{" "}
-                      {compareCurveMode === "cost"
-                        ? fmtUsd(maxY)
-                        : `${compactTelemetryNum(maxY)} tok`}
-                    </text>
-                  </svg>
+                      当前对比会话均为单轮或缺少逐轮计费明细，无需绘制演进折线（总计对比如见下方矩阵）
+                    </div>
+                  ) : (
+                    <svg
+                      viewBox={`0 0 ${svgW} ${svgH}`}
+                      width="100%"
+                      height={svgH}
+                      style={{ display: "block", overflow: "visible" }}
+                    >
+                      <line
+                        x1={padX}
+                        y1={svgH - padY}
+                        x2={svgW - padX}
+                        y2={svgH - padY}
+                        stroke="rgba(255,255,255,0.08)"
+                        strokeWidth="1"
+                      />
+                      <line
+                        x1={padX}
+                        y1={padY}
+                        x2={svgW - padX}
+                        y2={padY}
+                        stroke="rgba(255,255,255,0.05)"
+                        strokeDasharray="3 3"
+                        strokeWidth="1"
+                      />
+                      {curveA.length >= 2 ? (
+                        <polyline
+                          fill="none"
+                          stroke="#22d3ee"
+                          strokeWidth="2.2"
+                          points={toPoly(curveA)}
+                        />
+                      ) : curveA.length === 1 ? (
+                        <circle
+                          cx={ptCoords(curveA[0], 0, 1).x}
+                          cy={ptCoords(curveA[0], 0, 1).y}
+                          r={3.5}
+                          fill="#22d3ee"
+                        />
+                      ) : null}
+                      {curveB.length >= 2 ? (
+                        <polyline
+                          fill="none"
+                          stroke="#f59e0b"
+                          strokeWidth="2.2"
+                          points={toPoly(curveB)}
+                        />
+                      ) : curveB.length === 1 ? (
+                        <circle
+                          cx={ptCoords(curveB[0], 0, 1).x}
+                          cy={ptCoords(curveB[0], 0, 1).y}
+                          r={3.5}
+                          fill="#f59e0b"
+                        />
+                      ) : null}
+                      <text
+                        x={svgW - padX}
+                        y={padY - 4}
+                        textAnchor="end"
+                        fill="rgba(156,163,175,0.75)"
+                        fontSize="10.5"
+                      >
+                        峰值{" "}
+                        {compareCurveMode === "cost"
+                          ? fmtUsd(maxY)
+                          : `${compactTelemetryNum(maxY)} tok`}
+                      </text>
+                    </svg>
+                  )}
                 </div>
 
                 {/* 10-Dimension Head-to-Head Matrix */}

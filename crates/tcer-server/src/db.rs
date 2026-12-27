@@ -83,6 +83,7 @@ CREATE INDEX IF NOT EXISTS idx_uploads_project ON uploads(project);
 CREATE INDEX IF NOT EXISTS idx_uploads_model   ON uploads(model);
 CREATE INDEX IF NOT EXISTS idx_uploads_ts      ON uploads(ts);
 CREATE INDEX IF NOT EXISTS idx_uploads_batch   ON uploads(batch_id);
+CREATE INDEX IF NOT EXISTS idx_uploads_sid     ON uploads(session_id);
 
 CREATE TABLE IF NOT EXISTS project_aliases (
     raw        TEXT PRIMARY KEY,
@@ -852,7 +853,8 @@ impl Db {
                 .unwrap_or_else(|| format!("#{}", r.id));
             let source = normalize_display_source(r.source.as_deref(), None);
 
-            let has_transcript = r.raw_json.contains("\"conversation\"")
+            let has_transcript = r.raw_json.contains("\"__has_transcript\":1")
+                || r.raw_json.contains("\"conversation\"")
                 || r.raw_json.contains("\"transcript\"");
 
             out.push(json!({
@@ -1319,8 +1321,29 @@ pub fn agg_metrics(rows: &[UploadRow]) -> Value {
         median_slice(&vals).map(|v| round_n(v, 4))
     };
 
-    let tcer = if tok != 0 {
-        Some(round_n((net as f64) / ((tok as f64) / 1_000_000.0), 2))
+    let mut tcer_net: i64 = 0;
+    let mut tcer_tok: i64 = 0;
+    let mut has_tcer_pair = false;
+    let mut cpe_cost: f64 = 0.0;
+    let mut cpe_net: i64 = 0;
+    for r in rows {
+        if let (Some(nl), Some(tt)) = (r.net_loc, r.total_tokens) {
+            if tt > 0 {
+                tcer_net += nl;
+                tcer_tok += tt;
+                has_tcer_pair = true;
+            }
+        }
+        if let (Some(nl), Some(cu)) = (r.net_loc, r.cost_usd) {
+            if cu.is_finite() {
+                cpe_net += nl;
+                cpe_cost += cu;
+            }
+        }
+    }
+
+    let tcer = if has_tcer_pair && tcer_tok > 0 {
+        Some(round_n((tcer_net as f64) / ((tcer_tok as f64) / 1_000_000.0), 2))
     } else {
         None
     };
@@ -1358,18 +1381,24 @@ pub fn agg_metrics(rows: &[UploadRow]) -> Value {
         med(|r| r.tool_error_rate)
     };
 
-    let cpe = if net > 0 {
-        Some(round_n(cost / ((net as f64) / 1000.0), 4))
+    let cpe = if cpe_net > 0 {
+        Some(round_n(cpe_cost / ((cpe_net as f64) / 1000.0), 4))
     } else {
         None
     };
 
+    let chr_stat = if chr_calc.is_some() {
+        "ratio_of_sums"
+    } else {
+        "median"
+    };
     let chr_out = chr_calc.or_else(|| med(|r| r.chr));
     let rbw = med(|r| r.read_before_write);
     let ser = med(|r| r.search_edit_ratio);
 
+    let score_net = if has_tcer_pair { Some(tcer_net) } else { Some(net) };
     let raw_score =
-        tcer_metrics::efficiency_score(tcer, cpe, churn, err_rate, rbw, Some(net), None, None);
+        tcer_metrics::efficiency_score(tcer, cpe, churn, err_rate, rbw, score_net, None, None);
     let score = raw_score.map(|s| round_n(s, 2));
     let tier = tcer_metrics::tier(score);
 
@@ -1393,7 +1422,7 @@ pub fn agg_metrics(rows: &[UploadRow]) -> Value {
         "search_edit_ratio": ser,
         "tool_error_rate": err_rate,
         "_stat": {
-            "chr": "ratio_of_sums",
+            "chr": chr_stat,
             "tcer": "ratio_of_sums",
             "score": "recomputed (tcer-proxy)",
             "churn_ratio": if added != 0 { "weighted" } else { "median" },
@@ -1411,9 +1440,11 @@ where
     const DAY: i64 = 86_400;
     let mut buckets: BTreeMap<String, BTreeMap<i64, Vec<UploadRow>>> = BTreeMap::new();
     for r in rows {
+        let Some(ts) = r.ts.filter(|&t| t > 0) else {
+            continue;
+        };
         let g_raw = group_fn(r);
         let g = if g_raw.is_empty() { "未标注" } else { g_raw };
-        let ts = r.ts.unwrap_or(0);
         let d = ts.div_euclid(DAY) * DAY;
         buckets
             .entry(g.to_string())
@@ -1471,7 +1502,26 @@ pub fn fetch_rows_conn(
     }
 
     let q = format!(
-        "SELECT * FROM uploads u WHERE {} ORDER BY ts",
+        "SELECT \
+         u.id, u.batch_id, u.uploaded_at, u.uploaded_by, u.person, u.project, u.kind, \
+         u.session_id, u.title, u.model, u.ts, u.tcer, u.score, u.tier, u.cost_usd, u.net_loc, \
+         u.total_tokens, u.input_tokens, u.output_tokens, u.cache_write_tokens, u.cache_read_tokens, \
+         u.churn_ratio, u.chr, u.read_before_write, u.search_edit_ratio, u.tool_error_rate, \
+         u.source, u.task_type, u.reasoning_effort, u.approval_policy, u.permission_profile, \
+         u.collaboration_mode, u.cli_version, u.entrypoint, u.assistant_turns, u.user_msgs, \
+         u.code_added, u.tool_call_count, u.tool_error_count, u.session_duration_minutes, \
+         u.high_churn_file_count, u.cpe, u.tool_calls_json, u.tool_variants_json, \
+         u.visibility, u.semantic_consent, \
+         CASE \
+           WHEN json_valid(u.raw_json) THEN json_object(\
+             '__has_transcript', CASE WHEN instr(u.raw_json, '\"conversation\"') > 0 OR instr(u.raw_json, '\"transcript\"') > 0 THEN 1 ELSE 0 END, \
+             'languages', json_extract(u.raw_json, '$.languages'), \
+             'tech_stack', json_extract(u.raw_json, '$.tech_stack')\
+           ) \
+           WHEN instr(u.raw_json, '\"conversation\"') > 0 OR instr(u.raw_json, '\"transcript\"') > 0 THEN '{{\"__has_transcript\":1}}' \
+           ELSE '{{}}' \
+         END AS raw_json \
+         FROM uploads u WHERE {} ORDER BY ts",
         where_clauses.join(" AND ")
     );
     let mut stmt = conn.prepare(&q)?;

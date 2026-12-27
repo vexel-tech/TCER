@@ -33,7 +33,13 @@ fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
             if p.is_dir() {
                 stack.push(p);
             } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                out.push(p);
+                let safe_stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(crate::parse_util::is_safe_single_component);
+                if safe_stem {
+                    out.push(p);
+                }
             }
         }
     }
@@ -147,6 +153,9 @@ pub fn session_artifacts(any_path: &Path) -> (String, PathBuf, PathBuf) {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if !crate::parse_util::is_safe_single_component(&sid) {
+            return (String::new(), PathBuf::new(), PathBuf::new());
+        }
         let main = proj_dir.join(format!("{sid}.jsonl"));
         (sid, main, session_dir)
     } else {
@@ -155,6 +164,9 @@ pub fn session_artifacts(any_path: &Path) -> (String, PathBuf, PathBuf) {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        if !crate::parse_util::is_safe_single_component(&sid) {
+            return (String::new(), any_path.to_path_buf(), PathBuf::new());
+        }
         let main = any_path.to_path_buf();
         let session_dir = proj_dir.join(&sid);
         (sid, main, session_dir)
@@ -163,13 +175,19 @@ pub fn session_artifacts(any_path: &Path) -> (String, PathBuf, PathBuf) {
 
 /// Permanently delete a single Claude session (`<sid>.jsonl` + `<sid>/` directory tree).
 pub fn delete_session(any_path: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let (_sid, main, session_dir) = session_artifacts(any_path);
+    let (sid, main, session_dir) = session_artifacts(any_path);
+    if !crate::parse_util::is_safe_single_component(&sid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unsafe session identifier for deletion: {}", any_path.display()),
+        ));
+    }
     let mut removed = Vec::new();
     if main.is_file() {
         fs::remove_file(&main)?;
         removed.push(main);
     }
-    if session_dir.is_dir() {
+    if !session_dir.as_os_str().is_empty() && session_dir.is_dir() {
         fs::remove_dir_all(&session_dir)?;
         removed.push(session_dir);
     }
@@ -177,7 +195,14 @@ pub fn delete_session(any_path: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 fn raw_line_is_non_event(buf: &[u8]) -> bool {
-    buf.windows(20).any(|w| w == b"\"api-request-blob\"" || w == b"\"api-request-route\"")
+    let head = &buf[..buf.len().min(512)];
+    let has_tag = head
+        .windows(18)
+        .any(|w| w == b"\"api-request-blob\"")
+        || head
+            .windows(19)
+            .any(|w| w == b"\"api-request-route\"");
+    has_tag
         && serde_json::from_slice::<SlimTypeProbe>(buf)
             .ok()
             .and_then(|p| p.r#type)
@@ -1422,11 +1447,6 @@ fn scan_session_uncached(
 
             let is_dup = mid.map(|m| seen.contains(m)).unwrap_or(false);
             if !is_dup {
-                current_turn = turn_idx;
-                turn_idx += 1;
-                if let Some(m) = mid {
-                    seen.insert(m.to_string());
-                }
                 let ts = ets.or_else(|| parse_timestamp_ms(obj.get("timestamp")));
                 if let Some(t) = ts {
                     u.started_at = Some(u.started_at.map_or(t, |s| s.min(t)));
@@ -1461,35 +1481,44 @@ fn scan_session_uncached(
                     .and_then(|cc| cc.get("ephemeral_1h_input_tokens"))
                     .map(|v| as_int(v).min(cw))
                     .unwrap_or(0);
-                let think = umap
+                let mut think = umap
                     .and_then(|m| m.get("output_tokens_details"))
                     .and_then(|v| v.as_object())
                     .and_then(|d| d.get("thinking_tokens"))
                     .map(as_int)
                     .unwrap_or(0);
-                if think != 0 {
-                    u.reasoning_output_tokens += think;
-                }
 
-                if umap
+                let is_estimated = umap
                     .and_then(|m| m.get("estimated"))
                     .and_then(|v| v.as_bool())
-                    == Some(true)
-                {
+                    == Some(true);
+                if is_estimated {
                     i = 0;
                     cw = 0;
                     cr = 0;
                     o = 0;
                     cw1h = 0;
+                    think = 0;
                 }
 
-                let mut stat_idx = None;
                 if i + cw + cr + o == 0 {
                     u.empty_usage_skipped += 1;
                     if let Some(m) = mid {
                         seen.remove(m);
                     }
+                    // Still credit model identity if present and non-synthetic without locking message.id
+                    if let Some(m) = model.filter(|&m| m != "<synthetic>") {
+                        u.models.insert(m.to_string());
+                    }
                 } else {
+                    current_turn = turn_idx;
+                    turn_idx += 1;
+                    if let Some(m) = mid {
+                        seen.insert(m.to_string());
+                    }
+                    if think != 0 {
+                        u.reasoning_output_tokens += think;
+                    }
                     u.assistant_msgs += 1;
                     u.input_tokens += i;
                     u.cache_creation_input_tokens += cw;
@@ -1513,32 +1542,28 @@ fn scan_session_uncached(
                             _ => String::new(),
                         },
                     };
-                    stat_idx = Some(u.turn_stats.len());
+                    let stat_idx = Some(u.turn_stats.len());
                     u.turn_stats.push(stat);
-                }
 
-                if let Some(stu) = umap
-                    .and_then(|m| m.get("server_tool_use"))
-                    .and_then(|v| v.as_object())
-                {
-                    u.web_search_count += stu
-                        .get("web_search_requests")
-                        .map(as_int)
-                        .unwrap_or(0)
-                        + stu.get("web_fetch_requests").map(as_int).unwrap_or(0);
-                }
-
-                let bucket_key = match model {
-                    Some(m) if m != "<synthetic>" => {
-                        u.models.insert(m.to_string());
-                        pricing::normalize(m)
+                    if let Some(stu) = umap
+                        .and_then(|m| m.get("server_tool_use"))
+                        .and_then(|v| v.as_object())
+                    {
+                        u.web_search_count += stu
+                            .get("web_search_requests")
+                            .map(as_int)
+                            .unwrap_or(0)
+                            + stu.get("web_fetch_requests").map(as_int).unwrap_or(0);
                     }
-                    _ => String::new(),
-                };
-                if !bucket_key.is_empty() || i != 0 || cw != 0 || cr != 0 || o != 0 {
+
+                    let bucket_key = match model {
+                        Some(m) if m != "<synthetic>" => {
+                            u.models.insert(m.to_string());
+                            pricing::normalize(m)
+                        }
+                        _ => String::new(),
+                    };
                     u.bucket(&bucket_key).add(i, cw, cr, o, cw1h);
-                }
-                if i + cw + cr + o != 0 {
                     if let Some(m) = mid {
                         if !booked.contains_key(m) {
                             booked_order.push(m.to_string());

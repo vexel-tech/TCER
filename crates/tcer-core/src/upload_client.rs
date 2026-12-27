@@ -264,7 +264,9 @@ pub fn build_payload(
     } else {
         user.map(|s| s.to_string())
     };
-    let scrub = anonymous && !detail;
+    // Always scrub filesystem paths, git remotes, and titles when uploading anonymously,
+    // regardless of whether session-level `detail` rows are included.
+    let scrub = anonymous;
 
     let mut agg_map = export::report_row_dict(aggregate);
     agg_map.insert("sessions_counted".into(), json!(n_sessions));
@@ -276,6 +278,8 @@ pub fn build_payload(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+
+    let effective_consent = semantic_consent && detail && !anonymous;
 
     let mut payload = Map::new();
     payload.insert(
@@ -291,7 +295,7 @@ pub fn build_payload(
     payload.insert("detail".into(), Value::Bool(detail));
     payload.insert(
         "semantic_consent".into(),
-        Value::Bool(semantic_consent && detail && !anonymous),
+        Value::Bool(effective_consent),
     );
     payload.insert("generated_at".into(), json!(now_ms));
     payload.insert("aggregate".into(), Value::Object(agg_map));
@@ -303,14 +307,16 @@ pub fn build_payload(
             if scrub {
                 scrub_identifying(&mut row, project);
             }
-            if detail {
+            if detail && !anonymous {
                 let texts = if !r.usage.user_message_texts.is_empty() {
                     r.usage.user_message_texts.clone()
                 } else {
                     lazy_user_messages(r)
                 };
                 row.insert("user_messages".into(), json!(texts));
-                row.insert("conversation".into(), Value::Array(read_conversation(r)));
+                if effective_consent {
+                    row.insert("conversation".into(), Value::Array(read_conversation(r)));
+                }
             }
             sessions.push(Value::Object(row));
         }
@@ -385,22 +391,29 @@ mod tests {
         };
         rep.usage = TokenUsage::default();
 
-        // Anonymous + detail=false -> scrubbed, semantic_consent forced false
-        let p_anon = build_payload(&rep, &[rep.clone()], 1, "TCER", Some("alice"), true, false, true);
-        assert_eq!(p_anon["anonymous"], true);
-        assert_eq!(p_anon["semantic_consent"], false);
-        assert_eq!(p_anon["user"], Value::String(lbl1));
-        assert_eq!(p_anon["sessions"][0]["title"], "TCER-sess-42");
-        assert_eq!(p_anon["sessions"][0]["cwd"], "");
-        assert_eq!(p_anon["sessions"][0]["path"], "");
-        assert_eq!(p_anon["sessions"][0]["git_repository"], "");
-        assert_eq!(p_anon["sessions"][0]["git_branch"], "");
+        // Anonymous + detail=true -> STILL scrubbed, zero raw paths/conversation leaked
+        let p_anon_detail = build_payload(&rep, &[rep.clone()], 1, "TCER", Some("alice"), true, true, true);
+        assert_eq!(p_anon_detail["anonymous"], true);
+        assert_eq!(p_anon_detail["semantic_consent"], false);
+        assert_eq!(p_anon_detail["user"], Value::String(lbl1));
+        assert_eq!(p_anon_detail["sessions"][0]["title"], "TCER-sess-42");
+        assert_eq!(p_anon_detail["sessions"][0]["cwd"], "");
+        assert_eq!(p_anon_detail["sessions"][0]["path"], "");
+        assert_eq!(p_anon_detail["sessions"][0]["git_repository"], "");
+        assert_eq!(p_anon_detail["sessions"][0]["git_branch"], "");
+        assert!(p_anon_detail["sessions"][0].get("conversation").is_none());
 
-        // Named + detail=true + semantic_consent=true -> unscrubbed, semantic_consent=true
+        // Named + detail=true + semantic_consent=false -> paths kept for owner, raw conversation omitted
+        let p_named_no_consent = build_payload(&rep, &[rep.clone()], 1, "TCER", Some("alice"), false, true, false);
+        assert_eq!(p_named_no_consent["semantic_consent"], false);
+        assert!(p_named_no_consent["sessions"][0].get("conversation").is_none());
+
+        // Named + detail=true + semantic_consent=true -> unscrubbed, semantic_consent=true, conversation attached
         let p_named = build_payload(&rep.clone(), &[rep], 1, "TCER", Some("alice"), false, true, true);
         assert_eq!(p_named["anonymous"], false);
         assert_eq!(p_named["semantic_consent"], true);
         assert_eq!(p_named["sessions"][0]["title"], "Secret task title");
         assert_eq!(p_named["sessions"][0]["cwd"], "/home/alice/secret-repo");
+        assert!(p_named["sessions"][0].get("conversation").is_some());
     }
 }

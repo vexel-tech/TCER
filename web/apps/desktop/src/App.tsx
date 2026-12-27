@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Activity,
@@ -54,9 +62,11 @@ import {
   ToastHost,
   TurnTimelineChart,
   VendorIcon,
+  apiTurnToUserTurnZero,
   compactTelemetryNum,
   copyToClipboardToast,
   dominantModelId,
+  hasActiveOverlay,
   notifyToast,
   openContextMenu,
   prettifyHomePath,
@@ -84,21 +94,42 @@ import {
 } from "./ipc";
 import { TranscriptReader } from "./components/TranscriptReader";
 import { DockedTurnInspector } from "./components/DockedTurnInspector";
-import { OrchestrationFlowBoard } from "./components/OrchestrationFlowBoard";
-import { RealProjectsView } from "./components/RealProjectsView";
 import {
   InsightsPanel,
   SemanticsAndDynamicsPanel,
 } from "./components/InsightsAndSemantics";
 import {
-  ArtifactsView,
   DeleteModal,
   ExportModal,
-  TermbaseView,
   UpdateModal,
   UploadModal,
-  WeeklyView,
 } from "./components/GlobalToolsViews";
+
+const OrchestrationFlowBoard = lazy(() =>
+  import("./components/OrchestrationFlowBoard").then((m) => ({
+    default: m.OrchestrationFlowBoard,
+  })),
+);
+const RealProjectsView = lazy(() =>
+  import("./components/RealProjectsView").then((m) => ({
+    default: m.RealProjectsView,
+  })),
+);
+const TermbaseView = lazy(() =>
+  import("./components/GlobalToolsViews").then((m) => ({
+    default: m.TermbaseView,
+  })),
+);
+const ArtifactsView = lazy(() =>
+  import("./components/GlobalToolsViews").then((m) => ({
+    default: m.ArtifactsView,
+  })),
+);
+const WeeklyView = lazy(() =>
+  import("./components/GlobalToolsViews").then((m) => ({
+    default: m.WeeklyView,
+  })),
+);
 
 type ActivityRoute =
   | "native"
@@ -407,6 +438,14 @@ export function App() {
   );
   const [stageTab, setStageTab] = useState<StageTab>("overview");
   const [jumpTurn, setJumpTurn] = useState<number | null>(null);
+  const [jumpFile, setJumpFile] = useState<{
+    filePath: string;
+    turnZero: number;
+    seq: number;
+  } | null>(null);
+  const jumpFileSeqRef = useRef<number>(0);
+  const projectsReqSeqRef = useRef<number>(0);
+  const analyzeReqSeqRef = useRef<number>(0);
   const [contextAnatomy, setContextAnatomy] =
     useState<ContextBloatAnatomyDto | null>(null);
   const [drillDownFilter, setDrillDownFilter] = useState<{
@@ -440,6 +479,7 @@ export function App() {
     sessionPath?: string;
     targetTab?: StageTab;
     turnZeroBased?: number;
+    filePath?: string;
   } | null>(null);
 
   // Pending reverse jump from Native Harness session (`t3_origin`) -> Orchestration Flow DAG
@@ -808,10 +848,12 @@ export function App() {
   const refreshProjects = useCallback(
     (srcOverride?: string, keepRef?: ProjectRef | null) => {
       const src = srcOverride ?? activeSource;
+      const reqId = ++projectsReqSeqRef.current;
       setLoadingProjects(true);
       desktopApi
         .listProjects(src)
         .then((list) => {
+          if (reqId !== projectsReqSeqRef.current) return;
           setProjects(list);
 
           // Check pending reverse T3 jump
@@ -891,8 +933,16 @@ export function App() {
             list.find((p) => p.has_sessions) ?? list[0] ?? null;
           setSelectedRef(firstNonEmpty ? firstNonEmpty.project_ref : null);
         })
-        .catch((err) => setAnalyzeError(String(err)))
-        .finally(() => setLoadingProjects(false));
+        .catch((err) => {
+          if (reqId === projectsReqSeqRef.current) {
+            setAnalyzeError(String(err));
+          }
+        })
+        .finally(() => {
+          if (reqId === projectsReqSeqRef.current) {
+            setLoadingProjects(false);
+          }
+        });
     },
     [activeSource],
   );
@@ -921,9 +971,11 @@ export function App() {
       opts?: { silent?: boolean; preserveSelection?: boolean },
     ) => {
       if (!refsToRun || refsToRun.length === 0) {
+        analyzeReqSeqRef.current += 1;
         setAnalysis(null);
         return;
       }
+      const reqId = ++analyzeReqSeqRef.current;
       const prevIdx = selectedSessionIdxRef.current;
       const prevAnalysis = analysisRef.current;
       const prevMeta =
@@ -953,6 +1005,7 @@ export function App() {
 
       req
         .then((res) => {
+          if (reqId !== analyzeReqSeqRef.current) return;
           setAnalysis(res);
 
           // Forward jump: T3 -> Native session OR Global Spotlight -> Session / Exact File Turn
@@ -980,6 +1033,13 @@ export function App() {
                 pending.turnZeroBased !== undefined
               ) {
                 const targetTurn = Math.max(0, pending.turnZeroBased);
+                if (pending.filePath) {
+                  setJumpFile({
+                    filePath: pending.filePath,
+                    turnZero: targetTurn,
+                    seq: ++jumpFileSeqRef.current,
+                  });
+                }
                 setJumpTurn(null);
                 window.requestAnimationFrame(() => {
                   setJumpTurn(targetTurn);
@@ -1042,13 +1102,14 @@ export function App() {
           }
         })
         .catch((err) => {
+          if (reqId !== analyzeReqSeqRef.current) return;
           const msg = String(err);
           if (!msg.includes("cancelled")) {
             setAnalyzeError(msg);
           }
         })
         .finally(() => {
-          if (!opts?.silent) {
+          if (reqId === analyzeReqSeqRef.current && !opts?.silent) {
             setAnalyzing(false);
           }
         });
@@ -1224,20 +1285,13 @@ export function App() {
       turnOrApiIdx: number,
       isZeroBasedUserTurn = false,
     ) => {
-      let targetUserTurn = Math.max(0, turnOrApiIdx);
-      if (!isZeroBasedUserTurn) {
-        const hitStat = env.report.usage.turn_stats.find(
-          (ts) => ts.turn === turnOrApiIdx,
-        );
-        if (
-          hitStat &&
-          hitStat.user_turn !== null &&
-          hitStat.user_turn !== undefined &&
-          hitStat.user_turn > 0
-        ) {
-          targetUserTurn = hitStat.user_turn - 1;
-        }
-      }
+      const maxUserZero =
+        env.report.usage.user_msgs > 0
+          ? env.report.usage.user_msgs - 1
+          : Number.MAX_SAFE_INTEGER;
+      const targetUserTurn = isZeroBasedUserTurn
+        ? Math.max(0, Math.min(maxUserZero, turnOrApiIdx))
+        : apiTurnToUserTurnZero(env.report.usage, turnOrApiIdx);
       setJumpTurn(null);
       window.requestAnimationFrame(() => {
         setJumpTurn(targetUserTurn);
@@ -1482,13 +1536,20 @@ export function App() {
                 s.report.meta.session_id === file.session_id)),
         );
         if (existingIdx >= 0) {
+          const hitEnv = analysis.sessions[existingIdx];
+          const maxUserZero =
+            hitEnv.report.usage.user_msgs > 0
+              ? hitEnv.report.usage.user_msgs - 1
+              : Number.MAX_SAFE_INTEGER;
+          const clampedTurn = Math.max(0, Math.min(maxUserZero, zeroBasedTurn));
           if (route !== targetRoute) setRoute(targetRoute);
           setSelectedSessionIdx(existingIdx);
-          jumpToTranscriptTurn(
-            analysis.sessions[existingIdx],
-            zeroBasedTurn,
-            true,
-          );
+          setJumpFile({
+            filePath: file.file_path,
+            turnZero: clampedTurn,
+            seq: ++jumpFileSeqRef.current,
+          });
+          jumpToTranscriptTurn(hitEnv, clampedTurn, true);
           return;
         }
       }
@@ -1503,6 +1564,7 @@ export function App() {
         sessionPath: file.session_path,
         targetTab: "transcript",
         turnZeroBased: zeroBasedTurn,
+        filePath: file.file_path,
       };
       setSelectedRef(file.project_ref);
       if (targetRoute === "orchestration") {
@@ -1722,6 +1784,7 @@ export function App() {
         setPaletteOpen((v) => !v);
         return;
       }
+      if (hasActiveOverlay()) return;
       if (
         showExplorer &&
         (e.ctrlKey || e.metaKey) &&
@@ -1904,6 +1967,7 @@ export function App() {
   // Alt+1..7 instantaneous stage sub-view tab switching
   useEffect(() => {
     const onTabKey = (e: KeyboardEvent) => {
+      if (hasActiveOverlay()) return;
       if (!showExplorer || !analysis || !e.altKey || e.ctrlKey || e.metaKey) {
         return;
       }
@@ -3637,13 +3701,21 @@ export function App() {
                   ) : (
                     <>
                       {stageTab === "orchestration_dag" && (
-                        <OrchestrationFlowBoard
-                          project={analysis}
-                          activeEnvelope={activeEnvelope}
-                          selectedSessionIdx={selectedSessionIdx}
-                          onSelectSession={(idx) => setSelectedSessionIdx(idx)}
-                          onJumpToNative={handleJumpToNative}
-                        />
+                        <Suspense
+                          fallback={
+                            <div className="card" style={{ padding: 24 }}>
+                              正在加载编排工作台…
+                            </div>
+                          }
+                        >
+                          <OrchestrationFlowBoard
+                            project={analysis}
+                            activeEnvelope={activeEnvelope}
+                            selectedSessionIdx={selectedSessionIdx}
+                            onSelectSession={(idx) => setSelectedSessionIdx(idx)}
+                            onJumpToNative={handleJumpToNative}
+                          />
+                        </Suspense>
                       )}
 
                       {stageTab === "overview" && (
@@ -4151,6 +4223,7 @@ export function App() {
                               path={activeEnvelope.report.meta.path}
                               sessionId={activeEnvelope.report.meta.session_id}
                               jumpToTurn={jumpTurn}
+                              jumpToFile={jumpFile}
                             />
                           )}
                         </>
@@ -4189,7 +4262,7 @@ export function App() {
                               jumpToTranscriptTurn(
                                 activeEnvelope,
                                 Math.max(0, t - 1),
-                                true,
+                                false,
                               );
                             }
                           }}
@@ -4203,21 +4276,29 @@ export function App() {
           ) : (
             <div className="wb-stage">
               <ErrorBoundary resetKey={route}>
-                {route === "rollup" && (
-                  <RealProjectsView
-                    since={since}
-                    until={until}
-                    onOpenProject={handleOpenProjectFromRollup}
-                    onClearDateFilter={() => applyQuickRange("all")}
-                  />
-                )}
-                {route === "termbase" && <TermbaseView />}
-                {route === "artifacts" && (
-                  <ArtifactsView onJumpToSession={handleJumpFromArtifact} />
-                )}
-                {route === "weekly" && (
-                  <WeeklyView onOpenProject={handleOpenProjectFromRollup} />
-                )}
+                <Suspense
+                  fallback={
+                    <div className="card" style={{ padding: 24 }}>
+                      正在加载视图模块…
+                    </div>
+                  }
+                >
+                  {route === "rollup" && (
+                    <RealProjectsView
+                      since={since}
+                      until={until}
+                      onOpenProject={handleOpenProjectFromRollup}
+                      onClearDateFilter={() => applyQuickRange("all")}
+                    />
+                  )}
+                  {route === "termbase" && <TermbaseView />}
+                  {route === "artifacts" && (
+                    <ArtifactsView onJumpToSession={handleJumpFromArtifact} />
+                  )}
+                  {route === "weekly" && (
+                    <WeeklyView onOpenProject={handleOpenProjectFromRollup} />
+                  )}
+                </Suspense>
               </ErrorBoundary>
             </div>
           )}
@@ -4708,14 +4789,16 @@ export function App() {
         wholeProject={deleteTarget.wholeProject}
         hiddenEntries={hiddenEntries}
         onClose={() => {
-          setDeleteTarget({ ...deleteTarget, open: false });
-          refreshProjects(activeSource, selectedRef);
-          if (watchedRefs.length > 0) {
-            runAnalyzeRefs(watchedRefs, { preserveSelection: false });
-          }
+          setDeleteTarget((prev) => ({ ...prev, open: false }));
         }}
         onCompleted={(nextHidden) => {
           setHiddenEntries(nextHidden);
+          refreshProjects(activeSource, selectedRef);
+          if (watchedRefs.length > 0) {
+            runAnalyzeRefs(watchedRefs, {
+              preserveSelection: !deleteTarget.wholeProject,
+            });
+          }
         }}
       />
 

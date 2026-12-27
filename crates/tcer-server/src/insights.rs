@@ -576,7 +576,9 @@ fn coverage_notes(rows: &[UploadRow]) -> Vec<Value> {
     notes
 }
 
-pub fn generate(rows: &[UploadRow]) -> Value {
+pub fn generate(raw_rows: &[UploadRow]) -> Value {
+    let filtered = an::session_only_rows(raw_rows);
+    let rows: &[UploadRow] = &filtered;
     let mut findings = Vec::new();
     if rows.len() >= MIN_COHORT_SESSIONS * 2 {
         for &key in SCAN_DIMENSIONS {

@@ -117,7 +117,7 @@ fn j_int(v: Option<&Value>) -> i64 {
     v.map_or(0, as_int)
 }
 
-fn first_nonempty<'a>(candidates: &[Option<&'a str>]) -> &'a str {
+pub(crate) fn first_nonempty<'a>(candidates: &[Option<&'a str>]) -> &'a str {
     for c in candidates.iter().flatten() {
         if !c.is_empty() {
             return c;
@@ -331,7 +331,7 @@ fn thread_is_child_uncached(db_path: &Path, thread_id: &str) -> bool {
         == Some("subagent")
 }
 
-fn is_real_user_message(payload: &Value, legacy_allow: bool) -> bool {
+pub(crate) fn is_real_user_message(payload: &Value, legacy_allow: bool) -> bool {
     if let Some(created) = payload.get("createdBy") {
         if !created.is_null() {
             if let Some(s) = created.as_str() {
@@ -905,8 +905,12 @@ fn mcp_server_from_source(payload: &Value) -> String {
     else {
         return String::new();
     };
-    if key.len() > 4 && key[..4].eq_ignore_ascii_case("mcp:") {
-        key[4..].trim().to_string()
+    if let Some(rest) = key
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("mcp:"))
+        .and_then(|_| key.get(4..))
+    {
+        rest.trim().to_string()
     } else {
         String::new()
     }
@@ -938,13 +942,11 @@ pub fn canonical_tool(item_type: &str, payload: &Value) -> String {
         if !srv.is_empty() && !srv.eq_ignore_ascii_case("t3-code") && !lower.starts_with("mcp__") {
             let raw_s = name.trim();
             let pref = format!("{srv}.");
-            let leaf = if raw_s.len() >= pref.len()
-                && raw_s[..pref.len()].eq_ignore_ascii_case(&pref)
-            {
-                &raw_s[pref.len()..]
-            } else {
-                raw_s
-            };
+            let leaf = raw_s
+                .get(..pref.len())
+                .filter(|p| p.eq_ignore_ascii_case(&pref))
+                .and_then(|_| raw_s.get(pref.len()..))
+                .unwrap_or(raw_s);
             if !leaf.is_empty() {
                 return format!("mcp__{srv}__{leaf}");
             }
@@ -1265,7 +1267,7 @@ pub fn aggregate_single(
         u.reasoning_output_tokens += rsn;
         u.assistant_msgs += 1;
         u.bucket(&tm).add(net_i, cw, cr, o, 0);
-        let ctx = i + cw;
+        let ctx = net_i + cr + cw;
         u.peak_input_tokens = u.peak_input_tokens.max(ctx);
         let start = ts_str_opt(started_at.as_deref());
         let end = ts_str_opt(completed_at.as_deref());

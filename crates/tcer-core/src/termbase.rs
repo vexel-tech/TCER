@@ -560,11 +560,6 @@ fn has_cjk(s: &str) -> bool {
     })
 }
 
-#[inline]
-fn is_ascii_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
 fn next_char_boundary(s: &str, pos: usize) -> usize {
     let mut next = pos + 1;
     while next < s.len() && !s.is_char_boundary(next) {
@@ -591,85 +586,146 @@ pub fn find_terms_in_text(text: &str, tb: &Termbase, include_deprecated: bool) -
     let mut seen: HashSet<(String, usize, usize, String)> = HashSet::new();
     let bytes = text.as_bytes();
 
-    for term in &tb.terms {
-        if !include_deprecated && term.status == "deprecated" {
-            continue;
-        }
-        let mut labels_to_check: Vec<&str> = Vec::new();
-        if !term.pref_label.is_empty() {
-            labels_to_check.push(&term.pref_label);
-        }
-        for alt in &term.alt_labels {
-            if !alt.is_empty() {
-                labels_to_check.push(alt);
-            }
-        }
-        if term.term_en.trim().chars().count() >= MIN_EN_LABEL_LEN {
-            labels_to_check.push(&term.term_en);
-        }
+    let terms = &tb.terms;
+    type CompiledLabel = (TermEntry, String, bool, Regex);
+    static COMPILED_CACHE: once_cell::sync::Lazy<
+        std::sync::Mutex<Option<(String, bool, std::sync::Arc<Vec<CompiledLabel>>)>>,
+    > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(None));
 
-        for raw_label in labels_to_check {
-            let clean_lbl = raw_label.trim();
-            if clean_lbl.chars().count() < MIN_LABEL_LEN {
-                continue;
-            }
-            let Ok(re) = RegexBuilder::new(&regex::escape(clean_lbl))
-                .case_insensitive(true)
-                .build()
-            else {
-                continue;
-            };
+    let mut sig = String::with_capacity(terms.len() * 32);
+    for t in terms {
+        sig.push_str(&t.slug);
+        sig.push('\x1f');
+        sig.push_str(&t.status);
+        sig.push('\x1f');
+        sig.push_str(&t.pref_label);
+        sig.push('\x1f');
+        sig.push_str(&t.term_en);
+        for a in &t.alt_labels {
+            sig.push('\x1e');
+            sig.push_str(a);
+        }
+        sig.push('\n');
+    }
 
-            if has_cjk(clean_lbl) {
-                let mut pos = 0usize;
-                while pos < text.len() {
-                    let Some(m) = re.find_at(text, pos) else {
-                        break;
-                    };
-                    let b_start = m.start();
-                    let b_end = m.end();
+    let compiled_arc = {
+        let cached = COMPILED_CACHE.lock().ok().and_then(|g| {
+            g.as_ref().and_then(|(csig, cinc, carc)| {
+                if csig == &sig && *cinc == include_deprecated {
+                    Some(carc.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(found) = cached {
+            found
+        } else {
+            let mut list: Vec<CompiledLabel> = Vec::new();
+            for term in terms {
+                if !include_deprecated && term.status == "deprecated" {
+                    continue;
+                }
+                let mut labels_to_check: Vec<&str> = Vec::new();
+                if !term.pref_label.is_empty() {
+                    labels_to_check.push(&term.pref_label);
+                }
+                for alt in &term.alt_labels {
+                    if !alt.is_empty() {
+                        labels_to_check.push(alt);
+                    }
+                }
+                if term.term_en.trim().chars().count() >= MIN_EN_LABEL_LEN {
+                    labels_to_check.push(&term.term_en);
+                }
+                for raw_label in labels_to_check {
+                    let clean_lbl = raw_label.trim();
+                    if clean_lbl.chars().count() < MIN_LABEL_LEN {
+                        continue;
+                    }
+                    if let Ok(re) = RegexBuilder::new(&regex::escape(clean_lbl))
+                        .case_insensitive(true)
+                        .build()
+                    {
+                        list.push((
+                            term.clone(),
+                            clean_lbl.to_string(),
+                            has_cjk(clean_lbl),
+                            re,
+                        ));
+                    }
+                }
+            }
+            let arc = std::sync::Arc::new(list);
+            if let Ok(mut g) = COMPILED_CACHE.lock() {
+                *g = Some((sig, include_deprecated, arc.clone()));
+            }
+            arc
+        }
+    };
+
+    let is_latin_word_char = |ch: char| -> bool {
+        (ch.is_alphanumeric() || ch == '_') && !has_cjk(&ch.to_string())
+    };
+
+    for (term, clean_lbl, is_cjk_lbl, re) in compiled_arc.iter() {
+        if *is_cjk_lbl {
+            let mut pos = 0usize;
+            while pos < text.len() {
+                let Some(m) = re.find_at(text, pos) else {
+                    break;
+                };
+                let b_start = m.start();
+                let b_end = m.end();
+                let c_start = byte_to_char[b_start];
+                let c_end = byte_to_char[b_end];
+                let key = (term.slug.clone(), c_start, c_end, clean_lbl.clone());
+                if seen.insert(key) {
+                    hits.push(TermHit {
+                        term: term.clone(),
+                        matched_label: clean_lbl.clone(),
+                        start: c_start,
+                        end: c_end,
+                        byte_start: b_start,
+                        byte_end: b_end,
+                    });
+                }
+                pos = next_char_boundary(text, b_start);
+            }
+        } else {
+            let mut pos = 0usize;
+            while pos < text.len() {
+                let Some(m) = re.find_at(text, pos) else {
+                    break;
+                };
+                let b_start = m.start();
+                let b_end = m.end();
+                let left_ok = b_start == 0
+                    || text[..b_start]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|ch| !is_latin_word_char(ch));
+                let right_ok = b_end == bytes.len()
+                    || text[b_end..]
+                        .chars()
+                        .next()
+                        .is_none_or(|ch| !is_latin_word_char(ch));
+                if left_ok && right_ok {
                     let c_start = byte_to_char[b_start];
                     let c_end = byte_to_char[b_end];
-                    let key = (term.slug.clone(), c_start, c_end, clean_lbl.to_string());
+                    let key = (term.slug.clone(), c_start, c_end, clean_lbl.clone());
                     if seen.insert(key) {
                         hits.push(TermHit {
                             term: term.clone(),
-                            matched_label: clean_lbl.to_string(),
+                            matched_label: clean_lbl.clone(),
                             start: c_start,
                             end: c_end,
                             byte_start: b_start,
                             byte_end: b_end,
                         });
                     }
-                    pos = next_char_boundary(text, b_start);
                 }
-            } else {
-                let mut pos = 0usize;
-                while pos < text.len() {
-                    let Some(m) = re.find_at(text, pos) else {
-                        break;
-                    };
-                    let b_start = m.start();
-                    let b_end = m.end();
-                    let left_ok = b_start == 0 || !is_ascii_word(bytes[b_start - 1]);
-                    let right_ok = b_end == bytes.len() || !is_ascii_word(bytes[b_end]);
-                    if left_ok && right_ok {
-                        let c_start = byte_to_char[b_start];
-                        let c_end = byte_to_char[b_end];
-                        let key = (term.slug.clone(), c_start, c_end, clean_lbl.to_string());
-                        if seen.insert(key) {
-                            hits.push(TermHit {
-                                term: term.clone(),
-                                matched_label: clean_lbl.to_string(),
-                                start: c_start,
-                                end: c_end,
-                                byte_start: b_start,
-                                byte_end: b_end,
-                            });
-                        }
-                    }
-                    pos = next_char_boundary(text, b_start);
-                }
+                pos = next_char_boundary(text, b_start);
             }
         }
     }

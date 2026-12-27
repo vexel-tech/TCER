@@ -77,12 +77,33 @@ fn pad_versions(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
     (pa, pb)
 }
 
+fn split_prerelease(raw: &str) -> (&str, Option<&str>) {
+    let s = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = s.split('+').next().unwrap_or("").trim();
+    match without_build.split_once('-') {
+        Some((core, pre)) => (core.trim(), Some(pre.trim()).filter(|p| !p.is_empty())),
+        None => (without_build, None),
+    }
+}
+
 /// True if `remote_tag` is strictly newer than `local` (defaults to `tcer_core::VERSION`).
+/// Follows SemVer pre-release ordering: `3.0.0` > `3.0.0-rc.1` > `3.0.0-alpha.1`.
 pub fn is_newer(remote_tag: &str, local: Option<&str>) -> bool {
+    let local_s = local.unwrap_or(VERSION);
     let r = parse_version(remote_tag);
-    let c = parse_version(local.unwrap_or(VERSION));
+    let c = parse_version(local_s);
     let (rp, cp) = pad_versions(&r, &c);
-    rp > cp
+    if rp != cp {
+        return rp > cp;
+    }
+    let (_, r_pre) = split_prerelease(remote_tag);
+    let (_, c_pre) = split_prerelease(local_s);
+    match (r_pre, c_pre) {
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(ra), Some(ca)) => ra > ca,
+        (None, None) => false,
+    }
 }
 
 /// Query GitHub's latest release metadata. Any network/HTTP/JSON error returns `None`.
@@ -200,9 +221,22 @@ pub fn render_notes(md: &str) -> String {
 // ---------------------------------------------------------------------------
 
 pub fn current_exe() -> Result<PathBuf, String> {
-    std::env::current_exe()
+    let canon = std::env::current_exe()
         .and_then(fs::canonicalize)
-        .map_err(|e| format!("无法解析当前可执行文件路径：{e}"))
+        .map_err(|e| format!("无法解析当前可执行文件路径：{e}"))?;
+    let clean = crate::parse_util::strip_windows_verbatim(&canon.to_string_lossy());
+    Ok(PathBuf::from(clean))
+}
+
+fn secure_staging_dir() -> Result<PathBuf, String> {
+    let dir = crate::app_dirs::prefs_dir().join("updates");
+    fs::create_dir_all(&dir).map_err(|e| format!("创建更新暂存目录失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
 }
 
 pub fn download_target() -> Result<PathBuf, String> {
@@ -213,9 +247,9 @@ pub fn download_target() -> Result<PathBuf, String> {
             .ok_or_else(|| "可执行文件缺少父目录".to_string())?;
         Ok(parent.join("TCER.update.exe"))
     } else if cfg!(target_os = "macos") {
-        Ok(std::env::temp_dir().join("TCER.update.zip"))
+        Ok(secure_staging_dir()?.join("TCER.update.zip"))
     } else {
-        Ok(std::env::temp_dir().join("TCER.update.AppImage"))
+        Ok(secure_staging_dir()?.join("TCER.update.AppImage"))
     }
 }
 
@@ -227,7 +261,12 @@ pub fn asset_for_current_platform(release: &ReleaseInfo) -> Option<ReleaseAsset>
 pub fn asset_for_platform(release: &ReleaseInfo, os: &str, arch: &str) -> Option<ReleaseAsset> {
     for asset in &release.assets {
         let low = asset.name.to_lowercase();
-        if low.contains("server") || low.ends_with(".sha256") || low.ends_with(".sig") {
+        if low.contains("server")
+            || low.ends_with(".sha256")
+            || low.ends_with(".sig")
+            || low.ends_with(".tar.gz")
+            || low.ends_with(".tgz")
+        {
             continue;
         }
         match os {
@@ -244,13 +283,23 @@ pub fn asset_for_platform(release: &ReleaseInfo, os: &str, arch: &str) -> Option
                 };
                 if (low.contains("macos") || low.contains("darwin") || low.ends_with(".app.zip"))
                     && arch_ok
-                    && (low.ends_with(".zip") || low.ends_with(".tar.gz"))
+                    && low.ends_with(".zip")
                 {
                     return Some(asset.clone());
                 }
             }
             "linux" => {
-                if low.ends_with(".appimage") || (low.contains("linux") && low.ends_with(".tar.gz"))
+                let arch_ok = if arch == "aarch64" {
+                    low.contains("arm64") || low.contains("aarch64")
+                } else {
+                    low.contains("x64") || low.contains("x86_64") || !low.contains("arm64")
+                };
+                if arch_ok
+                    && (low.ends_with(".appimage")
+                        || (low.starts_with("tcer-linux-")
+                            && !low.ends_with(".deb")
+                            && !low.ends_with(".rpm")
+                            && !low.ends_with(".zip")))
                 {
                     return Some(asset.clone());
                 }
@@ -270,16 +319,57 @@ pub fn asset_for_platform(release: &ReleaseInfo, os: &str, arch: &str) -> Option
     None
 }
 
-/// Stream-download `url` to `dest` via `dest.part`, verifying `Content-Length` before atomic rename.
+fn verify_update_payload_magic(path: &Path) -> Result<(), String> {
+    let mut fh = File::open(path).map_err(|e| format!("打开更新包失败：{e}"))?;
+    let mut magic = [0u8; 4];
+    let n = fh
+        .read(&mut magic)
+        .map_err(|e| format!("读取更新包文件头失败：{e}"))?;
+    if n < 4 {
+        return Err("更新包体积异常（小于 4 字节）".to_string());
+    }
+    if magic[0] == 0x1f && magic[1] == 0x8b {
+        return Err("拒绝将未解压的 gzip 归档直接覆盖可执行文件".to_string());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let ok = if ext == "zip" {
+        magic == [b'P', b'K', 0x03, 0x04]
+    } else if cfg!(windows) || ext == "exe" {
+        magic[0] == b'M' && magic[1] == b'Z'
+    } else if cfg!(target_os = "macos") {
+        matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        )
+    } else {
+        magic == [0x7f, b'E', b'L', b'F']
+    };
+    if !ok {
+        return Err("更新包可执行文件头签名校验未通过".to_string());
+    }
+    Ok(())
+}
+
+/// Stream-download `url` to `dest` via exclusive `dest.<pid>.part`, verifying `Content-Length` & magic bytes before atomic rename.
 pub fn download<F>(url: &str, dest: &Path, mut progress_cb: Option<F>) -> Result<(), String>
 where
     F: FnMut(u64, Option<u64>),
 {
     let part = dest.with_file_name(format!(
-        "{}.part",
+        "{}.{}.part",
         dest.file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "TCER.update".to_string())
+            .unwrap_or_else(|| "TCER.update".to_string()),
+        std::process::id()
     ));
 
     let client = Client::builder()
@@ -303,7 +393,12 @@ where
         if let Some(parent) = part.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("创建下载目录失败：{e}"))?;
         }
-        let mut fh = File::create(&part).map_err(|e| format!("创建临时下载文件失败：{e}"))?;
+        let _ = fs::remove_file(&part);
+        let mut fh = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .map_err(|e| format!("创建临时下载文件失败：{e}"))?;
         let mut buf = [0u8; 32 * 1024];
         let mut done = 0u64;
         loop {
@@ -332,6 +427,7 @@ where
             return Err("下载内容为空".to_string());
         }
         fs::rename(&part, dest).map_err(|e| format!("原子替换下载包失败：{e}"))?;
+        verify_update_payload_magic(dest)?;
         Ok(())
     })();
 
@@ -347,6 +443,7 @@ pub fn apply_and_restart(new_binary: &Path) -> Result<(), String> {
     if !new_binary.is_file() {
         return Err(format!("更新文件不存在：{}", new_binary.display()));
     }
+    verify_update_payload_magic(new_binary)?;
     let exe = current_exe()?;
     let exe_name = exe
         .file_name()
@@ -371,22 +468,26 @@ pub fn apply_and_restart(new_binary: &Path) -> Result<(), String> {
 }
 
 pub fn build_windows_updater_bat(exe: &Path, new_binary: &Path) -> String {
-    let exe_s = exe.to_string_lossy().replace('%', "%%");
-    let new_s = new_binary.to_string_lossy().replace('%', "%%");
+    let exe_s = crate::parse_util::strip_windows_verbatim(&exe.to_string_lossy()).replace('%', "%%");
+    let new_s =
+        crate::parse_util::strip_windows_verbatim(&new_binary.to_string_lossy()).replace('%', "%%");
     format!(
         "@echo off\r\n\
-         setlocal\r\n\
+         setlocal DisableDelayedExpansion\r\n\
          chcp 65001 >nul 2>nul\r\n\
          set \"EXE={exe_s}\"\r\n\
          set \"NEW={new_s}\"\r\n\
+         set /A TRIES=0\r\n\
          :wait\r\n\
-         del \"%EXE%\" >nul 2>nul\r\n\
-         if exist \"%EXE%\" (\r\n\
-           ping -n 2 127.0.0.1 >nul\r\n\
-           goto wait\r\n\
-         )\r\n\
          move /Y \"%NEW%\" \"%EXE%\" >nul 2>nul\r\n\
+         if not exist \"%NEW%\" goto launched\r\n\
+         set /A TRIES+=1\r\n\
+         if %TRIES% GEQ 30 goto done\r\n\
+         ping -n 2 127.0.0.1 >nul\r\n\
+         goto wait\r\n\
+         :launched\r\n\
          start \"\" \"%EXE%\"\r\n\
+         :done\r\n\
          del \"%~f0\" >nul 2>nul\r\n"
     )
 }
@@ -398,13 +499,33 @@ fn windows_replace(exe: &Path, new_binary: &Path) -> Result<(), String> {
     let bat = parent.join("_tcer_updater.bat");
     let script = build_windows_updater_bat(exe, new_binary);
     fs::write(&bat, script.as_bytes()).map_err(|e| format!("写入更新脚本失败：{e}"))?;
-    Command::new("cmd")
-        .args(["/c", &bat.to_string_lossy()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("启动 Windows 更新脚本失败：{e}"))?;
+    let bat_clean = crate::parse_util::strip_windows_verbatim(&bat.to_string_lossy());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let comspec = std::env::var("COMSPEC")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "cmd.exe".to_string());
+        let mut c = Command::new(comspec);
+        c.raw_arg(format!("/d /v:off /s /c \"\"{bat_clean}\"\""));
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        c.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 Windows 更新脚本失败：{e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("cmd")
+            .args(["/d", "/v:off", "/c", &bat_clean])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("启动 Windows 更新脚本失败：{e}"))?;
+    }
     Ok(())
 }
 
@@ -422,7 +543,7 @@ fn mac_replace(exe: &Path, new_archive: &Path) -> Result<(), String> {
             .and_then(|p| p.parent())
             .and_then(|p| p.parent())
             .ok_or_else(|| "无法定位 macOS .app bundle 目录".to_string())?;
-        let extract_dir = std::env::temp_dir().join(format!(
+        let extract_dir = secure_staging_dir()?.join(format!(
             "tcer_mac_update_{}",
             std::process::id()
         ));
@@ -489,12 +610,18 @@ fn mac_replace(exe: &Path, new_archive: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    fs::copy(new_archive, exe).map_err(|e| format!("覆盖可执行文件失败：{e}"))?;
+    if new_archive.extension().and_then(|e| e.to_str()) == Some("zip") {
+        return Err("非 .app bundle 运行模式无法直接套用 .zip 更新包".to_string());
+    }
+
+    let tmp_target = exe.with_extension("new_bin");
+    fs::copy(new_archive, &tmp_target).map_err(|e| format!("复制可执行文件失败：{e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(exe, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&tmp_target, fs::Permissions::from_mode(0o755));
     }
+    fs::rename(&tmp_target, exe).map_err(|e| format!("原子覆盖可执行文件失败：{e}"))?;
     let _ = Command::new("xattr")
         .args(["-d", "com.apple.quarantine", &exe.to_string_lossy()])
         .stdout(Stdio::null())
@@ -542,6 +669,9 @@ mod tests {
         assert_eq!(parse_version(""), vec![0]);
 
         assert!(is_newer("v3.1.0", Some("3.0.0-alpha.1")));
+        assert!(is_newer("v3.0.0", Some("3.0.0-rc.1")));
+        assert!(!is_newer("v3.0.0-alpha.1", Some("3.0.0")));
+        assert!(is_newer("v3.0.0-rc.1", Some("3.0.0-alpha.2")));
         assert!(!is_newer("v3.0.0", Some("3.0.0")));
         assert!(is_newer("v1.2.1", Some("1.2")));
         assert!(!is_newer("v1.2.0", Some("1.2")));
@@ -567,6 +697,10 @@ mod tests {
                     download_url: "https://example.com/server".into(),
                 },
                 ReleaseAsset {
+                    name: "TCER-linux-x64.tar.gz".into(),
+                    download_url: "https://example.com/linux-tar".into(),
+                },
+                ReleaseAsset {
                     name: "TCER-windows-x64.exe".into(),
                     download_url: "https://example.com/win.exe".into(),
                 },
@@ -586,11 +720,15 @@ mod tests {
             asset_for_platform(&rel, "macos", "aarch64").unwrap().name,
             "TCER-macos-arm64.app.zip"
         );
+        assert!(asset_for_platform(&rel, "linux", "x86_64").is_none());
 
         let bat = build_windows_updater_bat(
-            Path::new(r"C:\Tools\%TCER%\TCER.exe"),
-            Path::new(r"C:\Tools\%TCER%\TCER.update.exe"),
+            Path::new(r"\\?\C:\R&D\%TCER%\TCER.exe"),
+            Path::new(r"\\?\C:\R&D\%TCER%\TCER.update.exe"),
         );
-        assert!(bat.contains(r#"set "EXE=C:\Tools\%%TCER%%\TCER.exe""#));
+        assert!(bat.contains(r#"set "EXE=C:\R&D\%%TCER%%\TCER.exe""#));
+        assert!(!bat.contains(r"\\?\"));
+        assert!(!bat.contains("del \"%EXE%\""));
+        assert!(bat.contains("move /Y \"%NEW%\" \"%EXE%\""));
     }
 }

@@ -529,7 +529,7 @@ fn claude_hash_of_cwd(cwd: &str) -> String {
 pub fn resolve_claude_key_to_cwd(key: &str) -> Option<String> {
     let bytes = key.as_bytes();
     let (drive, remainder) =
-        if bytes.len() >= 4 && bytes[0].is_ascii_alphabetic() && &key[1..3] == "--" {
+        if bytes.len() >= 4 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b"--" {
             (
                 format!("{}:\\", (bytes[0] as char).to_ascii_uppercase()),
                 &key[3..],
@@ -1395,21 +1395,24 @@ pub fn analyze_project(
             antigravity::discover_sessions_for_ref,
             antigravity::read_session_meta,
             |f| {
+                let main_wal = cache::sqlite_wal_signature(f);
                 let sub = sub_files_sig(&antigravity::subagent_dbs(f));
-                cache::get_or_compute(f, &format!("antigravity_scan:{sub}"), || {
+                cache::get_or_compute(f, &format!("antigravity_scan:{main_wal:?}:{sub}"), || {
                     antigravity::scan_usage_loc(f, None)
                 })
                 .0
             },
             Some(&|f: &Path| {
+                let main_wal = cache::sqlite_wal_signature(f);
                 let sub = sub_files_sig(&antigravity::subagent_dbs(f));
-                cache::get_or_compute(f, &format!("antigravity_usage:{sub}"), || {
+                cache::get_or_compute(f, &format!("antigravity_usage:{main_wal:?}:{sub}"), || {
                     antigravity::aggregate_usage(f, None)
                 })
             }),
             |f| {
+                let main_wal = cache::sqlite_wal_signature(f);
                 let sub = sub_files_sig(&antigravity::subagent_dbs(f));
-                cache::get_or_compute(f, &format!("antigravity_scan:{sub}"), || {
+                cache::get_or_compute(f, &format!("antigravity_scan:{main_wal:?}:{sub}"), || {
                     antigravity::scan_usage_loc(f, None)
                 })
                 .1
@@ -1434,7 +1437,12 @@ fn sub_files_sig(subs: &[PathBuf]) -> String {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let (mt, sz) = cache::stat_signature(sub).unwrap_or((0, 0));
-        parts.push(format!("{name}:{mt}:{sz}"));
+        if sub.extension().and_then(|e| e.to_str()) == Some("db") {
+            let wal = cache::sqlite_wal_signature(sub);
+            parts.push(format!("{name}:{mt}:{sz}:{wal:?}"));
+        } else {
+            parts.push(format!("{name}:{mt}:{sz}"));
+        }
     }
     parts.join(",")
 }
@@ -1503,7 +1511,12 @@ fn analyze_claude_project(
         }
         order
             .into_iter()
-            .filter_map(|k| map.remove(&k).map(|v| (k, v)))
+            .filter_map(|k| {
+                map.remove(&k).map(|mut v| {
+                    v.sort_by_key(|f| claude::is_subagent(f));
+                    (k, v)
+                })
+            })
             .collect()
     };
 
@@ -1544,12 +1557,14 @@ fn analyze_claude_project(
     }
 
     if since_ms.is_some() || until_ms.is_some() {
-        files.retain(|f| {
-            scan_memo
-                .get(f)
-                .is_some_and(|(u, _)| usage_overlaps_window(u, since_ms, until_ms))
+        groups.retain(|(_, gfiles)| {
+            let group_usages: Vec<&TokenUsage> = gfiles
+                .iter()
+                .filter_map(|f| scan_memo.get(f).map(|(u, _)| u))
+                .collect();
+            let gu = TokenUsage::merge_many(group_usages);
+            usage_overlaps_window(&gu, since_ms, until_ms)
         });
-        groups = build_groups(&files);
     }
 
     if let Some(sess_needle) = opts.session.filter(|s| !s.is_empty()) {
@@ -1901,6 +1916,8 @@ where
         None
     };
 
+    let n_subagents: usize = reports.iter().map(|r| r.subagent_count.max(0) as usize).sum();
+    let n_killed: i64 = reports.iter().map(|r| r.killed_subagent_count).sum();
     let agg = if opts.no_loc {
         mk_report(
             agg_meta,
@@ -1909,8 +1926,8 @@ where
             None,
             None,
             ctx,
-            0,
-            0,
+            n_subagents,
+            n_killed,
             Vec::new(),
             0,
             None,
@@ -1927,8 +1944,8 @@ where
             Some(agg_sloc.added),
             Some(agg_sloc.deleted),
             ctx,
-            0,
-            0,
+            n_subagents,
+            n_killed,
             Vec::new(),
             unseen,
             Some(&agg_sloc),
@@ -1937,8 +1954,6 @@ where
         )
     };
 
-    let n_subagents: usize = reports.iter().map(|r| r.subagent_count.max(0) as usize).sum();
-    let n_killed: i64 = reports.iter().map(|r| r.killed_subagent_count).sum();
     let n_sessions = reports.len();
     Ok(ProjectAnalysis {
         project_hash: pref.key.clone(),
@@ -2098,6 +2113,7 @@ fn analyze_opencode_project(
     } else {
         None
     };
+    let n_subagents: usize = reports.iter().map(|r| r.subagent_count.max(0) as usize).sum();
     let agg = if opts.no_loc {
         mk_report(
             agg_meta,
@@ -2106,7 +2122,7 @@ fn analyze_opencode_project(
             None,
             None,
             ctx,
-            0,
+            n_subagents,
             0,
             Vec::new(),
             0,
@@ -2124,7 +2140,7 @@ fn analyze_opencode_project(
             Some(agg_sloc.added),
             Some(agg_sloc.deleted),
             ctx,
-            0,
+            n_subagents,
             0,
             Vec::new(),
             unseen,
@@ -2134,7 +2150,6 @@ fn analyze_opencode_project(
         )
     };
 
-    let n_subagents: usize = reports.iter().map(|r| r.subagent_count.max(0) as usize).sum();
     let n_sessions = reports.len();
     Ok(ProjectAnalysis {
         project_hash: pref.key.clone(),
@@ -2305,6 +2320,7 @@ fn analyze_t3_project(
     } else {
         None
     };
+    let n_subagents: usize = reports.iter().map(|r| r.subagent_count.max(0) as usize).sum();
     let agg = if opts.no_loc {
         mk_report(
             agg_meta,
@@ -2313,7 +2329,7 @@ fn analyze_t3_project(
             None,
             None,
             ctx,
-            0,
+            n_subagents,
             0,
             Vec::new(),
             0,
@@ -2331,7 +2347,7 @@ fn analyze_t3_project(
             Some(agg_sloc.added),
             Some(agg_sloc.deleted),
             ctx,
-            0,
+            n_subagents,
             0,
             Vec::new(),
             unseen,
@@ -2341,7 +2357,6 @@ fn analyze_t3_project(
         )
     };
 
-    let n_subagents: usize = reports.iter().map(|r| r.subagent_count.max(0) as usize).sum();
     let n_sessions = reports.len();
     Ok(ProjectAnalysis {
         project_hash: pref.key.clone(),

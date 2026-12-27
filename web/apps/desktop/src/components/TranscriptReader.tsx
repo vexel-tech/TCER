@@ -352,11 +352,13 @@ export function TranscriptReader({
   path,
   sessionId,
   jumpToTurn,
+  jumpToFile,
 }: {
   source: string;
   path: string;
   sessionId: string | null;
   jumpToTurn?: number | null;
+  jumpToFile?: { filePath: string; turnZero: number; seq: number } | null;
 }) {
   const [bundle, setBundle] = useState<TranscriptBundleDto | null>(null);
   const [parentBundleCache, setParentBundleCache] =
@@ -402,11 +404,14 @@ export function TranscriptReader({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const requestedDiffsRef = useRef<Set<string>>(new Set());
   const latestSliceReqRef = useRef<number>(0);
+  const latestLoadReqRef = useRef<number>(0);
+  const pendingFileChipRef = useRef<string | null>(null);
 
   // Discover folded child subagents whenever the parent session changes
   useEffect(() => {
     let cancelled = false;
     setSelectedSubagentId(null);
+    setBundle(null);
     setParentBundleCache(null);
     setSubagents([]);
     desktopApi
@@ -437,6 +442,9 @@ export function TranscriptReader({
   // Load transcript whenever parent or selected subagent changes
   useEffect(() => {
     let cancelled = false;
+    const loadId = ++latestLoadReqRef.current;
+    // Invalidate any in-flight `refreshSlice` from the previous parent/subagent
+    latestSliceReqRef.current += 1;
     setLoading(true);
     setError(null);
     setTurnOverrides({});
@@ -444,7 +452,7 @@ export function TranscriptReader({
     setLazyTexts({});
     setLazyDiffs({});
     setInspectedTurnIdx(null);
-    setActiveFileChip(null);
+    setActiveFileChip(pendingFileChipRef.current);
     setOutlineFilter("all");
     requestedDiffsRef.current.clear();
     fileCycleMapRef.current = {};
@@ -459,12 +467,16 @@ export function TranscriptReader({
         showInjected: false,
       })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || loadId !== latestLoadReqRef.current) return;
         setBundle(res);
         if (!activeSubagent) {
           setParentBundleCache(res);
         }
         setRows(res.rows);
+        if (pendingFileChipRef.current) {
+          setActiveFileChip(pendingFileChipRef.current);
+          pendingFileChipRef.current = null;
+        }
         setView("all");
         setExpandAll(false);
         setShowInjected(Boolean(res.auto_show_injected));
@@ -478,10 +490,14 @@ export function TranscriptReader({
         }
       })
       .catch((err) => {
-        if (!cancelled) setError(String(err));
+        if (!cancelled && loadId === latestLoadReqRef.current) {
+          setError(String(err));
+        }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && loadId === latestLoadReqRef.current) {
+          setLoading(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -742,6 +758,9 @@ export function TranscriptReader({
       }
       if (targetRow >= 0) {
         virtualizer.scrollToIndex(targetRow, { align: "start" });
+        window.requestAnimationFrame(() => {
+          virtualizer.scrollToIndex(targetRow, { align: "start" });
+        });
       }
     },
     [rows, virtualizer],
@@ -755,6 +774,14 @@ export function TranscriptReader({
       setSelectedSubagentId(null);
     }
   }, [jumpToTurn]);
+
+  useEffect(() => {
+    if (!jumpToFile) return;
+    pendingFileChipRef.current = jumpToFile.filePath;
+    setActiveFileChip(jumpToFile.filePath);
+    pendingParentJumpRef.current = jumpToFile.turnZero;
+    setSelectedSubagentId(null);
+  }, [jumpToFile]);
 
   useEffect(() => {
     if (
@@ -888,7 +915,7 @@ export function TranscriptReader({
     return { totalAdded, totalRemoved, sorted };
   }, [bundle]);
 
-  if (loading) {
+  if (loading && !bundle && !parentBundleCache) {
     return (
       <div className="card" style={{ padding: 28, textAlign: "center" }}>
         正在解码会话转录与逐回合遥测 AST…
@@ -896,7 +923,7 @@ export function TranscriptReader({
     );
   }
 
-  if (error) {
+  if (error && !bundle) {
     return <EmptyState title="会话转录加载失败" description={error} />;
   }
 
@@ -2185,7 +2212,37 @@ export function TranscriptReader({
         )}
 
       {/* Paradigm 3: Cursor Composer / GitHub PR File-Tree Diff Review & Revision Scrubber */}
-      {view === "changes" && changesLayout === "filetree" ? (
+      {loading ? (
+        <div
+          className="card"
+          style={{
+            margin: 16,
+            padding: 28,
+            textAlign: "center",
+            color: "var(--fg-secondary)",
+          }}
+        >
+          正在切换执行体转录与逐回合遥测 AST…
+        </div>
+      ) : error ? (
+        <div style={{ padding: 20 }}>
+          <EmptyState
+            title="当前执行体转录加载失败"
+            description={error}
+            action={
+              selectedSubagentId !== null ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => setSelectedSubagentId(null)}
+                >
+                  返回父会话主干
+                </button>
+              ) : undefined
+            }
+          />
+        </div>
+      ) : view === "changes" && changesLayout === "filetree" ? (
         <FileTreeDiffReview
           bundle={bundle}
           activeFileHint={activeFileChip}

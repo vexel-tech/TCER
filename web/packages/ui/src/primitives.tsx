@@ -238,6 +238,81 @@ export function closeContextMenu(): void {
   }
 }
 
+/* ==========================================================================
+   Unified LIFO Overlay Keyboard Stack & Shared Role Labels
+   ========================================================================== */
+
+interface OverlayStackItem {
+  id: number;
+  getOnEscape: () => () => void;
+}
+
+let nextOverlayLayerId = 1;
+const activeOverlayStack: OverlayStackItem[] = [];
+let globalOverlayKeyListenerBound = false;
+
+function ensureGlobalOverlayEscapeListener(): void {
+  if (globalOverlayKeyListenerBound || typeof window === "undefined") return;
+  globalOverlayKeyListenerBound = true;
+  window.addEventListener(
+    "keydown",
+    (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || activeOverlayStack.length === 0) return;
+      const top = activeOverlayStack[activeOverlayStack.length - 1];
+      if (!top) return;
+      e.preventDefault();
+      e.stopPropagation();
+      top.getOnEscape()();
+    },
+    true,
+  );
+}
+
+export function hasActiveOverlay(): boolean {
+  return activeOverlayStack.length > 0;
+}
+
+export function useOverlayLayer(active: boolean, onEscape: () => void): void {
+  const cbRef = React.useRef(onEscape);
+  cbRef.current = onEscape;
+
+  useEffect(() => {
+    if (!active) return;
+    ensureGlobalOverlayEscapeListener();
+    const id = nextOverlayLayerId++;
+    activeOverlayStack.push({ id, getOnEscape: () => cbRef.current });
+    return () => {
+      const idx = activeOverlayStack.findIndex((item) => item.id === id);
+      if (idx >= 0) {
+        activeOverlayStack.splice(idx, 1);
+      }
+    };
+  }, [active]);
+}
+
+const ROLE_ZH_LABELS: Record<string, string> = {
+  eng: "程序",
+  pm: "产品",
+  prod: "制作人",
+  design: "策划",
+  designer: "设计",
+  ux: "交互",
+  qa: "测试",
+  art: "美术",
+  audio: "音频",
+  data: "数据",
+  ops: "运维",
+  mgmt: "管理",
+  other: "通用",
+};
+
+export function roleShortLabel(role?: unknown): string {
+  const raw = role === null || role === undefined ? "" : String(role).trim();
+  const k = raw.toLowerCase();
+  if (!k) return "通用";
+  return ROLE_ZH_LABELS[k] || raw || "通用";
+}
+
 export function ContextMenuHost() {
   const [menu, setMenu] = useState<ActiveContextMenuState | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -246,6 +321,8 @@ export function ContextMenuHost() {
     left: 0,
     top: 0,
   });
+
+  useOverlayLayer(Boolean(menu), () => setMenu(null));
 
   useEffect(() => {
     const onMenu = (st: ActiveContextMenuState | null) => {
@@ -285,18 +362,16 @@ export function ContextMenuHost() {
       .filter((idx) => idx >= 0);
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "ArrowDown" && actionableIndices.length > 0) {
         e.preventDefault();
         e.stopPropagation();
-        setMenu(null);
-      } else if (e.key === "ArrowDown" && actionableIndices.length > 0) {
-        e.preventDefault();
         const curPos = actionableIndices.indexOf(activeIndex);
         const nextPos =
           curPos < 0 ? 0 : (curPos + 1) % actionableIndices.length;
         setActiveIndex(actionableIndices[nextPos]);
       } else if (e.key === "ArrowUp" && actionableIndices.length > 0) {
         e.preventDefault();
+        e.stopPropagation();
         const curPos = actionableIndices.indexOf(activeIndex);
         const nextPos =
           curPos <= 0
@@ -307,6 +382,7 @@ export function ContextMenuHost() {
         const chosen = menu.items[activeIndex];
         if (chosen && chosen.kind !== "divider" && !chosen.disabled) {
           e.preventDefault();
+          e.stopPropagation();
           setMenu(null);
           chosen.onSelect();
         }
@@ -673,7 +749,11 @@ export function EmptyState({
           {description}
         </div>
       )}
-      {action}
+      {action && (
+        <div style={{ display: "flex", justifyContent: "center" }}>
+          {action}
+        </div>
+      )}
     </div>
   );
 }
@@ -693,17 +773,7 @@ export function Modal({
   footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  useOverlayLayer(open, onClose);
 
   if (!open) return null;
   return (
@@ -736,17 +806,7 @@ export function Drawer({
   onClose: () => void;
   children: React.ReactNode;
 }) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  useOverlayLayer(open, onClose);
 
   if (!open) return null;
   return (

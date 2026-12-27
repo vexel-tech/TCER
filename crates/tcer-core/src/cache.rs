@@ -103,11 +103,15 @@ pub fn is_disk_enabled() -> bool {
     DISK_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Drop all in-memory cached scan results.
+/// Drop all in-memory cached scan results and static directory/SQLite indexes.
 pub fn clear() {
     if let Ok(mut guard) = MEM_CACHE.lock() {
         guard.clear();
     }
+    crate::paths::reset_claude_roots_cache();
+    crate::paths::reset_peek_cwd_cache();
+    crate::readers::antigravity::reset_summaries_cache();
+    crate::readers::codex::reset_thread_index_cache();
 }
 
 /// Return `(entries, max_entries)` for diagnostics and tests.

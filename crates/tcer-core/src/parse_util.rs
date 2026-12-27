@@ -52,15 +52,42 @@ pub fn first_str<'a>(values: &[Option<&'a str>]) -> Option<&'a str> {
     values.iter().flatten().copied().find(|s| !s.is_empty())
 }
 
-/// True when `p` starts with a Windows drive prefix (`C:\...` / `C:/...` / `C:`).
+/// True when `id` is a safe single path component (non-empty, not `.` or `..`,
+/// contains no `/`, `\`, `:`, or NUL, and parses as a single `Component::Normal`).
+pub fn is_safe_single_component(id: &str) -> bool {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains(['/', '\\', ':', '\0'])
+    {
+        return false;
+    }
+    let mut comps = Path::new(id).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+/// Strip Windows verbatim prefix (`\\?\C:\...` -> `C:\...`, `\\?\UNC\srv\sh` -> `\\srv\sh`).
+pub fn strip_windows_verbatim(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix(r"\\?\UNC\").or_else(|| p.strip_prefix(r"\\?\unc\")) {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        p.to_string()
+    }
+}
+
+/// True when `p` starts with a Windows drive prefix (`C:\...` / `C:/...` / `C:` / `\\?\C:\...`).
 pub fn is_windows_path(p: &str) -> bool {
-    let b = p.as_bytes();
+    let stripped = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let b = stripped.as_bytes();
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 /// Python `ntpath.normpath` semantics for Windows drive paths (host-OS independent).
 fn norm_ntpath(p: &str) -> String {
-    let replaced = p.replace('/', "\\");
+    let clean = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let replaced = clean.replace('/', "\\");
     let drive = &replaced[..2];
     let rest = &replaced[2..];
     let rooted = rest.starts_with('\\');
@@ -182,10 +209,11 @@ pub fn normcase_path(p: &str) -> String {
     }
 }
 
-/// Host-OS-independent basename (`C:\repo\app` -> `app`, bare `C:\` -> `""`).
+/// Host-OS-independent basename (`C:\repo\app` -> `app`, bare `C:\` -> `""`, `src\lib.rs` -> `lib.rs`).
 pub fn basename_of(p: &str) -> String {
-    if is_windows_path(p) {
-        let normed = norm_ntpath(p);
+    let s = strip_windows_verbatim(p);
+    if is_windows_path(&s) {
+        let normed = norm_ntpath(&s);
         let rest = &normed[2..];
         let trimmed = rest.strip_prefix('\\').unwrap_or(rest);
         if trimmed.is_empty() {
@@ -193,8 +221,19 @@ pub fn basename_of(p: &str) -> String {
         } else {
             trimmed.rsplit('\\').next().unwrap_or("").to_string()
         }
+    } else if s.starts_with(r"\\") || (s.contains('\\') && !s.contains('/')) {
+        let trimmed = s.trim_end_matches('\\');
+        if let Some(unc_rest) = trimmed.strip_prefix(r"\\") {
+            let parts: Vec<&str> = unc_rest.split('\\').filter(|x| !x.is_empty()).collect();
+            // `\\server\share` is a UNC root; `\\server\share\dir` has basename `dir`
+            if parts.len() <= 2 {
+                return parts.get(1).copied().unwrap_or("").to_string();
+            }
+            return parts.last().copied().unwrap_or("").to_string();
+        }
+        trimmed.rsplit('\\').next().unwrap_or("").to_string()
     } else {
-        let normed = norm_posixpath(p);
+        let normed = norm_posixpath(&s);
         if normed == "/" || normed == "//" {
             String::new()
         } else {
@@ -221,15 +260,20 @@ mod tests {
     #[test]
     fn test_windows_and_posix_paths() {
         assert!(is_windows_path(r"C:\GitHub\TCER"));
+        assert!(is_windows_path(r"\\?\C:\GitHub\TCER"));
         assert!(is_windows_path("c:/github/tcer"));
         assert!(!is_windows_path("/home/user/TCER"));
 
         assert_eq!(norm_path(r"C:/GitHub//TCER\sub\.."), r"C:\GitHub\TCER");
+        assert_eq!(norm_path(r"\\?\C:\GitHub\TCER\"), r"C:\GitHub\TCER");
         assert_eq!(normcase_path("C:/GitHub/TCER/"), r"c:\github\tcer");
         assert_eq!(normcase_path(r"c:\github\TCER"), r"c:\github\tcer");
         assert_eq!(normalize_cwd(Some(r"c:\github\TCER\")).as_deref(), Some(r"C:\github\TCER"));
 
         assert_eq!(basename_of(r"C:\repo\app"), "app");
+        assert_eq!(basename_of(r"\\?\C:\repo\app\"), "app");
+        assert_eq!(basename_of(r"crates\tcer-core\src\lib.rs"), "lib.rs");
+        assert_eq!(basename_of(r"\\wsl$\Ubuntu\home\dev\TCER"), "TCER");
         assert_eq!(basename_of(r"C:\repo\app\"), "app");
         assert_eq!(basename_of(r"C:\"), "");
         assert_eq!(basename_of("/"), "");
@@ -239,6 +283,15 @@ mod tests {
         assert!(has_parent_dir(r"C:\repo"));
         assert!(!has_parent_dir("/"));
         assert!(has_parent_dir("/repo"));
+
+        assert!(is_safe_single_component("sess-42"));
+        assert!(is_safe_single_component("中文会话_01"));
+        assert!(!is_safe_single_component(""));
+        assert!(!is_safe_single_component("."));
+        assert!(!is_safe_single_component(".."));
+        assert!(!is_safe_single_component("../etc"));
+        assert!(!is_safe_single_component(r"..\etc"));
+        assert!(!is_safe_single_component("C:foo"));
     }
 
     #[test]

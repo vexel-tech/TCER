@@ -12,14 +12,18 @@
 //! 3. **Cooperative Cancellation**: Switching projects or sessions atomically flips the active
 //!    `AtomicBool` flag so background threads abort cleanly within milliseconds.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tauri::State;
 
 use tcer_core::analyze::{
@@ -66,7 +70,8 @@ pub struct DesktopState {
     pub loaded_transcript: Mutex<Option<Arc<Transcript>>>,
     pub cached_release: Mutex<Option<ReleaseInfo>>,
     pub cached_weekly: Mutex<Option<WeeklyAggregate>>,
-    pub cached_global_index: Mutex<Option<(u64, Arc<GlobalSearchIndex>)>>,
+    pub cached_global_index: Mutex<Option<(u64, Instant, Arc<GlobalSearchIndex>)>>,
+    pub global_index_build_lock: Mutex<()>,
 }
 
 impl Default for DesktopState {
@@ -79,6 +84,7 @@ impl Default for DesktopState {
             cached_release: Mutex::new(None),
             cached_weekly: Mutex::new(None),
             cached_global_index: Mutex::new(None),
+            global_index_build_lock: Mutex::new(()),
         }
     }
 }
@@ -619,6 +625,8 @@ pub struct PreparedOutboundRequestDto {
     pub estimated_tokens: usize,
     pub system_prompt: String,
     pub user_payload: String,
+    #[serde(default)]
+    pub payload_sha256: String,
     pub warnings: Vec<String>,
 }
 
@@ -644,6 +652,8 @@ pub struct UploadPreviewDto {
     pub session_count: usize,
     pub payload_bytes: usize,
     pub payload_preview: String,
+    #[serde(default)]
+    pub payload_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -654,6 +664,141 @@ pub struct UpdateCheckDto {
     pub rendered_notes: String,
     pub platform_asset_name: Option<String>,
     pub platform_asset_size: Option<u64>,
+}
+
+pub const SECRET_MASK: &str = "••••••••";
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn upload_payload_sha256(payload: &Value) -> String {
+    let mut cloned = payload.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        obj.remove("generated_at");
+    }
+    let canonical = serde_json::to_vec(&cloned).unwrap_or_default();
+    sha256_hex_bytes(&canonical)
+}
+
+fn mask_llm_prefs(mut p: prefs::llm::LlmPrefs) -> prefs::llm::LlmPrefs {
+    if !p.api_key.trim().is_empty() {
+        p.api_key = SECRET_MASK.to_string();
+    }
+    if !p.typesafe_key.trim().is_empty() {
+        p.typesafe_key = SECRET_MASK.to_string();
+    }
+    p
+}
+
+fn mask_upload_config(
+    mut c: prefs::upload_config::StoredUploadConfig,
+) -> prefs::upload_config::StoredUploadConfig {
+    if !c.auth_token.trim().is_empty() {
+        c.auth_token = SECRET_MASK.to_string();
+    }
+    c
+}
+
+fn mask_ui_prefs(mut m: Map<String, Value>) -> Map<String, Value> {
+    if let Some(Value::Object(up)) = m.get_mut("upload") {
+        if up
+            .get("auth_token")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            up.insert("auth_token".to_string(), Value::String(SECRET_MASK.to_string()));
+        }
+    }
+    m
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewTranscriptKey {
+    source: String,
+    path: String,
+    session_id: Option<String>,
+    compute_diff: bool,
+    mtime_ns: u128,
+    file_len: u64,
+    wal_mtime_ns: u128,
+    wal_len: u64,
+}
+
+const PREVIEW_TRANSCRIPT_CACHE_CAP: usize = 24;
+static PREVIEW_TRANSCRIPT_CACHE: Lazy<Mutex<VecDeque<(PreviewTranscriptKey, Arc<Transcript>)>>> =
+    Lazy::new(|| Mutex::new(VecDeque::with_capacity(PREVIEW_TRANSCRIPT_CACHE_CAP)));
+
+fn stat_sig(path: &Path) -> (u128, u64) {
+    let Ok(md) = fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime_ns = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (mtime_ns, md.len())
+}
+
+fn load_preview_transcript_cached(
+    source: &str,
+    path: &Path,
+    session_id: Option<&str>,
+    compute_diff: bool,
+) -> Result<Arc<Transcript>, String> {
+    let (mtime_ns, file_len) = stat_sig(path);
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let (wal_mtime_ns, wal_len) = stat_sig(&PathBuf::from(wal_os));
+    let key = PreviewTranscriptKey {
+        source: source.to_string(),
+        path: path.to_string_lossy().into_owned(),
+        session_id: session_id.map(ToString::to_string),
+        compute_diff,
+        mtime_ns,
+        file_len,
+        wal_mtime_ns,
+        wal_len,
+    };
+    if mtime_ns > 0 || wal_mtime_ns > 0 {
+        if let Ok(mut guard) = PREVIEW_TRANSCRIPT_CACHE.lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                let entry = guard.remove(pos).unwrap();
+                let tr = entry.1.clone();
+                guard.push_back(entry);
+                return Ok(tr);
+            }
+        }
+    }
+    let loaded = Arc::new(transcript::load_transcript(
+        source,
+        path,
+        session_id,
+        compute_diff,
+        true,
+        None,
+    )?);
+    if mtime_ns > 0 || wal_mtime_ns > 0 {
+        if let Ok(mut guard) = PREVIEW_TRANSCRIPT_CACHE.lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                guard.remove(pos);
+            }
+            if guard.len() >= PREVIEW_TRANSCRIPT_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back((key, loaded.clone()));
+        }
+    }
+    Ok(loaded)
 }
 
 // ---------------------------------------------------------------------------
@@ -2051,10 +2196,10 @@ pub fn bootstrap_bundle_inner() -> BootstrapBundleDto {
         native_sources,
         orchestration_sources,
         schema: metric_defs::schema_bundle(),
-        ui_prefs: prefs::ui::load(),
-        upload_config: prefs::upload_config::stored_config(),
+        ui_prefs: mask_ui_prefs(prefs::ui::load()),
+        upload_config: mask_upload_config(prefs::upload_config::stored_config()),
         upload_prefs: prefs::upload_prefs::load(),
-        llm_prefs: prefs::llm::load(),
+        llm_prefs: mask_llm_prefs(prefs::llm::load()),
         typesafe_usage: ts_usage,
         typesafe_cost_usd: ts_cost,
         hidden_entries: hidden_store::all_entries(),
@@ -2153,7 +2298,13 @@ pub fn compute_period_comparison(
     let prev_sessions = prev_reports.len();
     let prev_cost_usd: f64 = prev_reports.iter().map(|r| r.cost).sum();
     let prev_tokens: i64 = prev_reports.iter().map(|r| r.usage.total()).sum();
-    let prev_net_loc: i64 = prev_reports.iter().map(|r| r.net_loc.unwrap_or(0)).sum();
+    let prev_has_loc = prev_reports.iter().any(|r| r.net_loc.is_some());
+    let prev_net_loc: i64 = prev_reports.iter().filter_map(|r| r.net_loc).sum();
+    let prev_tcer_tok: i64 = prev_reports
+        .iter()
+        .filter(|r| r.net_loc.is_some())
+        .map(|r| r.usage.total())
+        .sum();
     let prev_in_total: i64 = prev_reports.iter().map(|r| r.usage.total_input()).sum();
     let prev_cr_total: i64 = prev_reports
         .iter()
@@ -2165,8 +2316,8 @@ pub fn compute_period_comparison(
         .map(|r| r.code_reworked.unwrap_or(0))
         .sum();
 
-    let prev_tcer = if prev_tokens > 0 {
-        Some((prev_net_loc as f64) / ((prev_tokens as f64) / 1_000_000.0))
+    let prev_tcer = if prev_has_loc && prev_tcer_tok > 0 {
+        Some((prev_net_loc as f64) / ((prev_tcer_tok as f64) / 1_000_000.0))
     } else {
         None
     };
@@ -2191,7 +2342,10 @@ pub fn compute_period_comparison(
 
     let cur_chr_pct = cur_agg.chr.map(|c| c * 100.0);
     let cost_delta_pct = pct_delta(cur_agg.cost, prev_cost_usd);
-    let net_loc_delta_pct = pct_delta(cur_agg.net_loc.unwrap_or(0) as f64, prev_net_loc as f64);
+    let net_loc_delta_pct = match (cur_agg.net_loc, prev_has_loc) {
+        (Some(cur_nl), true) => pct_delta(cur_nl as f64, prev_net_loc as f64),
+        _ => None,
+    };
     let tcer_delta_pct = match (cur_agg.tcer, prev_tcer) {
         (Some(c), Some(p)) => pct_delta(c, p),
         _ => None,
@@ -2336,6 +2490,10 @@ pub fn analyze_project_inner(
     )
     .map_err(|e| e.to_string())?;
 
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+
     let period_comparison = compute_period_comparison(
         std::slice::from_ref(&project_ref),
         &analysis.aggregate,
@@ -2421,6 +2579,9 @@ pub fn analyze_project_inner(
         period_comparison,
     };
 
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
     if let Ok(mut tr_guard) = state.loaded_transcript.lock() {
         *tr_guard = None;
     }
@@ -2507,6 +2668,9 @@ pub fn analyze_workspace_inner(
             Err(analyze::AnalyzeError::Cancelled) => return Err("cancelled".to_string()),
             Err(e) => last_err = Some(e.to_string()),
         }
+    }
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
     }
 
     if analyses.is_empty() {
@@ -2758,6 +2922,9 @@ pub fn analyze_workspace_inner(
         project_ref: Some(synth_ref),
     };
 
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
     if let Ok(mut tr_guard) = state.loaded_transcript.lock() {
         *tr_guard = None;
     }
@@ -3276,6 +3443,9 @@ pub fn load_session_transcript_inner(
     let cd_resume_powershell =
         transcript::cd_resume_command(tr.cwd.as_deref(), resume_cli.as_deref(), "powershell");
 
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
     let arc_tr = Arc::new(tr.clone());
     {
         let mut guard = state
@@ -3310,13 +3480,14 @@ pub fn peek_session_transcript_inner(
     session_id: Option<String>,
 ) -> Result<TranscriptBundleDto, String> {
     let p = PathBuf::from(path);
-    let tr = transcript::load_transcript(source, &p, session_id.as_deref(), true, true, None)?;
+    let tr_arc = load_preview_transcript_cached(source, &p, session_id.as_deref(), true)?;
+    let tr = tr_arc.as_ref();
     let auto_show_injected = !tr.turns.is_empty()
         && tr.turns.iter().all(|t| t.question.is_none())
         && tr.turns.iter().any(|t| !t.injected.is_empty());
     let turn_index = transcript::build_turn_index(&tr.turns);
-    let telemetries = transcript::compute_turn_telemetries(&tr);
-    let file_changes = transcript::summarize_file_changes(&tr);
+    let telemetries = transcript::compute_turn_telemetries(tr);
+    let file_changes = transcript::summarize_file_changes(tr);
     let rows = transcript::flatten_rows(
         &tr.turns,
         transcript::VIEW_ALL,
@@ -3335,7 +3506,7 @@ pub fn peek_session_transcript_inner(
         transcript::cd_resume_command(tr.cwd.as_deref(), resume_cli.as_deref(), "bash");
     let cd_resume_powershell =
         transcript::cd_resume_command(tr.cwd.as_deref(), resume_cli.as_deref(), "powershell");
-    let mut wire_tr = tr;
+    let mut wire_tr = tr.clone();
     wire_tr.messages = Vec::new();
     Ok(TranscriptBundleDto {
         transcript: wire_tr,
@@ -3351,6 +3522,23 @@ pub fn peek_session_transcript_inner(
     })
 }
 
+fn resolve_user_question_turn_idx(turns: &[transcript::Turn], one_based_user_turn: usize) -> Option<usize> {
+    if one_based_user_turn == 0 || turns.is_empty() {
+        return None;
+    }
+    let question_turn_indices: Vec<usize> = turns
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, t)| if t.question.is_some() { Some(idx) } else { None })
+        .collect();
+    if !question_turn_indices.is_empty() {
+        let clamped = (one_based_user_turn - 1).min(question_turn_indices.len() - 1);
+        Some(question_turn_indices[clamped])
+    } else {
+        Some((one_based_user_turn - 1).min(turns.len() - 1))
+    }
+}
+
 /// Fast, stateless preview extractor for the Raycast-style Dual-Pane `Ctrl+K` Spotlight right column.
 pub fn spotlight_preview_inner(
     source: &str,
@@ -3360,8 +3548,9 @@ pub fn spotlight_preview_inner(
     file_path: Option<String>,
 ) -> Result<SpotlightPreviewDto, String> {
     let p = PathBuf::from(path);
-    let tr = transcript::load_transcript(source, &p, session_id.as_deref(), false, true, None)?;
-    let file_changes = transcript::summarize_file_changes(&tr);
+    let tr_arc = load_preview_transcript_cached(source, &p, session_id.as_deref(), false)?;
+    let tr = tr_arc.as_ref();
+    let file_changes = transcript::summarize_file_changes(tr);
     let resume_cli = transcript::resume_command(
         &tr.source,
         tr.session_id.as_deref(),
@@ -3377,7 +3566,9 @@ pub fn spotlight_preview_inner(
         .map(|s| transcript::snippet(s.trim(), 220))
         .filter(|s| !s.is_empty());
 
-    let target_zero = turn_index.filter(|&u| u > 0).map(|u| u - 1);
+    let target_zero = turn_index
+        .filter(|&u| u > 0)
+        .and_then(|u| resolve_user_question_turn_idx(&tr.turns, u));
     let target_turn_prompt = target_zero
         .and_then(|ti| tr.turns.get(ti))
         .and_then(|t| t.question.as_ref())
@@ -3456,6 +3647,13 @@ pub fn spotlight_preview_inner(
         }
     }
 
+    let question_turns_cnt = tr.turns.iter().filter(|t| t.question.is_some()).count();
+    let effective_turn_count = if question_turns_cnt > 0 {
+        question_turns_cnt
+    } else {
+        tr.turns.len()
+    };
+
     let touched_files = file_changes
         .into_iter()
         .take(8)
@@ -3465,7 +3663,7 @@ pub fn spotlight_preview_inner(
     Ok(SpotlightPreviewDto {
         first_prompt,
         target_turn_prompt,
-        turn_count: tr.turns.len(),
+        turn_count: effective_turn_count,
         tool_calls,
         tool_errors,
         subagent_calls,
@@ -3491,14 +3689,13 @@ fn extract_transcript_first_prompt_and_role(
     path: &Path,
     session_id: Option<&str>,
 ) -> (Option<String>, Option<String>) {
-    let Ok(tr) = transcript::load_transcript(source, path, session_id, false, true, None) else {
+    let Ok(tr) = load_preview_transcript_cached(source, path, session_id, false) else {
         return (None, None);
     };
     let mut first_prompt: Option<String> = None;
-    for m in &tr.messages {
-        if m.role == "user" {
-            let txt = transcript::message_text(m);
-            let clean = txt.trim();
+    for t in &tr.turns {
+        if let Some(ref q) = t.question {
+            let clean = q.text.trim();
             if !clean.is_empty() {
                 let single_line = clean.lines().next().unwrap_or(clean).trim();
                 let preview = transcript::snippet(single_line, 96);
@@ -3509,7 +3706,24 @@ fn extract_transcript_first_prompt_and_role(
             }
         }
     }
-    let title = tr.title.filter(|t| !t.trim().is_empty());
+    if first_prompt.is_none() {
+        for m in &tr.messages {
+            if m.role == "user" {
+                let txt = transcript::message_text(m);
+                let stripped = tcer_core::user_input::strip_injections(&txt);
+                let clean = stripped.trim();
+                if !clean.is_empty() {
+                    let single_line = clean.lines().next().unwrap_or(clean).trim();
+                    let preview = transcript::snippet(single_line, 96);
+                    if !preview.is_empty() {
+                        first_prompt = Some(preview);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let title = tr.title.clone().filter(|t| !t.trim().is_empty());
     (title, first_prompt)
 }
 
@@ -3566,12 +3780,14 @@ fn parse_agent_type_from_preview(preview: &str) -> Option<String> {
     None
 }
 
-fn extract_agent_role_and_title_from_json(v: &Value) -> (Option<String>, Option<String>) {
+fn extract_agent_role_title_and_prompt_from_json(
+    v: &Value,
+) -> (Option<String>, Option<String>, Option<String>) {
     if let Some(arr) = v.get("Subagents").and_then(|x| x.as_array()) {
         if let Some(first) = arr.first() {
-            let (r, t) = extract_agent_role_and_title_from_json(first);
-            if r.is_some() || t.is_some() {
-                return (r, t);
+            let (r, t, p) = extract_agent_role_title_and_prompt_from_json(first);
+            if r.is_some() || t.is_some() || p.is_some() {
+                return (r, t, p);
             }
         }
     }
@@ -3588,13 +3804,16 @@ fn extract_agent_role_and_title_from_json(v: &Value) -> (Option<String>, Option<
     };
     let role = pick(&["subagent_type", "agent_type", "TypeName", "agent"]);
     let title = pick(&["description", "Role", "role", "title", "task", "prompt", "Prompt"]);
-    (role, title)
+    let prompt = pick(&["prompt", "Prompt", "task", "brief", "message", "description"]);
+    (role, title, prompt)
 }
 
 #[derive(Debug, Clone)]
 struct ParentAgentCallHint {
     role: Option<String>,
     title: String,
+    prompt: String,
+    call_ts: Option<i64>,
     parent_turn_index: usize,
     parent_step_id: String,
 }
@@ -3604,12 +3823,13 @@ fn extract_parent_agent_calls(
     path: &Path,
     session_id: Option<&str>,
 ) -> Vec<ParentAgentCallHint> {
-    let Ok(tr) = transcript::load_transcript(source, path, session_id, false, true, None) else {
+    let Ok(tr) = load_preview_transcript_cached(source, path, session_id, false) else {
         return Vec::new();
     };
     let mut calls = Vec::new();
     for (ti, t) in tr.turns.iter().enumerate() {
         let one_based_turn = ti + 1;
+        let turn_ts = tr.messages.get(t.first_message_index).and_then(|m| m.ts);
         for s in &t.steps {
             if let transcript::Step::Tool(ts_step) = s {
                 if let Some(ref c) = ts_step.call {
@@ -3619,6 +3839,11 @@ fn extract_parent_agent_calls(
                             "Agent" | "Task" | "invoke_subagent" | "delegate_task"
                         )
                     {
+                        let call_ts = tr
+                            .messages
+                            .get(ts_step.message_index)
+                            .and_then(|m| m.ts)
+                            .or(turn_ts);
                         let raw_input = if c.input_preview.chars().count() >= c.input_total_len {
                             Some(c.input_preview.clone())
                         } else {
@@ -3636,10 +3861,13 @@ fn extract_parent_agent_calls(
                             .filter(|a| !a.is_empty())
                         {
                             for item in arr {
-                                let (r, ttl) = extract_agent_role_and_title_from_json(item);
+                                let (r, ttl, prm) =
+                                    extract_agent_role_title_and_prompt_from_json(item);
                                 calls.push(ParentAgentCallHint {
                                     role: r,
                                     title: ttl.unwrap_or_default(),
+                                    prompt: prm.unwrap_or_default(),
+                                    call_ts,
                                     parent_turn_index: one_based_turn,
                                     parent_step_id: ts_step.id.clone(),
                                 });
@@ -3647,10 +3875,10 @@ fn extract_parent_agent_calls(
                             continue;
                         }
 
-                        let (json_role, json_title) = parsed_val
+                        let (json_role, json_title, json_prompt) = parsed_val
                             .as_ref()
-                            .map(extract_agent_role_and_title_from_json)
-                            .unwrap_or((None, None));
+                            .map(extract_agent_role_title_and_prompt_from_json)
+                            .unwrap_or((None, None, None));
 
                         let role = json_role
                             .or_else(|| {
@@ -3673,9 +3901,12 @@ fn extract_parent_agent_calls(
                                 }
                             })
                             .unwrap_or_default();
+                        let prompt = json_prompt.unwrap_or_else(|| title.clone());
                         calls.push(ParentAgentCallHint {
                             role,
                             title,
+                            prompt,
+                            call_ts,
                             parent_turn_index: one_based_turn,
                             parent_step_id: ts_step.id.clone(),
                         });
@@ -3685,6 +3916,117 @@ fn extract_parent_agent_calls(
         }
     }
     calls
+}
+
+fn norm_prompt_key(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn match_subagents_to_parent_calls(
+    entries: &mut [SubagentEntryDto],
+    parent_calls: &[ParentAgentCallHint],
+) {
+    if entries.is_empty() || parent_calls.is_empty() {
+        return;
+    }
+    let mut used = vec![false; parent_calls.len()];
+    let mut matched_call: Vec<Option<usize>> = vec![None; entries.len()];
+
+    // Pass 1: Match by prompt/title prefix similarity (+ optional timestamp plausibility)
+    for (ei, entry) in entries.iter().enumerate() {
+        let ep = entry
+            .prompt_preview
+            .as_deref()
+            .map(norm_prompt_key)
+            .unwrap_or_default();
+        if ep.chars().count() < 6 {
+            continue;
+        }
+        let ep_head: String = ep.chars().take(40).collect();
+        let mut best: Option<(i32, usize)> = None;
+        for (ci, call) in parent_calls.iter().enumerate() {
+            if used[ci] {
+                continue;
+            }
+            let cp = norm_prompt_key(&call.prompt);
+            let ct = norm_prompt_key(&call.title);
+            let cp_head: String = cp.chars().take(40).collect();
+            let prompt_match = (!cp_head.is_empty()
+                && (ep.starts_with(&cp_head) || cp.starts_with(&ep_head) || ep.contains(&cp_head)))
+                || (!ct.is_empty() && ct.chars().count() >= 6 && ep.contains(&ct));
+            if !prompt_match {
+                continue;
+            }
+            let mut score = 100i32;
+            if let (Some(st), Some(ct_ms)) = (entry.started_at, call.call_ts) {
+                let delta = st - ct_ms;
+                if (-5_000..=120_000).contains(&delta) {
+                    score += 40;
+                } else if delta < -30_000 {
+                    score -= 30;
+                }
+            }
+            if best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, ci));
+            }
+        }
+        if let Some((_, ci)) = best {
+            used[ci] = true;
+            matched_call[ei] = Some(ci);
+        }
+    }
+
+    // Pass 2: Pair remaining chronologically sorted subagents with remaining parent calls in time order
+    for (ei, entry) in entries.iter().enumerate() {
+        if matched_call[ei].is_some() {
+            continue;
+        }
+        let pick = parent_calls
+            .iter()
+            .enumerate()
+            .filter(|(ci, _)| !used[*ci])
+            .find(|(_, call)| match (entry.started_at, call.call_ts) {
+                (Some(st), Some(ct_ms)) => ct_ms <= st + 30_000,
+                _ => true,
+            })
+            .or_else(|| {
+                parent_calls
+                    .iter()
+                    .enumerate()
+                    .find(|(ci, _)| !used[*ci])
+            })
+            .map(|(ci, _)| ci);
+        if let Some(ci) = pick {
+            used[ci] = true;
+            matched_call[ei] = Some(ci);
+        }
+    }
+
+    for (ei, entry) in entries.iter_mut().enumerate() {
+        if let Some(ci) = matched_call[ei] {
+            let hint = &parent_calls[ci];
+            entry.parent_turn_index = Some(hint.parent_turn_index);
+            entry.parent_step_id = Some(hint.parent_step_id.clone());
+            if entry.agent_type.is_none() {
+                entry.agent_type = hint.role.clone();
+            }
+            let h_title = hint.title.trim();
+            if !h_title.is_empty()
+                && h_title != "Agent"
+                && h_title != "Task"
+                && !is_likely_raw_model_id(h_title)
+                && (entry.source == "claude"
+                    || entry.label.starts_with("子代理 #")
+                    || entry.label.starts_with("执行体 #")
+                    || entry.label.starts_with("子会话 #"))
+            {
+                entry.label = transcript::snippet(h_title, 52);
+            }
+        }
+    }
 }
 
 /// Discover and summarize all folded child subagent conversations belonging to a parent session
@@ -3715,40 +4057,36 @@ pub fn list_session_subagents_inner(
             let mut sub_files = Vec::new();
             collect_claude_subagents_recursive(&session_dir, &mut sub_files);
             sub_files.sort();
-            for (idx, sf) in sub_files.into_iter().enumerate() {
+            for sf in sub_files {
                 let (u, loc_opt) =
                     tcer_core::readers::claude::scan_session(&sf, true, true, true, None);
                 if u.total() == 0 && u.assistant_msgs == 0 {
                     continue;
                 }
+                let ord = entries.len() + 1;
                 let meta = tcer_core::readers::claude::read_session_meta(&sf);
-                let (tr_title, first_prompt) =
-                    extract_transcript_first_prompt_and_role("claude", &sf, meta.session_id.as_deref());
+                let (tr_title, first_prompt) = extract_transcript_first_prompt_and_role(
+                    "claude",
+                    &sf,
+                    meta.session_id.as_deref(),
+                );
                 let stem = sf
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("subagent")
                     .to_string();
-                let parent_hint = parent_calls.get(idx);
-                let agent_type = parent_hint.and_then(|h| h.role.clone());
-                let label = parent_hint
-                    .map(|h| h.title.clone())
-                    .filter(|t| {
-                        !t.is_empty()
-                            && t != "Agent"
-                            && t != "Task"
-                            && !is_likely_raw_model_id(t)
-                    })
-                    .or_else(|| meta.title.filter(|t| !is_likely_raw_model_id(t)))
+                let label = meta
+                    .title
+                    .filter(|t| !is_likely_raw_model_id(t))
                     .or_else(|| tr_title.filter(|t| !is_likely_raw_model_id(t)))
                     .or_else(|| first_prompt.clone())
-                    .unwrap_or_else(|| format!("子代理 #{} ({})", idx + 1, stem));
+                    .unwrap_or_else(|| format!("子代理 #{ord} ({stem})"));
                 let net_loc = loc_opt.map(|l| l.added - l.deleted).unwrap_or(0);
                 let tc_sum: i64 = u.tool_calls.values().sum();
                 entries.push(SubagentEntryDto {
                     id: stem.clone(),
                     label: transcript::snippet(&label, 52),
-                    agent_type,
+                    agent_type: None,
                     source: "claude".to_string(),
                     path: sf.to_string_lossy().into_owned(),
                     session_id: meta.session_id.or(Some(stem)),
@@ -3762,8 +4100,8 @@ pub fn list_session_subagents_inner(
                     duration_ms: u.session_duration_ms,
                     started_at: u.started_at,
                     ended_at: u.ended_at,
-                    parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
-                    parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
+                    parent_turn_index: None,
+                    parent_step_id: None,
                     is_killed: false,
                     prompt_preview: first_prompt,
                 });
@@ -3771,22 +4109,28 @@ pub fn list_session_subagents_inner(
         }
         "codex" => {
             let subs = tcer_core::readers::codex::folded_children(&p);
-            for (idx, sf) in subs.into_iter().enumerate() {
+            for sf in subs {
                 let u = tcer_core::readers::codex::aggregate_single(&sf);
                 if u.total() == 0 && u.assistant_msgs == 0 {
                     continue;
                 }
+                let ord = entries.len() + 1;
                 let loc = tcer_core::readers::codex::session_loc_full(&sf);
                 let meta = tcer_core::readers::codex::read_session_meta(&sf);
-                let (tr_title, first_prompt) =
-                    extract_transcript_first_prompt_and_role("codex", &sf, meta.session_id.as_deref());
-                let stem = meta.session_id.clone().unwrap_or_else(|| format!("codex-sub-{}", idx + 1));
-                let parent_hint = parent_calls.get(idx);
+                let (tr_title, first_prompt) = extract_transcript_first_prompt_and_role(
+                    "codex",
+                    &sf,
+                    meta.session_id.as_deref(),
+                );
+                let stem = meta
+                    .session_id
+                    .clone()
+                    .unwrap_or_else(|| format!("codex-sub-{ord}"));
                 let label = meta
                     .title
                     .or(tr_title)
                     .or_else(|| first_prompt.clone())
-                    .unwrap_or_else(|| format!("协作子线程 #{}", idx + 1));
+                    .unwrap_or_else(|| format!("协作子线程 #{ord}"));
                 let tc_sum: i64 = u.tool_calls.values().sum();
                 entries.push(SubagentEntryDto {
                     id: stem.clone(),
@@ -3805,8 +4149,8 @@ pub fn list_session_subagents_inner(
                     duration_ms: u.session_duration_ms,
                     started_at: u.started_at,
                     ended_at: u.ended_at,
-                    parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
-                    parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
+                    parent_turn_index: None,
+                    parent_step_id: None,
                     is_killed: false,
                     prompt_preview: first_prompt,
                 });
@@ -3814,11 +4158,12 @@ pub fn list_session_subagents_inner(
         }
         "omp" | "pi" => {
             let subs = tcer_core::readers::omp::subagent_files(&p);
-            for (idx, sf) in subs.into_iter().enumerate() {
+            for sf in subs {
                 let u = tcer_core::readers::omp::aggregate_single(&sf, true);
                 if u.total() == 0 && u.assistant_msgs == 0 {
                     continue;
                 }
+                let ord = entries.len() + 1;
                 let loc = tcer_core::readers::omp::session_loc_full(&sf);
                 let meta = if src == "pi" {
                     tcer_core::readers::pi::read_session_meta(&sf)
@@ -3832,17 +4177,16 @@ pub fn list_session_subagents_inner(
                     .and_then(|s| s.to_str())
                     .unwrap_or("sub")
                     .to_string();
-                let parent_hint = parent_calls.get(idx);
                 let label = meta
                     .title
                     .or(tr_title)
                     .or_else(|| first_prompt.clone())
-                    .unwrap_or_else(|| format!("子代理 #{} ({})", idx + 1, stem));
+                    .unwrap_or_else(|| format!("子代理 #{ord} ({stem})"));
                 let tc_sum: i64 = u.tool_calls.values().sum();
                 entries.push(SubagentEntryDto {
                     id: stem.clone(),
                     label: transcript::snippet(&label, 52),
-                    agent_type: parent_hint.and_then(|h| h.role.clone()),
+                    agent_type: None,
                     source: src.to_string(),
                     path: sf.to_string_lossy().into_owned(),
                     session_id: meta.session_id.or(Some(stem)),
@@ -3856,8 +4200,8 @@ pub fn list_session_subagents_inner(
                     duration_ms: u.session_duration_ms,
                     started_at: u.started_at,
                     ended_at: u.ended_at,
-                    parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
-                    parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
+                    parent_turn_index: None,
+                    parent_step_id: None,
                     is_killed: false,
                     prompt_preview: first_prompt,
                 });
@@ -3867,11 +4211,12 @@ pub fn list_session_subagents_inner(
             let subs = tcer_core::readers::antigravity::subagent_dbs(&p);
             let killed = tcer_core::readers::antigravity::killed_subagent_cids();
             let role_names = tcer_core::readers::antigravity::subagent_names(&p);
-            for (idx, sf) in subs.into_iter().enumerate() {
+            for (orig_idx, sf) in subs.into_iter().enumerate() {
                 let u = tcer_core::readers::antigravity::aggregate_single(&sf);
                 if u.total() == 0 && u.assistant_msgs == 0 {
                     continue;
                 }
+                let ord = entries.len() + 1;
                 let (loc, _) = tcer_core::readers::antigravity::session_loc_full(&sf, None);
                 let meta = tcer_core::readers::antigravity::read_session_meta(&sf);
                 let stem = sf
@@ -3882,17 +4227,13 @@ pub fn list_session_subagents_inner(
                 let is_killed = killed.contains(&stem);
                 let (_, first_prompt) =
                     extract_transcript_first_prompt_and_role("antigravity", &sf, Some(&stem));
-                let parent_hint = parent_calls.get(idx);
-                let agent_type = role_names
-                    .get(idx)
-                    .cloned()
-                    .or_else(|| parent_hint.and_then(|h| h.role.clone()));
+                let agent_type = role_names.get(orig_idx).cloned();
+                let short_stem: String = stem.chars().take(8).collect();
                 let label = meta
                     .title
-                    .or_else(|| parent_hint.map(|h| h.title.clone()).filter(|s| !s.is_empty()))
                     .or_else(|| agent_type.clone())
                     .or_else(|| first_prompt.clone())
-                    .unwrap_or_else(|| format!("执行体 #{} ({})", idx + 1, &stem[..stem.len().min(8)]));
+                    .unwrap_or_else(|| format!("执行体 #{ord} ({short_stem})"));
                 let tc_sum: i64 = u.tool_calls.values().sum();
                 entries.push(SubagentEntryDto {
                     id: stem.clone(),
@@ -3911,8 +4252,8 @@ pub fn list_session_subagents_inner(
                     duration_ms: u.session_duration_ms,
                     started_at: u.started_at,
                     ended_at: u.ended_at,
-                    parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
-                    parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
+                    parent_turn_index: None,
+                    parent_step_id: None,
                     is_killed,
                     prompt_preview: first_prompt,
                 });
@@ -3921,27 +4262,27 @@ pub fn list_session_subagents_inner(
         "opencode" => {
             if let Some(ref sid) = session_id.filter(|s| !s.is_empty()) {
                 let subs = tcer_core::readers::opencode::subagent_ids(&p, sid);
-                for (idx, cid) in subs.into_iter().enumerate() {
+                for cid in subs {
                     let Some(u) = tcer_core::readers::opencode::aggregate_single(&p, &cid, true) else {
                         continue;
                     };
                     if u.total() == 0 && u.assistant_msgs == 0 {
                         continue;
                     }
+                    let ord = entries.len() + 1;
                     let loc = tcer_core::readers::opencode::session_loc_full(&p, &cid);
                     let meta = tcer_core::readers::opencode::read_session_meta(&p, &cid);
                     let (_, first_prompt) =
                         extract_transcript_first_prompt_and_role("opencode", &p, Some(&cid));
-                    let parent_hint = parent_calls.get(idx);
                     let label = meta
                         .and_then(|m| m.title)
                         .or_else(|| first_prompt.clone())
-                        .unwrap_or_else(|| format!("子会话 #{}", idx + 1));
+                        .unwrap_or_else(|| format!("子会话 #{ord}"));
                     let tc_sum: i64 = u.tool_calls.values().sum();
                     entries.push(SubagentEntryDto {
                         id: cid.clone(),
                         label: transcript::snippet(&label, 52),
-                        agent_type: parent_hint.and_then(|h| h.role.clone()),
+                        agent_type: None,
                         source: "opencode".to_string(),
                         path: p.to_string_lossy().into_owned(),
                         session_id: Some(cid),
@@ -3955,8 +4296,8 @@ pub fn list_session_subagents_inner(
                         duration_ms: u.session_duration_ms,
                         started_at: u.started_at,
                         ended_at: u.ended_at,
-                        parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
-                        parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
+                        parent_turn_index: None,
+                        parent_step_id: None,
                         is_killed: false,
                         prompt_preview: first_prompt,
                     });
@@ -3966,19 +4307,22 @@ pub fn list_session_subagents_inner(
         "t3" => {
             if let Some(ref tid) = session_id.filter(|s| !s.is_empty()) {
                 let subs = tcer_core::readers::t3::subagent_ids(&p, tid);
-                for (idx, cid) in subs.into_iter().enumerate() {
+                for cid in subs {
                     let Some(u) = tcer_core::readers::t3::direct_usage_cached(&p, &cid, true) else {
                         continue;
                     };
+                    if u.total() == 0 && u.assistant_msgs == 0 {
+                        continue;
+                    }
+                    let ord = entries.len() + 1;
                     let loc = tcer_core::readers::t3::session_loc_full(&p, &cid);
                     let meta = tcer_core::readers::t3::read_session_meta(&p, &cid);
                     let (_, first_prompt) =
                         extract_transcript_first_prompt_and_role("t3", &p, Some(&cid));
-                    let parent_hint = parent_calls.get(idx);
                     let label = meta
                         .and_then(|m| m.title)
                         .or_else(|| first_prompt.clone())
-                        .unwrap_or_else(|| format!("委派子任务 #{}", idx + 1));
+                        .unwrap_or_else(|| format!("委派子任务 #{ord}"));
                     let tc_sum: i64 = u.tool_calls.values().sum();
                     entries.push(SubagentEntryDto {
                         id: cid.clone(),
@@ -3997,8 +4341,8 @@ pub fn list_session_subagents_inner(
                         duration_ms: u.session_duration_ms,
                         started_at: u.started_at,
                         ended_at: u.ended_at,
-                        parent_turn_index: parent_hint.map(|h| h.parent_turn_index),
-                        parent_step_id: parent_hint.map(|h| h.parent_step_id.clone()),
+                        parent_turn_index: None,
+                        parent_step_id: None,
                         is_killed: false,
                         prompt_preview: first_prompt,
                     });
@@ -4014,7 +4358,23 @@ pub fn list_session_subagents_inner(
             .cmp(&b.started_at.unwrap_or(i64::MAX))
             .then_with(|| a.id.cmp(&b.id))
     });
+    match_subagents_to_parent_calls(&mut entries, &parent_calls);
     entries
+}
+
+fn estimate_chars_tokens_cjk_aware(sample: &str, total_chars: usize) -> i64 {
+    if total_chars == 0 {
+        return 0;
+    }
+    let sample_chars = sample.chars().count();
+    if sample_chars == 0 {
+        return ((total_chars as f64) / 3.5).round() as i64;
+    }
+    let non_ascii = sample.chars().filter(|c| !c.is_ascii()).count();
+    let cjk_ratio = (non_ascii as f64) / (sample_chars as f64);
+    // ASCII code/logs average ~3.8 chars/tok; CJK natural prose averages ~1.5 chars/tok
+    let chars_per_tok = 3.8 * (1.0 - cjk_ratio) + 1.5 * cjk_ratio;
+    ((total_chars as f64) / chars_per_tok.max(1.2)).round() as i64
 }
 
 /// Deterministic single-session Context Bloat Anatomy: attributes fresh context expansion across
@@ -4025,8 +4385,9 @@ pub fn session_context_anatomy_inner(
     session_id: Option<String>,
 ) -> Result<ContextBloatAnatomyDto, String> {
     let p = PathBuf::from(path);
-    let tr = transcript::load_transcript(source, &p, session_id.as_deref(), true, true, None)?;
-    let telems = transcript::compute_turn_telemetries(&tr);
+    let tr_arc = load_preview_transcript_cached(source, &p, session_id.as_deref(), true)?;
+    let tr = tr_arc.as_ref();
+    let telems = transcript::compute_turn_telemetries(tr);
     let mut telem_by_turn: HashMap<usize, &TurnTelemetry> = HashMap::new();
     for tm in &telems {
         telem_by_turn.insert(tm.turn_index, tm);
@@ -4087,12 +4448,23 @@ pub fn session_context_anatomy_inner(
         let Some(ref call) = ts_step.call else {
             return;
         };
-        let in_len = call.input_total_len.max(call.input_preview.len());
-        let (out_len, lines) = ts_step
+        let in_len = call.input_total_len.max(call.input_preview.chars().count());
+        let (out_len, lines, out_preview) = ts_step
             .result
             .as_ref()
-            .map(|r| (r.total_len.max(r.preview.len()), r.line_count))
-            .unwrap_or((0, 0));
+            .map(|r| {
+                (
+                    r.total_len.max(r.preview.chars().count()),
+                    r.line_count,
+                    r.preview.as_str(),
+                )
+            })
+            .unwrap_or((0, 0, ""));
+        let sample_str = if !out_preview.is_empty() {
+            out_preview
+        } else {
+            call.input_preview.as_str()
+        };
         let raw_lower = call.raw_name.to_ascii_lowercase();
         let is_read = call.kind == "read"
             || matches!(
@@ -4119,7 +4491,7 @@ pub fn session_context_anatomy_inner(
         if is_read {
             let tot = out_len + in_len;
             *chars_file_read += tot;
-            let est = ((tot as f64) / 3.6).round() as i64;
+            let est = estimate_chars_tokens_cjk_aware(sample_str, tot);
             if est >= 180 {
                 candidates.push(RawCandidate {
                     turn_index: turn_idx,
@@ -4137,7 +4509,7 @@ pub fn session_context_anatomy_inner(
         } else if is_edit {
             let tot = in_len + out_len;
             *chars_code_edit += tot;
-            let est = ((tot as f64) / 3.6).round() as i64;
+            let est = estimate_chars_tokens_cjk_aware(sample_str, tot);
             if est >= 220 {
                 candidates.push(RawCandidate {
                     turn_index: turn_idx,
@@ -4155,7 +4527,7 @@ pub fn session_context_anatomy_inner(
         } else {
             let tot = out_len + in_len;
             *chars_tool_out += tot;
-            let est = ((tot as f64) / 3.6).round() as i64;
+            let est = estimate_chars_tokens_cjk_aware(sample_str, tot);
             if est >= 160 {
                 let (cat, adv) = if is_search {
                     (
@@ -4190,9 +4562,9 @@ pub fn session_context_anatomy_inner(
         let disp_turn = turn.index + 1;
 
         if let Some(ref q) = turn.question {
-            let q_len = q.text.len();
-            chars_prompt += q_len;
-            let est = ((q_len as f64) / 3.4).round() as i64;
+            let q_chars = q.text.chars().count();
+            chars_prompt += q_chars;
+            let est = estimate_chars_tokens_cjk_aware(&q.text, q_chars);
             if est >= 350 {
                 candidates.push(RawCandidate {
                     turn_index: disp_turn,
@@ -4200,7 +4572,7 @@ pub fn session_context_anatomy_inner(
                     category: "长提示词注入".to_string(),
                     title: format!("用户提问 U{disp_turn}"),
                     detail: transcript::snippet(q.text.trim(), 64),
-                    payload_chars: q_len,
+                    payload_chars: q_chars,
                     line_count: q.text.lines().count(),
                     est_tokens: est,
                     turn_cost_usd: turn_cost,
@@ -4209,11 +4581,11 @@ pub fn session_context_anatomy_inner(
             }
         }
         if let Some(ref f) = turn.final_reply {
-            chars_prompt += f.text.len();
+            chars_prompt += f.text.chars().count();
         }
         for &mi in &turn.injected {
             if let Some(msg) = tr.messages.get(mi) {
-                chars_prompt += transcript::message_text(msg).len();
+                chars_prompt += transcript::message_text(msg).chars().count();
             }
         }
 
@@ -4261,7 +4633,7 @@ pub fn session_context_anatomy_inner(
                     }
                 }
                 transcript::Step::Note(ns) => {
-                    chars_prompt += ns.text.len();
+                    chars_prompt += ns.text.chars().count();
                 }
                 _ => {}
             }
@@ -4278,7 +4650,7 @@ pub fn session_context_anatomy_inner(
     let calib_pool = if total_fresh_input_tokens > 0 {
         total_fresh_input_tokens as f64
     } else {
-        (total_chars as f64) / 3.6
+        (total_chars as f64) / 3.2
     };
     let categories: Vec<ContextCategoryShareDto> = raw_buckets
         .iter()
@@ -4335,7 +4707,32 @@ pub fn session_context_anatomy_inner(
     })
 }
 
+const GLOBAL_INDEX_TTL: Duration = Duration::from_secs(20);
+
 fn build_or_get_global_search_index(state: &DesktopState) -> Arc<GlobalSearchIndex> {
+    // Fast O(1) memory TTL check BEFORE scanning 7 sources on disk/SQLite on every keystroke
+    if let Ok(guard) = state.cached_global_index.lock() {
+        if let Some((_, built_at, ref idx_arc)) = *guard {
+            if Instant::now().duration_since(built_at) < GLOBAL_INDEX_TTL {
+                return idx_arc.clone();
+            }
+        }
+    }
+
+    // Singleflight lock so rapid keystrokes never spawn parallel full-machine scans
+    let _singleflight = state
+        .global_index_build_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    if let Ok(guard) = state.cached_global_index.lock() {
+        if let Some((_, built_at, ref idx_arc)) = *guard {
+            if Instant::now().duration_since(built_at) < GLOBAL_INDEX_TTL {
+                return idx_arc.clone();
+            }
+        }
+    }
+
     let all_entries: Vec<ProjectEntryDto> = list_projects_inner("all")
         .into_iter()
         .filter(|e| e.has_sessions)
@@ -4357,9 +4754,10 @@ fn build_or_get_global_search_index(state: &DesktopState) -> Arc<GlobalSearchInd
         }
     }
 
-    if let Ok(guard) = state.cached_global_index.lock() {
-        if let Some((cached_fp, ref idx_arc)) = *guard {
+    if let Ok(mut guard) = state.cached_global_index.lock() {
+        if let Some((cached_fp, ref mut built_at, ref idx_arc)) = *guard {
             if cached_fp == fp {
+                *built_at = Instant::now();
                 return idx_arc.clone();
             }
         }
@@ -4521,7 +4919,9 @@ fn build_or_get_global_search_index(state: &DesktopState) -> Arc<GlobalSearchInd
                 base,
             });
 
-            // Collect unique file paths touched in this session (first turn wins)
+            // Collect unique file paths touched in this session (first turn wins).
+            // Clamp folded subagent rebased user turns into parent session `1..=max_parent_user_turn`.
+            let max_parent_user_turn = (rep.usage.user_msgs.max(1)) as usize;
             let expanded_user_turns: Option<Vec<usize>> = {
                 let sum_calls: usize = rep
                     .usage
@@ -4532,7 +4932,7 @@ fn build_or_get_global_search_index(state: &DesktopState) -> Arc<GlobalSearchInd
                 if sum_calls == rep.usage.tool_ops.len() && sum_calls > 0 {
                     let mut v = Vec::with_capacity(sum_calls);
                     for ts in &rep.usage.turn_stats {
-                        let ut = ts.user_turn.unwrap_or(1).max(1) as usize;
+                        let ut = (ts.user_turn.unwrap_or(1).max(1) as usize).min(max_parent_user_turn);
                         for _ in 0..(ts.tool_calls.max(0) as usize) {
                             v.push(ut);
                         }
@@ -4542,41 +4942,72 @@ fn build_or_get_global_search_index(state: &DesktopState) -> Arc<GlobalSearchInd
                     None
                 }
             };
-            let mut seen_files: HashSet<String> = HashSet::new();
+            let is_edit_op = |tool_name: &str| -> bool {
+                matches!(
+                    tool_name.to_ascii_lowercase().as_str(),
+                    "write"
+                        | "edit"
+                        | "multiedit"
+                        | "notebookedit"
+                        | "patch"
+                        | "apply_patch"
+                        | "write_to_file"
+                        | "replace_file_content"
+                        | "multi_replace_file_content"
+                )
+            };
+            let mut file_slots: HashMap<String, (usize, bool)> = HashMap::new();
             for (op_idx, op) in rep.usage.tool_ops.iter().enumerate() {
                 let fp = op.path.trim();
-                if fp.is_empty() || seen_files.len() >= 24 {
+                if fp.is_empty() {
                     continue;
                 }
-                if seen_files.insert(fp.to_string()) {
-                    let user_turn = expanded_user_turns
-                        .as_ref()
-                        .and_then(|v| v.get(op_idx).copied())
-                        .or_else(|| {
-                            rep.usage
-                                .turn_stats
-                                .iter()
-                                .find(|ts| ts.turn == op.turn)
-                                .or_else(|| rep.usage.turn_stats.get(op.turn.max(0) as usize))
-                                .and_then(|ts| ts.user_turn)
-                                .map(|u| u.max(1) as usize)
-                        })
-                        .unwrap_or(1);
-                    files.push(GlobalFileHitDto {
-                        file_path: fp.to_string(),
-                        turn_index: user_turn,
-                        tool: op.tool.clone(),
-                        source: entry.project_ref.source.clone(),
-                        icon_key: entry.icon_key.clone(),
-                        plane: entry.plane,
-                        workspace_name: ws_name.clone(),
-                        project_ref: entry.project_ref.clone(),
-                        session_id: rep.meta.session_id.clone(),
-                        session_path: path_str.clone(),
-                        session_title: title.clone(),
-                        cost_usd: rep.cost,
-                    });
+                let raw_ut = expanded_user_turns
+                    .as_ref()
+                    .and_then(|v| v.get(op_idx).copied())
+                    .or_else(|| {
+                        rep.usage
+                            .turn_stats
+                            .iter()
+                            .find(|ts| ts.turn == op.turn)
+                            .or_else(|| rep.usage.turn_stats.get(op.turn.max(0) as usize))
+                            .and_then(|ts| ts.user_turn)
+                            .map(|u| u.max(1) as usize)
+                    })
+                    .unwrap_or(1);
+                let is_parent_op = raw_ut <= max_parent_user_turn;
+                let user_turn = raw_ut.clamp(1, max_parent_user_turn);
+                let op_edits = is_edit_op(&op.tool);
+
+                if let Some(&(slot_idx, prev_edited)) = file_slots.get(fp) {
+                    if !prev_edited && op_edits && is_parent_op {
+                        if let Some(existing) = files.get_mut(slot_idx) {
+                            existing.turn_index = user_turn;
+                            existing.tool = op.tool.clone();
+                        }
+                        file_slots.insert(fp.to_string(), (slot_idx, true));
+                    }
+                    continue;
                 }
+                if file_slots.len() >= 24 {
+                    continue;
+                }
+                let slot_idx = files.len();
+                file_slots.insert(fp.to_string(), (slot_idx, op_edits && is_parent_op));
+                files.push(GlobalFileHitDto {
+                    file_path: fp.to_string(),
+                    turn_index: user_turn,
+                    tool: op.tool.clone(),
+                    source: entry.project_ref.source.clone(),
+                    icon_key: entry.icon_key.clone(),
+                    plane: entry.plane,
+                    workspace_name: ws_name.clone(),
+                    project_ref: entry.project_ref.clone(),
+                    session_id: rep.meta.session_id.clone(),
+                    session_path: path_str.clone(),
+                    session_title: title.clone(),
+                    cost_usd: rep.cost,
+                });
             }
         }
     }
@@ -4589,7 +5020,7 @@ fn build_or_get_global_search_index(state: &DesktopState) -> Arc<GlobalSearchInd
         files,
     });
     if let Ok(mut guard) = state.cached_global_index.lock() {
-        *guard = Some((fp, built.clone()));
+        *guard = Some((fp, Instant::now(), built.clone()));
     }
     built
 }
@@ -4784,32 +5215,42 @@ pub fn export_report_inner(
             html,
         )
     } else {
-        let guard = state
-            .last_analysis
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let analysis = guard
-            .as_ref()
-            .ok_or_else(|| "请先选择并分析一个项目后再导出".to_string())?;
-        let raw_proj = analysis
-            .project_ref
-            .as_ref()
-            .map(|r| r.display_name.as_str())
-            .unwrap_or(&analysis.project_hash);
-        let proj_base = Path::new(raw_proj)
+        let (raw_proj, analysis_source, reports, aggregate, n_sessions, n_subagents) = {
+            let guard = state
+                .last_analysis
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let analysis = guard
+                .as_ref()
+                .ok_or_else(|| "请先选择并分析一个项目后再导出".to_string())?;
+            let raw_p = analysis
+                .project_ref
+                .as_ref()
+                .map(|r| r.display_name.clone())
+                .unwrap_or_else(|| analysis.project_hash.clone());
+            (
+                raw_p,
+                analysis.source.clone(),
+                analysis.reports.clone(),
+                analysis.aggregate.clone(),
+                analysis.n_sessions,
+                analysis.n_subagents,
+            )
+        };
+        let proj_base = Path::new(&raw_proj)
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(raw_proj);
+            .unwrap_or(&raw_proj);
         let mut distinct_srcs: Vec<&'static str> = Vec::new();
-        for r in &analysis.reports {
+        for r in &reports {
             let lbl = source_display_label(&r.meta.source);
             if !distinct_srcs.contains(&lbl) {
                 distinct_srcs.push(lbl);
             }
         }
         let proj_src_lbl: String = if distinct_srcs.len() <= 1 {
-            source_display_label(&analysis.source).to_string()
+            source_display_label(&analysis_source).to_string()
         } else if distinct_srcs.len() <= 3 {
             distinct_srcs.join(" / ")
         } else {
@@ -4824,8 +5265,7 @@ pub fn export_report_inner(
         match (kind, format) {
             ("session", "html") => {
                 let idx = session_index.unwrap_or(0);
-                let rep = analysis
-                    .reports
+                let rep = reports
                     .get(idx)
                     .ok_or_else(|| format!("未找到会话 #{idx}"))?;
                 let fname = transcript::export_filename(
@@ -4842,8 +5282,7 @@ pub fn export_report_inner(
             }
             ("session", "json") => {
                 let idx = session_index.unwrap_or(0);
-                let rep = analysis
-                    .reports
+                let rep = reports
                     .get(idx)
                     .ok_or_else(|| format!("未找到会话 #{idx}"))?;
                 let fname = transcript::export_filename(
@@ -4861,34 +5300,29 @@ pub fn export_report_inner(
                 format!("tcer-{proj_base}.html"),
                 "text/html; charset=utf-8".to_string(),
                 html_report::render_project_html(
-                    &analysis.reports,
-                    &analysis.aggregate,
+                    &reports,
+                    &aggregate,
                     proj_base,
                     &proj_src_lbl,
-                    Some(analysis.n_sessions),
-                    analysis.n_subagents,
+                    Some(n_sessions),
+                    n_subagents,
                     None,
                 ),
             ),
             (_, "csv") => (
                 format!("tcer-{proj_base}.csv"),
                 "text/csv; charset=utf-8".to_string(),
-                export::to_csv(&analysis.reports),
+                export::to_csv(&reports),
             ),
             (_, "json") => (
                 format!("tcer-{proj_base}.json"),
                 "application/json; charset=utf-8".to_string(),
-                export::to_json(&analysis.reports, &analysis.aggregate, analysis.n_sessions),
+                export::to_json(&reports, &aggregate, n_sessions),
             ),
             (_, "md") => (
                 format!("tcer-{proj_base}.md"),
                 "text/markdown; charset=utf-8".to_string(),
-                export::to_markdown(
-                    &analysis.reports,
-                    &analysis.aggregate,
-                    analysis.n_sessions,
-                    proj_base,
-                ),
+                export::to_markdown(&reports, &aggregate, n_sessions, proj_base),
             ),
             _ => return Err(format!("不支持的导出格式：{kind}/{format}")),
         }
@@ -4992,6 +5426,10 @@ pub fn execute_delete_inner(
     })
 }
 
+fn outbound_prompt_sha256(system_prompt: &str, user_payload: &str) -> String {
+    sha256_hex_bytes(format!("{system_prompt}\n---\n{user_payload}").as_bytes())
+}
+
 pub fn prepare_llm_request_inner(
     state: &DesktopState,
     task: &str,
@@ -5052,6 +5490,7 @@ pub fn prepare_llm_request_inner(
             }
             let estimated_tokens =
                 llm_prompts::estimate_tokens(&system_prompt) + llm_prompts::estimate_tokens(&user_payload);
+            let payload_sha256 = outbound_prompt_sha256(&system_prompt, &user_payload);
             Ok(PreparedOutboundRequestDto {
                 task: task.to_string(),
                 engine: "llm".to_string(),
@@ -5063,6 +5502,7 @@ pub fn prepare_llm_request_inner(
                 estimated_tokens,
                 system_prompt,
                 user_payload,
+                payload_sha256,
                 warnings,
             })
         }
@@ -5086,17 +5526,30 @@ pub fn prepare_llm_request_inner(
                 dlg_ref,
                 Some(&singularities),
             );
+            let (s2_state, s2_questions) = llm_prompts::build_jev_pass2_autopsy_payload(
+                &report,
+                &derived,
+                &json!({}),
+                dlg_ref,
+                Some(&singularities),
+            );
             let endpoint_url = typesafe_client::evaluate_url(&cfg.typesafe_base_url);
             if cfg.typesafe_key.trim().is_empty() {
                 warnings.push("尚未配置 TypeSafe API Key，无法执行 Jev 双阶段校验。".to_string());
             }
+            let system_prompt =
+                "TypeSafe System One (/v1/systemone) 两阶段概率评估（阶段一状态评估 + 阶段二奇点窗口复核）"
+                    .to_string();
             let payload_json = serde_json::to_string_pretty(&json!({
                 "pass1_state": s1_state,
                 "pass1_questions": s1_questions,
+                "pass2_candidate_state": s2_state,
+                "pass2_candidate_questions": s2_questions,
                 "DetectedSingularities": singularities.len(),
             }))
             .unwrap_or_default();
             let estimated_tokens = llm_prompts::estimate_tokens(&payload_json);
+            let payload_sha256 = outbound_prompt_sha256(&system_prompt, &payload_json);
             Ok(PreparedOutboundRequestDto {
                 task: task.to_string(),
                 engine: "typesafe".to_string(),
@@ -5106,20 +5559,24 @@ pub fn prepare_llm_request_inner(
                 scope_summary,
                 dialog_detail: detail,
                 estimated_tokens,
-                system_prompt: "TypeSafe System One (/v1/systemone) 两阶段概率评估（阶段一状态评估 + 阶段二转折点复核）".to_string(),
+                system_prompt,
                 user_payload: payload_json,
+                payload_sha256,
                 warnings,
             })
         }
         "weekly" => {
-            let guard = state
-                .cached_weekly
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let agg = guard
-                .as_ref()
-                .ok_or_else(|| "请先生成离线周报数据，再发起 LLM 周报润色".to_string())?;
-            let (system_prompt, user_payload) = weekly::build_weekly_prompt_payload(agg);
+            let agg = {
+                let guard = state
+                    .cached_weekly
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .cloned()
+                    .ok_or_else(|| "请先生成离线周报数据，再发起 LLM 周报润色".to_string())?
+            };
+            let (system_prompt, user_payload) = weekly::build_weekly_prompt_payload(&agg);
             let endpoint_url = llm_client::chat_url(&cfg.base_url)
                 .unwrap_or_else(|_| "（未配置 LLM base_url）".to_string());
             if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
@@ -5127,6 +5584,7 @@ pub fn prepare_llm_request_inner(
             }
             let estimated_tokens =
                 llm_prompts::estimate_tokens(&system_prompt) + llm_prompts::estimate_tokens(&user_payload);
+            let payload_sha256 = outbound_prompt_sha256(&system_prompt, &user_payload);
             Ok(PreparedOutboundRequestDto {
                 task: task.to_string(),
                 engine: "llm".to_string(),
@@ -5138,6 +5596,7 @@ pub fn prepare_llm_request_inner(
                 estimated_tokens,
                 system_prompt,
                 user_payload,
+                payload_sha256,
                 warnings,
             })
         }
@@ -5156,12 +5615,14 @@ pub fn prepare_llm_request_inner(
             if cfg.typesafe_key.trim().is_empty() {
                 warnings.push("尚未配置 TypeSafe API Key。".to_string());
             }
+            let system_prompt = "TypeSafe Jev 术语边界与误解歧义扫描".to_string();
             let user_payload = serde_json::to_string_pretty(&json!({
                 "state": st,
                 "questions": qs,
             }))
             .unwrap_or_default();
             let estimated_tokens = llm_prompts::estimate_tokens(&user_payload);
+            let payload_sha256 = outbound_prompt_sha256(&system_prompt, &user_payload);
             Ok(PreparedOutboundRequestDto {
                 task: task.to_string(),
                 engine: "typesafe".to_string(),
@@ -5171,8 +5632,9 @@ pub fn prepare_llm_request_inner(
                 scope_summary: "待检文本+命中术语定义".to_string(),
                 dialog_detail: detail,
                 estimated_tokens,
-                system_prompt: "TypeSafe Jev 术语边界与误解歧义扫描".to_string(),
+                system_prompt,
                 user_payload,
+                payload_sha256,
                 warnings,
             })
         }
@@ -5195,12 +5657,14 @@ pub fn prepare_llm_request_inner(
             if cfg.typesafe_key.trim().is_empty() {
                 warnings.push("尚未配置 TypeSafe API Key。".to_string());
             }
+            let system_prompt = "TypeSafe Jev 反向概念查词".to_string();
             let user_payload = serde_json::to_string_pretty(&json!({
                 "state": st,
                 "questions": qs,
             }))
             .unwrap_or_default();
             let estimated_tokens = llm_prompts::estimate_tokens(&user_payload);
+            let payload_sha256 = outbound_prompt_sha256(&system_prompt, &user_payload);
             Ok(PreparedOutboundRequestDto {
                 task: task.to_string(),
                 engine: "typesafe".to_string(),
@@ -5210,8 +5674,9 @@ pub fn prepare_llm_request_inner(
                 scope_summary: "查询描述+术语库活跃词条".to_string(),
                 dialog_detail: detail,
                 estimated_tokens,
-                system_prompt: "TypeSafe Jev 反向概念查词".to_string(),
+                system_prompt,
                 user_payload,
+                payload_sha256,
                 warnings,
             })
         }
@@ -5222,6 +5687,7 @@ pub fn prepare_llm_request_inner(
 pub fn execute_confirmed_llm_inner(
     state: &DesktopState,
     confirmed: bool,
+    expected_sha256: Option<String>,
     task: &str,
     session_index: Option<usize>,
     scopes_override: Option<Vec<String>>,
@@ -5243,6 +5709,18 @@ pub fn execute_confirmed_llm_inner(
         dialog_detail_override,
         input_text.clone(),
     )?;
+    if let Some(exp) = expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if exp != prepared.payload_sha256 {
+            return Err(
+                "安全门禁拦截：外发载荷摘要与预览不一致（会话数据已变动），请重新预览确认后再发送"
+                    .to_string(),
+            );
+        }
+    }
     let cfg = prefs::llm::load();
 
     let now_ms = std::time::SystemTime::now()
@@ -5734,30 +6212,66 @@ pub async fn collect_artifacts_cmd() -> Result<Vec<Artifact>, String> {
         .map_err(|e| e.to_string())
 }
 
+pub fn read_artifact_preview_inner(
+    path: &str,
+    max_bytes: Option<usize>,
+) -> Result<String, String> {
+    let canon = fs::canonicalize(Path::new(path))
+        .map_err(|_| format!("产物文件不存在：{path}"))?;
+    if !canon.is_file() {
+        return Err(format!("产物文件不存在：{path}"));
+    }
+
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    for root in tcer_core::paths::antigravity_roots() {
+        allowed_roots.push(root.join("brain"));
+        allowed_roots.push(root.join("scratch").join("teamwork"));
+    }
+    for root in tcer_core::paths::claude_config_dirs() {
+        allowed_roots.push(root.join("plans"));
+        allowed_roots.push(root.join("file-history"));
+    }
+
+    let in_allowed_root = allowed_roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok())
+        .any(|cr| canon.starts_with(&cr))
+        || artifacts::collect(None)
+            .into_iter()
+            .filter_map(|a| fs::canonicalize(&a.path).ok())
+            .any(|ap| canon == ap || canon.starts_with(&ap));
+
+    if !in_allowed_root {
+        return Err("安全拦截：禁止读取已知会话产物根目录以外的文件".to_string());
+    }
+
+    let cap = max_bytes.unwrap_or(256 * 1024).clamp(1024, 1024 * 1024);
+    let total_len = fs::metadata(&canon).map(|m| m.len()).unwrap_or(0);
+    let f = fs::File::open(&canon).map_err(|e| format!("读取产物失败：{e}"))?;
+    let mut buf = Vec::with_capacity((total_len as usize).min(cap).min(65536));
+    f.take((cap as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取产物失败：{e}"))?;
+    let truncated = buf.len() > cap || total_len > (cap as u64);
+    let slice = if buf.len() > cap { &buf[..cap] } else { &buf[..] };
+    let mut text = String::from_utf8_lossy(slice).into_owned();
+    if truncated {
+        text.push_str(&format!(
+            "\n\n…（已截断，完整文件共 {} 字节）",
+            total_len.max(buf.len() as u64)
+        ));
+    }
+    Ok(text)
+}
+
 #[tauri::command]
 pub async fn read_artifact_preview_cmd(
     path: String,
     max_bytes: Option<usize>,
 ) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
-        let p = Path::new(&path);
-        if !p.is_file() {
-            return Err(format!("产物文件不存在：{path}"));
-        }
-        let cap = max_bytes.unwrap_or(256 * 1024);
-        let raw = fs::read(p).map_err(|e| format!("读取产物失败：{e}"))?;
-        let slice = if raw.len() > cap { &raw[..cap] } else { &raw[..] };
-        let mut text = String::from_utf8_lossy(slice).into_owned();
-        if raw.len() > cap {
-            text.push_str(&format!(
-                "\n\n…（已截断，完整文件共 {} 字节）",
-                raw.len()
-            ));
-        }
-        Ok(text)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || read_artifact_preview_inner(&path, max_bytes))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -5999,14 +6513,42 @@ pub async fn scan_text_terms_cmd(
     .map_err(|e| e.to_string())
 }
 
+pub fn save_llm_config_inner(mut cfg: prefs::llm::LlmPrefs) -> Result<prefs::llm::LlmPrefs, String> {
+    let cur = prefs::llm::load();
+    if cfg.api_key.trim() == SECRET_MASK {
+        cfg.api_key = cur.api_key;
+    }
+    if cfg.typesafe_key.trim() == SECRET_MASK {
+        cfg.typesafe_key = cur.typesafe_key;
+    }
+    prefs::llm::save(&cfg).map_err(|e| format!("保存 LLM 配置失败：{e}"))?;
+    Ok(mask_llm_prefs(prefs::llm::load()))
+}
+
 #[tauri::command]
 pub async fn save_llm_config_cmd(cfg: prefs::llm::LlmPrefs) -> Result<prefs::llm::LlmPrefs, String> {
-    tokio::task::spawn_blocking(move || {
-        prefs::llm::save(&cfg).map_err(|e| format!("保存 LLM 配置失败：{e}"))?;
-        Ok(prefs::llm::load())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || save_llm_config_inner(cfg))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+pub fn test_llm_connection_inner(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<String, String> {
+    let saved = prefs::llm::load();
+    let effective_key = if api_key.trim() == SECRET_MASK {
+        saved.api_key.trim()
+    } else {
+        api_key.trim()
+    };
+    let key_opt = if effective_key.is_empty() {
+        None
+    } else {
+        Some(effective_key)
+    };
+    llm_client::test_connection(base_url, key_opt, model, 20).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -6015,16 +6557,9 @@ pub async fn test_llm_connection_cmd(
     api_key: String,
     model: String,
 ) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
-        let key_opt = if api_key.trim().is_empty() {
-            None
-        } else {
-            Some(api_key.trim())
-        };
-        llm_client::test_connection(&base_url, key_opt, &model, 20).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || test_llm_connection_inner(&base_url, &api_key, &model))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -6055,6 +6590,7 @@ pub async fn prepare_llm_request_cmd(
 pub async fn execute_confirmed_llm_cmd(
     state: State<'_, Arc<DesktopState>>,
     confirmed: bool,
+    expected_sha256: Option<String>,
     task: String,
     session_index: Option<usize>,
     scopes_override: Option<Vec<String>>,
@@ -6066,6 +6602,7 @@ pub async fn execute_confirmed_llm_cmd(
         execute_confirmed_llm_inner(
             &st,
             confirmed,
+            expected_sha256,
             &task,
             session_index,
             scopes_override,
@@ -6104,6 +6641,30 @@ pub async fn clear_typesafe_cache_cmd() -> Result<bool, String> {
     .map_err(|e| e.to_string())
 }
 
+pub fn save_upload_config_inner(
+    url: &str,
+    auth_token: &str,
+    detail: bool,
+    auto_upload: bool,
+    semantic_consent: bool,
+) -> prefs::upload_config::StoredUploadConfig {
+    let cur = prefs::upload_config::stored_config();
+    let effective_tok = if auth_token.trim() == SECRET_MASK {
+        cur.auth_token.as_str()
+    } else {
+        auth_token
+    };
+    prefs::upload_config::save(
+        url,
+        effective_tok,
+        detail,
+        auto_upload,
+        None,
+        Some(semantic_consent),
+    );
+    mask_upload_config(prefs::upload_config::stored_config())
+}
+
 #[tauri::command]
 pub async fn save_upload_config_cmd(
     url: String,
@@ -6113,15 +6674,7 @@ pub async fn save_upload_config_cmd(
     semantic_consent: bool,
 ) -> Result<prefs::upload_config::StoredUploadConfig, String> {
     tokio::task::spawn_blocking(move || {
-        prefs::upload_config::save(
-            &url,
-            &auth_token,
-            detail,
-            auto_upload,
-            None,
-            Some(semantic_consent),
-        );
-        prefs::upload_config::stored_config()
+        save_upload_config_inner(&url, &auth_token, detail, auto_upload, semantic_consent)
     })
     .await
     .map_err(|e| e.to_string())
@@ -6152,66 +6705,192 @@ pub async fn login_upload_server_cmd(
     .map_err(|e| e.to_string())?
 }
 
+fn resolve_effective_upload_token(
+    token_override: Option<String>,
+    stored: &prefs::upload_config::StoredUploadConfig,
+) -> Option<String> {
+    token_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != SECRET_MASK)
+        .or_else(|| {
+            let st = stored.auth_token.trim();
+            if st.is_empty() || st == SECRET_MASK {
+                None
+            } else {
+                Some(st.to_string())
+            }
+        })
+}
+
+pub fn preview_upload_payload_inner(
+    state: &DesktopState,
+    token: Option<String>,
+    detail: Option<bool>,
+    semantic_consent: Option<bool>,
+) -> Result<UploadPreviewDto, String> {
+    let cfg = prefs::upload_config::stored_config();
+    let (agg, reports, n_sessions, project_name) = {
+        let guard = state.last_analysis.lock().unwrap_or_else(|e| e.into_inner());
+        let analysis = guard
+            .as_ref()
+            .ok_or_else(|| "请先选择并分析要上传的项目".to_string())?;
+        let pname = analysis
+            .project_ref
+            .as_ref()
+            .map(|r| r.display_name.clone())
+            .unwrap_or_else(|| analysis.project_hash.clone());
+        (
+            analysis.aggregate.clone(),
+            analysis.reports.clone(),
+            analysis.n_sessions,
+            pname,
+        )
+    };
+    let eff_tok = resolve_effective_upload_token(token, &cfg);
+    let is_anon = eff_tok.is_none();
+    let use_detail = detail.unwrap_or(cfg.detail);
+    let use_sem = semantic_consent.unwrap_or(cfg.semantic_consent) && !is_anon;
+    let seed = upload_client::anon_seed();
+    let user_arg = if is_anon { Some(seed.as_str()) } else { None };
+    let user_label = if is_anon {
+        upload_client::anon_label(Some(&seed))
+    } else {
+        "已登录团队成员（服务端绑定）".to_string()
+    };
+    let payload = upload_client::build_payload(
+        &agg,
+        &reports,
+        n_sessions,
+        &project_name,
+        user_arg,
+        is_anon,
+        use_detail,
+        use_sem,
+    );
+    let payload_sha256 = upload_payload_sha256(&payload);
+    let pretty = serde_json::to_string_pretty(&payload).unwrap_or_default();
+    let bytes = pretty.len();
+    let preview = if pretty.chars().count() > 4000 {
+        let mut s: String = pretty.chars().take(4000).collect();
+        s.push_str("\n…（预览已截断）");
+        s
+    } else {
+        pretty
+    };
+    Ok(UploadPreviewDto {
+        server_url: cfg.url.clone(),
+        has_auth_token: !is_anon,
+        detail: use_detail,
+        semantic_consent: use_sem,
+        user_label,
+        project_name,
+        session_count: n_sessions,
+        payload_bytes: bytes,
+        payload_preview: preview,
+        payload_sha256,
+    })
+}
+
 #[tauri::command]
 pub async fn preview_upload_payload_cmd(
     state: State<'_, Arc<DesktopState>>,
+    token: Option<String>,
     detail: Option<bool>,
     semantic_consent: Option<bool>,
 ) -> Result<UploadPreviewDto, String> {
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        let cfg = prefs::upload_config::stored_config();
-        let guard = st.last_analysis.lock().unwrap_or_else(|e| e.into_inner());
-        let analysis = guard
-            .as_ref()
-            .ok_or_else(|| "请先选择并分析要上传的项目".to_string())?;
-        let use_detail = detail.unwrap_or(cfg.detail);
-        let use_sem = semantic_consent.unwrap_or(cfg.semantic_consent);
-        let project_name = analysis
-            .project_ref
-            .as_ref()
-            .map(|r| r.display_name.as_str())
-            .unwrap_or(&analysis.project_hash);
-        let seed = upload_client::anon_seed();
-        let user_label = upload_client::anon_label(Some(&seed));
-        let payload = upload_client::build_payload(
-            &analysis.aggregate,
-            &analysis.reports,
-            analysis.n_sessions,
-            project_name,
-            Some(&seed),
-            true,
-            use_detail,
-            use_sem,
-        );
-        let pretty = serde_json::to_string_pretty(&payload).unwrap_or_default();
-        let bytes = pretty.len();
-        let preview = if pretty.chars().count() > 4000 {
-            let mut s: String = pretty.chars().take(4000).collect();
-            s.push_str("\n…（预览已截断）");
-            s
-        } else {
-            pretty
-        };
-        Ok(UploadPreviewDto {
-            server_url: cfg.url.clone(),
-            has_auth_token: !cfg.auth_token.is_empty(),
-            detail: use_detail,
-            semantic_consent: use_sem,
-            user_label,
-            project_name: project_name.to_string(),
-            session_count: analysis.n_sessions,
-            payload_bytes: bytes,
-            payload_preview: preview,
-        })
+        preview_upload_payload_inner(&st, token, detail, semantic_consent)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
+pub fn execute_upload_inner(
+    state: &DesktopState,
+    confirmed: bool,
+    expected_sha256: Option<String>,
+    server_url: Option<String>,
+    token: Option<String>,
+    detail: Option<bool>,
+    semantic_consent: Option<bool>,
+) -> Result<i64, String> {
+    if !confirmed {
+        return Err(
+            "安全门禁拦截：未经用户显式外发确认 (confirmed=true)，禁止上传任何团队遥测数据"
+                .to_string(),
+        );
+    }
+    let cfg = prefs::upload_config::stored_config();
+    let url = server_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| cfg.url.clone());
+    if url.trim().is_empty() {
+        return Err("未配置团队服务端地址".to_string());
+    }
+    let tok = resolve_effective_upload_token(token, &cfg);
+    let is_anon = tok.is_none();
+    let use_detail = detail.unwrap_or(cfg.detail);
+    let use_sem = semantic_consent.unwrap_or(cfg.semantic_consent) && !is_anon;
+
+    let (agg, reports, n_sessions, project_name) = {
+        let guard = state.last_analysis.lock().unwrap_or_else(|e| e.into_inner());
+        let analysis = guard
+            .as_ref()
+            .ok_or_else(|| "当前尚未加载项目分析数据".to_string())?;
+        let pname = analysis
+            .project_ref
+            .as_ref()
+            .map(|r| r.display_name.clone())
+            .unwrap_or_else(|| analysis.project_hash.clone());
+        (
+            analysis.aggregate.clone(),
+            analysis.reports.clone(),
+            analysis.n_sessions,
+            pname,
+        )
+    };
+
+    let seed = upload_client::anon_seed();
+    let user_arg = if is_anon { Some(seed.as_str()) } else { None };
+    let payload = upload_client::build_payload(
+        &agg,
+        &reports,
+        n_sessions,
+        &project_name,
+        user_arg,
+        is_anon,
+        use_detail,
+        use_sem,
+    );
+    if let Some(exp) = expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let actual_sha = upload_payload_sha256(&payload);
+        if exp != actual_sha {
+            return Err(
+                "安全门禁拦截：上传载荷摘要与预览不一致（配置或项目数据已变动），请重新预览确认后再上传"
+                    .to_string(),
+            );
+        }
+    }
+    let inserted =
+        upload_client::upload(&url, tok.as_deref(), &payload, 60).map_err(|e| e.to_string())?;
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    prefs::upload_config::set_last_upload_ts(now_s);
+    Ok(inserted)
+}
+
 #[tauri::command]
 pub async fn execute_upload_cmd(
     state: State<'_, Arc<DesktopState>>,
+    confirmed: bool,
+    expected_sha256: Option<String>,
     server_url: Option<String>,
     token: Option<String>,
     detail: Option<bool>,
@@ -6219,62 +6898,15 @@ pub async fn execute_upload_cmd(
 ) -> Result<i64, String> {
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        let cfg = prefs::upload_config::stored_config();
-        let url = server_url
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| cfg.url.clone());
-        if url.trim().is_empty() {
-            return Err("未配置团队服务端地址".to_string());
-        }
-        let tok = token
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                if cfg.auth_token.is_empty() {
-                    None
-                } else {
-                    Some(cfg.auth_token.clone())
-                }
-            });
-        let use_detail = detail.unwrap_or(cfg.detail);
-        let use_sem = semantic_consent.unwrap_or(cfg.semantic_consent);
-
-        let (agg, reports, n_sessions, project_name) = {
-            let guard = st.last_analysis.lock().unwrap_or_else(|e| e.into_inner());
-            let analysis = guard
-                .as_ref()
-                .ok_or_else(|| "当前尚未加载项目分析数据".to_string())?;
-            let pname = analysis
-                .project_ref
-                .as_ref()
-                .map(|r| r.display_name.clone())
-                .unwrap_or_else(|| analysis.project_hash.clone());
-            (
-                analysis.aggregate.clone(),
-                analysis.reports.clone(),
-                analysis.n_sessions,
-                pname,
-            )
-        };
-
-        let seed = upload_client::anon_seed();
-        let payload = upload_client::build_payload(
-            &agg,
-            &reports,
-            n_sessions,
-            &project_name,
-            Some(&seed),
-            true,
-            use_detail,
-            use_sem,
-        );
-        let inserted =
-            upload_client::upload(&url, tok.as_deref(), &payload, 60).map_err(|e| e.to_string())?;
-        let now_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        prefs::upload_config::set_last_upload_ts(now_s);
-        Ok(inserted)
+        execute_upload_inner(
+            &st,
+            confirmed,
+            expected_sha256,
+            server_url,
+            token,
+            detail,
+            semantic_consent,
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -6333,18 +6965,41 @@ pub async fn apply_update_cmd(state: State<'_, Arc<DesktopState>>) -> Result<Str
     .map_err(|e| e.to_string())?
 }
 
+pub fn save_ui_prefs_inner(patch: Map<String, Value>) -> Map<String, Value> {
+    let mut cur = prefs::ui::load();
+    let existing_tok = cur
+        .get("upload")
+        .and_then(|v| v.as_object())
+        .and_then(|o| o.get("auth_token"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    for (k, mut v) in patch {
+        if k == "upload" {
+            if let Value::Object(ref mut up) = v {
+                if up
+                    .get("auth_token")
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|s| s.trim() == SECRET_MASK)
+                {
+                    if let Some(ref prev) = existing_tok {
+                        up.insert("auth_token".to_string(), Value::String(prev.clone()));
+                    } else {
+                        up.remove("auth_token");
+                    }
+                }
+            }
+        }
+        cur.insert(k, v);
+    }
+    prefs::ui::save(&cur);
+    mask_ui_prefs(cur)
+}
+
 #[tauri::command]
 pub async fn save_ui_prefs_cmd(patch: Map<String, Value>) -> Result<Map<String, Value>, String> {
-    tokio::task::spawn_blocking(move || {
-        let mut cur = prefs::ui::load();
-        for (k, v) in patch {
-            cur.insert(k, v);
-        }
-        prefs::ui::save(&cur);
-        cur
-    })
-    .await
-    .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || save_ui_prefs_inner(patch))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn save_exported_file_inner(filename: &str, content: &str) -> Result<String, String> {
@@ -6777,18 +7432,7 @@ pub fn dispatch_web_bridge_rpc(
         "read_artifact_preview_cmd" => {
             let path: String = arg_req(args, "path", "path")?;
             let max_bytes: Option<usize> = arg_opt(args, "maxBytes", "max_bytes")?;
-            let p = Path::new(&path);
-            if !p.is_file() {
-                return Err(format!("产物文件不存在：{path}"));
-            }
-            let cap = max_bytes.unwrap_or(256 * 1024);
-            let raw = fs::read(p).map_err(|e| format!("读取产物失败：{e}"))?;
-            let slice = if raw.len() > cap { &raw[..cap] } else { &raw[..] };
-            let mut text = String::from_utf8_lossy(slice).into_owned();
-            if raw.len() > cap {
-                text.push_str(&format!("\n\n…（已截断，完整文件共 {} 字节）", raw.len()));
-            }
-            to_val(text)
+            to_val(read_artifact_preview_inner(&path, max_bytes)?)
         }
         "collect_weekly_cmd" => {
             let preset: String = arg_req(args, "preset", "preset")?;
@@ -6978,21 +7622,13 @@ pub fn dispatch_web_bridge_rpc(
         }
         "save_llm_config_cmd" => {
             let cfg: prefs::llm::LlmPrefs = arg_req(args, "cfg", "cfg")?;
-            prefs::llm::save(&cfg).map_err(|e| format!("保存 LLM 配置失败：{e}"))?;
-            to_val(prefs::llm::load())
+            to_val(save_llm_config_inner(cfg)?)
         }
         "test_llm_connection_cmd" => {
             let base_url: String = arg_req(args, "baseUrl", "base_url")?;
             let api_key: String = arg_opt(args, "apiKey", "api_key")?.unwrap_or_default();
             let model: String = arg_req(args, "model", "model")?;
-            let key_opt = if api_key.trim().is_empty() {
-                None
-            } else {
-                Some(api_key.trim())
-            };
-            let reply =
-                llm_client::test_connection(&base_url, key_opt, &model, 20).map_err(|e| e.to_string())?;
-            to_val(reply)
+            to_val(test_llm_connection_inner(&base_url, &api_key, &model)?)
         }
         "prepare_llm_request_cmd" => {
             let task: String = arg_req(args, "task", "task")?;
@@ -7013,6 +7649,8 @@ pub fn dispatch_web_bridge_rpc(
         }
         "execute_confirmed_llm_cmd" => {
             let confirmed: bool = arg_opt(args, "confirmed", "confirmed")?.unwrap_or(false);
+            let expected_sha256: Option<String> =
+                arg_opt(args, "expectedSha256", "expected_sha256")?;
             let task: String = arg_req(args, "task", "task")?;
             let session_index: Option<usize> = arg_opt(args, "sessionIndex", "session_index")?;
             let scopes_override: Option<Vec<String>> =
@@ -7023,6 +7661,7 @@ pub fn dispatch_web_bridge_rpc(
             to_val(execute_confirmed_llm_inner(
                 state,
                 confirmed,
+                expected_sha256,
                 &task,
                 session_index,
                 scopes_override,
@@ -7048,15 +7687,13 @@ pub fn dispatch_web_bridge_rpc(
                 arg_opt(args, "autoUpload", "auto_upload")?.unwrap_or(false);
             let semantic_consent: bool =
                 arg_opt(args, "semanticConsent", "semantic_consent")?.unwrap_or(false);
-            prefs::upload_config::save(
+            to_val(save_upload_config_inner(
                 &url,
                 &auth_token,
                 detail,
                 auto_upload,
-                None,
-                Some(semantic_consent),
-            );
-            to_val(prefs::upload_config::stored_config())
+                semantic_consent,
+            ))
         }
         "save_upload_prefs_cmd" => {
             let upload_prefs: prefs::upload_prefs::UploadPrefs =
@@ -7073,112 +7710,35 @@ pub fn dispatch_web_bridge_rpc(
             to_val(tok)
         }
         "preview_upload_payload_cmd" => {
+            let token: Option<String> = arg_opt(args, "token", "token")?;
             let detail: Option<bool> = arg_opt(args, "detail", "detail")?;
             let semantic_consent: Option<bool> =
                 arg_opt(args, "semanticConsent", "semantic_consent")?;
-            let cfg = prefs::upload_config::stored_config();
-            let guard = state.last_analysis.lock().unwrap_or_else(|e| e.into_inner());
-            let analysis = guard
-                .as_ref()
-                .ok_or_else(|| "请先选择并分析要上传的项目".to_string())?;
-            let use_detail = detail.unwrap_or(cfg.detail);
-            let use_sem = semantic_consent.unwrap_or(cfg.semantic_consent);
-            let project_name = analysis
-                .project_ref
-                .as_ref()
-                .map(|r| r.display_name.as_str())
-                .unwrap_or(&analysis.project_hash);
-            let seed = upload_client::anon_seed();
-            let user_label = upload_client::anon_label(Some(&seed));
-            let payload = upload_client::build_payload(
-                &analysis.aggregate,
-                &analysis.reports,
-                analysis.n_sessions,
-                project_name,
-                Some(&seed),
-                true,
-                use_detail,
-                use_sem,
-            );
-            let pretty = serde_json::to_string_pretty(&payload).unwrap_or_default();
-            let bytes = pretty.len();
-            let preview = if pretty.chars().count() > 4000 {
-                let mut s: String = pretty.chars().take(4000).collect();
-                s.push_str("\n…（预览已截断）");
-                s
-            } else {
-                pretty
-            };
-            to_val(UploadPreviewDto {
-                server_url: cfg.url.clone(),
-                has_auth_token: !cfg.auth_token.is_empty(),
-                detail: use_detail,
-                semantic_consent: use_sem,
-                user_label,
-                project_name: project_name.to_string(),
-                session_count: analysis.n_sessions,
-                payload_bytes: bytes,
-                payload_preview: preview,
-            })
+            to_val(preview_upload_payload_inner(
+                state,
+                token,
+                detail,
+                semantic_consent,
+            )?)
         }
         "execute_upload_cmd" => {
+            let confirmed: bool = arg_opt(args, "confirmed", "confirmed")?.unwrap_or(false);
+            let expected_sha256: Option<String> =
+                arg_opt(args, "expectedSha256", "expected_sha256")?;
             let server_url: Option<String> = arg_opt(args, "serverUrl", "server_url")?;
             let token: Option<String> = arg_opt(args, "token", "token")?;
             let detail: Option<bool> = arg_opt(args, "detail", "detail")?;
             let semantic_consent: Option<bool> =
                 arg_opt(args, "semanticConsent", "semantic_consent")?;
-            let cfg = prefs::upload_config::stored_config();
-            let url = server_url
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| cfg.url.clone());
-            if url.trim().is_empty() {
-                return Err("未配置团队服务端地址".to_string());
-            }
-            let tok = token.filter(|s| !s.trim().is_empty()).or_else(|| {
-                if cfg.auth_token.is_empty() {
-                    None
-                } else {
-                    Some(cfg.auth_token.clone())
-                }
-            });
-            let use_detail = detail.unwrap_or(cfg.detail);
-            let use_sem = semantic_consent.unwrap_or(cfg.semantic_consent);
-            let (agg, reports, n_sessions, project_name) = {
-                let guard = state.last_analysis.lock().unwrap_or_else(|e| e.into_inner());
-                let analysis = guard
-                    .as_ref()
-                    .ok_or_else(|| "当前尚未加载项目分析数据".to_string())?;
-                let pname = analysis
-                    .project_ref
-                    .as_ref()
-                    .map(|r| r.display_name.clone())
-                    .unwrap_or_else(|| analysis.project_hash.clone());
-                (
-                    analysis.aggregate.clone(),
-                    analysis.reports.clone(),
-                    analysis.n_sessions,
-                    pname,
-                )
-            };
-            let seed = upload_client::anon_seed();
-            let payload = upload_client::build_payload(
-                &agg,
-                &reports,
-                n_sessions,
-                &project_name,
-                Some(&seed),
-                true,
-                use_detail,
-                use_sem,
-            );
-            let inserted = upload_client::upload(&url, tok.as_deref(), &payload, 60)
-                .map_err(|e| e.to_string())?;
-            let now_s = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            prefs::upload_config::set_last_upload_ts(now_s);
-            to_val(inserted)
+            to_val(execute_upload_inner(
+                state,
+                confirmed,
+                expected_sha256,
+                server_url,
+                token,
+                detail,
+                semantic_consent,
+            )?)
         }
         "check_update_cmd" => {
             let rel = updater::latest_release();
@@ -7227,12 +7787,7 @@ pub fn dispatch_web_bridge_rpc(
         }
         "save_ui_prefs_cmd" => {
             let patch: Map<String, Value> = arg_req(args, "patch", "patch")?;
-            let mut cur = prefs::ui::load();
-            for (k, v) in patch {
-                cur.insert(k, v);
-            }
-            prefs::ui::save(&cur);
-            to_val(cur)
+            to_val(save_ui_prefs_inner(patch))
         }
         "save_exported_file_cmd" => {
             let filename: String = arg_req(args, "filename", "filename")?;
@@ -7269,19 +7824,39 @@ mod tests {
     }
 
     #[test]
-    fn test_outbound_llm_hard_confirmation_gate() {
+    fn test_outbound_llm_and_upload_hard_confirmation_sha256_and_artifact_gates() {
         let state = DesktopState::default();
         let err = execute_confirmed_llm_inner(
             &state,
             false,
+            None,
             "convergence",
             None,
             None,
             None,
             None,
         )
-        .expect_err("unconfirmed outbound call must be rejected");
+        .expect_err("unconfirmed outbound LLM call must be rejected");
         assert!(err.contains("confirmed=true"));
+
+        let up_err = execute_upload_inner(
+            &state,
+            false,
+            None,
+            Some("http://127.0.0.1:9".into()),
+            None,
+            Some(true),
+            Some(false),
+        )
+        .expect_err("unconfirmed upload call must be rejected");
+        assert!(up_err.contains("confirmed=true"));
+
+        // Artifact root containment must reject arbitrary system files outside brain/plans roots
+        if Path::new("/etc/hosts").is_file() {
+            let art_err = read_artifact_preview_inner("/etc/hosts", Some(4096))
+                .expect_err("/etc/hosts must be rejected by artifact root containment");
+            assert!(art_err.contains("安全拦截"));
+        }
     }
 
     #[test]
@@ -7306,7 +7881,7 @@ mod tests {
     }
 
     #[test]
-    fn test_report_envelope_and_export_parity() {
+    fn test_report_envelope_export_jev_pass2_and_upload_sha256_parity() {
         let mut u = TokenUsage {
             input_tokens: 5000,
             output_tokens: 1000,
@@ -7362,7 +7937,156 @@ mod tests {
         let prep = prepare_llm_request_inner(&state, "convergence", Some(0), None, None, None)
             .expect("offline prepare");
         assert!(prep.estimated_tokens > 0);
+        assert_eq!(prep.payload_sha256.len(), 64);
         assert!(prep.user_payload.contains("[会话指标]"));
+
+        // Mismatched expected_sha256 must be blocked before touching any network client
+        let sha_err = execute_confirmed_llm_inner(
+            &state,
+            true,
+            Some("0000000000000000000000000000000000000000000000000000000000000000".into()),
+            "convergence",
+            Some(0),
+            None,
+            None,
+            None,
+        )
+        .expect_err("mismatched LLM payload sha256 must be rejected");
+        assert!(sha_err.contains("摘要与预览不一致"));
+
+        let prep_jev = prepare_llm_request_inner(&state, "jev_cascade", Some(0), None, None, None)
+            .expect("jev prepare");
+        assert!(prep_jev.user_payload.contains("pass2_candidate_state"));
+        assert!(prep_jev.user_payload.contains("pass2_candidate_questions"));
+
+        let up_prev = preview_upload_payload_inner(&state, None, Some(true), Some(false))
+            .expect("upload preview");
+        assert_eq!(up_prev.payload_sha256.len(), 64);
+        let up_sha_err = execute_upload_inner(
+            &state,
+            true,
+            Some("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff".into()),
+            Some("http://127.0.0.1:9".into()),
+            None,
+            Some(true),
+            Some(false),
+        )
+        .expect_err("mismatched upload payload sha256 must be rejected");
+        assert!(up_sha_err.contains("摘要与预览不一致"));
+    }
+
+    #[test]
+    fn test_out_of_order_hex_subagents_match_chronological_parent_calls() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tcer_sub_hex_order_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let sub_dir = tmp_dir.join("sess-order").join("subagents");
+        fs::create_dir_all(&sub_dir).expect("create subagent dir");
+
+        let parent_path = tmp_dir.join("sess-order.jsonl");
+        // Alphabetically: agent-00 (empty) < agent-aa (2nd call, Plan) < agent-zz (1st call, Explore)
+        let sub_empty = sub_dir.join("agent-00.jsonl");
+        let sub_second = sub_dir.join("agent-aa.jsonl");
+        let sub_first = sub_dir.join("agent-zz.jsonl");
+
+        let parent_lines = [
+            json!({
+                "type": "user",
+                "uuid": "u1",
+                "sessionId": "sess-order",
+                "timestamp": "2026-12-25T10:00:00Z",
+                "message": {"role": "user", "content": "第一轮先派探索子代理"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "timestamp": "2026-12-25T10:00:02Z",
+                "message": {
+                    "id": "m1",
+                    "role": "assistant",
+                    "model": "claude-opus-4-6",
+                    "usage": {"input_tokens": 1000, "output_tokens": 100},
+                    "content": [
+                        {"type": "tool_use", "id": "tu_1", "name": "Agent", "input": {"subagent_type": "Explore", "description": "第一轮探索核心模块", "prompt": "扫描 crates/tcer-core"}}
+                    ]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u2",
+                "sessionId": "sess-order",
+                "timestamp": "2026-12-25T10:00:20Z",
+                "message": {"role": "user", "content": "第二轮派规划子代理"}
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a2",
+                "timestamp": "2026-12-25T10:00:22Z",
+                "message": {
+                    "id": "m2",
+                    "role": "assistant",
+                    "model": "claude-opus-4-6",
+                    "usage": {"input_tokens": 1200, "output_tokens": 120},
+                    "content": [
+                        {"type": "tool_use", "id": "tu_2", "name": "Agent", "input": {"subagent_type": "Plan", "description": "第二轮设计修复方案", "prompt": "制定全栈修复蓝图"}}
+                    ]
+                }
+            }),
+        ];
+        fs::write(
+            &parent_path,
+            parent_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        fs::write(&sub_empty, "").unwrap();
+        fs::write(
+            &sub_first,
+            [
+                json!({"type": "user", "timestamp": "2026-12-25T10:00:03Z", "message": {"role": "user", "content": "扫描 crates/tcer-core"}}),
+                json!({"type": "assistant", "timestamp": "2026-12-25T10:00:09Z", "message": {"id": "sf1", "role": "assistant", "model": "claude-haiku-4-5", "usage": {"input_tokens": 500, "output_tokens": 80}, "content": [{"type": "text", "text": "扫描完毕"}]}}),
+            ]
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        fs::write(
+            &sub_second,
+            [
+                json!({"type": "user", "timestamp": "2026-12-25T10:00:24Z", "message": {"role": "user", "content": "制定全栈修复蓝图"}}),
+                json!({"type": "assistant", "timestamp": "2026-12-25T10:00:35Z", "message": {"id": "ss1", "role": "assistant", "model": "claude-sonnet-4-6", "usage": {"input_tokens": 800, "output_tokens": 160}, "content": [{"type": "text", "text": "蓝图完成"}]}}),
+            ]
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let subs = list_session_subagents_inner(
+            "claude",
+            &parent_path.to_string_lossy(),
+            Some("sess-order".into()),
+        );
+        assert_eq!(subs.len(), 2, "empty agent-00.jsonl must be filtered before pairing");
+        assert!(subs[0].path.ends_with("agent-zz.jsonl"));
+        assert_eq!(subs[0].agent_type.as_deref(), Some("Explore"));
+        assert_eq!(subs[0].parent_turn_index, Some(1));
+        assert!(subs[1].path.ends_with("agent-aa.jsonl"));
+        assert_eq!(subs[1].agent_type.as_deref(), Some("Plan"));
+        assert_eq!(subs[1].parent_turn_index, Some(2));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

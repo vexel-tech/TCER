@@ -3720,14 +3720,31 @@ export function UploadModal({
   const [status, setStatus] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
 
+  const [previewLoading, setPreviewLoading] = useState(false);
+
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     setStatus(null);
-    desktopApi
-      .previewUploadPayload(detail, semanticConsent)
-      .then((res) => setPreview(res))
-      .catch((err) => setStatus(String(err)));
-  }, [open, detail, semanticConsent]);
+    setPreviewLoading(true);
+    const timer = window.setTimeout(() => {
+      desktopApi
+        .previewUploadPayload({ token, detail, semanticConsent })
+        .then((res) => {
+          if (!cancelled) setPreview(res);
+        })
+        .catch((err) => {
+          if (!cancelled) setStatus(String(err));
+        })
+        .finally(() => {
+          if (!cancelled) setPreviewLoading(false);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, token, detail, semanticConsent]);
 
   return (
     <Modal
@@ -3744,13 +3761,14 @@ export function UploadModal({
             type="button"
             className="btn"
             onClick={async () => {
-              await desktopApi.saveUploadConfig({
+              const saved = await desktopApi.saveUploadConfig({
                 url,
                 authToken: token,
                 detail,
                 autoUpload,
                 semanticConsent,
               });
+              setToken(saved.auth_token);
               setStatus("上传配置已保存");
             }}
           >
@@ -3759,12 +3777,12 @@ export function UploadModal({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={uploading || !url.trim()}
+            disabled={uploading || previewLoading || !preview || !url.trim()}
             onClick={async () => {
               setUploading(true);
               setStatus(null);
               try {
-                await desktopApi.saveUploadConfig({
+                const saved = await desktopApi.saveUploadConfig({
                   url,
                   authToken: token,
                   detail,
@@ -3772,11 +3790,14 @@ export function UploadModal({
                   semanticConsent,
                 });
                 const inserted = await desktopApi.executeUpload({
+                  confirmed: true,
+                  expectedSha256: preview?.payload_sha256 ?? null,
                   serverUrl: url,
                   token,
                   detail,
                   semanticConsent,
                 });
+                setToken(saved.auth_token);
                 setStatus(`上传成功，服务端已写入 ${inserted} 条记录！`);
               } catch (err) {
                 setStatus(`上传失败：${String(err)}`);
@@ -3785,7 +3806,11 @@ export function UploadModal({
               }
             }}
           >
-            {uploading ? "上传中…" : "确认上传当前项目"}
+            {uploading
+              ? "上传中…"
+              : previewLoading
+                ? "正在刷新预览…"
+                : "我已核验外发预览，确认上传"}
           </button>
         </>
       }
@@ -3803,7 +3828,7 @@ export function UploadModal({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>长期上传令牌 (tcer_...)</span>
+            <span>长期上传令牌 (tcer_...，留空则匿名脱敏上传)</span>
             <input
               type="password"
               className="input"
@@ -3822,13 +3847,26 @@ export function UploadModal({
             />
             包含单会话明细（默认作为私有会话上传）
           </label>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <label
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              opacity: preview && !preview.has_auth_token ? 0.55 : 1,
+            }}
+            title={
+              preview && !preview.has_auth_token
+                ? "概念对齐仅针对已配置实名上传令牌的会话生效；匿名上传一律剥离原始对话"
+                : undefined
+            }
+          >
             <input
               type="checkbox"
               checked={semanticConsent}
+              disabled={Boolean(preview && !preview.has_auth_token)}
               onChange={(e) => setSemanticConsent(e.target.checked)}
             />
-            允许服务端进行团队概念词分析（可随时撤回并清除）
+            允许服务端进行团队概念词分析（需实名令牌，可随时撤回并清除）
           </label>
         </div>
 
@@ -3840,7 +3878,7 @@ export function UploadModal({
 
         {preview && (
           <CodeBlock
-            title={`上传数据明文预览 (${preview.project_name}，${preview.session_count} 会话，${(
+            title={`上传数据明文预览 (${preview.project_name}，${preview.user_label}，${preview.session_count} 会话，${(
               preview.payload_bytes / 1024
             ).toFixed(1)} KB)`}
             code={preview.payload_preview}

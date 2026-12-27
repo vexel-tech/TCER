@@ -143,15 +143,32 @@ static SYS_REMINDER_BLOCK_RE: Lazy<Regex> =
 static HSPACE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]+").unwrap());
 static MULTI_NL_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"\n{3,}").unwrap());
 
-// Pre-digit PII redaction regexes (rules 1–5)
+// Pre-digit PII redaction regexes (rules 1–5 + extended secret tokens)
+static REDACT_PEM_KEY: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+        .unwrap()
+});
 static REDACT_OPENAI_KEY: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b(?:sk|pk|rk)-[A-Za-z0-9_\-]{16,}\b").unwrap());
-static REDACT_GH_SLACK_KEY: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\b(?:ghp|gho|ghs|github_pat|xox[abprs])_[A-Za-z0-9_\-]{10,}\b").unwrap());
+static REDACT_TCER_KEY: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\btcer_[A-Za-z0-9_\-]{16,}\b").unwrap());
+static REDACT_GOOGLE_KEY: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"\bAIza[0-9A-Za-z_\-]{35}\b").unwrap());
+static REDACT_JWT_TOKEN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b").unwrap()
+});
+static REDACT_BEARER: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}").unwrap());
+static REDACT_GH_SLACK_KEY: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\b(?:ghp|gho|ghs|ghu|ghr|github_pat|xox[abprs])_[A-Za-z0-9_\-]{10,}\b").unwrap()
+});
 static REDACT_AWS_KEY: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap());
 static REDACT_KV_SECRET: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(?:api[_-]?key|secret|token|password|passwd)\s*[:=]\s*\S{6,}").unwrap()
+    Regex::new(
+        r#"(?i)\b(?:api[_-]?key|secret|token|password|passwd|access[_-]?key)\s*[:=]\s*["']?[^\s"'`,;]{6,}["']?"#,
+    )
+    .unwrap()
 });
 static REDACT_EMAIL: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}").unwrap());
@@ -163,6 +180,9 @@ static REDACT_IP_192: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b192\.168\.\d{1,3}\.\d{1,3}\b").unwrap());
 static REDACT_IP_172: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b").unwrap());
+static REDACT_PLACEHOLDER_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"\[(?:密钥|邮箱|证件号|身份证号|手机号|卡号|银行卡号|内网IP)\]").unwrap()
+});
 
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -248,10 +268,11 @@ pub fn is_context_path(path: &str) -> bool {
 
 pub fn norm_context_hint(path: &str) -> String {
     let norm = path.replace('\\', "/").trim().to_string();
-    let low = norm.to_lowercase();
     for seg in CONTEXT_PATH_PARTS {
-        if let Some(idx) = low.find(seg) {
-            return norm[idx + 1..].to_string();
+        if let Some(idx) = find_ascii_case_insensitive(&norm, seg) {
+            if let Some(tail) = norm.get(idx + 1..) {
+                return tail.to_string();
+            }
         }
     }
     let base = norm.rsplit('/').next().unwrap_or(&norm);
@@ -524,7 +545,12 @@ fn redact_digit_runs(text: &str, mode_card: bool) -> String {
 }
 
 pub fn redact(text: &str) -> String {
-    let s = REDACT_OPENAI_KEY.replace_all(text, "[密钥]");
+    let s = REDACT_PEM_KEY.replace_all(text, "[密钥]");
+    let s = REDACT_TCER_KEY.replace_all(&s, "[密钥]");
+    let s = REDACT_OPENAI_KEY.replace_all(&s, "[密钥]");
+    let s = REDACT_GOOGLE_KEY.replace_all(&s, "[密钥]");
+    let s = REDACT_JWT_TOKEN.replace_all(&s, "[密钥]");
+    let s = REDACT_BEARER.replace_all(&s, "[密钥]");
     let s = REDACT_GH_SLACK_KEY.replace_all(&s, "[密钥]");
     let s = REDACT_AWS_KEY.replace_all(&s, "[密钥]");
     let s = REDACT_KV_SECRET.replace_all(&s, "[密钥]");
@@ -559,7 +585,14 @@ pub fn split_camel_word(s: &str) -> Vec<&str> {
 
 fn code_to_identifiers(code: &str) -> String {
     let mut seen: Vec<String> = Vec::new();
-    for m in IDENT_RE.find_iter(code) {
+    for pm in REDACT_PLACEHOLDER_RE.find_iter(code) {
+        let tok = pm.as_str().to_string();
+        if !seen.contains(&tok) {
+            seen.push(tok);
+        }
+    }
+    let stripped = REDACT_PLACEHOLDER_RE.replace_all(code, " ");
+    for m in IDENT_RE.find_iter(&stripped) {
         let w = m.as_str().replace('_', " ");
         let mut sub_tokens = Vec::new();
         for chunk in w.split_whitespace() {
@@ -586,6 +619,9 @@ pub fn clean_text(text: &str) -> String {
     if t.is_empty() {
         return String::new();
     }
+    // Redline R5: redact raw text BEFORE splitting fenced code into identifiers so secrets,
+    // passwords, tokens, and emails inside Markdown code blocks cannot fragment past regexes.
+    let t = redact(&t);
     let t = FENCE_RE.replace_all(&t, |caps: &Captures<'_>| {
         let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         format!(" {} ", code_to_identifiers(inner))
@@ -641,8 +677,7 @@ pub fn split_conversation(blocks: &[Value]) -> Vec<Item> {
                 .as_object()
                 .and_then(|m| m.get("subagent"))
                 .is_none_or(|v| v.is_null());
-            let t_chars = t.chars().count();
-            if raw_sub_absent && t_chars >= 12 && dispatched_fps.contains(&char_prefix(&t, 200)) {
+            if raw_sub_absent && dispatched_fps.contains(&char_prefix(&t, 200)) {
                 skip_sub_turn = true;
                 prev_user = false;
                 continue;
@@ -707,9 +742,7 @@ pub fn split_conversation(blocks: &[Value]) -> Vec<Item> {
                 let prompt = first_nonempty_str(inp, PROMPT_KEYS);
                 let t = clean_text(&prompt);
                 if !t.is_empty() {
-                    if t.chars().count() >= 12 {
-                        dispatched_fps.insert(char_prefix(&t, 200));
-                    }
+                    dispatched_fps.insert(char_prefix(&t, 200));
                     let st = inp
                         .get("subagent_type")
                         .and_then(|v| v.as_str())
@@ -764,6 +797,8 @@ pub fn extract_context_observations(
     let mut unnamed_reads: Vec<(String, bool, Option<i64>)> = Vec::new();
     let mut found: HashMap<(String, String), ContextObservation> = HashMap::new();
     let mut order: Vec<(String, String)> = Vec::new();
+    let mut dispatched_fps: HashSet<String> = HashSet::new();
+    let mut skip_sub_turn = false;
 
     let mut upsert_obs = |obs: ContextObservation, prefer_complete: bool| {
         let key = (obs.channel.clone(), obs.file_hint.clone());
@@ -790,6 +825,20 @@ pub fn extract_context_observations(
 
         if role == "user" && typ == "text" {
             let raw = b.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if is_slash_command(raw.trim()) {
+                skip_sub_turn = false;
+                continue;
+            }
+            let raw_sub_absent = raw_b
+                .as_object()
+                .and_then(|m| m.get("subagent"))
+                .is_none_or(|v| v.is_null());
+            let cleaned = clean_text(raw);
+            if raw_sub_absent && !cleaned.is_empty() && dispatched_fps.contains(&char_prefix(&cleaned, 200)) {
+                skip_sub_turn = true;
+                continue;
+            }
+            skip_sub_turn = false;
             if raw.trim_start().starts_with("# AGENTS.md instructions") {
                 upsert_obs(
                     ContextObservation {
@@ -828,6 +877,8 @@ pub fn extract_context_observations(
                     }
                 }
             }
+        } else if skip_sub_turn {
+            continue;
         } else if role == "assistant" && typ == "tool_use" {
             let base = base_tool_name(b.get("name").and_then(|v| v.as_str()).unwrap_or(""));
             let empty_map = Map::new();
@@ -835,6 +886,20 @@ pub fn extract_context_observations(
                 .get("input")
                 .and_then(|v| v.as_object())
                 .unwrap_or(&empty_map);
+            let is_sub_dispatch = SUBAGENT_TOOLS.contains(&base.as_str())
+                || (base == "swarm"
+                    && inp
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|a| a.eq_ignore_ascii_case("add")));
+            if is_sub_dispatch {
+                let prompt = first_nonempty_str(inp, PROMPT_KEYS);
+                let t = clean_text(&prompt);
+                if !t.is_empty() {
+                    dispatched_fps.insert(char_prefix(&t, 200));
+                }
+                continue;
+            }
             let path = extract_tool_path(inp);
             if !is_context_path(&path) {
                 continue;

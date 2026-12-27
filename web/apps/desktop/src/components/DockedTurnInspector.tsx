@@ -19,6 +19,7 @@ import {
   SourceIcon,
   VendorIcon,
   compactTelemetryNum,
+  hasActiveOverlay,
   prettifyHomePath,
   shortenModelId,
   type ReportEnvelopeDto,
@@ -29,6 +30,8 @@ import {
   type ToolDiffDto,
   type TranscriptBundleDto,
 } from "../ipc";
+
+const DOCKED_CACHE_CAP = 20;
 
 function fmtUsd(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "$0.00";
@@ -69,10 +72,12 @@ export function DockedTurnInspector({
   const requestedDiffsRef = useRef<Set<string>>(new Set());
 
   const meta = sessionEnvelope.report.meta;
+  const usage = sessionEnvelope.report.usage;
   const source = String(meta.source || "claude");
   const path = meta.path;
   const sessionId = meta.session_id ?? null;
-  const cacheKey = `${source}:${path}:${sessionId ?? ""}`;
+  // Incorporate live-watcher telemetry stamp (`assistant_msgs:ended_at`) so active sessions auto-refresh
+  const cacheKey = `${source}:${path}:${sessionId ?? ""}:${usage.assistant_msgs}:${usage.ended_at ?? 0}`;
 
   // Statelessly load & cache transcript bundle without mutating `DesktopState::loaded_transcript`
   useEffect(() => {
@@ -85,6 +90,8 @@ export function DockedTurnInspector({
 
     const hit = cacheRef.current.get(cacheKey);
     if (hit) {
+      cacheRef.current.delete(cacheKey);
+      cacheRef.current.set(cacheKey, hit);
       setBundle(hit);
       setLoading(false);
       return;
@@ -95,6 +102,13 @@ export function DockedTurnInspector({
       .peekTranscript(source, path, sessionId)
       .then((res) => {
         if (cancelled) return;
+        cacheRef.current.delete(cacheKey);
+        if (cacheRef.current.size >= DOCKED_CACHE_CAP) {
+          const oldest = cacheRef.current.keys().next().value;
+          if (oldest !== undefined) {
+            cacheRef.current.delete(oldest);
+          }
+        }
         cacheRef.current.set(cacheKey, res);
         setBundle(res);
       })
@@ -149,11 +163,20 @@ export function DockedTurnInspector({
     }
   }, [activeTurn, cacheKey, diffs]);
 
-  // Keyboard J / K turn stepping and Esc to close
+  // Keyboard J / K turn stepping and Esc to close (deferred whenever any Modal / Drawer / ContextMenu / Palette is active)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (document.activeElement as HTMLElement | null)?.tagName ?? "";
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (hasActiveOverlay()) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName ?? "";
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        activeEl?.isContentEditable
+      ) {
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();

@@ -206,7 +206,7 @@ fn dynamics_system_prompt() -> String {
 2. 层次分明、结论先行，严禁大段文字墙；分析关键转折必须显式加粗回合代号\
 （如 **【T71 连续重试】**、**【T382 关键转折关口】**），与轨迹图质点联动；\n\
 3. 严禁孤立横线/连字符行；每章节标题下第一行标注时空范围\
-（如 `时空区间: 助手第 T1~T115 轮 · 用户消息 U1`）。\n\n\
+（如 `时空区间: 助手第 T1~T115 轮 / 用户消息 U1`）。\n\n\
 输出必须包含且仅包含以下两部分：\n\n\
 第一部分：审计复盘报告（简体中文 Markdown，2000~4000 字，转折归因是重心——\
 宁可长而实，不可短而空）：\n\n\
@@ -392,18 +392,18 @@ pub fn metrics_digest(report: &SessionReport, derived: &LlmDerived) -> String {
     };
     let tool_total: i64 = u.tool_calls.values().sum();
     lines.push(format!(
-        "回合数(助手响应) {} · 用户消息 {} · 工具调用 {tool_total} · 模型 {models}",
+        "回合数(助手响应) {} / 用户消息 {} / 工具调用 {tool_total} / 模型 {models}",
         u.assistant_msgs, u.user_msgs
     ));
     lines.push(format!(
-        "Token 总量 {} · 成本 ${:.4}",
+        "Token 总量 {} / 成本 ${:.4}",
         fmt::fmt_int(Some(u.total())),
         report.cost
     ));
     if let Some(tcer) = report.tcer {
         let cpe = report
             .cpe
-            .map(|c| format!(" · CPE {c:.2} $/千行"))
+            .map(|c| format!(" / CPE {c:.2} $/千行"))
             .unwrap_or_default();
         lines.push(format!("TCER {tcer:.1} LOC/Mt{cpe}"));
     }
@@ -416,7 +416,7 @@ pub fn metrics_digest(report: &SessionReport, derived: &LlmDerived) -> String {
     if report.churn_ratio.is_some() {
         let err = report
             .tool_error_rate
-            .map(|e| format!(" · 工具错误率 {}", fmt_pct_int(Some(e))))
+            .map(|e| format!(" / 工具错误率 {}", fmt_pct_int(Some(e))))
             .unwrap_or_default();
         lines.push(format!(
             "自返工率 {}{err}",
@@ -456,7 +456,7 @@ pub fn metrics_digest(report: &SessionReport, derived: &LlmDerived) -> String {
         ev.push(format!("压缩回合 {}", s.join(", ")));
     }
     if !ev.is_empty() {
-        lines.push(format!("[事件] {}", ev.join(" · ")));
+        lines.push(format!("[事件] {}", ev.join("；")));
     }
     lines.join("\n")
 }
@@ -610,7 +610,7 @@ pub fn tool_detail_digest(derived: &LlmDerived, budget: usize) -> String {
             .iter()
             .map(|(k, v)| format!("{k} ×{v}"))
             .collect();
-        lines.push(format!("[重试循环] {}", items.join(" · ")));
+        lines.push(format!("[重试循环] {}", items.join("；")));
     }
     if !derived.hot_files.is_empty() {
         let mut hot: Vec<(&String, &i64)> = derived.hot_files.iter().collect();
@@ -620,7 +620,7 @@ pub fn tool_detail_digest(derived: &LlmDerived, budget: usize) -> String {
             .take(15)
             .map(|(k, v)| format!("{k}({v})"))
             .collect();
-        lines.push(format!("[热点文件] {}", top.join(" · ")));
+        lines.push(format!("[热点文件] {}", top.join("、")));
     }
     let text = lines.join("\n");
     if char_len(&text) > budget {
@@ -1678,7 +1678,7 @@ pub fn format_correction_crosscheck(messages: &[String], answers: &Value) -> (St
 
     fn cat_tag(cat: &str) -> &str {
         match cat {
-            "agree_correction" => "双方·纠正",
+            "agree_correction" => "双方确认纠正",
             "regex_only" => "疑似误报",
             "jev_only" => "疑似漏报",
             "jev_uncertain" => "灰色地带",
@@ -1738,7 +1738,7 @@ pub fn format_correction_crosscheck(messages: &[String], answers: &Value) -> (St
         for it in flagged {
             let cat = it["category"].as_str().unwrap_or("");
             lines.push(format!(
-                "- **第 {} 条 · {}**：{}",
+                "- **第 {} 条（{}）**：{}",
                 it["index"].as_u64().unwrap_or(0),
                 cat_tag(cat),
                 it["excerpt"].as_str().unwrap_or("")
@@ -2049,7 +2049,7 @@ pub fn format_ambiguity_report(
         ]);
         for (pref, rcn, wrong, p) in &gray_items {
             lines.push(format!(
-                "- **{pref} · {rcn}** (P = {:.1}%)：以为「{wrong}」",
+                "- **{pref}（{rcn}）** (P = {:.1}%)：以为「{wrong}」",
                 p * 100.0
             ));
         }
@@ -2649,7 +2649,7 @@ pub fn format_terms_report(
     let mut lines = vec![
         "# 术语考古分析报告".to_string(),
         String::new(),
-        format!("> 语料来源：用户消息（共采样 {total_messages_sampled} 条） · 分析模型：{model}"),
+        format!("> 语料来源：用户消息（共采样 {total_messages_sampled} 条） / 分析模型：{model}"),
         "> 本报告仅用于整理团队术语与消除歧义，不参与指标计算。".to_string(),
         String::new(),
         "## 执行摘要".to_string(),
@@ -3226,8 +3226,9 @@ pub fn build_jev_pass1_topology_payload(
     let mut final_actions: Vec<String> = Vec::new();
     if !derived.ops_by_turn.is_empty() && !derived.stats.is_empty() {
         let max_turn = derived.stats.iter().map(|s| s.turn).max().unwrap_or(0);
+        let min_turn = (max_turn - 3).max(0);
         let mut tail_ops = Vec::new();
-        for t in ((max_turn - 3)..=max_turn).rev() {
+        for t in (min_turn..=max_turn).rev() {
             if let Some(ops) = derived.ops_by_turn.get(&t) {
                 for op in ops {
                     let pth_len = char_len(&op.path);
@@ -3895,7 +3896,7 @@ pub fn synthesize_authoritative_dynamics_report(
             "regime": regime,
             "trigger": trigger,
             "confidence": round_n(conf, 3),
-            "note": format!("T{t_num}·U{u_num} [{regime}] {vector}"),
+            "note": format!("T{t_num}/U{u_num} [{regime}] {vector}"),
             "user_impulse": {
                 "flux": if u_num == 1 { "high" } else { "mid" },
                 "note": format!("U{u_num} 用户交互介入"),
@@ -4127,7 +4128,7 @@ pub fn synthesize_authoritative_dynamics_report(
         let t_n = pt.get("turn").and_then(|v| v.as_i64()).unwrap_or(1);
         let u_opt = pt.get("user_turn").and_then(|v| v.as_i64());
         let u_card_str = u_opt
-            .map(|u| format!(" · 用户交互 U{u}"))
+            .map(|u| format!(" / 用户交互 U{u}"))
             .unwrap_or_default();
         let u_tbl_str = u_opt
             .map(|u| format!("U{u}"))
@@ -4157,7 +4158,7 @@ pub fn synthesize_authoritative_dynamics_report(
             "前期探索（离目标还较远）"
         };
         milestone_lines.push(format!(
-            "- **【T{t_n}{u_card_str} · {r_cn}】** 距目标 {:.0}% · 推进: {v_cn}（置信度: {:.0}%）\n  - *这一轮归因*：{ev_cn}；主要推动力是【{tr_cn}】。整体处于{stage_hint}。",
+            "- **【T{t_n}{u_card_str} / {r_cn}】** 距目标 {:.0}%，推进：{v_cn}（置信度：{:.0}%）\n  - *这一轮归因*：{ev_cn}；主要推动力是【{tr_cn}】。整体处于{stage_hint}。",
             ds_val * 100.0,
             c_val * 100.0
         ));
@@ -4251,14 +4252,14 @@ pub fn synthesize_authoritative_dynamics_report(
         format!("- **反馈效果**：{feedback_seq_eval_str}"),
         format!("- **主要瓶颈**：{bottleneck_desc}"),
         format!(
-            "- **过程开销（与结果分开看）**：共 {total_turns} 回合 · 消耗 {} Token · 净增 +{} 行（返工自删 {} 行） · 工具报错 {} 次",
+            "- **过程开销（与结果分开看）**：共 {total_turns} 回合，消耗 {} Token，净增 +{} 行（返工自删 {} 行），工具报错 {} 次",
             fmt::fmt_int(Some(derived.total_tokens)),
             derived.net_loc,
             derived.rework_loc,
             report.usage.tool_errors
         ),
         format!(
-            "- **过程指标**：稳定性 ζ = `{zeta:.2}`（{zeta_desc}） · 趋势 λ = `{lyap_exp:+.2}`（负值=接近目标） · 代码有效率 η = `{:.1}%`",
+            "- **过程指标**：稳定性 ζ = `{zeta:.2}`（{zeta_desc}），趋势 λ = `{lyap_exp:+.2}`（负值=接近目标），代码有效率 η = `{:.1}%`",
             carnot * 100.0
         ),
     ];
@@ -4323,7 +4324,7 @@ pub fn synthesize_authoritative_dynamics_report(
             let user = b.get("user").and_then(|v| v.as_f64()).unwrap_or(0.0) * 100.0;
             let env = b.get("env").and_then(|v| v.as_f64()).unwrap_or(0.0) * 100.0;
             md_lines.push(format!(
-                "- **责任占比**：AI {ai:.0}% · 用户 {user:.0}% · 环境 {env:.0}%（关键转折成因的三方拆解，混合责任说清份额）"
+                "- **责任占比**：AI {ai:.0}% / 用户 {user:.0}% / 环境 {env:.0}%（关键转折成因的三方拆解，混合责任说清份额）"
             ));
         }
         md_lines.push(String::new());

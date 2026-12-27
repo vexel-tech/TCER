@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Filter, Info, Search } from "lucide-react";
 import {
   Badge,
@@ -15,13 +15,20 @@ import {
   TurnTimelineChart,
   VendorIcon,
   compactTelemetryNum,
+  notifyToast,
   shortenModelId,
   type LineSeriesPoint,
   type PercentileOverlay,
   type PulseBucketItem,
   type TurnStat,
 } from "@tcer/ui";
-import { serverApi, type GlobalFilters } from "../api";
+import { localizeServerError, serverApi, type GlobalFilters } from "../api";
+
+function srvErrText(err: unknown): string {
+  return localizeServerError(
+    err instanceof Error ? err.message : String(err),
+  );
+}
 
 /* ==========================================================================
    Shared Telemetry Formatters & Brand Badges
@@ -344,6 +351,7 @@ export function ProjectsBoard({
 }) {
   const [data, setData] = useState<Record<string, unknown> | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [sortKey, setSortKey] = useState<ProjectSortKey>("roi");
   const [sortDesc, setSortDesc] = useState(true);
   const [inspectProject, setInspectProject] = useState<string | null>(null);
@@ -352,14 +360,24 @@ export function ProjectsBoard({
     unknown
   > | null>(null);
   const [visMsg, setVisMsg] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
+  const drawerSeqRef = useRef(0);
 
   const load = () => {
+    const reqId = ++reqSeqRef.current;
     setLoading(true);
+    setError(null);
     serverApi
       .projects(filters)
-      .then(setData)
-      .catch(() => {})
-      .finally(() => setLoading(false));
+      .then((res) => {
+        if (reqId === reqSeqRef.current) setData(res);
+      })
+      .catch((err) => {
+        if (reqId === reqSeqRef.current) setError(srvErrText(err));
+      })
+      .finally(() => {
+        if (reqId === reqSeqRef.current) setLoading(false);
+      });
   };
 
   useEffect(() => {
@@ -367,13 +385,20 @@ export function ProjectsBoard({
   }, [filters]);
 
   const openProjectDrawer = async (projName: string) => {
+    const dReq = ++drawerSeqRef.current;
     setInspectProject(projName);
+    setGroupSummary(null);
     setVisMsg(null);
     try {
       const gs = await serverApi.groupSummary(filters, projName);
-      setGroupSummary(gs);
-    } catch {
-      setGroupSummary(null);
+      if (dReq === drawerSeqRef.current) {
+        setGroupSummary(gs);
+      }
+    } catch (err) {
+      if (dReq === drawerSeqRef.current) {
+        setGroupSummary(null);
+        notifyToast(srvErrText(err), "warn");
+      }
     }
   };
 
@@ -411,6 +436,20 @@ export function ProjectsBoard({
       ),
     [projects],
   );
+
+  if (error && !data) {
+    return (
+      <EmptyState
+        title="项目总览看板加载失败"
+        description={error}
+        action={
+          <button type="button" className="btn btn-sm btn-primary" onClick={load}>
+            重新加载
+          </button>
+        }
+      />
+    );
+  }
 
   if (loading && !data) {
     return <div className="card">正在加载项目投入产出与渗透率看板…</div>;
@@ -788,14 +827,18 @@ export function ProjectsBoard({
                         type="button"
                         className="btn btn-sm btn-primary"
                         onClick={async () => {
-                          const res = await serverApi.setVisibility({
-                            project: inspectProject,
-                            visibility: "public",
-                          });
-                          setVisMsg(
-                            `已将您在该项目的 ${res.updated ?? 0} 条最新记录设为团队公开`,
-                          );
-                          openProjectDrawer(inspectProject);
+                          try {
+                            const res = await serverApi.setVisibility({
+                              project: inspectProject,
+                              visibility: "public",
+                            });
+                            setVisMsg(
+                              `已将您在该项目的 ${res.updated ?? 0} 条最新记录设为团队公开`,
+                            );
+                            openProjectDrawer(inspectProject);
+                          } catch (err) {
+                            notifyToast(srvErrText(err), "warn");
+                          }
                         }}
                       >
                         本人记录全部设为团队公开
@@ -804,14 +847,18 @@ export function ProjectsBoard({
                         type="button"
                         className="btn btn-sm"
                         onClick={async () => {
-                          const res = await serverApi.setVisibility({
-                            project: inspectProject,
-                            visibility: "private",
-                          });
-                          setVisMsg(
-                            `已将您在该项目的 ${res.updated ?? 0} 条记录恢复为本人私有`,
-                          );
-                          openProjectDrawer(inspectProject);
+                          try {
+                            const res = await serverApi.setVisibility({
+                              project: inspectProject,
+                              visibility: "private",
+                            });
+                            setVisMsg(
+                              `已将您在该项目的 ${res.updated ?? 0} 条记录恢复为本人私有`,
+                            );
+                            openProjectDrawer(inspectProject);
+                          } catch (err) {
+                            notifyToast(srvErrText(err), "warn");
+                          }
                         }}
                       >
                         本人记录全部设为本人私有
@@ -856,17 +903,28 @@ export function ExecBoard({
   onApplyFilter?: (patch: Partial<GlobalFilters>) => void;
 }) {
   const [data, setData] = useState<Record<string, unknown> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [pulseMode, setPulseMode] = useState<ExecPulseMode>("cost");
   const [pulseRange, setPulseRange] = useState<[number, number] | null>(null);
   const [chartMode, setChartMode] = useState<ExecChartMode>("dual");
 
   useEffect(() => {
+    let cancelled = false;
     setPulseRange(null);
+    setError(null);
     serverApi
       .exec(filters)
-      .then(setData)
-      .catch(() => {});
-  }, [filters]);
+      .then((res) => {
+        if (!cancelled) setData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(srvErrText(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [filters, reloadTick]);
 
   const trend = (data?.trend as Record<string, unknown>[]) || [];
   const projects = (data?.projects as Record<string, unknown>[]) || [];
@@ -980,6 +1038,23 @@ export function ExecBoard({
     };
   }, [slicedTrend, chartMode]);
 
+  if (!data && error) {
+    return (
+      <EmptyState
+        title="投入产出看板加载失败"
+        description={error}
+        action={
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={() => setReloadTick((t) => t + 1)}
+          >
+            重新加载
+          </button>
+        }
+      />
+    );
+  }
   if (!data) return <div className="card">正在汇总团队投入产出…</div>;
 
   const kpis = (data.kpis as Record<string, Record<string, unknown>>) || {};
@@ -1401,17 +1476,28 @@ export function EngineeringBoard({
   onApplyFilter?: (patch: Partial<GlobalFilters>) => void;
 }) {
   const [data, setData] = useState<Record<string, unknown> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [sortKey, setSortKey] = useState<PeopleSortKey>("net_loc");
   const [sortDesc, setSortDesc] = useState<boolean>(true);
   const [mSortKey, setMSortKey] = useState<ModelSortKey>("cost_usd");
   const [mSortDesc, setMSortDesc] = useState<boolean>(true);
 
   useEffect(() => {
+    let cancelled = false;
+    setError(null);
     serverApi
       .engineering(filters)
-      .then(setData)
-      .catch(() => {});
-  }, [filters]);
+      .then((res) => {
+        if (!cancelled) setData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(srvErrText(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [filters, reloadTick]);
 
   const people = (data?.people as Record<string, unknown>[]) || [];
   const models = (data?.models as Record<string, unknown>[]) || [];
@@ -1451,6 +1537,23 @@ export function EngineeringBoard({
     return arr;
   }, [models, mSortKey, mSortDesc]);
 
+  if (!data && error) {
+    return (
+      <EmptyState
+        title="工程效能看板加载失败"
+        description={error}
+        action={
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={() => setReloadTick((t) => t + 1)}
+          >
+            重新加载
+          </button>
+        }
+      />
+    );
+  }
   if (!data) return <div className="card">正在计算工程质量矩阵…</div>;
 
   const kpis = (data.kpis as Record<string, Record<string, unknown>>) || {};
@@ -1875,13 +1978,17 @@ export function DiagnosisAndLabBoard({
   const [showCovNotes, setShowCovNotes] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     serverApi
       .diagnosis(filters)
-      .then(setDiag)
+      .then((res) => {
+        if (!cancelled) setDiag(res);
+      })
       .catch(() => {});
     serverApi
       .dimensions()
       .then((d) => {
+        if (cancelled) return;
         const typed = d as {
           dimensions: { key: string; label: string; hint?: string }[];
           metrics: {
@@ -1905,6 +2012,7 @@ export function DiagnosisAndLabBoard({
     serverApi
       .insights(filters)
       .then((res) => {
+        if (cancelled) return;
         const list =
           ((res.findings ?? res.recommendations) as Record<
             string,
@@ -1914,13 +2022,22 @@ export function DiagnosisAndLabBoard({
         setCovNotes((res.coverage as Record<string, unknown>[]) || []);
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [filters]);
 
   useEffect(() => {
+    let cancelled = false;
     serverApi
       .compare(filters, selDim, selMetric)
-      .then(setCmp)
+      .then((res) => {
+        if (!cancelled) setCmp(res);
+      })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [filters, selDim, selMetric]);
 
   const domains = (diag?.domains as Record<string, unknown>[]) || [];
@@ -2689,17 +2806,25 @@ export function SessionsBoard({
   );
   const [sortKey, setSortKey] = useState<SessionSortKey>("ts");
   const [sortDesc, setSortDesc] = useState(true);
+  const reqSeqRef = useRef(0);
 
   const load = () => {
+    const reqId = ++reqSeqRef.current;
     setLoading(true);
     serverApi
       .sessions(filters)
       .then((res) => {
+        if (reqSeqRef.current !== reqId) return;
         setRows(res.sessions || []);
         setTotal(res.total || 0);
       })
-      .catch(() => {})
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (reqSeqRef.current !== reqId) return;
+        notifyToast(srvErrText(err), "warn");
+      })
+      .finally(() => {
+        if (reqSeqRef.current === reqId) setLoading(false);
+      });
   };
 
   useEffect(() => {
@@ -2707,9 +2832,13 @@ export function SessionsBoard({
   }, [filters]);
 
   const toggleVis = async (id: number, current: string) => {
-    const next = current === "public" ? "private" : "public";
-    await serverApi.setVisibility({ id, visibility: next });
-    load();
+    try {
+      const next = current === "public" ? "private" : "public";
+      await serverApi.setVisibility({ id, visibility: next });
+      load();
+    } catch (err) {
+      notifyToast(srvErrText(err), "warn");
+    }
   };
 
   const distinctSources = useMemo(() => {
@@ -3025,8 +3154,12 @@ export function SessionsBoard({
                           type="button"
                           className="btn btn-xs"
                           onClick={async () => {
-                            const d = await serverApi.sessionDetail(id);
-                            setDetail(d);
+                            try {
+                              const d = await serverApi.sessionDetail(id);
+                              setDetail(d);
+                            } catch (err) {
+                              notifyToast(srvErrText(err), "warn");
+                            }
                           }}
                         >
                           详情

@@ -1053,7 +1053,7 @@ fn conv_listing_sig(root: &Path) -> Vec<(String, i128, u64)> {
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.ends_with(".db") {
+        if !name.ends_with(".db") && !name.ends_with(".db-wal") {
             continue;
         }
         if let Some((mt, sz)) = stat_signature(&p) {
@@ -1262,17 +1262,50 @@ pub fn workspace_sessions() -> HashMap<String, Vec<PathBuf>> {
 }
 
 pub fn list_project_refs() -> Vec<ProjectRef> {
+    let ws_list = workspace_sessions_ordered();
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for (ws, _) in &ws_list {
+        let disp = project_display_name(ws);
+        *name_counts.entry(disp.to_lowercase()).or_insert(0) += 1;
+    }
+
     let mut refs = Vec::new();
     let fallback_conv = antigravity_conversations_dir();
-    for (ws, paths) in workspace_sessions_ordered() {
-        let disp = project_display_name(&ws);
+    for (ws, paths) in ws_list {
+        let base_disp = project_display_name(&ws);
+        let collides = name_counts
+            .get(&base_disp.to_lowercase())
+            .copied()
+            .unwrap_or(0)
+            > 1;
+        let (key, disp) = if collides {
+            let norm_ws = crate::parse_util::norm_path(&ws);
+            let trimmed = norm_ws.trim_end_matches(['/', '\\']);
+            let parent = trimmed
+                .rsplit_once(['/', '\\'])
+                .map(|(p, _)| basename_of(p))
+                .unwrap_or_default();
+            let disp_label = if parent.is_empty() {
+                base_disp.clone()
+            } else {
+                format!("{parent}/{base_disp}")
+            };
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in normcase_path(&ws).as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            (format!("{base_disp}::{h:08x}"), disp_label)
+        } else {
+            (base_disp.clone(), base_disp)
+        };
         let dir_path = paths
             .first()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| fallback_conv.clone());
         refs.push(ProjectRef {
             source: "antigravity".to_string(),
-            key: disp.clone(),
+            key,
             display_name: disp,
             cwd: Some(ws),
             path: Some(dir_path),
@@ -1501,11 +1534,11 @@ fn aggregate_single_impl(
                 let (model, uncached_in, total_out, cached_in, reasoning) =
                     decode_gen_metadata(&data);
                 let total_in = uncached_in + cached_in;
+                decoded_gens.push((model.clone(), uncached_in, total_out, cached_in, reasoning));
                 if total_in == 0 && total_out == 0 {
                     u.empty_usage_skipped += 1;
                     continue;
                 }
-                decoded_gens.push((model.clone(), uncached_in, total_out, cached_in, reasoning));
 
                 u.input_tokens += uncached_in;
                 u.output_tokens += total_out;
@@ -1513,14 +1546,17 @@ fn aggregate_single_impl(
                 u.reasoning_output_tokens += reasoning;
                 u.peak_input_tokens = u.peak_input_tokens.max(total_in);
 
-                if !model.is_empty() {
-                    let norm_m = pricing::normalize(&model);
-                    u.models.insert(norm_m.clone());
-                    let mu = u.bucket(&norm_m);
-                    mu.input_tokens += uncached_in;
-                    mu.output_tokens += total_out;
-                    mu.cache_read_input_tokens += cached_in;
-                }
+                let norm_m = if !model.is_empty() {
+                    let nm = pricing::normalize(&model);
+                    u.models.insert(nm.clone());
+                    nm
+                } else {
+                    String::new()
+                };
+                let mu = u.bucket(&norm_m);
+                mu.input_tokens += uncached_in;
+                mu.output_tokens += total_out;
+                mu.cache_read_input_tokens += cached_in;
             }
         }
     }
@@ -1529,10 +1565,12 @@ fn aggregate_single_impl(
     let mut last_ts: Option<f64> = None;
     let mut current_turn = -1i64;
     let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut call_id_to_tool: HashMap<String, String> = HashMap::new();
     let mut pending_loc_calls: Vec<(String, String, String)> = Vec::new();
+    let mut compaction_extra_stats: Vec<TurnStat> = Vec::new();
 
     let record_call =
-        |u: &mut TokenUsage, name: &str, args_json: &str, current_turn: i64| {
+        |u: &mut TokenUsage, name: &str, args_json: &str, current_turn: i64| -> String {
             let ct = canon_tool(name, args_json, &mcp_servers);
             *u.tool_calls.entry(ct.clone()).or_insert(0) += 1;
             let fp_hint = if !args_json.is_empty() {
@@ -1548,7 +1586,8 @@ fn aggregate_single_impl(
             } else {
                 String::new()
             };
-            u.tool_ops.push(ToolOp::new(current_turn.max(0), ct, fp_hint));
+            u.tool_ops.push(ToolOp::new(current_turn.max(0), ct.clone(), fp_hint));
+            ct
         };
 
     if let Ok(mut stmt) = conn.prepare(
@@ -1609,7 +1648,10 @@ fn aggregate_single_impl(
                             if !call_id.is_empty() {
                                 seen_calls.insert(call_id.clone());
                             }
-                            record_call(&mut u, tool_name, tool_args_json, current_turn);
+                            let ct = record_call(&mut u, tool_name, tool_args_json, current_turn);
+                            if !call_id.is_empty() {
+                                call_id_to_tool.insert(call_id.clone(), ct);
+                            }
                         }
                         let n_calls = calls.len() as i64;
                         if loc_ctx.is_some() {
@@ -1628,7 +1670,8 @@ fn aggregate_single_impl(
                         let (r_name, r_args, r_cid) = extract_result_call(payload.as_deref());
                         if !r_name.is_empty() && !r_cid.is_empty() && seen_calls.insert(r_cid.clone())
                         {
-                            record_call(&mut u, &r_name, &r_args, current_turn);
+                            let ct = record_call(&mut u, &r_name, &r_args, current_turn);
+                            call_id_to_tool.insert(r_cid.clone(), ct);
                             if let Some(last) = u.turn_stats.last_mut() {
                                 last.tool_calls += 1;
                             }
@@ -1638,6 +1681,21 @@ fn aggregate_single_impl(
                             u.tool_errors += 1;
                             if let Some(last) = u.turn_stats.last_mut() {
                                 last.errors += 1;
+                            }
+                            let err_tool = if !r_cid.is_empty() {
+                                call_id_to_tool.get(&r_cid).cloned()
+                            } else {
+                                None
+                            }
+                            .or_else(|| {
+                                if !r_name.is_empty() {
+                                    Some(canon_tool(&r_name, &r_args, &mcp_servers))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(et) = err_tool {
+                                *u.tool_errors_by_tool.entry(et).or_insert(0) += 1;
                             }
                         }
                         if let Some((ref mut loc_acc, ref mut has_sig)) = loc_ctx {
@@ -1691,12 +1749,25 @@ fn aggregate_single_impl(
                                     prev_model = m.clone();
                                 }
                             }
-                            if !prev_model.is_empty() {
-                                let mu = u.bucket(&pricing::normalize(&prev_model));
-                                mu.input_tokens += c_unc;
-                                mu.output_tokens += c_out;
-                                mu.cache_read_input_tokens += c_cached;
-                            }
+                            let norm_prev = if prev_model.is_empty() {
+                                String::new()
+                            } else {
+                                pricing::normalize(&prev_model)
+                            };
+                            let mu = u.bucket(&norm_prev);
+                            mu.input_tokens += c_unc;
+                            mu.output_tokens += c_out;
+                            mu.cache_read_input_tokens += c_cached;
+                            compaction_extra_stats.push(TurnStat {
+                                turn: current_turn.max(0),
+                                ts: ts_ms,
+                                input_tokens: c_unc,
+                                cache_read: c_cached,
+                                output_tokens: c_out,
+                                model: norm_prev,
+                                user_turn: Some(if u.user_msgs > 0 { u.user_msgs } else { 1 }),
+                                ..TurnStat::default()
+                            });
                         }
                     }
                     _ => {}
@@ -1706,14 +1777,35 @@ fn aggregate_single_impl(
     }
 
     for (i, (m, u_in, t_out, c_in, _)) in decoded_gens.into_iter().enumerate() {
+        let norm_m = if m.is_empty() {
+            String::new()
+        } else {
+            pricing::normalize(&m)
+        };
         if let Some(stat) = u.turn_stats.get_mut(i) {
             stat.input_tokens = u_in;
             stat.cache_read = c_in;
             stat.output_tokens = t_out;
-            if !m.is_empty() {
-                stat.model = pricing::normalize(&m);
+            if !norm_m.is_empty() {
+                stat.model = norm_m;
             }
+        } else if u_in + c_in + t_out > 0 {
+            let next_turn = u.turn_stats.len() as i64;
+            u.turn_stats.push(TurnStat {
+                turn: next_turn,
+                ts: last_ts.map(|lt| (lt * 1000.0) as i64),
+                input_tokens: u_in,
+                cache_read: c_in,
+                output_tokens: t_out,
+                model: norm_m,
+                user_turn: Some(if u.user_msgs > 0 { u.user_msgs } else { 1 }),
+                ..TurnStat::default()
+            });
         }
+    }
+    for mut extra_st in compaction_extra_stats {
+        extra_st.turn = u.turn_stats.len() as i64;
+        u.turn_stats.push(extra_st);
     }
 
     for i in 0..u.turn_stats.len().saturating_sub(1) {

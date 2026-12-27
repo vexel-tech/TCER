@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Info, MessageSquareWarning, Search, Trash2 } from "lucide-react";
 import {
   Badge,
@@ -9,11 +9,15 @@ import {
   KpiCard,
   Modal,
   MultiSeriesLineChart,
+  notifyToast,
+  roleShortLabel,
 } from "@tcer/ui";
-import { serverApi } from "../api";
+import { localizeServerError, serverApi } from "../api";
 
 function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return localizeServerError(
+    err instanceof Error ? err.message : String(err),
+  );
 }
 
 function mdaLabel(layer: unknown): string {
@@ -28,28 +32,6 @@ function mdaLabel(layer: unknown): string {
       return "跨层";
     default:
       return String(layer || "未分层");
-  }
-}
-
-function roleShortLabel(roleKey: unknown): string {
-  switch (String(roleKey || "")) {
-    case "eng":
-      return "工程";
-    case "pm":
-    case "prod":
-      return "产品";
-    case "design":
-      return "设计";
-    case "qa":
-      return "测试";
-    case "data":
-      return "数据";
-    case "ops":
-      return "运营";
-    case "mgmt":
-      return "管理";
-    default:
-      return String(roleKey || "");
   }
 }
 
@@ -192,31 +174,75 @@ export function ConceptsMeView({
 }) {
   const [asOwner, setAsOwner] = useState<string>(username);
   const [data, setData] = useState<Record<string, unknown> | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [fnVal, setFnVal] = useState("");
   const [teamVal, setTeamVal] = useState("");
   const [granteeInput, setGranteeInput] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   // Raise dispute modal
   const [disputeSlug, setDisputeSlug] = useState<string | null>(null);
   const [disputeBody, setDisputeBody] = useState("");
 
   const load = (targetOwner = asOwner) => {
+    const reqId = ++reqSeqRef.current;
+    setLoadError(null);
     serverApi
       .conceptsMe(targetOwner === username ? undefined : targetOwner)
       .then((res) => {
+        if (reqId !== reqSeqRef.current) return;
         setData(res);
         const prof = (res.profile as Record<string, unknown>) || {};
         setFnVal(String(prof.function ?? ""));
         setTeamVal(String(prof.team ?? ""));
       })
-      .catch((err) => setMsg(errText(err)));
+      .catch((err) => {
+        if (reqId !== reqSeqRef.current) return;
+        const text = errText(err);
+        setLoadError(text);
+        setMsg(text);
+      });
   };
 
   useEffect(() => {
     load(asOwner);
   }, [asOwner]);
+
+  if (loadError && !data) {
+    return (
+      <div className="srv-stack">
+        <EmptyState
+          title="个人概念对齐档案加载失败"
+          description={loadError}
+          action={
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              {asOwner !== username && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    setData(null);
+                    setAsOwner(username);
+                  }}
+                >
+                  返回本人视角 ({username})
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => load(asOwner)}
+              >
+                重新加载
+              </button>
+            </div>
+          }
+        />
+      </div>
+    );
+  }
 
   if (!data) return <div className="card">正在加载个人概念对齐档案…</div>;
 
@@ -643,11 +669,15 @@ export function ConceptsMeView({
                               type="button"
                               className="btn btn-xs btn-primary"
                               onClick={async () => {
-                                await serverApi.conceptsPost("/candidate", {
-                                  surface: surf,
-                                  action: "nominate",
-                                });
-                                load();
+                                try {
+                                  await serverApi.conceptsPost("/candidate", {
+                                    surface: surf,
+                                    action: "nominate",
+                                  });
+                                  load();
+                                } catch (err) {
+                                  notifyToast(errText(err), "warn");
+                                }
                               }}
                             >
                               提名为团队候选
@@ -656,11 +686,15 @@ export function ConceptsMeView({
                               type="button"
                               className="btn btn-xs"
                               onClick={async () => {
-                                await serverApi.conceptsPost("/candidate", {
-                                  surface: surf,
-                                  action: "ignore",
-                                });
-                                load();
+                                try {
+                                  await serverApi.conceptsPost("/candidate", {
+                                    surface: surf,
+                                    action: "ignore",
+                                  });
+                                  load();
+                                } catch (err) {
+                                  notifyToast(errText(err), "warn");
+                                }
                               }}
                             >
                               无需收录
@@ -999,6 +1033,8 @@ export function ConceptsOrgView({
   const [ctxSlugs, setCtxSlugs] = useState<string[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   const [searchQ, setSearchQ] = useState("");
   const [layerFilter, setLayerFilter] = useState("all");
@@ -1009,9 +1045,12 @@ export function ConceptsOrgView({
   const [drawerMsg, setDrawerMsg] = useState<string | null>(null);
 
   const load = () => {
+    const reqId = ++reqSeqRef.current;
+    setLoadError(null);
     serverApi
       .conceptsOrg()
       .then((res) => {
+        if (reqSeqRef.current !== reqId) return;
         setData(res);
         const tr = (res.trend as Record<string, unknown>) || {};
         const ser = (tr.series as Record<string, unknown>[]) || [];
@@ -1019,7 +1058,10 @@ export function ConceptsOrgView({
           setTrendSlug(String(ser[0].slug ?? ""));
         }
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (reqSeqRef.current !== reqId) return;
+        setLoadError(errText(err));
+      });
   };
 
   useEffect(() => {
@@ -1058,6 +1100,23 @@ export function ConceptsOrgView({
     });
   }, [concepts, searchQ, layerFilter]);
 
+  if (!data && loadError) {
+    return (
+      <EmptyState
+        title="团队概念图谱加载失败"
+        description={loadError}
+        action={
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={load}
+          >
+            重新加载
+          </button>
+        }
+      />
+    );
+  }
   if (!data) return <div className="card">正在加载团队概念图谱…</div>;
 
   const projects = (data.projects as string[]) || [];
@@ -1379,10 +1438,14 @@ export function ConceptsOrgView({
                         type="button"
                         className="btn btn-xs"
                         onClick={async () => {
-                          setDrawerMsg(null);
-                          setDrawerDispute("");
-                          const d = await serverApi.conceptDetail(slug);
-                          setDetail(d);
+                          try {
+                            setDrawerMsg(null);
+                            setDrawerDispute("");
+                            const d = await serverApi.conceptDetail(slug);
+                            setDetail(d);
+                          } catch (err) {
+                            notifyToast(errText(err), "warn");
+                          }
                         }}
                       >
                         详情与证据
@@ -1558,11 +1621,15 @@ export function ConceptsOrgView({
                             type="button"
                             className="btn btn-xs btn-primary"
                             onClick={async () => {
-                              await serverApi.conceptsPost("/candidate", {
-                                surface: surf,
-                                action: "nominate",
-                              });
-                              load();
+                              try {
+                                await serverApi.conceptsPost("/candidate", {
+                                  surface: surf,
+                                  action: "nominate",
+                                });
+                                load();
+                              } catch (err) {
+                                notifyToast(errText(err), "warn");
+                              }
                             }}
                           >
                             提名
@@ -1572,11 +1639,15 @@ export function ConceptsOrgView({
                               type="button"
                               className="btn btn-xs btn-danger"
                               onClick={async () => {
-                                await serverApi.conceptsPost("/candidate", {
-                                  surface: surf,
-                                  action: "reject",
-                                });
-                                load();
+                                try {
+                                  await serverApi.conceptsPost("/candidate", {
+                                    surface: surf,
+                                    action: "reject",
+                                  });
+                                  load();
+                                } catch (err) {
+                                  notifyToast(errText(err), "warn");
+                                }
                               }}
                             >
                               驳回
@@ -2598,15 +2669,21 @@ export function ConceptsAdminView({
             type="button"
             className="btn"
             onClick={async () => {
-              const tb = await serverApi.conceptsExportTermbase(true);
-              const blob = new Blob([JSON.stringify(tb, null, 2)], {
-                type: "application/json",
-              });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement("a");
-              a.href = url;
-              a.download = "team-termbase.json";
-              a.click();
+              try {
+                const tb = await serverApi.conceptsExportTermbase(true);
+                const blob = new Blob([JSON.stringify(tb, null, 2)], {
+                  type: "application/json",
+                });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = "team-termbase.json";
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+              } catch (err) {
+                setStatusMsg(errText(err));
+                notifyToast(errText(err), "warn");
+              }
             }}
           >
             导出团队术语库 JSON
@@ -3418,14 +3495,18 @@ export function SettingsAndAdminViews({
             className="btn btn-primary"
             disabled={!rawName.trim() || !canonName.trim()}
             onClick={async () => {
-              await serverApi.setAlias(
-                aliasKind,
-                [rawName.trim()],
-                canonName.trim(),
-              );
-              setRawName("");
-              setCanonName("");
-              loadAliases();
+              try {
+                await serverApi.setAlias(
+                  aliasKind,
+                  [rawName.trim()],
+                  canonName.trim(),
+                );
+                setRawName("");
+                setCanonName("");
+                loadAliases();
+              } catch (err) {
+                notifyToast(errText(err), "warn");
+              }
             }}
           >
             添加归并映射
@@ -3455,8 +3536,12 @@ export function SettingsAndAdminViews({
                       type="button"
                       className="btn btn-xs btn-danger"
                       onClick={async () => {
-                        await serverApi.setAlias(aliasKind, [raw], null);
-                        loadAliases();
+                        try {
+                          await serverApi.setAlias(aliasKind, [raw], null);
+                          loadAliases();
+                        } catch (err) {
+                          notifyToast(errText(err), "warn");
+                        }
                       }}
                     >
                       解除映射
@@ -3497,9 +3582,13 @@ export function SettingsAndAdminViews({
             type="button"
             className="btn btn-primary"
             onClick={async () => {
-              const res = await serverApi.createToken(tokenLabel);
-              setMintedToken(res.token);
-              loadTokens();
+              try {
+                const res = await serverApi.createToken(tokenLabel);
+                setMintedToken(res.token);
+                loadTokens();
+              } catch (err) {
+                notifyToast(errText(err), "warn");
+              }
             }}
           >
             签发新令牌
@@ -3549,8 +3638,12 @@ export function SettingsAndAdminViews({
                     type="button"
                     className="btn btn-xs btn-danger"
                     onClick={async () => {
-                      await serverApi.deleteToken(t.id);
-                      loadTokens();
+                      try {
+                        await serverApi.deleteToken(t.id);
+                        loadTokens();
+                      } catch (err) {
+                        notifyToast(errText(err), "warn");
+                      }
                     }}
                   >
                     吊销
@@ -3785,13 +3878,17 @@ export function SettingsAndAdminViews({
               className="btn btn-primary"
               disabled={!profPerson.trim()}
               onClick={async () => {
-                await serverApi.conceptsPost("/profiles/set", {
-                  person: profPerson.trim(),
-                  function: profFn,
-                  team: profTeam.trim(),
-                });
-                setProfPerson("");
-                loadAdminData();
+                try {
+                  await serverApi.conceptsPost("/profiles/set", {
+                    person: profPerson.trim(),
+                    function: profFn,
+                    team: profTeam.trim(),
+                  });
+                  setProfPerson("");
+                  loadAdminData();
+                } catch (err) {
+                  notifyToast(errText(err), "warn");
+                }
               }}
             >
               保存成员职能
@@ -3810,14 +3907,18 @@ export function SettingsAndAdminViews({
               className="btn btn-sm"
               disabled={!csvInput.trim()}
               onClick={async () => {
-                const res = await serverApi.conceptsPost("/profiles/import", {
-                  csv: csvInput,
-                });
-                setRebuildMsg(
-                  `CSV 职能导入完成：已更新 ${String(res.imported ?? 0)} 人`,
-                );
-                setCsvInput("");
-                loadAdminData();
+                try {
+                  const res = await serverApi.conceptsPost("/profiles/import", {
+                    csv: csvInput,
+                  });
+                  setRebuildMsg(
+                    `CSV 职能导入完成：已更新 ${String(res.imported ?? 0)} 人`,
+                  );
+                  setCsvInput("");
+                  loadAdminData();
+                } catch (err) {
+                  notifyToast(errText(err), "warn");
+                }
               }}
             >
               批量导入职能 CSV
@@ -3844,11 +3945,15 @@ export function SettingsAndAdminViews({
               className="btn btn-primary"
               disabled={!stopwordAdd.trim()}
               onClick={async () => {
-                await serverApi.conceptsPost("/stopwords", {
-                  add: stopwordAdd.trim(),
-                });
-                setStopwordAdd("");
-                loadAdminData();
+                try {
+                  await serverApi.conceptsPost("/stopwords", {
+                    add: stopwordAdd.trim(),
+                  });
+                  setStopwordAdd("");
+                  loadAdminData();
+                } catch (err) {
+                  notifyToast(errText(err), "warn");
+                }
               }}
             >
               添加停用词
@@ -3875,10 +3980,14 @@ export function SettingsAndAdminViews({
                       padding: 0,
                     }}
                     onClick={async () => {
-                      await serverApi.conceptsPost("/stopwords", {
-                        remove: [sw.word],
-                      });
-                      loadAdminData();
+                      try {
+                        await serverApi.conceptsPost("/stopwords", {
+                          remove: [sw.word],
+                        });
+                        loadAdminData();
+                      } catch (err) {
+                        notifyToast(errText(err), "warn");
+                      }
                     }}
                   >
                     ×

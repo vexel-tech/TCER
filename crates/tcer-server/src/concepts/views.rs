@@ -97,10 +97,52 @@ pub fn personal(db: &Db, username: &str) -> Value {
     let labels = load_labels(db);
     let persons = profile::persons_of_user(db, username);
     let profs = profile::all_profiles(db);
-    let my_prof = persons.iter().find_map(|p| profs.get(p));
+    let my_prof = profs
+        .get(username)
+        .or_else(|| persons.iter().find_map(|p| profs.get(p)))
+        .or_else(|| {
+            profs
+                .values()
+                .find(|p| p.username.as_deref() == Some(username))
+        });
+
+    if my_prof.is_some_and(|p| p.personal_opt_out) {
+        let fn_key = my_prof.and_then(|p| p.function.as_deref());
+        return json!({
+            "username": username,
+            "persons": persons,
+            "opted_out": true,
+            "profile": {
+                "function": fn_key,
+                "function_label": profile::function_label(fn_key),
+                "function_source": my_prof.map(|p| p.function_source.as_str()),
+                "team": my_prof.and_then(|p| p.team.as_deref()),
+                "personal_opt_out": true,
+            },
+            "consent": profile::consent_summary(db, username),
+            "terms": [],
+            "richness": {
+                "concepts_used": 0,
+                "note": "你已开启个人概念画像退出（personal_opt_out），个人概念明细已隐藏。",
+            },
+            "ai_misreads": [],
+            "substitutions": [],
+            "fidelity": {
+                "dispatches": 0,
+                "expected": 0,
+                "kept": 0,
+                "ratio": null,
+            },
+            "private_jargon": [],
+            "disputes": governance::list_disputes(db, None, None, Some(username)),
+            "grants": rbac::grants_of(db, username),
+            "access_log": disclosure::access_log_for(db, username, 30),
+            "semantic": semantic_placeholder(),
+        });
+    }
 
     let mut my_usage: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut team_use: HashMap<String, usize> = HashMap::new();
+    let mut team_use: HashMap<String, (usize, usize)> = HashMap::new();
     let mut team_mis: HashMap<String, usize> = HashMap::new();
     let mut mis_rows: Vec<MisreadRow> = Vec::new();
     let mut subs: Vec<Value> = Vec::new();
@@ -131,15 +173,21 @@ pub fn personal(db: &Db, username: &str) -> Value {
         }
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT tu.term_slug, COUNT(*) FROM term_usage tu \
+            "SELECT tu.term_slug, COUNT(*), \
+             COUNT(DISTINCT CASE WHEN u.owner IS NOT NULL AND u.owner<>'' AND u.owner<>'anonymous' THEN u.owner ELSE NULLIF(u.person, '') END) \
+             FROM term_usage tu \
              JOIN utterance u ON u.id=tu.utterance_id \
              WHERE u.speaker='user' GROUP BY tu.term_slug",
         ) {
-            if let Ok(rows) =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
-            {
-                for (slug, n) in rows.flatten() {
-                    team_use.insert(slug, n);
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as usize,
+                    r.get::<_, i64>(2)? as usize,
+                ))
+            }) {
+                for (slug, n, owners) in rows.flatten() {
+                    team_use.insert(slug, (n, owners));
                 }
             }
         }
@@ -293,8 +341,8 @@ pub fn personal(db: &Db, username: &str) -> Value {
         let team_rate = team_use
             .get(slug)
             .copied()
-            .filter(|&tu| tu > 0)
-            .map(|tu| round_n((team_mis.get(slug).copied().unwrap_or(0) as f64) / (tu as f64), 3));
+            .filter(|&(tu, owners)| tu > 0 && disclosure::aggregate_ok(owners))
+            .map(|(tu, _)| round_n((team_mis.get(slug).copied().unwrap_or(0) as f64) / (tu as f64), 3));
 
         let mut examples = Vec::new();
         let mut seen_ex = HashSet::new();
@@ -452,7 +500,9 @@ fn concept_usage_stats(db: &Db) -> HashMap<String, ConceptUsageStat> {
     };
 
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT tu.term_slug, COUNT(*), COUNT(DISTINCT u.person), COUNT(DISTINCT u.project), \
+        "SELECT tu.term_slug, COUNT(*), \
+         COUNT(DISTINCT CASE WHEN u.owner IS NOT NULL AND u.owner<>'' AND u.owner<>'anonymous' THEN u.owner ELSE NULLIF(u.person, '') END), \
+         COUNT(DISTINCT u.project), \
          COUNT(DISTINCT u.session_key), MAX(u.ts) \
          FROM term_usage tu JOIN utterance u ON u.id=tu.utterance_id \
          WHERE u.speaker='user' GROUP BY tu.term_slug",
@@ -659,13 +709,25 @@ pub fn concept_detail(db: &Db, slug: &str) -> Option<Value> {
         ub.cmp(&ua)
     });
     if other_uses > 0 {
-        functions.push(json!({
-            "function": "other",
-            "label": "其他 / 未设置职能",
-            "uses": other_uses,
-            "persons": other_persons,
-            "merged": true,
-        }));
+        if other_persons >= disclosure::CANDIDATE_MIN_PERSONS {
+            functions.push(json!({
+                "function": "other",
+                "label": "其他 / 未设置职能",
+                "uses": other_uses,
+                "persons": other_persons,
+                "merged": true,
+            }));
+        } else {
+            functions.push(json!({
+                "function": "other",
+                "label": "其他 / 未设置职能",
+                "uses": null,
+                "persons": null,
+                "merged": true,
+                "suppressed": true,
+                "reason": disclosure::SUPPRESSED,
+            }));
+        }
     }
 
     let all_stats = concept_usage_stats(db);
@@ -706,6 +768,12 @@ pub fn concept_detail(db: &Db, slug: &str) -> Option<Value> {
         .collect();
 
     let evidence_hidden = ev_rows.iter().filter(|r| !r.public).count();
+    let st_persons = st.map_or(0, |x| x.persons);
+    let st_misreads = if st_persons >= disclosure::CANDIDATE_MIN_PERSONS {
+        json!(st.map_or(0, |x| x.misreads))
+    } else {
+        Value::Null
+    };
 
     Some(json!({
         "concept": c,
@@ -713,10 +781,10 @@ pub fn concept_detail(db: &Db, slug: &str) -> Option<Value> {
         "disputes": disputes,
         "stats": {
             "uses": st.map_or(0, |x| x.n),
-            "persons": st.map_or(0, |x| x.persons),
+            "persons": st_persons,
             "projects": st.map_or(0, |x| x.projects),
             "sessions": st.map_or(0, |x| x.sessions),
-            "misreads": st.map_or(0, |x| x.misreads),
+            "misreads": st_misreads,
             "doc_mentions": st.map_or(0, |x| x.doc_mentions),
         },
         "functions": functions,
@@ -950,7 +1018,12 @@ pub fn project_context_coverage(
     db: &Db,
     project: Option<&str>,
 ) -> BTreeMap<(String, String), ContextCoverageInfo> {
-    let proj_filter = project.map(str::trim).filter(|s| !s.is_empty());
+    let proj_amap = db.get_aliases("project").unwrap_or_default();
+    let proj_canon = project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| crate::db::canonical_project(Some(p), &proj_amap));
+    let proj_filter = proj_canon.as_deref();
     let mut by_proj_obs: HashMap<String, Vec<(i64, bool, HashSet<String>)>> = HashMap::new();
     let mut utterance_projs: BTreeSet<String> = BTreeSet::new();
 
@@ -1018,8 +1091,8 @@ pub fn project_context_coverage(
             .get("project")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("未标注")
-            .to_string();
+            .map(|raw_p| crate::db::canonical_project(Some(raw_p), &proj_amap))
+            .unwrap_or_else(|| "未标注".to_string());
         let eff = ir.get("effective_ts").and_then(|v| v.as_i64()).unwrap_or(0);
         if let Some(arr) = ir.get("slugs").and_then(|v| v.as_array()) {
             for s_val in arr {
@@ -1106,7 +1179,12 @@ pub fn context_intervention_effects(
     project: Option<&str>,
     apply_disclosure: bool,
 ) -> Vec<Value> {
-    let proj_filter = project.map(str::trim).filter(|s| !s.is_empty());
+    let proj_amap = db.get_aliases("project").unwrap_or_default();
+    let proj_canon = project
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| crate::db::canonical_project(Some(p), &proj_amap));
+    let proj_filter = proj_canon.as_deref();
     let cov_map = project_context_coverage(db, proj_filter);
     let candidates: BTreeMap<(String, String), ContextCoverageInfo> = cov_map
         .into_iter()
@@ -1120,7 +1198,7 @@ pub fn context_intervention_effects(
 
     struct UseSessRow {
         session_key: String,
-        person: Option<String>,
+        owner_id: Option<String>,
         ts: i64,
         n: usize,
     }
@@ -1130,21 +1208,25 @@ pub fn context_intervention_effects(
 
     if let Ok(conn) = db.connect() {
         let use_sql = if proj_filter.is_some() {
-            "SELECT u.project, tu.term_slug, u.session_key, u.person, MIN(u.ts), COUNT(*) \
+            "SELECT u.project, tu.term_slug, u.session_key, \
+             CASE WHEN u.owner IS NOT NULL AND u.owner<>'' AND u.owner<>'anonymous' THEN u.owner ELSE NULLIF(u.person, '') END AS owner_id, \
+             MIN(u.ts), COUNT(*) \
              FROM term_usage tu JOIN utterance u ON u.id=tu.utterance_id \
              WHERE u.speaker='user' AND u.project=?1 \
-             GROUP BY u.project, tu.term_slug, u.session_key, u.person"
+             GROUP BY u.project, tu.term_slug, u.session_key, owner_id"
         } else {
-            "SELECT u.project, tu.term_slug, u.session_key, u.person, MIN(u.ts), COUNT(*) \
+            "SELECT u.project, tu.term_slug, u.session_key, \
+             CASE WHEN u.owner IS NOT NULL AND u.owner<>'' AND u.owner<>'anonymous' THEN u.owner ELSE NULLIF(u.person, '') END AS owner_id, \
+             MIN(u.ts), COUNT(*) \
              FROM term_usage tu JOIN utterance u ON u.id=tu.utterance_id \
              WHERE u.speaker='user' \
-             GROUP BY u.project, tu.term_slug, u.session_key, u.person"
+             GROUP BY u.project, tu.term_slug, u.session_key, owner_id"
         };
         if let Ok(mut stmt) = conn.prepare(use_sql) {
             let mut add_use = |p_opt: Option<String>,
                                slug: String,
                                skey: Option<String>,
-                               person: Option<String>,
+                               owner_id: Option<String>,
                                ts: Option<i64>,
                                n: i64| {
                 let p = p_opt
@@ -1154,7 +1236,7 @@ pub fn context_intervention_effects(
                 if candidates.contains_key(&key) {
                     grouped.entry(key).or_default().push(UseSessRow {
                         session_key: skey.unwrap_or_default(),
-                        person,
+                        owner_id,
                         ts: ts.unwrap_or(0),
                         n: n as usize,
                     });
@@ -1171,8 +1253,8 @@ pub fn context_intervention_effects(
                         r.get::<_, i64>(5)?,
                     ))
                 }) {
-                    for (p, slug, skey, person, ts, n) in rows.flatten() {
-                        add_use(p, slug, skey, person, ts, n);
+                    for (p, slug, skey, owner_id, ts, n) in rows.flatten() {
+                        add_use(p, slug, skey, owner_id, ts, n);
                     }
                 }
             } else if let Ok(rows) = stmt.query_map([], |r| {
@@ -1185,8 +1267,8 @@ pub fn context_intervention_effects(
                     r.get::<_, i64>(5)?,
                 ))
             }) {
-                for (p, slug, skey, person, ts, n) in rows.flatten() {
-                    add_use(p, slug, skey, person, ts, n);
+                for (p, slug, skey, owner_id, ts, n) in rows.flatten() {
+                    add_use(p, slug, skey, owner_id, ts, n);
                 }
             }
         }
@@ -1246,7 +1328,7 @@ pub fn context_intervention_effects(
         let sess_list = grouped.remove(&(p.clone(), s.clone())).unwrap_or_default();
         let persons_set: HashSet<&str> = sess_list
             .iter()
-            .filter_map(|r| r.person.as_deref().filter(|x| !x.is_empty()))
+            .filter_map(|r| r.owner_id.as_deref().filter(|x| !x.is_empty()))
             .collect();
         let mut pre = Vec::new();
         let mut post = Vec::new();
@@ -1331,7 +1413,7 @@ pub fn coverage(db: &Db) -> Value {
     let mut uploaders = 0i64;
     let mut consenting_uploaders = 0i64;
     let mut analysed_persons = 0usize;
-    let mut persons_vec: Vec<Option<String>> = Vec::new();
+    let mut owner_to_person: BTreeMap<String, Option<String>> = BTreeMap::new();
 
     if let Ok(conn) = db.connect() {
         if let Ok(row) = conn.query_row(
@@ -1355,33 +1437,42 @@ pub fn coverage(db: &Db) -> Value {
         }
         consenting_uploaders = conn
             .query_row(
-                "SELECT COUNT(DISTINCT uploaded_by) FROM uploads WHERE kind='session' AND semantic_consent=1",
+                "SELECT COUNT(DISTINCT uploaded_by) FROM uploads WHERE kind='session' AND semantic_consent=1 AND uploaded_by<>'anonymous'",
                 [],
                 |r| r.get::<_, i64>(0),
             )
             .unwrap_or(0);
-        analysed_persons = conn
-            .query_row(
-                "SELECT COUNT(DISTINCT person) FROM utterance WHERE origin='upload'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0) as usize;
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT DISTINCT person FROM utterance WHERE origin='upload'")
-        {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, Option<String>>(0)) {
-                persons_vec.extend(rows.flatten());
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT CASE WHEN owner IS NOT NULL AND owner<>'' AND owner<>'anonymous' THEN owner ELSE NULLIF(person, '') END AS owner_id, \
+             person FROM utterance WHERE origin='upload'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+            }) {
+                for (oid_opt, p_opt) in rows.flatten() {
+                    if let Some(oid) = oid_opt.filter(|s| !s.is_empty() && s != "anonymous") {
+                        owner_to_person
+                            .entry(oid)
+                            .and_modify(|cur| {
+                                if cur.is_none() && p_opt.is_some() {
+                                    *cur = p_opt.clone();
+                                }
+                            })
+                            .or_insert(p_opt);
+                    }
+                }
             }
         }
+        analysed_persons = owner_to_person.len();
     }
 
     let fmap = profile::function_map(db, true);
     let mut fn_count: HashMap<String, usize> = HashMap::new();
-    for p_opt in persons_vec {
+    for (owner_id, p_opt) in owner_to_person {
         let fn_k = p_opt
             .as_deref()
             .and_then(|p| fmap.get(p))
+            .or_else(|| fmap.get(&owner_id))
             .cloned()
             .unwrap_or_else(|| "unknown".to_string());
         *fn_count.entry(fn_k).or_insert(0) += 1;
@@ -1449,7 +1540,7 @@ pub fn diagnosis(db: &Db) -> Value {
 
     struct DiagMisRow {
         slug: String,
-        person: Option<String>,
+        owner_id: Option<String>,
         project: Option<String>,
         cost_usd_est: Option<f64>,
         tokens_est: Option<i64>,
@@ -1479,13 +1570,15 @@ pub fn diagnosis(db: &Db) -> Value {
         }
 
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT term_slug, person, project, cost_usd_est, tokens_est, cost_precision, \
+            "SELECT term_slug, \
+             CASE WHEN owner IS NOT NULL AND owner<>'' AND owner<>'anonymous' THEN owner ELSE NULLIF(person, '') END, \
+             project, cost_usd_est, tokens_est, cost_precision, \
              user_turns_between, evidence FROM misread_event",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok(DiagMisRow {
                     slug: r.get(0)?,
-                    person: r.get(1)?,
+                    owner_id: r.get(1)?,
                     project: r.get(2)?,
                     cost_usd_est: r.get(3)?,
                     tokens_est: r.get(4)?,
@@ -1500,9 +1593,11 @@ pub fn diagnosis(db: &Db) -> Value {
             }
         }
 
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT from_slug, to_slug, person FROM substitution_event")
-        {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT from_slug, to_slug, \
+             CASE WHEN owner IS NOT NULL AND owner<>'' AND owner<>'anonymous' THEN owner ELSE NULLIF(person, '') END \
+             FROM substitution_event",
+        ) {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1514,9 +1609,11 @@ pub fn diagnosis(db: &Db) -> Value {
             }
         }
 
-        if let Ok(mut stmt) = conn
-            .prepare("SELECT project, person, expected_json, kept_json FROM fidelity_event")
-        {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT project, \
+             CASE WHEN owner IS NOT NULL AND owner<>'' AND owner<>'anonymous' THEN owner ELSE NULLIF(person, '') END, \
+             expected_json, kept_json FROM fidelity_event",
+        ) {
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, Option<String>>(0)?,
@@ -1547,7 +1644,7 @@ pub fn diagnosis(db: &Db) -> Value {
     for (slug, evs) in by_c {
         let persons_cnt = evs
             .iter()
-            .map(|e| e.person.as_deref().unwrap_or(""))
+            .filter_map(|e| e.owner_id.as_deref().filter(|s| !s.is_empty()))
             .collect::<HashSet<_>>()
             .len();
         let uses = use_rows.get(&slug).copied().unwrap_or(0);
@@ -1609,7 +1706,7 @@ pub fn diagnosis(db: &Db) -> Value {
         let has_cost = evs.iter().any(|e| e.cost_usd_est.is_some());
         let persons_cnt = evs
             .iter()
-            .map(|e| e.person.as_deref().unwrap_or(""))
+            .filter_map(|e| e.owner_id.as_deref().filter(|s| !s.is_empty()))
             .collect::<HashSet<_>>()
             .len();
         let mut slug_counts: HashMap<&str, usize> = HashMap::new();
@@ -1659,7 +1756,7 @@ pub fn diagnosis(db: &Db) -> Value {
         .map(|((a, b), ps)| {
             let n_p = ps
                 .iter()
-                .map(|x| x.as_deref().unwrap_or(""))
+                .filter_map(|x| x.as_deref().filter(|s| !s.is_empty()))
                 .collect::<HashSet<_>>()
                 .len();
             let la = labels
@@ -1705,7 +1802,9 @@ pub fn diagnosis(db: &Db) -> Value {
         acc.kept += serde_json::from_str::<Vec<String>>(&kj)
             .map(|v| v.len())
             .unwrap_or(0);
-        acc.persons.insert(person_opt.unwrap_or_default());
+        if let Some(pid) = person_opt.filter(|s| !s.is_empty()) {
+            acc.persons.insert(pid);
+        }
         acc.n += 1;
     }
     let mut fidelity: Vec<Value> = fp
@@ -1731,16 +1830,12 @@ pub fn diagnosis(db: &Db) -> Value {
         ra.partial_cmp(&rb).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let mut mc = disclosure::suppress_small_groups(misread_concepts, "n_persons");
-    mc.truncate(30);
-    let mut mp = disclosure::suppress_small_groups(misread_projects, "n_persons");
-    mp.truncate(30);
+    let mc = disclosure::disclose_and_suppress_ranked(misread_concepts, "n_persons", 30);
+    let mp = disclosure::disclose_and_suppress_ranked(misread_projects, "n_persons", 30);
     let mut ce = context_intervention_effects(db, None, true);
     ce.truncate(30);
-    let mut sub_out = disclosure::suppress_small_groups(substitutions, "n_persons");
-    sub_out.truncate(30);
-    let mut fid_out = disclosure::suppress_small_groups(fidelity, "n_persons");
-    fid_out.truncate(30);
+    let sub_out = disclosure::disclose_and_suppress_ranked(substitutions, "n_persons", 30);
+    let fid_out = disclosure::disclose_and_suppress_ranked(fidelity, "n_persons", 30);
 
     json!({
         "coverage": cov,

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useState } from "react";
 import {
   Activity,
   BarChart3,
@@ -16,7 +16,7 @@ import {
   Stethoscope,
   Users,
 } from "lucide-react";
-import { Badge, ErrorBoundary, SegmentedTabs } from "@tcer/ui";
+import { Badge, ErrorBoundary, SegmentedTabs, ToastHost } from "@tcer/ui";
 import {
   consumeFeishuCallback,
   getStoredToken,
@@ -33,13 +33,32 @@ import {
   ProjectsBoard,
   SessionsBoard,
 } from "./views/TelemetryBoards";
-import {
-  ConceptsAdminView,
-  ConceptsDiagView,
-  ConceptsMeView,
-  ConceptsOrgView,
-  SettingsAndAdminViews,
-} from "./views/ConceptAlignmentViews";
+
+const ConceptsMeView = lazy(() =>
+  import("./views/ConceptAlignmentViews").then((m) => ({
+    default: m.ConceptsMeView,
+  })),
+);
+const ConceptsOrgView = lazy(() =>
+  import("./views/ConceptAlignmentViews").then((m) => ({
+    default: m.ConceptsOrgView,
+  })),
+);
+const ConceptsDiagView = lazy(() =>
+  import("./views/ConceptAlignmentViews").then((m) => ({
+    default: m.ConceptsDiagView,
+  })),
+);
+const ConceptsAdminView = lazy(() =>
+  import("./views/ConceptAlignmentViews").then((m) => ({
+    default: m.ConceptsAdminView,
+  })),
+);
+const SettingsAndAdminViews = lazy(() =>
+  import("./views/ConceptAlignmentViews").then((m) => ({
+    default: m.SettingsAndAdminViews,
+  })),
+);
 
 type ServerNav =
   | "projects"
@@ -367,6 +386,7 @@ export function App() {
             <span>概念隐私保护 R1–R5</span>
           </div>
         </div>
+        <ToastHost />
       </div>
     );
   }
@@ -689,56 +709,62 @@ export function App() {
           {/* Active View */}
           <div className="wb-stage">
             <ErrorBoundary resetKey={nav}>
-              {nav === "projects" && (
-                <ProjectsBoard
-                  filters={filters}
-                  onApplyFilter={applyFilterPatch}
-                />
-              )}
-              {nav === "exec" && (
-                <ExecBoard filters={filters} onApplyFilter={applyFilterPatch} />
-              )}
-              {nav === "engineering" && (
-                <EngineeringBoard
-                  filters={filters}
-                  onApplyFilter={applyFilterPatch}
-                />
-              )}
-              {nav === "diagnosis" && (
-                <DiagnosisAndLabBoard
-                  filters={filters}
-                  onApplyFilter={applyFilterPatch}
-                />
-              )}
-              {nav === "sessions" && (
-                <SessionsBoard
-                  filters={filters}
-                  onApplyFilter={applyFilterPatch}
-                />
-              )}
-              {nav === "concepts_me" && (
-                <ConceptsMeView
-                  username={authedUser.username}
-                  grantedBy={grantedBy}
-                  functionsMap={functionsMap}
-                />
-              )}
-              {nav === "concepts_org" && (
-                <ConceptsOrgView
-                  canReview={canReview}
-                  currentUsername={authedUser.username}
-                />
-              )}
-              {nav === "concepts_diag" && <ConceptsDiagView />}
-              {nav === "concepts_admin" && (
-                <ConceptsAdminView
-                  isAdmin={isAdmin}
-                  currentUsername={authedUser.username}
-                />
-              )}
-              {(nav === "aliases" || nav === "tokens" || nav === "rbac") && (
-                <SettingsAndAdminViews tab={nav} isAdmin={isAdmin} />
-              )}
+              <Suspense
+                fallback={
+                  <div className="card">正在加载治理与分析模块…</div>
+                }
+              >
+                {nav === "projects" && (
+                  <ProjectsBoard
+                    filters={filters}
+                    onApplyFilter={applyFilterPatch}
+                  />
+                )}
+                {nav === "exec" && (
+                  <ExecBoard filters={filters} onApplyFilter={applyFilterPatch} />
+                )}
+                {nav === "engineering" && (
+                  <EngineeringBoard
+                    filters={filters}
+                    onApplyFilter={applyFilterPatch}
+                  />
+                )}
+                {nav === "diagnosis" && (
+                  <DiagnosisAndLabBoard
+                    filters={filters}
+                    onApplyFilter={applyFilterPatch}
+                  />
+                )}
+                {nav === "sessions" && (
+                  <SessionsBoard
+                    filters={filters}
+                    onApplyFilter={applyFilterPatch}
+                  />
+                )}
+                {nav === "concepts_me" && (
+                  <ConceptsMeView
+                    username={authedUser.username}
+                    grantedBy={grantedBy}
+                    functionsMap={functionsMap}
+                  />
+                )}
+                {nav === "concepts_org" && (
+                  <ConceptsOrgView
+                    canReview={canReview}
+                    currentUsername={authedUser.username}
+                  />
+                )}
+                {nav === "concepts_diag" && <ConceptsDiagView />}
+                {nav === "concepts_admin" && (
+                  <ConceptsAdminView
+                    isAdmin={isAdmin}
+                    currentUsername={authedUser.username}
+                  />
+                )}
+                {(nav === "aliases" || nav === "tokens" || nav === "rbac") && (
+                  <SettingsAndAdminViews tab={nav} isAdmin={isAdmin} />
+                )}
+              </Suspense>
             </ErrorBoundary>
           </div>
         </main>
@@ -761,6 +787,7 @@ export function App() {
           <span>登录身份：{authedUser.username}</span>
         </div>
       </footer>
+      <ToastHost />
     </div>
   );
 }

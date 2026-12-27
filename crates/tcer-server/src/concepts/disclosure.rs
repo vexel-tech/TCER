@@ -99,38 +99,75 @@ pub fn public_evidence(rows: &[EvidenceCandidate]) -> Vec<Value> {
     out
 }
 
+fn make_suppressed_stub(r: &Value) -> Value {
+    let mut stub = Map::new();
+    if let Some(k) = r.get("key") {
+        stub.insert("key".into(), k.clone());
+    }
+    if let Some(l) = r.get("label") {
+        stub.insert("label".into(), l.clone());
+    }
+    stub.insert("suppressed".into(), json!(true));
+    stub.insert("reason".into(), json!(SUPPRESSED));
+    Value::Object(stub)
+}
+
 pub fn suppress_small_groups(rows: Vec<Value>, persons_key: &str) -> Vec<Value> {
-    let mut out = Vec::with_capacity(rows.len());
+    let cap = rows.len();
+    disclose_and_suppress_ranked(rows, persons_key, cap)
+}
+
+/// Partition `>= MIN_AGGREGATE_PERSONS` rows first (preserving caller metric rank and
+/// guaranteeing up to `limit` disclosed rows are never evicted by `<5` cohorts), then
+/// append `<5` suppressed stubs sorted alphabetically by `key` so stub order never leaks
+/// sensitive metric rank or bounds.
+pub fn disclose_and_suppress_ranked(
+    rows: Vec<Value>,
+    persons_key: &str,
+    limit: usize,
+) -> Vec<Value> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut disclosed = Vec::new();
+    let mut stubs = Vec::new();
     for r in rows {
         let n = r
             .get(persons_key)
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
         if aggregate_ok(n) {
-            out.push(r);
+            disclosed.push(r);
         } else {
-            let mut stub = Map::new();
-            if let Some(k) = r.get("key") {
-                stub.insert("key".into(), k.clone());
-            }
-            if let Some(l) = r.get("label") {
-                stub.insert("label".into(), l.clone());
-            }
-            stub.insert("suppressed".into(), json!(true));
-            stub.insert("reason".into(), json!(SUPPRESSED));
-            out.push(Value::Object(stub));
+            stubs.push(make_suppressed_stub(&r));
         }
     }
-    out
+    disclosed.truncate(limit);
+    stubs.sort_by(|a, b| {
+        let ka = a.get("key").and_then(|v| v.as_str()).unwrap_or("");
+        let kb = b.get("key").and_then(|v| v.as_str()).unwrap_or("");
+        ka.cmp(kb)
+    });
+    if disclosed.len() < limit {
+        let rem = limit - disclosed.len();
+        disclosed.extend(stubs.into_iter().take(rem));
+    }
+    disclosed
 }
 
-pub fn log_access(db: &Db, viewer: &str, view: &str, subject: Option<&str>) {
-    if let Ok(conn) = db.connect() {
-        let _ = conn.execute(
-            "INSERT INTO view_access_log(viewer, subject, view, at) VALUES(?1, ?2, ?3, ?4)",
-            params![viewer, subject, view, now_epoch_s()],
-        );
-    }
+pub fn log_access(
+    db: &Db,
+    viewer: &str,
+    view: &str,
+    subject: Option<&str>,
+) -> Result<(), String> {
+    let conn = db.connect().map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO view_access_log(viewer, subject, view, at) VALUES(?1, ?2, ?3, ?4)",
+        params![viewer, subject, view, now_epoch_s()],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn access_log_for(db: &Db, subject: &str, limit: usize) -> Vec<Value> {

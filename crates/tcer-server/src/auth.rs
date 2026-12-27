@@ -115,24 +115,74 @@ pub fn bearer_from_header(header: Option<&str>) -> Option<String> {
     }
 }
 
-#[derive(Default)]
 pub struct LoginRateLimiter {
+    max_attempts: usize,
+    window_sec: u64,
     failures: Mutex<HashMap<String, Vec<Instant>>>,
 }
 
+impl Default for LoginRateLimiter {
+    fn default() -> Self {
+        Self::with_limits(LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SEC)
+    }
+}
+
 impl LoginRateLimiter {
+    pub fn with_limits(max_attempts: usize, window_sec: u64) -> Self {
+        Self {
+            max_attempts,
+            window_sec,
+            failures: Mutex::new(HashMap::new()),
+        }
+    }
+
     pub fn check_rate(&self, ip: &str) -> bool {
         let now = Instant::now();
-        let win = Duration::from_secs(LOGIN_WINDOW_SEC);
+        let win = Duration::from_secs(self.window_sec);
         let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(ip.to_string()).or_default();
+        if map.len() > 1024 {
+            map.retain(|_, ts_vec| {
+                ts_vec.retain(|&t| now.duration_since(t) < win);
+                !ts_vec.is_empty()
+            });
+        }
+        let Some(entry) = map.get_mut(ip) else {
+            return true;
+        };
         entry.retain(|&t| now.duration_since(t) < win);
-        entry.len() < LOGIN_MAX_ATTEMPTS
+        let ok = entry.len() < self.max_attempts;
+        if entry.is_empty() {
+            map.remove(ip);
+        }
+        ok
     }
 
     pub fn record_failure(&self, ip: &str) {
+        let now = Instant::now();
+        let win = Duration::from_secs(self.window_sec);
         let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(ip.to_string()).or_default().push(Instant::now());
+        let entry = map.entry(ip.to_string()).or_default();
+        entry.retain(|&t| now.duration_since(t) < win);
+        entry.push(now);
+    }
+
+    pub fn check_and_record(&self, ip: &str) -> bool {
+        let now = Instant::now();
+        let win = Duration::from_secs(self.window_sec);
+        let mut map = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 1024 {
+            map.retain(|_, ts_vec| {
+                ts_vec.retain(|&t| now.duration_since(t) < win);
+                !ts_vec.is_empty()
+            });
+        }
+        let entry = map.entry(ip.to_string()).or_default();
+        entry.retain(|&t| now.duration_since(t) < win);
+        if entry.len() >= self.max_attempts {
+            return false;
+        }
+        entry.push(now);
+        true
     }
 }
 

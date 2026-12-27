@@ -298,6 +298,12 @@ fn t3_segment_usage(db_path: &Path, provider_thread_id: &str, default_model: &st
 
     for turn_payload in payloads {
         let tu = turn_payload.get("turnTokenUsage").filter(|v| v.is_object());
+        if let Some(tuv) = tu {
+            if let Some(other) = tuv.get("otherUsage").filter(|v| v.is_object()) {
+                u.unattributed_input_tokens += j_int(other.get("inputTokens"));
+                u.unattributed_output_tokens += j_int(other.get("outputTokens"));
+            }
+        }
         let status = tu
             .and_then(|x| x.get("usageStatus"))
             .and_then(|v| v.as_str())
@@ -307,6 +313,7 @@ fn t3_segment_usage(db_path: &Path, provider_thread_id: &str, default_model: &st
             continue;
         }
         if status != "complete" && status != "partial" {
+            u.empty_usage_skipped += 1;
             continue;
         }
         if status == "partial" {
@@ -324,6 +331,10 @@ fn t3_segment_usage(db_path: &Path, provider_thread_id: &str, default_model: &st
         let net_i = (gross - cw - cr).max(0);
         let out_tok = j_int(tuv.get("outputTokens"));
         let rsn = j_int(tuv.get("reasoningTokens"));
+        if gross + out_tok + cr + cw + rsn <= 0 {
+            u.empty_usage_skipped += 1;
+            continue;
+        }
         u.input_tokens += net_i;
         u.cache_creation_input_tokens += cw;
         u.cache_read_input_tokens += cr;
@@ -335,31 +346,76 @@ fn t3_segment_usage(db_path: &Path, provider_thread_id: &str, default_model: &st
             u.models.insert(tm.clone());
         }
         u.bucket(&tm).add(net_i, cw, cr, out_tok, 0);
-        if let Some(other) = tuv.get("otherUsage").filter(|v| v.is_object()) {
-            u.unattributed_input_tokens += j_int(other.get("inputTokens"));
-            u.unattributed_output_tokens += j_int(other.get("outputTokens"));
-        }
     }
     u
 }
 
-fn t3_segment_for_native(
+fn resolve_t3_thread_default_model(
+    con: &rusqlite::Connection,
+    db_path: &Path,
+    tid: &str,
+) -> String {
+    let mut sel_model = String::new();
+    if let Ok(tpl) = con.query_row(
+        &format!(
+            "select payload_json from {} where thread_id = ?1",
+            t3::T3_THREADS
+        ),
+        params![tid],
+        |r| Ok(t3::parse_json_col(r.get_ref(0)?)),
+    ) {
+        if let Some(m) = tpl
+            .get("modelSelection")
+            .and_then(|s| s.get("model"))
+            .and_then(|v| v.as_str())
+        {
+            sel_model = m.to_string();
+        }
+    }
+    if !sel_model.is_empty() {
+        return crate::pricing::normalize(&sel_model);
+    }
+    if t3::has_table_cached(db_path, con, t3::T3_PSESSIONS) {
+        if let Ok((m_opt, pl)) = con.query_row(
+            &format!(
+                "select model, payload_json from {} where thread_id = ?1 order by updated_at limit 1",
+                t3::T3_PSESSIONS
+            ),
+            params![tid],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    t3::parse_json_col(row.get_ref(1)?),
+                ))
+            },
+        ) {
+            let pl_m = pl.get("model").and_then(|v| v.as_str());
+            let raw = t3::first_nonempty(&[m_opt.as_deref(), pl_m]);
+            if !raw.is_empty() {
+                return crate::pricing::normalize(raw);
+            }
+        }
+    }
+    String::new()
+}
+
+fn t3_segments_for_native(
     db_path: &Path,
     root_thread_id: &str,
     native_id: &str,
-) -> (Option<String>, Option<TokenUsage>) {
+) -> (Vec<String>, Option<TokenUsage>) {
     let Ok(con) = t3::connect_ro(db_path) else {
-        return (None, None);
+        return (Vec::new(), None);
     };
     if !t3::has_table(&con, t3::T3_PTHREADS) {
-        return (None, None);
+        return (Vec::new(), None);
     }
     let sql = format!(
         "select provider_thread_id, thread_id, payload_json from {} where thread_id = ?1",
         t3::T3_PTHREADS
     );
     let Ok(mut stmt) = con.prepare(&sql) else {
-        return (None, None);
+        return (Vec::new(), None);
     };
     let Ok(rows) = stmt.query_map(params![root_thread_id], |row| {
         Ok((
@@ -368,11 +424,12 @@ fn t3_segment_for_native(
             t3::parse_json_col(row.get_ref(2)?),
         ))
     }) else {
-        return (None, None);
+        return (Vec::new(), None);
     };
     let collected: Vec<(String, String, Value)> = rows.flatten().collect();
     drop(stmt);
 
+    let mut matched: Vec<(String, String)> = Vec::new();
     for (ptid, tid, payload) in collected {
         let nid = payload
             .get("nativeThreadRef")
@@ -382,28 +439,21 @@ fn t3_segment_for_native(
         if nid != native_id {
             continue;
         }
-        let mut default_model = String::new();
-        if let Ok(tpl) = con.query_row(
-            &format!(
-                "select payload_json from {} where thread_id = ?1",
-                t3::T3_THREADS
-            ),
-            params![&tid],
-            |r| Ok(t3::parse_json_col(r.get_ref(0)?)),
-        ) {
-            if let Some(m) = tpl
-                .get("modelSelection")
-                .and_then(|s| s.get("model"))
-                .and_then(|v| v.as_str())
-            {
-                default_model = m.to_string();
-            }
-        }
-        drop(con);
-        let usage = t3_segment_usage(db_path, &ptid, &default_model);
-        return (Some(ptid), Some(usage));
+        let default_model = resolve_t3_thread_default_model(&con, db_path, &tid);
+        matched.push((ptid, default_model));
     }
-    (None, None)
+    drop(con);
+
+    if matched.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut ptids = Vec::with_capacity(matched.len());
+    let mut usages = Vec::with_capacity(matched.len());
+    for (ptid, default_model) in matched {
+        usages.push(t3_segment_usage(db_path, &ptid, &default_model));
+        ptids.push(ptid);
+    }
+    (ptids, Some(TokenUsage::merge_many(&usages)))
 }
 
 fn scan_t3_diff_rows(rows: &[(String, String)]) -> SessionLoc {
@@ -628,22 +678,42 @@ fn t3_segment_user_msgs(db_path: &Path, provider_thread_id: &str) -> Vec<(String
         let Ok(con) = t3::connect_ro(db_path) else {
             return Vec::new();
         };
-        let sql = format!(
-            "select payload_json from {} where type = 'user_message' order by ordinal",
-            t3::T3_ITEMS
-        );
-        let Ok(mut stmt) = con.prepare(&sql) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map([], |row| Ok(t3::parse_json_col(row.get_ref(0)?))) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for o in rows.flatten() {
-            if o.get("providerThreadId").and_then(|v| v.as_str()) != Some(provider_thread_id) {
-                continue;
+        let mut collected: Vec<Value> = Vec::new();
+        if t3::has_table_cached(db_path, &con, t3::T3_PTURNS) {
+            let joined_sql = format!(
+                "select cast(i.payload_json as blob) \
+                 from {} i left join {} pt on i.provider_turn_id = pt.provider_turn_id \
+                 where i.type = 'user_message' \
+                 and (pt.provider_thread_id = ?1 or json_extract(i.payload_json, '$.providerThreadId') = ?1) \
+                 order by i.ordinal",
+                t3::T3_ITEMS,
+                t3::T3_PTURNS
+            );
+            if let Ok(mut stmt) = con.prepare(&joined_sql) {
+                if let Ok(rows) = stmt.query_map(params![provider_thread_id], |row| {
+                    Ok(t3::parse_json_col(row.get_ref(0)?))
+                }) {
+                    collected.extend(rows.flatten());
+                }
             }
-            if o.get("createdBy").and_then(|v| v.as_str()) != Some("user") {
+        } else {
+            let fallback_sql = format!(
+                "select cast(payload_json as blob) from {} \
+                 where type = 'user_message' and json_extract(payload_json, '$.providerThreadId') = ?1 \
+                 order by ordinal",
+                t3::T3_ITEMS
+            );
+            if let Ok(mut stmt) = con.prepare(&fallback_sql) {
+                if let Ok(rows) = stmt.query_map(params![provider_thread_id], |row| {
+                    Ok(t3::parse_json_col(row.get_ref(0)?))
+                }) {
+                    collected.extend(rows.flatten());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for o in collected {
+            if !t3::is_real_user_message(&o, false) {
                 continue;
             }
             let Some(text) = o.get("text").and_then(|v| v.as_str()) else {
@@ -660,13 +730,53 @@ fn t3_segment_user_msgs(db_path: &Path, provider_thread_id: &str) -> Vec<(String
 }
 
 fn antigravity_sub_sig(path: &Path) -> String {
-    let mut parts = Vec::new();
+    let main_wal = cache::sqlite_wal_signature(path);
+    let mut parts = vec![format!("main_wal:{main_wal:?}")];
     for sub in antigravity::subagent_dbs(path) {
         let name = sub
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let (mt, sz) = cache::stat_signature(&sub).unwrap_or((0, 0));
+        let swal = cache::sqlite_wal_signature(&sub);
+        parts.push(format!("{name}:{mt}:{sz}:{swal:?}"));
+    }
+    parts.join(",")
+}
+
+fn claude_subagent_files(main_path: &Path) -> Vec<PathBuf> {
+    let (_, _, session_dir) = claude::session_artifacts(main_path);
+    if session_dir.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let sub_dir = session_dir.join("subagents");
+    let Ok(rd) = std::fs::read_dir(&sub_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                && p.file_name().and_then(|n| n.to_str()) != Some("journal.jsonl")
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(crate::parse_util::is_safe_single_component)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn claude_sub_sig(subs: &[PathBuf]) -> String {
+    let mut parts = Vec::with_capacity(subs.len());
+    for sub in subs {
+        let name = sub
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (mt, sz) = cache::stat_signature(sub).unwrap_or((0, 0));
         parts.push(format!("{name}:{mt}:{sz}"));
     }
     parts.join(",")
@@ -713,7 +823,33 @@ pub fn load_native_usage_and_loc(link: &NativeLink) -> (Option<TokenUsage>, Opti
     };
     match link.source.as_str() {
         "claude" => {
-            let (u, sl) = claude::scan_session(path, true, false, true, None);
+            let subs = claude_subagent_files(path);
+            let sub_sig = claude_sub_sig(&subs);
+            let (u, sl) = cache::get_or_compute(
+                path,
+                &format!("claude_native_folded:{sub_sig}"),
+                || {
+                    let mut all_paths = Vec::with_capacity(1 + subs.len());
+                    all_paths.push(path.to_path_buf());
+                    all_paths.extend(subs.iter().cloned());
+                    let mut usages = Vec::with_capacity(all_paths.len());
+                    let mut slocs = Vec::new();
+                    for p in &all_paths {
+                        let (pu, psl) = claude::scan_session(p, true, false, true, None);
+                        usages.push(pu);
+                        if let Some(loc_v) = psl {
+                            slocs.push(loc_v);
+                        }
+                    }
+                    let merged_u = TokenUsage::merge_many(&usages);
+                    let merged_loc = if slocs.is_empty() {
+                        None
+                    } else {
+                        Some(crate::loc::merge_session_locs(&slocs))
+                    };
+                    (merged_u, merged_loc)
+                },
+            );
             (Some(u), sl)
         }
         "antigravity" => {
@@ -873,17 +1009,26 @@ pub fn reconcile_orchestration(
             nref.driver.as_str()
         };
         let source = t3::provider_key(Some(inst_or_drv));
-        let (ptid, t3u) = t3_segment_for_native(db_path, root_thread_id, &nref.native_id);
+        let (ptids, t3u) = t3_segments_for_native(db_path, root_thread_id, &nref.native_id);
         let (nu, nl) = link
             .as_ref()
             .map_or((None, None), load_native_usage_and_loc);
-        let fc_rows = ptid
-            .as_deref()
-            .and_then(|id| t3_segment_file_change_rows(db_path, id));
+        let fc_rows: Option<Vec<(String, String)>> = if ptids.is_empty() {
+            None
+        } else {
+            let mut acc_rows = Vec::new();
+            for id in &ptids {
+                if let Some(r) = t3_segment_file_change_rows(db_path, id) {
+                    acc_rows.extend(r);
+                }
+            }
+            Some(acc_rows)
+        };
         let t3l = fc_rows.as_deref().map(scan_t3_diff_rows);
-        let tm = ptid
-            .as_deref()
-            .map_or_else(Vec::new, |id| t3_segment_user_msgs(db_path, id));
+        let mut tm = Vec::new();
+        for id in &ptids {
+            tm.extend(t3_segment_user_msgs(db_path, id));
+        }
         let nm = link.as_ref().map_or_else(Vec::new, load_native_user_messages);
         let npath = link.as_ref().and_then(|l| l.path.clone());
         let row = reconcile_execution(

@@ -426,7 +426,7 @@ fn kpi_section(rep: &SessionReport, n_sessions: Option<usize>) -> String {
     cards.push(kpi(
         "TCER（行/百万）",
         &metric_defs::display(rep, "tcer"),
-        LEVEL_COMPOUND,
+        LEVEL_BASIC,
     ));
     cards.push(kpi("缓存命中率", &metric_defs::display(rep, "chr"), ""));
     cards.push(kpi("千行代码成本", &metric_defs::display(rep, "cpe"), ""));
@@ -440,7 +440,7 @@ fn token_economy_card(rep: &SessionReport) -> String {
     let cw_pct = (u.cache_creation_input_tokens.max(0) as f64 / total) * 100.0;
     let in_pct = (u.input_tokens.max(0) as f64 / total) * 100.0;
     let out_pct = (u.output_tokens.max(0) as f64 / total) * 100.0;
-    let savings = metric_defs::display(rep, "cache_savings");
+    let savings = metric_defs::display(rep, "saved");
     let sub = if savings != "-" && savings != "不适用" {
         format!("缓存净节省 {savings}")
     } else {
@@ -1145,7 +1145,7 @@ pub fn render_overview_html(rows: &[OverviewRow]) -> String {
         kpi(
             "全盘聚合 TCER",
             &fmt::fmt_float(agg_tcer, "0.0"),
-            LEVEL_COMPOUND
+            LEVEL_BASIC
         ),
     );
 

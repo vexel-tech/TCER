@@ -26,6 +26,7 @@ import {
   Badge,
   copyToClipboardToast,
   prettifyHomePath,
+  useOverlayLayer,
 } from "./primitives";
 import type {
   GlobalFileHitDto,
@@ -97,6 +98,8 @@ type UnifiedEntry =
   | { kind: "sess"; section: string; id: string; sess: GlobalSessionHitDto }
   | { kind: "file"; section: string; id: string; file: GlobalFileHitDto };
 
+const PREVIEW_MAP_LRU_CAP = 40;
+
 export function CommandPalette({
   open,
   onClose,
@@ -136,6 +139,8 @@ export function CommandPalette({
   const reqSeqRef = useRef(0);
   const previewSeqRef = useRef(0);
 
+  useOverlayLayer(open, onClose);
+
   useEffect(() => {
     if (open) {
       setQuery("");
@@ -143,6 +148,7 @@ export function CommandPalette({
       setTimeout(() => inputRef.current?.focus(), 10);
     } else {
       setGlobalRes(null);
+      setPreviewMap({});
       setLoadingPreviewKey(null);
     }
   }, [open]);
@@ -229,12 +235,7 @@ export function CommandPalette({
   }, [filteredCommands, globalRes, query]);
 
   useEffect(() => {
-    if (query.trim().length > 0 && globalRes) {
-      // When typing a query, prefer highlighting the first concrete workspace/session/file hit if no commands matched
-      setActiveIdx(0);
-    } else {
-      setActiveIdx(0);
-    }
+    setActiveIdx(0);
   }, [query, globalRes]);
 
   useEffect(() => {
@@ -296,7 +297,16 @@ export function CommandPalette({
       setLoadingPreviewKey(key);
       onPreviewTarget(activePreviewReq.req)
         .then((dto) => {
-          setPreviewMap((prev) => ({ ...prev, [key]: dto }));
+          setPreviewMap((prev) => {
+            const next: Record<string, SpotlightPreviewDto> = { ...prev };
+            delete next[key];
+            next[key] = dto;
+            const keys = Object.keys(next);
+            if (keys.length > PREVIEW_MAP_LRU_CAP) {
+              delete next[keys[0]];
+            }
+            return next;
+          });
         })
         .catch(() => {})
         .finally(() => {
@@ -328,19 +338,19 @@ export function CommandPalette({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") {
+    if (e.key === "ArrowDown") {
       e.preventDefault();
-      onClose();
-    } else if (e.key === "ArrowDown") {
-      e.preventDefault();
+      e.stopPropagation();
       setActiveIdx((i) => (unified.length === 0 ? 0 : (i + 1) % unified.length));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
+      e.stopPropagation();
       setActiveIdx((i) =>
         unified.length === 0 ? 0 : (i - 1 + unified.length) % unified.length,
       );
     } else if (e.key === "Enter" && unified[activeIdx]) {
       e.preventDefault();
+      e.stopPropagation();
       runEntry(unified[activeIdx], e.ctrlKey || e.metaKey);
     }
   };
@@ -357,7 +367,8 @@ export function CommandPalette({
     <div className="modal-backdrop" onClick={onClose}>
       <div
         className="modal-panel cmdk-split-modal"
-        style={{ alignSelf: "flex-start", marginTop: "6.5vh" }}
+        tabIndex={-1}
+        style={{ alignSelf: "flex-start", marginTop: "6.5vh", outline: "none" }}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >

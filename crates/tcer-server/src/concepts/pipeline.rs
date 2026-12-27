@@ -91,7 +91,7 @@ impl ConceptPipeline {
         }
         if !self.worker_started.swap(true, Ordering::SeqCst) {
             let this = Arc::clone(self);
-            thread::Builder::new()
+            let spawned = thread::Builder::new()
                 .name("concepts-rebuild".to_string())
                 .spawn(move || {
                     loop {
@@ -108,8 +108,10 @@ impl ConceptPipeline {
                         }
                         let _ = this.rebuild(&db, false);
                     }
-                })
-                .ok();
+                });
+            if spawned.is_err() {
+                self.worker_started.store(false, Ordering::SeqCst);
+            }
         }
     }
 

@@ -28,8 +28,6 @@ use std::time::Duration;
 pub const NO_PROJECT_KEY: &str = "__opencode_no_project__";
 pub const NO_PROJECT_LABEL: &str = "OpenCode 未知项目";
 
-const TOP_LEVEL_SQL: &str = "(parent_id is null or parent_id not in (select id from session))";
-
 static PATCH_FILE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^\*\*\* (Add|Update|Delete) File: (.+?)\s*$").unwrap());
 static PATCH_MOVE_RE: Lazy<Regex> =
@@ -331,9 +329,44 @@ fn parse_json_col(val: Option<&Value>) -> Value {
     }
 }
 
+fn row_project_identity(
+    pid_opt: Option<&str>,
+    sdir_opt: Option<&str>,
+    pwt_opt: Option<&str>,
+) -> (String, Option<String>) {
+    let project_id = pid_opt
+        .filter(|s| !s.is_empty())
+        .unwrap_or(NO_PROJECT_KEY)
+        .to_string();
+    let cwd = effective_cwd(sdir_opt, pwt_opt);
+    (project_id, cwd)
+}
+
+fn row_matches_ref_target(
+    target_pid: &str,
+    target_cwd: Option<&str>,
+    has_key_delimiter: bool,
+    row_pid_opt: Option<&str>,
+    row_sdir_opt: Option<&str>,
+    row_pwt_opt: Option<&str>,
+) -> bool {
+    let (row_pid, row_cwd) = row_project_identity(row_pid_opt, row_sdir_opt, row_pwt_opt);
+    if !target_pid.is_empty() && row_pid != target_pid {
+        return false;
+    }
+    if has_key_delimiter {
+        row_cwd.as_deref().unwrap_or("") == target_cwd.unwrap_or("")
+    } else if let Some(tc) = target_cwd.filter(|c| !is_useless_worktree(Some(c))) {
+        row_cwd.as_deref() == Some(tc)
+    } else {
+        true
+    }
+}
+
 /// Enumerate OpenCode projects across all discovered databases.
 pub fn list_project_refs() -> Vec<ProjectRef> {
-    let mut refs = Vec::new();
+    let mut refs: Vec<ProjectRef> = Vec::new();
+    let mut seen_idx: HashMap<(PathBuf, String), usize> = HashMap::new();
     for db in discover_databases() {
         let Ok(con) = connect_ro(&db) else {
             continue;
@@ -343,12 +376,15 @@ pub fn list_project_refs() -> Vec<ProjectRef> {
             "SELECT s.project_id, s.directory AS session_dir, p.worktree AS project_worktree, \
              p.name AS project_name, COUNT(*) AS n \
              FROM session s LEFT JOIN project p ON p.id = s.project_id \
+             WHERE (s.parent_id IS NULL OR s.parent_id NOT IN (SELECT id FROM session)) \
              GROUP BY s.project_id, s.directory, p.worktree, p.name \
              ORDER BY s.directory"
         } else {
             "SELECT COALESCE(project_id, directory, '__opencode_no_project__') AS project_id, \
              directory AS session_dir, NULL AS project_worktree, NULL AS project_name, COUNT(*) AS n \
-             FROM session GROUP BY project_id, directory ORDER BY directory"
+             FROM session \
+             WHERE (parent_id IS NULL OR parent_id NOT IN (SELECT id FROM session)) \
+             GROUP BY project_id, directory ORDER BY directory"
         };
         let Ok(mut stmt) = con.prepare(sql) else {
             continue;
@@ -369,20 +405,30 @@ pub fn list_project_refs() -> Vec<ProjectRef> {
         };
         for item in rows.flatten() {
             let (pid_opt, sdir_opt, pwt_opt, pname_opt) = item;
-            let project_id = pid_opt
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| NO_PROJECT_KEY.to_string());
-            let cwd = effective_cwd(sdir_opt.as_deref(), pwt_opt.as_deref());
+            let (project_id, cwd) =
+                row_project_identity(pid_opt.as_deref(), sdir_opt.as_deref(), pwt_opt.as_deref());
             let use_pname = pname_opt
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !matches!(s.to_lowercase().as_str(), "global" | "default"));
             let label_src = use_pname.or(cwd.as_deref());
             let key = make_project_key(&db_name, &project_id, cwd.as_deref());
+            let disp = display_name(label_src, cwd.as_deref());
+            let dedup_key = (db.clone(), key.clone());
+            if let Some(&existing_i) = seen_idx.get(&dedup_key) {
+                if refs[existing_i].display_name == NO_PROJECT_LABEL && disp != NO_PROJECT_LABEL {
+                    refs[existing_i].display_name = disp;
+                }
+                if refs[existing_i].cwd.is_none() && cwd.is_some() {
+                    refs[existing_i].cwd = cwd;
+                }
+                continue;
+            }
+            seen_idx.insert(dedup_key, refs.len());
             refs.push(ProjectRef {
                 source: "opencode".to_string(),
                 key,
-                display_name: display_name(label_src, cwd.as_deref()),
+                display_name: disp,
                 cwd,
                 path: Some(db.clone()),
                 session_paths: Vec::new(),
@@ -426,42 +472,48 @@ pub fn sessions_for_ref(r: &ProjectRef) -> Vec<String> {
     let Ok(con) = connect_ro(db_path) else {
         return Vec::new();
     };
+    let has_key_delim = r.key.split("::").count() >= 3;
     let (project_id, key_cwd) = parse_project_key(&r.key);
-    let cwd = r.cwd.as_deref().or(key_cwd.as_deref());
+    let cwd = key_cwd.as_deref().or(r.cwd.as_deref());
+    let has_proj = has_table(&con, "project");
 
-    let query_ids = |sql: &str, param: Option<&str>| -> Vec<String> {
-        let Ok(mut stmt) = con.prepare(sql) else {
-            return Vec::new();
-        };
-        let row_fn = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
-        let mapped = match param {
-            Some(p) => stmt.query_map(params![p], row_fn),
-            None => stmt.query_map([], row_fn),
-        };
-        match mapped {
-            Ok(it) => it.flatten().collect(),
-            Err(_) => Vec::new(),
-        }
+    let sql = if has_proj {
+        "SELECT s.id, s.project_id, s.directory, p.worktree \
+         FROM session s LEFT JOIN project p ON p.id = s.project_id \
+         WHERE (s.parent_id IS NULL OR s.parent_id NOT IN (SELECT id FROM session)) \
+         ORDER BY s.time_created, s.id"
+    } else {
+        "SELECT id, COALESCE(project_id, directory, '__opencode_no_project__'), directory, NULL \
+         FROM session \
+         WHERE (parent_id IS NULL OR parent_id NOT IN (SELECT id FROM session)) \
+         ORDER BY time_created, id"
+    };
+    let Ok(mut stmt) = con.prepare(sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1).ok().flatten(),
+            row.get::<_, Option<String>>(2).ok().flatten(),
+            row.get::<_, Option<String>>(3).ok().flatten(),
+        ))
+    }) else {
+        return Vec::new();
     };
 
     let mut ids = Vec::new();
-    if let Some(c) = cwd.filter(|c| !is_useless_worktree(Some(c))) {
-        let sql = format!(
-            "SELECT id FROM session WHERE directory = ?1 AND {TOP_LEVEL_SQL} ORDER BY time_created, id"
-        );
-        ids = query_ids(&sql, Some(c));
-    }
-    if ids.is_empty() && !project_id.is_empty() && project_id != NO_PROJECT_KEY {
-        let sql = format!(
-            "SELECT id FROM session WHERE project_id = ?1 AND {TOP_LEVEL_SQL} ORDER BY time_created, id"
-        );
-        ids = query_ids(&sql, Some(&project_id));
-    }
-    if ids.is_empty() && project_id == NO_PROJECT_KEY {
-        let sql = format!(
-            "SELECT id FROM session WHERE project_id IS NULL AND {TOP_LEVEL_SQL} ORDER BY time_created, id"
-        );
-        ids = query_ids(&sql, None);
+    for (id, rpid, rsdir, rpwt) in rows.flatten() {
+        if row_matches_ref_target(
+            &project_id,
+            cwd,
+            has_key_delim,
+            rpid.as_deref(),
+            rsdir.as_deref(),
+            rpwt.as_deref(),
+        ) {
+            ids.push(id);
+        }
     }
     ids
 }
@@ -475,38 +527,47 @@ pub fn sessions_for_project(project: &str) -> Vec<String> {
 pub fn latest_activity_ms_for_ref(r: &ProjectRef) -> Option<i64> {
     let db_path = r.path.as_deref()?;
     let con = connect_ro(db_path).ok()?;
+    let has_key_delim = r.key.split("::").count() >= 3;
     let (project_id, key_cwd) = parse_project_key(&r.key);
-    let cwd = r.cwd.as_deref().or(key_cwd.as_deref());
+    let cwd = key_cwd.as_deref().or(r.cwd.as_deref());
+    let has_proj = has_table(&con, "project");
 
-    let query_max = |sql: &str, param: Option<&str>| -> Option<Value> {
-        let mut stmt = con.prepare(sql).ok()?;
-        let res = match param {
-            Some(p) => stmt.query_row(params![p], |row| Ok(cell_to_json(row.get_ref(0)?))),
-            None => stmt.query_row([], |row| Ok(cell_to_json(row.get_ref(0)?))),
-        };
-        res.ok().filter(|v| !v.is_null())
+    let sql = if has_proj {
+        "SELECT s.project_id, s.directory, p.worktree, s.time_created \
+         FROM session s LEFT JOIN project p ON p.id = s.project_id \
+         WHERE (s.parent_id IS NULL OR s.parent_id NOT IN (SELECT id FROM session))"
+    } else {
+        "SELECT COALESCE(project_id, directory, '__opencode_no_project__'), directory, NULL, time_created \
+         FROM session \
+         WHERE (parent_id IS NULL OR parent_id NOT IN (SELECT id FROM session))"
     };
-
-    let mut val = None;
-    if let Some(c) = cwd.filter(|c| !is_useless_worktree(Some(c))) {
-        val = query_max(
-            "SELECT MAX(time_created) AS m FROM session WHERE directory = ?1",
-            Some(c),
-        );
+    let mut stmt = con.prepare(sql).ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0).ok().flatten(),
+                row.get::<_, Option<String>>(1).ok().flatten(),
+                row.get::<_, Option<String>>(2).ok().flatten(),
+                cell_to_json(row.get_ref(3)?),
+            ))
+        })
+        .ok()?;
+    let mut best: Option<i64> = None;
+    for (rpid, rsdir, rpwt, ts_val) in rows.flatten() {
+        if row_matches_ref_target(
+            &project_id,
+            cwd,
+            has_key_delim,
+            rpid.as_deref(),
+            rsdir.as_deref(),
+            rpwt.as_deref(),
+        ) {
+            if let Some(ms) = parse_timestamp_ms(Some(&ts_val)) {
+                best = Some(best.map_or(ms, |b| b.max(ms)));
+            }
+        }
     }
-    if val.is_none() && !project_id.is_empty() && project_id != NO_PROJECT_KEY {
-        val = query_max(
-            "SELECT MAX(time_created) AS m FROM session WHERE project_id = ?1",
-            Some(&project_id),
-        );
-    }
-    if val.is_none() && project_id == NO_PROJECT_KEY {
-        val = query_max(
-            "SELECT MAX(time_created) AS m FROM session WHERE project_id IS NULL",
-            None,
-        );
-    }
-    parse_timestamp_ms(val.as_ref())
+    best
 }
 
 pub fn latest_activity_ms(project: &str) -> Option<i64> {
@@ -868,25 +929,30 @@ pub fn aggregate_single(db_path: &Path, session_id: &str, is_subagent: bool) -> 
     if i + o + cr + cw != 0 {
         u.assistant_msgs = u.assistant_msgs.max(1);
         if msg_buckets.len() > 1 {
-            let mut res = [i, cw, cr, o];
+            let mut rem = [i, cw, cr, o];
             for mk in &msg_bucket_order {
                 if let Some(b) = msg_buckets.get(mk) {
-                    u.bucket(mk).add(b[0], b[1], b[2], b[3], 0);
+                    let take = [
+                        b[0].min(rem[0].max(0)),
+                        b[1].min(rem[1].max(0)),
+                        b[2].min(rem[2].max(0)),
+                        b[3].min(rem[3].max(0)),
+                    ];
+                    if take.iter().any(|&v| v > 0) {
+                        u.bucket(mk).add(take[0], take[1], take[2], take[3], 0);
+                    }
                     for idx in 0..4 {
-                        res[idx] -= b[idx];
+                        rem[idx] = (rem[idx] - take[idx]).max(0);
                     }
                 }
             }
-            for item in &mut res {
-                *item = (*item).max(0);
-            }
-            if res.iter().any(|&v| v != 0) {
+            if rem.iter().any(|&v| v != 0) {
                 let fallback_mk = if !model_key.is_empty() {
                     model_key.as_str()
                 } else {
                     msg_bucket_order[0].as_str()
                 };
-                u.bucket(fallback_mk).add(res[0], res[1], res[2], res[3], 0);
+                u.bucket(fallback_mk).add(rem[0], rem[1], rem[2], rem[3], 0);
             }
         } else {
             u.bucket(&model_key).add(i, cw, cr, o, 0);
@@ -997,7 +1063,7 @@ pub fn aggregate_single(db_path: &Path, session_id: &str, is_subagent: bool) -> 
                             duration_ms: None,
                             tool_calls: 0,
                             errors: 0,
-                            model: String::new(),
+                            model: model_key.clone(),
                             user_turn: Some(if ut > 0 { ut } else { 1 }),
                         });
                     }
@@ -1007,6 +1073,28 @@ pub fn aggregate_single(db_path: &Path, session_id: &str, is_subagent: bool) -> 
                 u.compaction_count += 1;
             }
             _ => {}
+        }
+    }
+
+    // Backfill session totals from `step-finish` parts when session-level summary columns are 0
+    if i + o + cr + cw == 0 && !u.turn_stats.is_empty() {
+        let mut s_in = 0i64;
+        let mut s_cw = 0i64;
+        let mut s_cr = 0i64;
+        let mut s_out = 0i64;
+        for ts in &u.turn_stats {
+            s_in += ts.input_tokens;
+            s_cw += ts.cache_write;
+            s_cr += ts.cache_read;
+            s_out += ts.output_tokens;
+        }
+        if s_in + s_cw + s_cr + s_out > 0 {
+            u.input_tokens += s_in;
+            u.cache_creation_input_tokens += s_cw;
+            u.cache_read_input_tokens += s_cr;
+            u.output_tokens += s_out;
+            u.assistant_msgs = u.assistant_msgs.max(1);
+            u.bucket(&model_key).add(s_in, s_cw, s_cr, s_out, 0);
         }
     }
 
@@ -1676,4 +1764,91 @@ fn part_is_error(data: &Value) -> bool {
         .unwrap_or("")
         .to_lowercase();
     matches!(st.as_str(), "error" | "failed" | "failure")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_opencode_mixed_directory_and_null_partition() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tcer_opencode_partition_test_{}.db",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        {
+            let con = Connection::open(&tmp).unwrap();
+            con.execute_batch(
+                "CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT, name TEXT);
+                 CREATE TABLE session (
+                     id TEXT PRIMARY KEY,
+                     project_id TEXT,
+                     parent_id TEXT,
+                     directory TEXT,
+                     time_created INTEGER,
+                     tokens_input INTEGER,
+                     tokens_output INTEGER,
+                     tokens_cache_read INTEGER,
+                     tokens_cache_write INTEGER,
+                     tokens_reasoning INTEGER
+                 );
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, time_created INTEGER, data TEXT);",
+            )
+            .unwrap();
+            con.execute(
+                "INSERT INTO project (id, worktree, name) VALUES ('p1', '/repo/alpha', 'alpha'), ('p2', '/repo/alpha', 'alpha-fork')",
+                [],
+            )
+            .unwrap();
+            con.execute(
+                "INSERT INTO session (id, project_id, parent_id, directory, time_created, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, tokens_reasoning)
+                 VALUES
+                 ('s1', 'p1', NULL, '/repo/alpha', 1000, 500, 200, 0, 0, 0),
+                 ('s2', 'p1', NULL, NULL,          2000, 300, 100, 0, 0, 0),
+                 ('s3', 'p2', NULL, '/repo/alpha', 3000, 900, 400, 0, 0, 0);",
+                [],
+            )
+            .unwrap();
+            // Mixed-model reverted session s1: message sums exceed session summary (500 in, 200 out)
+            con.execute(
+                "INSERT INTO message (id, session_id, time_created, data) VALUES
+                 ('m1', 's1', 1001, '{\"role\":\"assistant\",\"modelID\":\"claude-opus-4-6\",\"tokens\":{\"input\":400,\"output\":150}}'),
+                 ('m2', 's1', 1002, '{\"role\":\"assistant\",\"modelID\":\"claude-sonnet-4-6\",\"tokens\":{\"input\":400,\"output\":150}}');",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db_name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+        let pref_p1 = ProjectRef {
+            source: "opencode".to_string(),
+            key: make_project_key(&db_name, "p1", Some("/repo/alpha")),
+            display_name: "alpha".to_string(),
+            cwd: Some("/repo/alpha".to_string()),
+            path: Some(tmp.clone()),
+            session_paths: Vec::new(),
+            config_root: None,
+        };
+        let pref_p2 = ProjectRef {
+            source: "opencode".to_string(),
+            key: make_project_key(&db_name, "p2", Some("/repo/alpha")),
+            display_name: "alpha-fork".to_string(),
+            cwd: Some("/repo/alpha".to_string()),
+            path: Some(tmp.clone()),
+            session_paths: Vec::new(),
+            config_root: None,
+        };
+        assert_eq!(sessions_for_ref(&pref_p1), vec!["s1", "s2"]);
+        assert_eq!(sessions_for_ref(&pref_p2), vec!["s3"]);
+
+        let u1 = aggregate_usage(&tmp, "s1").unwrap();
+        let sum_in: i64 = u1.per_model.values().map(|b| b.input_tokens).sum();
+        let sum_out: i64 = u1.per_model.values().map(|b| b.output_tokens).sum();
+        assert_eq!(sum_in, 500);
+        assert_eq!(sum_out, 200);
+
+        let _ = fs::remove_file(&tmp);
+    }
 }

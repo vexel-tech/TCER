@@ -349,9 +349,42 @@ pub fn consent_summary(db: &Db, username: &str) -> Value {
 }
 
 pub fn set_consent(db: &Db, username: &str, on: bool) -> rusqlite::Result<usize> {
-    let conn = db.connect()?;
-    conn.execute(
+    let mut conn = db.connect()?;
+    let tx = conn.transaction()?;
+    let updated = tx.execute(
         "UPDATE uploads SET semantic_consent=?1 WHERE kind='session' AND uploaded_by=?2",
         params![if on { 1i64 } else { 0i64 }, username],
-    )
+    )?;
+    if !on {
+        let mut to_scrub: Vec<(i64, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, raw_json FROM uploads \
+                 WHERE uploaded_by=?1 AND (instr(raw_json, '\"conversation\"') > 0 OR instr(raw_json, '\"transcript\"') > 0)",
+            )?;
+            let rows = stmt.query_map(params![username], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for item in rows {
+                let (id, raw_str) = item?;
+                if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw_str) {
+                    let removed_c = obj.remove("conversation").is_some();
+                    let removed_t = obj.remove("transcript").is_some();
+                    if removed_c || removed_t {
+                        if let Ok(cleaned) = serde_json::to_string(&Value::Object(obj)) {
+                            to_scrub.push((id, cleaned));
+                        }
+                    }
+                }
+            }
+        }
+        for (id, cleaned) in to_scrub {
+            tx.execute(
+                "UPDATE uploads SET raw_json=?1 WHERE id=?2",
+                params![cleaned, id],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(updated)
 }

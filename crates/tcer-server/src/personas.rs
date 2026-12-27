@@ -19,6 +19,7 @@ where
 {
     let mut vals: Vec<f64> = rows
         .iter()
+        .filter(|r| r.kind == "session")
         .filter_map(&extract)
         .filter(|x| x.is_finite())
         .collect();

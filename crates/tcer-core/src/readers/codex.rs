@@ -406,7 +406,7 @@ fn index_titles() -> HashMap<String, String> {
     titles
 }
 
-fn head_payload(path: &Path, max_lines: usize) -> Option<Value> {
+pub(crate) fn head_payload(path: &Path, max_lines: usize) -> Option<Value> {
     let mut reader = open_reader(path)?;
     let mut buf = Vec::with_capacity(2048);
     for _ in 0..max_lines {
@@ -469,7 +469,7 @@ pub fn parent_thread_id_of(payload: Option<&Value>) -> Option<String> {
     parent_thread_id(payload)
 }
 
-fn sessions_dir_signature(base: &Path) -> Vec<(String, i128)> {
+fn sessions_dir_signature(base: &Path) -> Vec<(String, i128, u64)> {
     let mut sig = Vec::new();
     let mut stack = vec![base.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -482,12 +482,26 @@ fn sessions_dir_signature(base: &Path) -> Vec<(String, i128)> {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|dur| dur.as_nanos() as i128)
             .unwrap_or(0);
-        sig.push((d.to_string_lossy().into_owned(), mtime));
+        sig.push((d.to_string_lossy().into_owned(), mtime, 0));
         if let Ok(rd) = fs::read_dir(&d) {
             for e in rd.flatten() {
                 let p = e.path();
                 if p.is_dir() {
                     stack.push(p);
+                } else if p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.ends_with(".jsonl") || s.ends_with(".jsonl.zst"))
+                {
+                    if let Ok(fmeta) = e.metadata() {
+                        let fmtime = fmeta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|dur| dur.as_nanos() as i128)
+                            .unwrap_or(0);
+                        sig.push((p.to_string_lossy().into_owned(), fmtime, fmeta.len()));
+                    }
                 }
             }
         }
@@ -497,12 +511,18 @@ fn sessions_dir_signature(base: &Path) -> Vec<(String, i128)> {
 }
 
 type ThreadIndexTuple = (
-    (String, Vec<(String, i128)>),
+    (String, Vec<(String, i128, u64)>),
     HashMap<String, Vec<PathBuf>>,
     HashMap<PathBuf, Option<String>>,
 );
 
 static THREAD_INDEX_CACHE: Lazy<Mutex<Option<ThreadIndexTuple>>> = Lazy::new(|| Mutex::new(None));
+
+pub fn reset_thread_index_cache() {
+    if let Ok(mut g) = THREAD_INDEX_CACHE.lock() {
+        *g = None;
+    }
+}
 
 pub fn thread_index() -> (
     HashMap<String, Vec<PathBuf>>,
@@ -1367,7 +1387,7 @@ pub fn aggregate_single(path: &Path) -> TokenUsage {
                     u.tool_ops.push(ToolOp::new(turn_idx, tool_name, path_hint));
                 }
             }
-            "function_call_output" | "custom_tool_call_output" => {
+            "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
                 let out_s = output_text(pl.get("output"));
                 let is_err = match exit_code(&out_s) {
                     Some(code) => code != 0,
@@ -1375,6 +1395,9 @@ pub fn aggregate_single(path: &Path) -> TokenUsage {
                 };
                 if is_err {
                     u.tool_errors += 1;
+                    if let Some(last) = u.turn_stats.last_mut() {
+                        last.errors += 1;
+                    }
                     let cid = pl
                         .get("call_id")
                         .or_else(|| pl.get("id"))
@@ -1449,6 +1472,20 @@ pub fn aggregate_single(path: &Path) -> TokenUsage {
         }
         true
     });
+
+    if !u.turn_stats.is_empty() && !u.tool_ops.is_empty() {
+        let mut calls_by_turn: HashMap<i64, i64> = HashMap::new();
+        for op in &u.tool_ops {
+            *calls_by_turn.entry(op.turn).or_insert(0) += 1;
+        }
+        for (turn_k, cnt) in calls_by_turn {
+            if let Some(st) = u.turn_stats.iter_mut().find(|s| s.turn == turn_k) {
+                st.tool_calls += cnt;
+            } else if let Some(last) = u.turn_stats.last_mut() {
+                last.tool_calls += cnt;
+            }
+        }
+    }
 
     if u.web_search_count == 0 && u.web_search_end_count != 0 {
         u.web_search_count = u.web_search_end_count;
@@ -1572,28 +1609,56 @@ pub fn read_conversation(path: &Path) -> Vec<Value> {
                     }));
                 }
             }
-            "function_call" | "custom_tool_call" => {
-                let name_opt = pl.get("name").and_then(|v| v.as_str());
-                let tool_name = match (ptype, name_opt) {
-                    ("function_call", Some(n)) => classify_tool(n, pl.get("arguments")).0,
-                    (_, Some(n)) if !n.is_empty() => n.to_string(),
-                    _ => "CustomTool".to_string(),
-                };
-                let raw_args = if ptype == "function_call" {
-                    pl.get("arguments")
+            "function_call" | "custom_tool_call" | "local_shell_call" => {
+                if ptype == "local_shell_call" {
+                    let cmd_s = pl
+                        .get("action")
+                        .and_then(|v| v.as_object())
+                        .and_then(|a| a.get("command"))
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|c| match c {
+                                    Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    let arg_obj = json!({"cmd": cmd_s});
+                    let (tool_name, _) = classify_shell_command(&cmd_s, Some(&arg_obj));
+                    convo.push(json!({
+                        "role": "assistant",
+                        "type": "tool_use",
+                        "name": tool_name,
+                        "id": pl.get("call_id").or_else(|| pl.get("id")).cloned().unwrap_or(Value::Null),
+                        "input": arg_obj,
+                        "ts": ts,
+                    }));
                 } else {
-                    pl.get("input")
-                };
-                convo.push(json!({
-                    "role": "assistant",
-                    "type": "tool_use",
-                    "name": tool_name,
-                    "id": pl.get("call_id").cloned().unwrap_or(Value::Null),
-                    "input": tool_input(raw_args),
-                    "ts": ts,
-                }));
+                    let name_opt = pl.get("name").and_then(|v| v.as_str());
+                    let tool_name = match (ptype, name_opt) {
+                        ("function_call", Some(n)) => classify_tool(n, pl.get("arguments")).0,
+                        (_, Some(n)) if !n.is_empty() => n.to_string(),
+                        _ => "CustomTool".to_string(),
+                    };
+                    let raw_args = if ptype == "function_call" {
+                        pl.get("arguments")
+                    } else {
+                        pl.get("input")
+                    };
+                    convo.push(json!({
+                        "role": "assistant",
+                        "type": "tool_use",
+                        "name": tool_name,
+                        "id": pl.get("call_id").cloned().unwrap_or(Value::Null),
+                        "input": tool_input(raw_args),
+                        "ts": ts,
+                    }));
+                }
             }
-            "function_call_output" | "custom_tool_call_output" => {
+            "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
                 let output = pl.get("output");
                 let text = match output {
                     Some(v @ Value::Array(_)) => output_text(Some(v)),
@@ -1605,8 +1670,8 @@ pub fn read_conversation(path: &Path) -> Vec<Value> {
                 convo.push(json!({
                     "role": "tool",
                     "type": "tool_result",
-                    "tool_use_id": pl.get("call_id").cloned().unwrap_or(Value::Null),
-                    "is_error": code.map_or(false, |c| c != 0),
+                    "tool_use_id": pl.get("call_id").or_else(|| pl.get("id")).cloned().unwrap_or(Value::Null),
+                    "is_error": code.map_or_else(|| output_is_error(&text), |c| c != 0),
                     "text": text,
                     "ts": ts,
                 }));

@@ -787,8 +787,8 @@ fn native_value<'a>(r: &'a SessionReport, key: &str) -> NativeVal<'a> {
         "plan_modes" => NativeVal::Int(u.plan_mode_count),
         "read_truncations" => NativeVal::Int(u.read_truncation_count),
         // Baselines
-        "bl_tcer" => NativeVal::Float(metrics::tcer_baseline()),
-        "bl_cpe" => NativeVal::Float(metrics::cpe_baseline()),
+        "bl_tcer" => NativeVal::Float(metrics::resolve_baselines(None, Some(&r.meta.source)).tcer),
+        "bl_cpe" => NativeVal::Float(metrics::resolve_baselines(None, Some(&r.meta.source)).cpe),
         // Report attributes (including _REPORT_ATTR aliases)
         "churn" => of(r.churn_ratio),
         "added" => oi(r.code_added),

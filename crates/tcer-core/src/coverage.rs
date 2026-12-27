@@ -3219,8 +3219,12 @@ pub fn t3_coverage(db_paths: Option<&[PathBuf]>, cross_check_reader: bool) -> Co
                             .and_then(|ts| ts.get("key"))
                             .and_then(|v| v.as_str())
                         {
-                            if key.len() > 4 && key[..4].eq_ignore_ascii_case("mcp:") {
-                                let srv = key[4..].trim();
+                            if let Some(rest) = key
+                                .get(..4)
+                                .filter(|p| p.eq_ignore_ascii_case("mcp:"))
+                                .and_then(|_| key.get(4..))
+                            {
+                                let srv = rest.trim();
                                 if !srv.is_empty() && !srv.eq_ignore_ascii_case("t3-code") {
                                     mcp_tools.insert(nm.to_string(), srv.to_string());
                                 }

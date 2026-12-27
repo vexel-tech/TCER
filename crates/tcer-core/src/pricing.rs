@@ -178,7 +178,7 @@ fn prefix_boundary_ok(prefix: &str, rest: &str) -> bool {
         return true;
     }
     let first = rest.chars().next().unwrap();
-    if !matches!(first, '-' | '[' | ':' | '@' | '_' | ' ' | '/') {
+    if !matches!(first, '-' | '.' | '[' | ':' | '@' | '_' | ' ' | '/') {
         return false;
     }
     let prefix_ends_digit = prefix
@@ -186,7 +186,7 @@ fn prefix_boundary_ok(prefix: &str, rest: &str) -> bool {
         .last()
         .map(|c| c.is_numeric())
         .unwrap_or(false);
-    if prefix_ends_digit && matches!(first, '-' | '_') {
+    if prefix_ends_digit && matches!(first, '-' | '_' | '.') {
         let mut chars = rest[first.len_utf8()..].chars();
         let d1 = chars.next().map(|c| c.is_numeric()).unwrap_or(false);
         if d1 {

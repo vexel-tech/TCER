@@ -1100,5 +1100,160 @@ async fn test_http_router_end_to_end_auth_upload_and_endpoints() {
         .unwrap();
     assert_eq!(cb_row["source"], "workbuddy");
 
+    // 7. RBAC on POST /api/aliases & R3 anti-spoofing via single non-admin account
+    t.db.create_user("mallory", "pw").unwrap();
+    let mallory_login: Value = client
+        .post(format!("{base}/api/login"))
+        .json(&json!({"username": "mallory", "password": "pw"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mallory_tok = mallory_login["token"].as_str().unwrap().to_string();
+
+    let alias_forbidden = client
+        .post(format!("{base}/api/aliases"))
+        .bearer_auth(&mallory_tok)
+        .json(&json!({"kind": "project", "raw": "TCER-Rust", "canonical": "Pwned"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alias_forbidden.status(), 403);
+
+    let alias_admin_ok = client
+        .post(format!("{base}/api/aliases"))
+        .bearer_auth(&login_tok)
+        .json(&json!({"kind": "project", "raw": "TCER-Legacy", "canonical": "TCER-Rust"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alias_admin_ok.status(), 200);
+
+    // Mallory tries to spoof 5 distinct `user` values to defeat Redline R3 (>= 5 persons)
+    for idx in 1..=5 {
+        let r = client
+            .post(format!("{base}/api/upload"))
+            .bearer_auth(&mallory_tok)
+            .json(&json!({
+                "user": format!("spoofed-member-{idx}"),
+                "project": "TCER-Rust",
+                "semantic_consent": true,
+                "sessions": [{
+                    "session_id": format!("mallory-s{idx}"),
+                    "source": "claude",
+                    "total_tokens": 10_000,
+                    "cost_usd": 0.1,
+                    "conversation": [
+                        {"role": "user", "type": "text", "text": "查一下热更配置"},
+                        {"role": "assistant", "type": "text", "text": "好的"}
+                    ]
+                }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    t.state.concepts_pipeline.rebuild(&t.db, false).unwrap();
+    let diag_after_spoof: Value = client
+        .get(format!("{base}/api/concepts/diagnosis"))
+        .bearer_auth(&login_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diag_after_spoof["insufficient"], true);
+    assert!(
+        diag_after_spoof["coverage"]["analysed_persons"]
+            .as_u64()
+            .unwrap()
+            <= 2
+    );
+
+    // Synchronous consent withdrawal scrubs conversation from uploads.raw_json AND purges derived tables
+    let withdraw_res: Value = client
+        .post(format!("{base}/api/concepts/consent"))
+        .bearer_auth(&mallory_tok)
+        .json(&json!({"on": false}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(withdraw_res["ok"], true);
+    {
+        let conn = t.db.connect().unwrap();
+        let remaining_convo: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM uploads WHERE uploaded_by='mallory' AND instr(raw_json, '\"conversation\"') > 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_convo, 0);
+        let remaining_utt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM utterance WHERE owner='mallory'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_utt, 0);
+    }
+
     server_handle.abort();
 }
+
+#[test]
+fn test_redline_r5_fenced_code_secret_redaction_and_statistical_guards() {
+    // P0-1: Secrets inside Markdown code fences must be redacted BEFORE camelCase splitting
+    let raw = "排查配置：\n```python\napi_key = \"sk-1234567890abcdef12345678\"\naws = \"AKIAIOSFODNN7EXAMPLE\"\ngh = \"ghp_1234abcdEFGH567890\"\ntcer = \"tcer_1234567890abcdef12345678\"\npassword = \"SuperSecret123\"\nmail = \"alice@corp.com\"\nhost = \"192.168.1.42\"\ndef loadUserConfig(userId):\n    return userId\n```";
+    let cleaned = ingest::clean_text(raw);
+    assert!(!cleaned.contains("AKIAIOSFODNN7"));
+    assert!(!cleaned.contains("EXAMPLE"));
+    assert!(!cleaned.contains("1234567890abcdef"));
+    assert!(!cleaned.contains("1234abcd"));
+    assert!(!cleaned.contains("SuperSecret123"));
+    assert!(!cleaned.contains("alice"));
+    assert!(!cleaned.contains("corp"));
+    assert!(!cleaned.contains("192"));
+    assert!(cleaned.contains("[密钥]"));
+    assert!(cleaned.contains("[邮箱]"));
+    assert!(cleaned.contains("[内网IP]"));
+    assert!(cleaned.contains("load User Config"));
+
+    // P0-6: Non-ASCII path with uppercase ASCII rules dir must not panic in norm_context_hint
+    assert_eq!(
+        ingest::norm_context_hint("/工作区/中文项目/.CLAUDE/RULES/team.md"),
+        ".CLAUDE/RULES/team.md"
+    );
+
+    // P1-6: agg_metrics computes TCER strictly on matched (net_loc, total_tokens) subset
+    let mut with_loc = synthetic_row(1);
+    with_loc.net_loc = Some(100);
+    with_loc.total_tokens = Some(1_000_000);
+    let mut without_loc = synthetic_row(2);
+    without_loc.net_loc = None;
+    without_loc.total_tokens = Some(9_000_000);
+    let agg = agg_metrics(&[with_loc, without_loc]);
+    assert_eq!(agg["total_tokens"], 10_000_000);
+    assert_eq!(agg["tcer"], 100.0);
+
+    // P1-6: grade() checks post-stratification effective N (2 vs 2 usable stratum != "strong")
+    let mut a_strata = BTreeMap::new();
+    a_strata.insert("overlap|S".to_string(), vec![200.0, 210.0]);
+    a_strata.insert("only_a|L".to_string(), vec![200.0; 10]);
+    let mut b_strata = BTreeMap::new();
+    b_strata.insert("overlap|S".to_string(), vec![100.0, 105.0]);
+    b_strata.insert("only_b|M".to_string(), vec![100.0; 10]);
+    let cmp = analysis::compare_groups(&a_strata, &b_strata, 200);
+    assert!(cmp.stratified);
+    assert_eq!(cmp.effective_n_a, 2);
+    assert_ne!(analysis::grade(12, 12, &cmp), "strong");
+}
+

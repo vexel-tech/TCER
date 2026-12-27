@@ -11,6 +11,7 @@ import {
   DiffViewer,
   EmptyState,
   copyToClipboardToast,
+  hasActiveOverlay,
   openContextMenu,
   prettifyHomePath,
   type ToolCallBlock,
@@ -265,8 +266,17 @@ export function FileTreeDiffReview({
   useEffect(() => {
     if (!activeNode || activeNode.revisions.length <= 1) return;
     const onKey = (e: KeyboardEvent) => {
-      const tag = (document.activeElement as HTMLElement | null)?.tagName ?? "";
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (hasActiveOverlay()) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName ?? "";
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        activeEl?.isContentEditable
+      ) {
+        return;
+      }
       if (e.key === "[" || e.key === "]") {
         e.preventDefault();
         const total = activeNode.revisions.length;

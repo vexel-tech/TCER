@@ -226,5 +226,17 @@ pub fn can_view_personal(db: &Db, viewer: Option<&str>, subject: &str) -> bool {
     if v == subject {
         return true;
     }
+    let profs = crate::concepts::profile::all_profiles(db);
+    let subject_persons = crate::concepts::profile::persons_of_user(db, subject);
+    let opted_out = profs.get(subject).is_some_and(|p| p.personal_opt_out)
+        || subject_persons
+            .iter()
+            .any(|p| profs.get(p).is_some_and(|prof| prof.personal_opt_out))
+        || profs
+            .values()
+            .any(|prof| prof.username.as_deref() == Some(subject) && prof.personal_opt_out);
+    if opted_out {
+        return false;
+    }
     granted_to(db, v).iter().any(|owner| owner == subject)
 }

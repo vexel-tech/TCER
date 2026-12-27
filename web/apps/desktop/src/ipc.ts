@@ -269,6 +269,7 @@ export interface PreparedOutboundRequestDto {
   estimated_tokens: number;
   system_prompt: string;
   user_payload: string;
+  payload_sha256?: string;
   warnings: string[];
 }
 
@@ -292,6 +293,7 @@ export interface UploadPreviewDto {
   session_count: number;
   payload_bytes: number;
   payload_preview: string;
+  payload_sha256?: string;
 }
 
 export interface UpdateCheckDto {
@@ -621,6 +623,7 @@ export const desktopApi = {
     }),
   executeConfirmedLlm: (params: {
     confirmed: boolean;
+    expectedSha256?: string | null;
     task: string;
     sessionIndex?: number | null;
     scopesOverride?: string[] | null;
@@ -629,6 +632,7 @@ export const desktopApi = {
   }) =>
     call<ExecutedOutboundResultDto>("execute_confirmed_llm_cmd", {
       confirmed: params.confirmed,
+      expectedSha256: params.expectedSha256 ?? null,
       task: params.task,
       sessionIndex: params.sessionIndex ?? null,
       scopesOverride: params.scopesOverride ?? null,
@@ -656,22 +660,31 @@ export const desktopApi = {
     }),
   loginUploadServer: (serverUrl: string, username: string, password: string) =>
     call<string>("login_upload_server_cmd", { serverUrl, username, password }),
-  previewUploadPayload: (detail?: boolean, semanticConsent?: boolean) =>
+  previewUploadPayload: (params?: {
+    token?: string | null;
+    detail?: boolean;
+    semanticConsent?: boolean;
+  }) =>
     call<UploadPreviewDto>("preview_upload_payload_cmd", {
-      detail: detail ?? null,
-      semanticConsent: semanticConsent ?? null,
+      token: params?.token ?? null,
+      detail: params?.detail ?? null,
+      semanticConsent: params?.semanticConsent ?? null,
     }),
-  executeUpload: (params?: {
+  executeUpload: (params: {
+    confirmed: boolean;
+    expectedSha256?: string | null;
     serverUrl?: string;
     token?: string;
     detail?: boolean;
     semanticConsent?: boolean;
   }) =>
     call<number>("execute_upload_cmd", {
-      serverUrl: params?.serverUrl ?? null,
-      token: params?.token ?? null,
-      detail: params?.detail ?? null,
-      semanticConsent: params?.semanticConsent ?? null,
+      confirmed: params.confirmed,
+      expectedSha256: params.expectedSha256 ?? null,
+      serverUrl: params.serverUrl ?? null,
+      token: params.token ?? null,
+      detail: params.detail ?? null,
+      semanticConsent: params.semanticConsent ?? null,
     }),
   checkUpdate: () => call<UpdateCheckDto>("check_update_cmd"),
   applyUpdate: () => call<string>("apply_update_cmd"),

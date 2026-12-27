@@ -15,7 +15,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -50,6 +49,10 @@ static UNKNOWN_SUBCOMMAND_RE: Lazy<Regex> = Lazy::new(|| {
 
 static UUID_RE: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        .expect("valid regex")
+});
+static UUID_FIND_RE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
         .expect("valid regex")
 });
 
@@ -201,7 +204,7 @@ pub fn cmd_shim_command_line(argv: &[String]) -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "cmd.exe".to_string());
-    format!("{comspec} /d /s /c \"{}\"", quoted.join(" "))
+    format!("{comspec} /d /v:off /s /c \"{}\"", quoted.join(" "))
 }
 
 pub fn official_unpassable(argv: &[String]) -> String {
@@ -211,10 +214,10 @@ pub fn official_unpassable(argv: &[String]) -> String {
     if !is_cmd_shim(first) {
         return String::new();
     }
-    for a in &argv[1..] {
+    for a in argv {
         if CMD_UNPASSABLE_RE.is_match(a) {
             return format!(
-                "{} 是 npm 的 .cmd 垫片，参数里的 % 或引号没法安全传给 cmd.exe",
+                "{} 是 npm 的 .cmd 垫片，路径或参数里的 % 或引号没法安全传给 cmd.exe",
                 cmd_name(first)
             );
         }
@@ -240,7 +243,7 @@ fn run_official(
     }
     let mut cmd = if cfg!(windows)
         && is_cmd_shim(&argv[0])
-        && argv[1..].iter().any(|a| CMD_META_RE.is_match(a))
+        && argv.iter().any(|a| CMD_META_RE.is_match(a))
     {
         #[cfg(windows)]
         {
@@ -258,7 +261,7 @@ fn run_official(
                 })
                 .collect();
             let mut c = Command::new(comspec);
-            c.raw_arg(format!("/d /s /c \"{}\"", quoted.join(" ")));
+            c.raw_arg(format!("/d /v:off /s /c \"{}\"", quoted.join(" ")));
             c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             c
         }
@@ -416,27 +419,22 @@ fn codex_thread_id_from_head(path: &Path) -> String {
     if !path.is_file() {
         return String::new();
     }
-    let Some(mut rdr) = codex::open_reader(path) else {
-        return String::new();
-    };
-    let mut line = String::new();
-    if rdr.read_line(&mut line).ok().unwrap_or(0) == 0 {
-        return String::new();
+    if let Some(pl) = codex::head_payload(path, 16) {
+        if let Some(id) = pl
+            .get("id")
+            .or_else(|| pl.get("session_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return id.to_string();
+        }
     }
-    let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
-        return String::new();
-    };
-    if ev.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
-        return String::new();
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        if let Some(m) = UUID_FIND_RE.find_iter(name).last() {
+            return m.as_str().to_string();
+        }
     }
-    let Some(pl) = ev.get("payload").and_then(|v| v.as_object()) else {
-        return String::new();
-    };
-    pl.get("id")
-        .or_else(|| pl.get("session_id"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
+    String::new()
 }
 
 fn codex_uuid(identity: &SessionIdentity) -> String {
@@ -753,6 +751,13 @@ fn delete_jsonl_family(identity: &SessionIdentity) -> Result<DeleteResult, Strin
             (stem, path.clone(), sdir)
         }
     };
+    if !crate::parse_util::is_safe_single_component(&sid) {
+        return Err(format!(
+            "refusing to delete unsafe session identifier '{}' ({})",
+            sid,
+            path.display()
+        ));
+    }
     res.key = sid.clone();
 
     let omp_ids = if identity.source == "claude" {
@@ -765,7 +770,7 @@ fn delete_jsonl_family(identity: &SessionIdentity) -> Result<DeleteResult, Strin
         fs::remove_file(&main).map_err(|e| e.to_string())?;
         res.removed.push(main.clone());
     }
-    if session_dir.is_dir() {
+    if !session_dir.as_os_str().is_empty() && session_dir.is_dir() {
         fs::remove_dir_all(&session_dir).map_err(|e| e.to_string())?;
         res.removed.push(session_dir);
         res.children = 1;
@@ -866,31 +871,26 @@ fn delete_codex_manual(identity: &SessionIdentity) -> Result<DeleteResult, Strin
     let mut parent_of: HashMap<String, String> = HashMap::new();
 
     for p in codex::discover_sessions() {
-        let Some(mut rdr) = codex::open_reader(&p) else {
-            continue;
-        };
-        let mut line = String::new();
-        if rdr.read_line(&mut line).ok().unwrap_or(0) == 0 {
-            continue;
-        }
-        let Ok(ev) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        if ev.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
-            continue;
-        }
-        let pl = ev.get("payload");
+        let pl = codex::head_payload(&p, 16);
         let tid = pl
+            .as_ref()
             .and_then(|v| v.get("id").or_else(|| v.get("session_id")))
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|n| UUID_FIND_RE.find_iter(n).last().map(|m| m.as_str().to_string()))
+            })
+            .unwrap_or_default();
         if tid.is_empty() {
             continue;
         }
-        tid_files.entry(tid.to_string()).or_default().push(p);
-        if let Some(par) = codex::parent_thread_id_of(pl) {
+        tid_files.entry(tid.clone()).or_default().push(p);
+        if let Some(par) = codex::parent_thread_id_of(pl.as_ref()) {
             if par != tid {
-                parent_of.entry(tid.to_string()).or_insert(par);
+                parent_of.entry(tid).or_insert(par);
             }
         }
     }
@@ -1289,15 +1289,19 @@ fn delete_antigravity_manual(identity: &SessionIdentity) -> Result<DeleteResult,
                 .to_string();
         }
     }
-    if cid.is_empty() {
-        return Err("cannot resolve antigravity conversation id".to_string());
+    if !crate::parse_util::is_safe_single_component(&cid) {
+        return Err(format!("refusing to delete unsafe antigravity conversation id '{cid}'"));
     }
     res.key = cid.clone();
 
     let mut family: HashSet<String> = HashSet::from([cid.clone()]);
     if let Some(ref p) = identity.path.as_ref().filter(|p| p.is_file()) {
         for sub in antigravity::subagent_dbs(p) {
-            if let Some(stem) = sub.file_stem().and_then(|s| s.to_str()) {
+            if let Some(stem) = sub
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| crate::parse_util::is_safe_single_component(s))
+            {
                 family.insert(stem.to_string());
             }
         }

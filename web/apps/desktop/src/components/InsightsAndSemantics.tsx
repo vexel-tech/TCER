@@ -1626,6 +1626,7 @@ export function OutboundConfirmModal({
     try {
       const res = await desktopApi.executeConfirmedLlm({
         confirmed: true,
+        expectedSha256: prepared?.payload_sha256 ?? null,
         task,
         sessionIndex,
         scopesOverride: scopes,

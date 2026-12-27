@@ -177,9 +177,20 @@ pub fn project_board(db: &Db, filters: &CommonFilters) -> rusqlite::Result<Value
         None
     };
 
-    let prev_pen: Vec<f64> = prev
+    let mut by_prev_proj: BTreeMap<String, Vec<UploadRow>> = BTreeMap::new();
+    for r in &prev {
+        by_prev_proj
+            .entry(r.c_project.clone())
+            .or_default()
+            .push(r.clone());
+    }
+    let prev_pen: Vec<f64> = by_prev_proj
         .iter()
-        .filter_map(|r| r.read_before_write.map(|v| round_n(v, 4)))
+        .filter_map(|(n, rs)| {
+            project_metrics(n, rs, tcer_base, &model_amap)
+                .get("penetration")
+                .and_then(|v| v.as_f64())
+        })
         .collect();
     let prev_mean_pen = if !prev_pen.is_empty() {
         Some(prev_pen.iter().sum::<f64>() / (prev_pen.len() as f64))

@@ -308,7 +308,8 @@ impl LocAccumulator {
         let d0 = self.deleted;
         *self.file_edits.entry(fp.to_string()).or_insert(0) += 1;
 
-        if name == "Write" && !self.file_lines.contains_key(fp) {
+        let was_unseen = name == "Write" && !self.file_lines.contains_key(fp);
+        if was_unseen {
             self.unseen += 1;
             self.pending_f1
                 .insert(fp.to_string(), nlines_val(inp.get("content")));
@@ -322,7 +323,7 @@ impl LocAccumulator {
         let rework_part = d.min(authored_before);
         self.rework += rework_part;
 
-        if name == "Write" {
+        if name == "Write" && was_unseen {
             let cur = self.file_lines.get(fp).copied().unwrap_or(0);
             self.session_authored.insert(fp.to_string(), cur);
         } else {
@@ -365,6 +366,9 @@ impl LocAccumulator {
         let d_add = ta - new; // <= 0: undo over-counted added lines
         self.added += d_add;
         self.deleted += td;
+        if let Some(cur_auth) = self.session_authored.get_mut(fp) {
+            *cur_auth = (*cur_auth + d_add).max(0);
+        }
         if let Some(t) = f1_turn {
             self.turn_records.push((t, d_add, td));
         }
@@ -632,5 +636,55 @@ mod tests {
         assert_eq!(sl.added, 4);
         assert_eq!(sl.deleted, 2);
         assert_eq!(sl.rework_deleted, 2);
+    }
+
+    #[test]
+    fn test_loc_f1_and_overwrite_do_not_inflate_self_rework() {
+        // Case 1: F1 Write of 10 lines over a 6-line existing file -> only 4 lines authored by session!
+        // Deleting 5 lines afterwards can at most rework 4 session-authored lines (not 5).
+        let mut acc = LocAccumulator::new();
+        acc.on_tool_use(
+            "Write",
+            &json!({"file_path": "exist.py", "content": "0\n1\n2\n3\n4\n5\n6\n7\n8\n9"}),
+            Some(0),
+        );
+        acc.note_write_original("exist.py", "o0\no1\no2\no3\no4\no5");
+        acc.on_tool_use(
+            "Edit",
+            &json!({"file_path": "exist.py", "old_string": "0\n1\n2\n3\n4\n5", "new_string": "kept"}),
+            Some(1),
+        );
+        let sl = acc.finish();
+        assert_eq!(sl.added, 4);
+        assert_eq!(sl.deleted, 5);
+        assert_eq!(sl.rework_deleted, 4);
+
+        // Case 2: F1 learns file has 100 pre-existing lines (+2 session-authored), then a second Write
+        // overwrites with 105 lines (+3), then Edit deletes 20 pre-existing lines -> rework capped at 5!
+        let mut acc2 = LocAccumulator::new();
+        let hundred = (0..100).map(|i| format!("L{i}")).collect::<Vec<_>>().join("\n");
+        let hundred_two = format!("{hundred}\nN1\nN2");
+        acc2.on_tool_use(
+            "Write",
+            &json!({"file_path": "big.rs", "content": hundred_two}),
+            Some(0),
+        );
+        acc2.note_write_original("big.rs", &hundred);
+        let hundred_five = format!("{hundred_two}\nN3\nN4\nN5");
+        acc2.on_tool_use(
+            "Write",
+            &json!({"file_path": "big.rs", "content": hundred_five}),
+            Some(1),
+        );
+        let twenty = (0..21).map(|i| format!("L{i}")).collect::<Vec<_>>().join("\n");
+        acc2.on_tool_use(
+            "Edit",
+            &json!({"file_path": "big.rs", "old_string": twenty, "new_string": "L0"}),
+            Some(2),
+        );
+        let sl2 = acc2.finish();
+        assert_eq!(sl2.added, 5);
+        assert_eq!(sl2.deleted, 20);
+        assert_eq!(sl2.rework_deleted, 5);
     }
 }

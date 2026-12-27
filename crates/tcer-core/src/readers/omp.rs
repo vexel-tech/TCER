@@ -128,7 +128,13 @@ pub(crate) fn discover_sessions_in(base: &Path, exclude_changes: bool) -> Vec<Pa
                 {
                     continue;
                 }
-                out.push(p);
+                let safe_stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(crate::parse_util::is_safe_single_component);
+                if safe_stem {
+                    out.push(p);
+                }
             }
         }
     }
