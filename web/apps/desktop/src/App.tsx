@@ -165,6 +165,22 @@ function isoDateDaysAgo(daysAgo: number): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+function parseLocalDateBoundaryMs(
+  dateStr: string,
+  endOfDay: boolean,
+): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]) - 1;
+  const d = Number(m[3]);
+  const dt = endOfDay
+    ? new Date(y, mo, d, 23, 59, 59, 999)
+    : new Date(y, mo, d, 0, 0, 0, 0);
+  const ms = dt.getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
 function projectRefUid(r: ProjectRef | null | undefined): string {
   if (!r) return "";
   return `${r.source}:${r.config_root ?? ""}:${r.key}`;
@@ -1132,7 +1148,13 @@ export function App() {
       : selectedRef
         ? [selectedRef]
         : [];
-    if (refsToRun.length === 0) return;
+    if (refsToRun.length === 0) {
+      analyzeReqSeqRef.current += 1;
+      lastAnalyzedKeyRef.current = "";
+      setAnalysis(null);
+      setSelectedSessionIdx(null);
+      return;
+    }
 
     const fullRunKey = `${activeWorkspaceKey}::${since}::${until}`;
     const isSameWorkspaceRefresh =
@@ -1650,14 +1672,28 @@ export function App() {
     desktopApi.saveUiPrefs({ flagged_sessions: next }).catch(() => {});
   };
 
+  const timeWindowSinceMs = useMemo(
+    () => parseLocalDateBoundaryMs(since, false),
+    [since],
+  );
+
+  const timeMatchedWorkspaces = useMemo(() => {
+    if (timeWindowSinceMs === null) return allWorkspaces;
+    return allWorkspaces.filter(
+      (ws) =>
+        ws.latestActivityMs !== null &&
+        ws.latestActivityMs >= timeWindowSinceMs,
+    );
+  }, [allWorkspaces, timeWindowSinceMs]);
+
   const nonEmptyCount = useMemo(
-    () => allWorkspaces.filter((ws) => ws.hasSessions).length,
-    [allWorkspaces],
+    () => timeMatchedWorkspaces.filter((ws) => ws.hasSessions).length,
+    [timeMatchedWorkspaces],
   );
 
   const filteredWorkspaces = useMemo(() => {
     const q = projectQuery.trim().toLowerCase();
-    return allWorkspaces.filter((ws) => {
+    return timeMatchedWorkspaces.filter((ws) => {
       if (hideEmptyProjects && !ws.hasSessions) return false;
       if (!q) return true;
       if (ws.baseName.toLowerCase().includes(q)) return true;
@@ -1671,7 +1707,42 @@ export function App() {
           (p.project_ref.config_root ?? "").toLowerCase().includes(q),
       );
     });
-  }, [allWorkspaces, hideEmptyProjects, projectQuery]);
+  }, [timeMatchedWorkspaces, hideEmptyProjects, projectQuery]);
+
+  // Keep selected project aligned with the active time window when filtering projects by time
+  useEffect(() => {
+    if (!showExplorer || loadingProjects) return;
+    if (
+      pendingJumpRef.current ||
+      pendingT3JumpRef.current ||
+      pendingRollupProjectRef.current
+    ) {
+      return;
+    }
+    const candidates = hideEmptyProjects
+      ? timeMatchedWorkspaces.filter((ws) => ws.hasSessions)
+      : timeMatchedWorkspaces;
+    if (candidates.length === 0) {
+      if (timeWindowSinceMs !== null && selectedRef !== null) {
+        setSelectedRef(null);
+      }
+      return;
+    }
+    const stillVisible =
+      activeWorkspace !== null &&
+      candidates.some((ws) => ws.id === activeWorkspace.id);
+    if (!stillVisible) {
+      setSelectedRef(candidates[0].primaryRef);
+    }
+  }, [
+    showExplorer,
+    loadingProjects,
+    timeWindowSinceMs,
+    hideEmptyProjects,
+    timeMatchedWorkspaces,
+    activeWorkspace,
+    selectedRef,
+  ]);
 
   const visibleSessions = useMemo(() => {
     if (!analysis) return [];
@@ -2483,7 +2554,7 @@ export function App() {
                   <div
                     className="pill-strip"
                     style={{ flex: 1 }}
-                    title="按会话时间范围过滤"
+                    title="按时间范围同步过滤项目与会话"
                   >
                     {(
                       [
@@ -2509,8 +2580,8 @@ export function App() {
                     className={`icon-btn ${hideEmptyProjects ? "active" : ""}`}
                     title={
                       hideEmptyProjects
-                        ? `已隐藏无会话空项目（当前显示 ${nonEmptyCount} / 共 ${allWorkspaces.length}），点击显示全部`
-                        : `显示全部项目（共 ${allWorkspaces.length}），点击隐藏无会话空项目`
+                        ? `已隐藏无会话空项目（当前范围内 ${nonEmptyCount} / 共 ${allWorkspaces.length}），点击显示全部`
+                        : `显示当前范围内全部项目（${timeMatchedWorkspaces.length} / 共 ${allWorkspaces.length}），点击隐藏无会话空项目`
                     }
                     onClick={() => setHideEmptyProjects((v) => !v)}
                   >
@@ -2557,7 +2628,11 @@ export function App() {
                       <span>项目</span>
                       <span
                         className="wb-pane-count tcer-num"
-                        title={`当前显示 ${filteredWorkspaces.length} / 共 ${allWorkspaces.length}`}
+                        title={
+                          timeWindowSinceMs !== null
+                            ? `当前时间范围内活跃 ${filteredWorkspaces.length} / 共 ${allWorkspaces.length} 个项目`
+                            : `当前显示 ${filteredWorkspaces.length} / 共 ${allWorkspaces.length}`
+                        }
                       >
                         {filteredWorkspaces.length}
                       </span>
@@ -2615,9 +2690,26 @@ export function App() {
                           padding: "14px 10px",
                           fontSize: 12,
                           color: "var(--fg-muted)",
+                          display: "flex",
+                          flexDirection: "column",
+                          alignItems: "flex-start",
+                          gap: 8,
                         }}
                       >
-                        暂无匹配的非空项目
+                        <span>
+                          {timeWindowSinceMs !== null && !projectQuery.trim()
+                            ? "当前时间范围内暂无活跃项目"
+                            : "暂无匹配的非空项目"}
+                        </span>
+                        {timeWindowSinceMs !== null && (
+                          <button
+                            type="button"
+                            className="btn btn-xs"
+                            onClick={() => applyQuickRange("all")}
+                          >
+                            查看全部时间
+                          </button>
+                        )}
                       </div>
                     ) : (
                       filteredWorkspaces.map((ws) => {
@@ -3695,7 +3787,32 @@ export function App() {
                   {!analysis || !activeEnvelope ? (
                     <EmptyState
                       title={
-                        analyzing ? "正在解析本地会话…" : "在左侧选择一个项目"
+                        analyzing
+                          ? "正在解析本地会话…"
+                          : timeWindowSinceMs !== null &&
+                              timeMatchedWorkspaces.length === 0
+                            ? "当前时间范围内暂无活跃项目"
+                            : "在左侧选择一个项目"
+                      }
+                      description={
+                        !analyzing &&
+                        timeWindowSinceMs !== null &&
+                        timeMatchedWorkspaces.length === 0
+                          ? "可切换 7天 / 30天 或查看全部时间范围以浏览历史项目"
+                          : undefined
+                      }
+                      action={
+                        !analyzing &&
+                        timeWindowSinceMs !== null &&
+                        timeMatchedWorkspaces.length === 0 ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            onClick={() => applyQuickRange("all")}
+                          >
+                            查看全部时间
+                          </button>
+                        ) : undefined
                       }
                     />
                   ) : (

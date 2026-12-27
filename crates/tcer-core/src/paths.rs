@@ -483,23 +483,36 @@ pub fn since_date_to_ms(date_str: Option<&str>) -> Option<i64> {
     Some(local_dt.timestamp_millis())
 }
 
+fn file_mtime_ms(p: &Path) -> Option<i64> {
+    let meta = fs::metadata(p).ok()?;
+    let mod_time = meta.modified().ok()?;
+    let dur = mod_time.duration_since(UNIX_EPOCH).ok()?;
+    Some((dur.as_nanos() / 1_000_000) as i64)
+}
+
 pub fn max_mtime_ms<'a, I>(paths: I) -> Option<i64>
 where
     I: IntoIterator<Item = &'a PathBuf>,
 {
     let mut latest: Option<i64> = None;
     for p in paths {
-        let Ok(meta) = fs::metadata(p) else {
-            continue;
-        };
-        let Ok(mod_time) = meta.modified() else {
-            continue;
-        };
-        let Ok(dur) = mod_time.duration_since(UNIX_EPOCH) else {
-            continue;
-        };
-        let ms = (dur.as_nanos() / 1_000_000) as i64;
-        latest = Some(latest.map_or(ms, |prev| prev.max(ms)));
+        if let Some(ms) = file_mtime_ms(p) {
+            latest = Some(latest.map_or(ms, |prev| prev.max(ms)));
+        }
+        let is_sqlite = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("db") || e.eq_ignore_ascii_case("sqlite"));
+        if is_sqlite {
+            let mut wal_os = p.as_os_str().to_os_string();
+            wal_os.push("-wal");
+            let wal = PathBuf::from(wal_os);
+            if fs::metadata(&wal).map(|m| m.len() > 0).unwrap_or(false) {
+                if let Some(ms) = file_mtime_ms(&wal) {
+                    latest = Some(latest.map_or(ms, |prev| prev.max(ms)));
+                }
+            }
+        }
     }
     latest
 }
@@ -848,4 +861,35 @@ pub fn resolve_project(project: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_max_mtime_ms_includes_newer_sqlite_wal() {
+        let dir = std::env::temp_dir().join(format!(
+            "tcer_paths_wal_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("conv.db");
+        fs::write(&db_path, b"sqlite-main").unwrap();
+        let main_ms = max_mtime_ms(&[db_path.clone()]).expect("main mtime");
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let wal_path = dir.join("conv.db-wal");
+        fs::write(&wal_path, b"wal-frame-bytes").unwrap();
+        let with_wal_ms = max_mtime_ms(&[db_path.clone()]).expect("wal mtime");
+        assert!(
+            with_wal_ms >= main_ms,
+            "expected WAL sidecar mtime ({with_wal_ms}) >= main db mtime ({main_ms})"
+        );
+        let wal_only_ms = file_mtime_ms(&wal_path).expect("wal direct mtime");
+        assert_eq!(with_wal_ms, wal_only_ms.max(main_ms));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
