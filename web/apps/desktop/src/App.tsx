@@ -8,6 +8,7 @@ import React, {
   useState,
 } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { matchesSession } from "./sessionNavigation";
 import {
   Activity,
   Archive,
@@ -66,6 +67,8 @@ import {
   compactTelemetryNum,
   copyToClipboardToast,
   dominantModelId,
+  meteredText,
+  netLinesText,
   hasActiveOverlay,
   notifyToast,
   openContextMenu,
@@ -158,7 +161,8 @@ interface T3OriginLinkLike {
 }
 
 function isoDateDaysAgo(daysAgo: number): string {
-  const d = new Date(Date.now() - daysAgo * 86_400_000);
+  const d = new Date();
+  d.setDate(d.getDate() - daysAgo);
   const yyyy = d.getFullYear();
   const mm = String(d.getMonth() + 1).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
@@ -359,18 +363,9 @@ function sessionCostText(sEnv: ReportEnvelopeDto): {
   text: string;
   muted: boolean;
 } {
-  if (sEnv.metering_badge.kind === "unmetered") {
-    return { text: "-", muted: true };
-  }
-  if (sEnv.metering_badge.kind === "lower_bound") {
-    return {
-      text: `≥ $${sEnv.report.cost.toFixed(2)}`,
-      muted: false,
-    };
-  }
   return {
-    text: `$${sEnv.report.cost.toFixed(2)}`,
-    muted: sEnv.report.cost <= 0,
+    text: meteredText(sEnv, "cost"),
+    muted: sEnv.metering_badge.kind === "unmetered" || sEnv.report.cost <= 0,
   };
 }
 
@@ -439,12 +434,19 @@ export function App() {
   const [projectPaneRatio, setProjectPaneRatio] = useState<number>(0.38);
   const [resizingSplit, setResizingSplit] = useState<boolean>(false);
 
-  const [projects, setProjects] = useState<ProjectEntryDto[]>([]);
+  const [directory, setDirectory] = useState<{
+    source: string;
+    projects: ProjectEntryDto[];
+  } | null>(null);
   const [loadingProjects, setLoadingProjects] = useState<boolean>(false);
   const [selectedRef, setSelectedRef] = useState<ProjectRef | null>(null);
   const savedLastProjectRef = useRef<string | null>(null);
+  const beforeEmptyRangeRef = useRef<ProjectRef | null>(null);
 
-  const [analysis, setAnalysis] = useState<AnalyzedProjectDto | null>(null);
+  const [result, setResult] = useState<{
+    key: string;
+    data: AnalyzedProjectDto;
+  } | null>(null);
   const [analyzing, setAnalyzing] = useState<boolean>(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
 
@@ -453,13 +455,12 @@ export function App() {
     null,
   );
   const [stageTab, setStageTab] = useState<StageTab>("overview");
-  const [jumpTurn, setJumpTurn] = useState<number | null>(null);
-  const [jumpFile, setJumpFile] = useState<{
-    filePath: string;
+  const [transcriptJump, setTranscriptJump] = useState<{
+    session: string;
     turnZero: number;
-    seq: number;
+    filePath?: string;
   } | null>(null);
-  const jumpFileSeqRef = useRef<number>(0);
+  const consumeTranscriptJump = useCallback(() => setTranscriptJump(null), []);
   const projectsReqSeqRef = useRef<number>(0);
   const analyzeReqSeqRef = useRef<number>(0);
   const [contextAnatomy, setContextAnatomy] =
@@ -475,13 +476,13 @@ export function App() {
 
   // Live Copilot File Watcher state (100% local stat() FNV-1a fingerprint, zero network)
   const [liveWatch, setLiveWatch] = useState<boolean>(true);
-  const [liveSyncedPulse, setLiveSyncedPulse] = useState<boolean>(false);
+  const [liveSyncedPulse, setLiveSyncedPulse] = useState(false);
   const [lastLiveSyncTime, setLastLiveSyncTime] = useState<string | null>(null);
   const liveFingerprintRef = useRef<{ key: string; fp: string } | null>(null);
   const livePollingBusyRef = useRef<boolean>(false);
 
   const analysisRef = useRef<AnalyzedProjectDto | null>(null);
-  analysisRef.current = analysis;
+  const analysisBusyRef = useRef(false);
   const selectedSessionIdxRef = useRef<number | null>(null);
   selectedSessionIdxRef.current = selectedSessionIdx;
   const stageTabRef = useRef<StageTab>("overview");
@@ -538,6 +539,10 @@ export function App() {
   const [hiddenEntries, setHiddenEntries] = useState<HiddenEntry[]>([]);
 
   const activeSource = route === "orchestration" ? orchSource : nativeSource;
+  const projects = useMemo(
+    () => directory?.source === activeSource ? directory.projects : [],
+    [directory, activeSource],
+  );
   const showExplorer = route === "native" || route === "orchestration";
   const isUnifiedAllNative = route === "native" && nativeSource === "native";
 
@@ -599,8 +604,9 @@ export function App() {
     setUntil("");
     if (r === "all") setSince("");
     else if (r === "today") setSince(isoDateDaysAgo(0));
-    else if (r === "7d") setSince(isoDateDaysAgo(7));
-    else if (r === "30d") setSince(isoDateDaysAgo(30));
+    // Both calendar boundaries are inclusive, including today.
+    else if (r === "7d") setSince(isoDateDaysAgo(6));
+    else if (r === "30d") setSince(isoDateDaysAgo(29));
   }, []);
 
   // Group ProjectEntryDto items by physical workspace in `[全部]` mode, or 1-to-1 in single-source tabs
@@ -761,6 +767,13 @@ export function App() {
     );
   }, [allWorkspaces, selectedRef]);
 
+  const activeWorkspaceKey = activeWorkspace
+    ? JSON.stringify([activeSource, activeWorkspace.id, activeWorkspace.memberRefs.map(projectRefUid), since, until])
+    : "";
+  // Never pair the new workspace's title or actions with a previous result.
+  const analysis = result?.key === activeWorkspaceKey ? result.data : null;
+  analysisRef.current = analysis;
+
   // 1. Bootstrap initial SSOT schema & local preferences (100% offline)
   useEffect(() => {
     desktopApi
@@ -870,26 +883,21 @@ export function App() {
         .listProjects(src)
         .then((list) => {
           if (reqId !== projectsReqSeqRef.current) return;
-          setProjects(list);
+          setDirectory({ source: src, projects: list });
 
           // Check pending reverse T3 jump
           const pendingT3 = pendingT3JumpRef.current;
           if (pendingT3 && src === "t3") {
             const wantCwd = normPathKey(pendingT3.cwdHint);
             const matchedT3 =
-              list.find(
-                (p) =>
-                  (pendingT3.t3ProjectKey &&
-                    p.project_ref.key === pendingT3.t3ProjectKey) ||
-                  (wantCwd && normPathKey(p.project_ref.cwd) === wantCwd),
-              ) ??
-              list.find((p) => p.has_sessions) ??
-              list[0] ??
-              null;
+              list.find((p) => p.project_ref.key === pendingT3.t3ProjectKey) ??
+              list.find((p) => wantCwd && normPathKey(p.project_ref.cwd) === wantCwd);
             if (matchedT3) {
               setSelectedRef(matchedT3.project_ref);
               return;
             }
+            pendingT3JumpRef.current = null;
+            notifyToast("未找到对应的编排项目", "info");
           }
 
           // Check pending Rollup -> Project jump
@@ -929,6 +937,10 @@ export function App() {
               setSelectedRef(matched.project_ref);
               return;
             }
+            if (pendingJumpRef.current && sameProjectRef(pendingJumpRef.current.projectRef, keepRef)) {
+              pendingJumpRef.current = null;
+              notifyToast("目标项目已不在当前目录中", "info");
+            }
           }
 
           const savedUid = savedLastProjectRef.current;
@@ -951,6 +963,9 @@ export function App() {
         })
         .catch((err) => {
           if (reqId === projectsReqSeqRef.current) {
+            pendingJumpRef.current = null;
+            pendingT3JumpRef.current = null;
+            pendingRollupProjectRef.current = null;
             setAnalyzeError(String(err));
           }
         })
@@ -966,6 +981,10 @@ export function App() {
   useEffect(() => {
     if (!bootstrap) return;
     if (route === "native" || route === "orchestration") {
+      setProjectQuery("");
+      setSessionQuery("");
+      setFlagOnly(false);
+      beforeEmptyRangeRef.current = null;
       const pending = pendingJumpRef.current;
       if (
         pending &&
@@ -988,18 +1007,15 @@ export function App() {
     ) => {
       if (!refsToRun || refsToRun.length === 0) {
         analyzeReqSeqRef.current += 1;
-        setAnalysis(null);
+        setAnalyzing(false);
+        setAnalyzeError(null);
+        analysisBusyRef.current = false;
+        setResult(null);
+        setSelectedSessionIdx(null);
         return;
       }
       const reqId = ++analyzeReqSeqRef.current;
-      const prevIdx = selectedSessionIdxRef.current;
-      const prevAnalysis = analysisRef.current;
-      const prevMeta =
-        opts?.preserveSelection &&
-        prevIdx !== null &&
-        prevAnalysis?.sessions[prevIdx]
-          ? prevAnalysis.sessions[prevIdx].report.meta
-          : null;
+      analysisBusyRef.current = true;
 
       if (!opts?.silent) {
         setAnalyzing(true);
@@ -1022,7 +1038,15 @@ export function App() {
       req
         .then((res) => {
           if (reqId !== analyzeReqSeqRef.current) return;
-          setAnalysis(res);
+          const prevIdx = selectedSessionIdxRef.current;
+          const prevMeta = prevIdx === null
+            ? null
+            : analysisRef.current?.sessions[prevIdx]?.report.meta;
+          setResult({ key: activeWorkspaceKey, data: res });
+          if (opts?.silent) {
+            setLastLiveSyncTime(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
+            setLiveSyncedPulse(true);
+          }
 
           // Forward jump: T3 -> Native session OR Global Spotlight -> Session / Exact File Turn
           const pending = pendingJumpRef.current;
@@ -1031,39 +1055,29 @@ export function App() {
             (pending.source === res.source ||
               (res.active_sources ?? []).includes(pending.source))
           ) {
-            const hitIdx = res.sessions.findIndex(
-              (s) =>
-                s.report.meta.source === pending.source &&
-                ((pending.sessionPath &&
-                  s.report.meta.path === pending.sessionPath) ||
-                  (pending.sessionId &&
-                    (s.report.meta.session_id === pending.sessionId ||
-                      s.report.meta.path.includes(pending.sessionId)))),
+            const hitIdx = res.sessions.findIndex((s) =>
+              matchesSession(s.report.meta, pending.source, pending.sessionId, pending.sessionPath),
             );
             pendingJumpRef.current = null;
             if (hitIdx >= 0) {
+              setSessionQuery("");
+              setFlagOnly(false);
               setSelectedSessionIdx(hitIdx);
               const destTab = pending.targetTab ?? "transcript";
               if (
                 destTab === "transcript" &&
                 pending.turnZeroBased !== undefined
               ) {
-                const targetTurn = Math.max(0, pending.turnZeroBased);
-                if (pending.filePath) {
-                  setJumpFile({
-                    filePath: pending.filePath,
-                    turnZero: targetTurn,
-                    seq: ++jumpFileSeqRef.current,
-                  });
-                }
-                setJumpTurn(null);
-                window.requestAnimationFrame(() => {
-                  setJumpTurn(targetTurn);
+                setTranscriptJump({
+                  session: sessionMarkKey(res.sessions[hitIdx].report.meta),
+                  turnZero: Math.max(0, pending.turnZeroBased),
+                  filePath: pending.filePath,
                 });
               }
               setStageTab(destTab);
               return;
             }
+            notifyToast("未找到目标会话，可能已被隐藏或清理", "info");
           }
 
           // Reverse jump: Native (`t3_origin`) -> T3 workflow DAG
@@ -1086,6 +1100,9 @@ export function App() {
               return false;
             });
             pendingT3JumpRef.current = null;
+            setSessionQuery("");
+            setFlagOnly(false);
+            if (hitIdx < 0) notifyToast("未找到对应的编排工作流", "info");
             setSelectedSessionIdx(hitIdx >= 0 ? hitIdx : null);
             setStageTab("orchestration_dag");
             return;
@@ -1093,12 +1110,8 @@ export function App() {
 
           if (opts?.preserveSelection) {
             if (prevMeta) {
-              const matchedIdx = res.sessions.findIndex(
-                (s) =>
-                  s.report.meta.source === prevMeta.source &&
-                  ((prevMeta.session_id &&
-                    s.report.meta.session_id === prevMeta.session_id) ||
-                    s.report.meta.path === prevMeta.path),
+              const matchedIdx = res.sessions.findIndex((s) =>
+                matchesSession(s.report.meta, prevMeta.source, prevMeta.session_id, prevMeta.path),
               );
               setSelectedSessionIdx(matchedIdx >= 0 ? matchedIdx : null);
             }
@@ -1125,135 +1138,90 @@ export function App() {
           }
         })
         .finally(() => {
-          if (reqId === analyzeReqSeqRef.current && !opts?.silent) {
+          if (reqId === analyzeReqSeqRef.current) {
+            analysisBusyRef.current = false;
             setAnalyzing(false);
           }
         });
     },
-    [since, until],
+    [since, until, activeWorkspaceKey],
   );
 
-  const activeWorkspaceKey = activeWorkspace
-    ? `${activeWorkspace.id}::${activeWorkspace.memberRefs.map(projectRefUid).join("|")}`
-    : selectedRef
-      ? projectRefUid(selectedRef)
-      : "";
-
-  const lastAnalyzedKeyRef = useRef<string>("");
-
   useEffect(() => {
-    if (!showExplorer) return;
-    const refsToRun = activeWorkspace
-      ? activeWorkspace.memberRefs
-      : selectedRef
-        ? [selectedRef]
-        : [];
-    if (refsToRun.length === 0) {
+    if (!showExplorer) {
       analyzeReqSeqRef.current += 1;
-      lastAnalyzedKeyRef.current = "";
-      setAnalysis(null);
-      setSelectedSessionIdx(null);
+      analysisBusyRef.current = false;
+      setAnalyzing(false);
       return;
     }
-
-    const fullRunKey = `${activeWorkspaceKey}::${since}::${until}`;
-    const isSameWorkspaceRefresh =
-      lastAnalyzedKeyRef.current === fullRunKey && analysisRef.current !== null;
+    if (directory?.source !== activeSource || !activeWorkspace) {
+      runAnalyzeRefs([]);
+      return;
+    }
+    const isSameWorkspaceRefresh = analysisRef.current !== null;
     if (!isSameWorkspaceRefresh) {
       setDrillDownFilter(null);
+      setInspectedTarget(null);
+      setSelectedSessionIdx(null);
+      setTranscriptJump(null);
     }
-    lastAnalyzedKeyRef.current = fullRunKey;
-    runAnalyzeRefs(refsToRun, {
+    runAnalyzeRefs(activeWorkspace.memberRefs, {
       preserveSelection: isSameWorkspaceRefresh,
     });
-  }, [activeWorkspaceKey, since, until, showExplorer, runAnalyzeRefs]);
+  }, [activeWorkspaceKey, activeSource, directory, showExplorer, runAnalyzeRefs]);
 
   // 4. Real-Time Local File Watcher ("Live Copilot Pulse" — zero-read stat() FNV-1a delta polling)
-  const watchedRefs = useMemo(() => {
-    if (analysis?.member_refs && analysis.member_refs.length > 0) {
-      return analysis.member_refs;
-    }
-    if (activeWorkspace && activeWorkspace.memberRefs.length > 0) {
-      return activeWorkspace.memberRefs;
-    }
-    return analysis?.project_ref ? [analysis.project_ref] : [];
-  }, [analysis?.member_refs, analysis?.project_ref, activeWorkspace]);
-
-  const watchedKey = useMemo(
-    () => watchedRefs.map(projectRefUid).sort().join("|"),
-    [watchedRefs],
-  );
-
   useEffect(() => {
     liveFingerprintRef.current = null;
-  }, [watchedKey]);
+    setLastLiveSyncTime(null);
+    setLiveSyncedPulse(false);
+  }, [activeWorkspaceKey, liveWatch]);
 
   useEffect(() => {
-    if (!liveWatch || !showExplorer || watchedRefs.length === 0) return;
-    let pulseTimer: number | null = null;
+    if (!liveSyncedPulse) return;
+    const timer = window.setTimeout(() => setLiveSyncedPulse(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [liveSyncedPulse, lastLiveSyncTime]);
 
-    const checkDelta = () => {
-      if (
-        typeof document !== "undefined" &&
-        document.hidden
-      ) {
-        return;
-      }
-      if (livePollingBusyRef.current) return;
+  useEffect(() => {
+    if (!liveWatch || !showExplorer || !activeWorkspace) return;
+    let disposed = false;
+    const watchedRefs = activeWorkspace.memberRefs;
+    const checkDelta = async () => {
+      if (document.hidden || livePollingBusyRef.current || analysisBusyRef.current) return;
       livePollingBusyRef.current = true;
-      desktopApi
-        .pollLiveTelemetry(watchedRefs)
-        .then((tick) => {
-          const prev = liveFingerprintRef.current;
-          if (!prev || prev.key !== watchedKey) {
-            liveFingerprintRef.current = {
-              key: watchedKey,
-              fp: tick.fingerprint,
-            };
-            return;
-          }
-          if (tick.fingerprint !== prev.fp) {
-            liveFingerprintRef.current = {
-              key: watchedKey,
-              fp: tick.fingerprint,
-            };
-            const now = new Date();
-            const hh = String(now.getHours()).padStart(2, "0");
-            const mm = String(now.getMinutes()).padStart(2, "0");
-            const ss = String(now.getSeconds()).padStart(2, "0");
-            setLastLiveSyncTime(`${hh}:${mm}:${ss}`);
-            setLiveSyncedPulse(true);
-            if (pulseTimer) window.clearTimeout(pulseTimer);
-            pulseTimer = window.setTimeout(() => {
-              setLiveSyncedPulse(false);
-            }, 1800);
-            runAnalyzeRefs(watchedRefs, {
-              silent: true,
-              preserveSelection: true,
-            });
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          livePollingBusyRef.current = false;
-        });
+      try {
+        const tick = await desktopApi.pollLiveTelemetry(watchedRefs);
+        if (disposed || analysisBusyRef.current) return;
+        const prev = liveFingerprintRef.current;
+        liveFingerprintRef.current = { key: activeWorkspaceKey, fp: tick.fingerprint };
+        if (prev?.key === activeWorkspaceKey && prev.fp !== tick.fingerprint) {
+          runAnalyzeRefs(watchedRefs, { silent: true, preserveSelection: true });
+        }
+      } catch {
+        // A transient file lock should not interrupt navigation.
+      } finally {
+        livePollingBusyRef.current = false;
+      }
     };
-
-    checkDelta();
+    void checkDelta();
     const timer = window.setInterval(checkDelta, 2500);
     return () => {
+      disposed = true;
       window.clearInterval(timer);
-      if (pulseTimer) window.clearTimeout(pulseTimer);
     };
-  }, [liveWatch, showExplorer, watchedRefs, watchedKey, runAnalyzeRefs]);
+  }, [liveWatch, showExplorer, activeWorkspace, activeWorkspaceKey, runAnalyzeRefs]);
 
   const handleJumpToNative = useCallback(
     (target: NativeSessionTargetDto) => {
       if (!target.found || !target.project_ref) return;
+      if (since) applyQuickRange("all");
+      setProjectQuery("");
       pendingJumpRef.current = {
         source: target.source,
         projectRef: target.project_ref,
         sessionId: target.session_id,
+        sessionPath: target.session_path ?? undefined,
       };
       const canKeepAll = nativeSource === "native";
       const nextSrc = canKeepAll ? "native" : target.source;
@@ -1264,11 +1232,13 @@ export function App() {
         refreshProjects(nextSrc, target.project_ref);
       }
     },
-    [nativeSource, route, refreshProjects],
+    [nativeSource, route, refreshProjects, since, applyQuickRange],
   );
 
   const handleJumpToT3Origin = useCallback(
     (origin: T3OriginLinkLike) => {
+      if (since) applyQuickRange("all");
+      setProjectQuery("");
       pendingT3JumpRef.current = {
         t3ProjectKey: origin.t3_project_key || "",
         t3ThreadId: origin.t3_thread_id || "",
@@ -1282,11 +1252,14 @@ export function App() {
         setRoute("orchestration");
       }
     },
-    [analysis?.code_dir, selectedRef?.cwd, route, refreshProjects],
+    [analysis?.code_dir, selectedRef?.cwd, route, refreshProjects, since, applyQuickRange],
   );
 
   const handleOpenProjectFromRollup = useCallback(
     (source: string, keyOrCwd: string) => {
+      setProjectQuery("");
+      setSessionQuery("");
+      setFlagOnly(false);
       const cleanSrc = (source || "native").toLowerCase();
       pendingRollupProjectRef.current = { source: cleanSrc, keyOrCwd };
       if (cleanSrc === "t3") {
@@ -1306,6 +1279,7 @@ export function App() {
       env: ReportEnvelopeDto,
       turnOrApiIdx: number,
       isZeroBasedUserTurn = false,
+      filePath?: string,
     ) => {
       const maxUserZero =
         env.report.usage.user_msgs > 0
@@ -1314,9 +1288,10 @@ export function App() {
       const targetUserTurn = isZeroBasedUserTurn
         ? Math.max(0, Math.min(maxUserZero, turnOrApiIdx))
         : apiTurnToUserTurnZero(env.report.usage, turnOrApiIdx);
-      setJumpTurn(null);
-      window.requestAnimationFrame(() => {
-        setJumpTurn(targetUserTurn);
+      setTranscriptJump({
+        session: sessionMarkKey(env.report.meta),
+        turnZero: targetUserTurn,
+        filePath,
       });
       setStageTab("transcript");
     },
@@ -1330,6 +1305,11 @@ export function App() {
 
   const handlePickGlobalWorkspace = useCallback(
     (ws: GlobalWorkspaceHitDto) => {
+      setProjectQuery("");
+      setSessionQuery("");
+      setFlagOnly(false);
+      const lower = parseLocalDateBoundaryMs(since, false);
+      if (lower !== null && (ws.latest_activity_ms ?? 0) < lower) applyQuickRange("all");
       const targetRoute: ActivityRoute =
         ws.plane === "orchestration_flow" ? "orchestration" : "native";
       const uid = projectRefUid(ws.primary_ref);
@@ -1364,18 +1344,20 @@ export function App() {
         refreshProjects(nextSrc, ws.primary_ref);
       }
     },
-    [route, nativeSource, refreshProjects],
+    [route, nativeSource, refreshProjects, since, applyQuickRange],
   );
 
   const handlePickGlobalSession = useCallback(
     (sess: GlobalSessionHitDto) => {
+      const startMs = parseLocalDateBoundaryMs(since, false);
       const needClearDate =
-        Boolean(since) &&
-        (!sess.ended_at ||
-          new Date(sess.ended_at).toISOString().slice(0, 10) < since);
+        startMs !== null && (!sess.ended_at || sess.ended_at < startMs);
       if (needClearDate) {
         applyQuickRange("all");
       }
+      setProjectQuery("");
+      setSessionQuery("");
+      setFlagOnly(false);
       const targetRoute: ActivityRoute =
         sess.plane === "orchestration_flow" ? "orchestration" : "native";
       const destTab: StageTab =
@@ -1384,10 +1366,7 @@ export function App() {
       if (!needClearDate && analysis) {
         const existingIdx = analysis.sessions.findIndex(
           (s) =>
-            s.report.meta.source === sess.source &&
-            (s.report.meta.path === sess.path ||
-              (sess.session_id &&
-                s.report.meta.session_id === sess.session_id)),
+            matchesSession(s.report.meta, sess.source, sess.session_id, sess.path),
         );
         if (existingIdx >= 0) {
           if (route !== targetRoute) setRoute(targetRoute);
@@ -1440,15 +1419,15 @@ export function App() {
       if (needClearDate) {
         applyQuickRange("all");
       }
+      setProjectQuery("");
+      setSessionQuery("");
+      setFlagOnly(false);
       const targetRoute: ActivityRoute =
         sess.plane === "orchestration_flow" ? "orchestration" : "native";
       if (!needClearDate && analysis) {
         const existingIdx = analysis.sessions.findIndex(
           (s) =>
-            s.report.meta.source === sess.source &&
-            (s.report.meta.path === sess.path ||
-              (sess.session_id &&
-                s.report.meta.session_id === sess.session_id)),
+            matchesSession(s.report.meta, sess.source, sess.session_id, sess.path),
         );
         if (existingIdx >= 0) {
           if (route !== targetRoute) setRoute(targetRoute);
@@ -1545,6 +1524,9 @@ export function App() {
       if (since) {
         applyQuickRange("all");
       }
+      setProjectQuery("");
+      setSessionQuery("");
+      setFlagOnly(false);
       const targetRoute: ActivityRoute =
         file.plane === "orchestration_flow" ? "orchestration" : "native";
       const zeroBasedTurn = Math.max(0, (file.turn_index || 1) - 1);
@@ -1552,10 +1534,7 @@ export function App() {
       if (!since && analysis) {
         const existingIdx = analysis.sessions.findIndex(
           (s) =>
-            s.report.meta.source === file.source &&
-            (s.report.meta.path === file.session_path ||
-              (file.session_id &&
-                s.report.meta.session_id === file.session_id)),
+            matchesSession(s.report.meta, file.source, file.session_id, file.session_path),
         );
         if (existingIdx >= 0) {
           const hitEnv = analysis.sessions[existingIdx];
@@ -1566,12 +1545,7 @@ export function App() {
           const clampedTurn = Math.max(0, Math.min(maxUserZero, zeroBasedTurn));
           if (route !== targetRoute) setRoute(targetRoute);
           setSelectedSessionIdx(existingIdx);
-          setJumpFile({
-            filePath: file.file_path,
-            turnZero: clampedTurn,
-            seq: ++jumpFileSeqRef.current,
-          });
-          jumpToTranscriptTurn(hitEnv, clampedTurn, true);
+          jumpToTranscriptTurn(hitEnv, clampedTurn, true, file.file_path);
           return;
         }
       }
@@ -1724,6 +1698,7 @@ export function App() {
       : timeMatchedWorkspaces;
     if (candidates.length === 0) {
       if (timeWindowSinceMs !== null && selectedRef !== null) {
+        beforeEmptyRangeRef.current = selectedRef;
         setSelectedRef(null);
       }
       return;
@@ -1732,7 +1707,12 @@ export function App() {
       activeWorkspace !== null &&
       candidates.some((ws) => ws.id === activeWorkspace.id);
     if (!stillVisible) {
-      setSelectedRef(candidates[0].primaryRef);
+      const previous = beforeEmptyRangeRef.current;
+      const restored = previous && candidates.find((ws) =>
+        ws.memberRefs.some((ref) => sameProjectRef(ref, previous)),
+      );
+      beforeEmptyRangeRef.current = null;
+      setSelectedRef(restored?.primaryRef ?? candidates[0].primaryRef);
     }
   }, [
     showExplorer,
@@ -1781,6 +1761,7 @@ export function App() {
   }, [analysis, sessionQuery, flagOnly, isSessionPinned, isSessionFlagged]);
 
   const shouldVirtualizeSessions = visibleSessions.length > 36;
+  const previousSelectionRef = useRef<string | null>(null);
   const sessionVirtualizer = useVirtualizer({
     count: shouldVirtualizeSessions ? visibleSessions.length : 0,
     getScrollElement: () => sessionScrollRef.current,
@@ -1789,14 +1770,31 @@ export function App() {
   });
 
   useEffect(() => {
-    if (selectedSessionIdx === null || !shouldVirtualizeSessions) return;
+    const previous = previousSelectionRef.current;
+    const selected = selectedSessionIdx === null ? null : analysis?.sessions[selectedSessionIdx];
+    previousSelectionRef.current = selected ? sessionMarkKey(selected.report.meta) : null;
+    if (!selected) return;
     const vIdx = visibleSessions.findIndex(
       (x) => x.origIdx === selectedSessionIdx,
     );
-    if (vIdx >= 0) {
+    if (vIdx < 0) {
+      if (previous === previousSelectionRef.current) {
+        // The user narrowed the list and excluded the current session.
+        setSelectedSessionIdx(null);
+        setInspectedTarget(null);
+      } else {
+        // A chart or search explicitly selected a session outside the filter.
+        setSessionQuery("");
+        setFlagOnly(false);
+      }
+    } else if (shouldVirtualizeSessions) {
       sessionVirtualizer.scrollToIndex(vIdx, { align: "auto" });
+    } else {
+      sessionScrollRef.current?.querySelector(".session-card.active")
+        ?.scrollIntoView({ block: "nearest" });
     }
   }, [
+    analysis,
     selectedSessionIdx,
     shouldVirtualizeSessions,
     visibleSessions,
@@ -1836,15 +1834,17 @@ export function App() {
     );
   }, [analysis]);
 
+  const meteredChronoSessions = useMemo(
+    () => chronoSessions.filter((c) => c.env.raw_values.cost != null && c.env.metering_badge.kind !== "unmetered"),
+    [chronoSessions],
+  );
+
   const validTcerChronoSessions = useMemo(
     () =>
-      chronoSessions.filter(
-        (c) =>
-          c.env.report.tcer !== null &&
-          Number.isFinite(c.env.report.tcer) &&
-          (c.env.report.tcer ?? -1) >= 0,
+      meteredChronoSessions.filter((c) =>
+        c.env.raw_values.tcer != null && Number.isFinite(c.env.raw_values.tcer)
       ),
-    [chronoSessions],
+    [meteredChronoSessions],
   );
 
   // Global keyboard ergonomics: Ctrl+K Command Palette, Ctrl+B Sidebar Toggle, Ctrl+F Context Search, ? Shortcuts Modal, F5/Ctrl+R Refresh, Alt+Up/Down Session Stepping
@@ -1891,9 +1891,6 @@ export function App() {
       ) {
         e.preventDefault();
         refreshProjects(activeSource, selectedRef);
-        if (watchedRefs.length > 0) {
-          runAnalyzeRefs(watchedRefs, { preserveSelection: true });
-        }
         return;
       }
       if (
@@ -1913,6 +1910,11 @@ export function App() {
         e.preventDefault();
         if (sidebarCollapsed) {
           toggleSidebarCollapsed();
+          window.requestAnimationFrame(() => {
+            sessionSearchInputRef.current?.focus();
+            sessionSearchInputRef.current?.select();
+          });
+          return;
         }
         if (
           activeEl &&
@@ -1962,8 +1964,6 @@ export function App() {
     activeSource,
     selectedRef,
     refreshProjects,
-    watchedRefs,
-    runAnalyzeRefs,
   ]);
 
   const activeEnvelope = useMemo(() => {
@@ -1978,27 +1978,35 @@ export function App() {
       : null;
 
   useEffect(() => {
-    if (!activeSessionMeta || !activeSessionMeta.path) {
+    if (!showExplorer || stageTab !== "overview" || !activeSessionMeta?.path) {
       setContextAnatomy(null);
       return;
     }
     let cancelled = false;
-    desktopApi
-      .sessionContextAnatomy(
-        String(activeSessionMeta.source),
-        activeSessionMeta.path,
-        activeSessionMeta.session_id ?? null,
-      )
-      .then((res) => {
-        if (!cancelled) setContextAnatomy(res);
-      })
-      .catch(() => {
-        if (!cancelled) setContextAnatomy(null);
-      });
+    setContextAnatomy(null);
+    // Let rapid keyboard navigation and a double-click into the reader settle
+    // before asking Rust to decode a potentially very large transcript.
+    const timer = window.setTimeout(() => {
+      desktopApi
+        .sessionContextAnatomy(
+          String(activeSessionMeta.source),
+          activeSessionMeta.path,
+          activeSessionMeta.session_id ?? null,
+        )
+        .then((res) => {
+          if (!cancelled) setContextAnatomy(res);
+        })
+        .catch(() => {
+          if (!cancelled) setContextAnatomy(null);
+        });
+    }, 180);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [
+    showExplorer,
+    stageTab,
     activeSessionMeta?.source,
     activeSessionMeta?.path,
     activeSessionMeta?.session_id,
@@ -2185,9 +2193,6 @@ export function App() {
         shortcut: "F5",
         onRun: () => {
           refreshProjects(activeSource, selectedRef);
-          if (watchedRefs.length > 0) {
-            runAnalyzeRefs(watchedRefs, { preserveSelection: true });
-          }
         },
       },
       {
@@ -2319,8 +2324,6 @@ export function App() {
     liveWatch,
     toggleLiveWatch,
     refreshProjects,
-    watchedRefs,
-    runAnalyzeRefs,
     activeSource,
     selectedRef,
     quickRange,
@@ -2364,6 +2367,17 @@ export function App() {
       )
     : "";
   const statusNetLoc = activeEnvelope?.report.net_loc ?? null;
+  const noSourceProjects = directory?.source === activeSource && !loadingProjects &&
+    !analyzeError && projects.length === 0;
+  const emptySourceTitle = activeSource === "native"
+    ? "未发现本地原生会话"
+    : `未发现 ${sourceDisplayName(activeSource)} 会话`;
+  const subagentCount = selectedSessionIdx === null
+    ? analysis?.n_subagents ?? 0
+    : activeEnvelope?.report.subagent_count ?? 0;
+  const killedSubagentCount = selectedSessionIdx === null
+    ? analysis?.n_killed_subagents ?? 0
+    : activeEnvelope?.report.killed_subagent_count ?? 0;
   const statusCostInfo = activeEnvelope
     ? sessionCostText(activeEnvelope)
     : null;
@@ -2598,9 +2612,6 @@ export function App() {
                     title="刷新本地目录与当前工作区 (F5)"
                     onClick={() => {
                       refreshProjects(activeSource, selectedRef);
-                      if (watchedRefs.length > 0) {
-                        runAnalyzeRefs(watchedRefs, { preserveSelection: true });
-                      }
                     }}
                   >
                     <RefreshCw size={13} />
@@ -2697,11 +2708,11 @@ export function App() {
                         }}
                       >
                         <span>
-                          {timeWindowSinceMs !== null && !projectQuery.trim()
+                          {noSourceProjects ? emptySourceTitle : timeWindowSinceMs !== null && !projectQuery.trim()
                             ? "当前时间范围内暂无活跃项目"
                             : "暂无匹配的非空项目"}
                         </span>
-                        {timeWindowSinceMs !== null && (
+                        {!noSourceProjects && timeWindowSinceMs !== null && (
                           <button
                             type="button"
                             className="btn btn-xs"
@@ -2795,10 +2806,7 @@ export function App() {
                                     label: "重新扫描并刷新该工作区",
                                     shortcut: "F5",
                                     onSelect: () => {
-                                      setSelectedRef(ws.primaryRef);
-                                      runAnalyzeRefs(ws.memberRefs, {
-                                        preserveSelection: true,
-                                      });
+                                      refreshProjects(activeSource, ws.primaryRef);
                                     },
                                   },
                                   { kind: "divider", id: "div-ws-1" },
@@ -3056,7 +3064,7 @@ export function App() {
                           color: "var(--fg-muted)",
                         }}
                       >
-                        请选择上方项目
+                        {noSourceProjects ? "当前来源没有可显示的会话" : "请选择上方项目"}
                       </div>
                     ) : visibleSessions.length === 0 ? (
                       <div
@@ -3115,7 +3123,6 @@ export function App() {
                             u.ended_at,
                           );
                           const costInfo = sessionCostText(sEnv);
-                          const netLoc = rep.net_loc ?? 0;
                           const sT3Origin = extractT3Origin(sEnv);
                           const tipLines = [
                             title,
@@ -3124,9 +3131,7 @@ export function App() {
                             u.models.length > 0
                               ? `模型: ${u.models.join(", ")}`
                               : "",
-                            `轮次: ${u.assistant_msgs}  提问: ${u.user_msgs}  净增: ${
-                              netLoc >= 0 ? `+${netLoc}` : netLoc
-                            } 行`,
+                            `轮次: ${u.assistant_msgs}  提问: ${u.user_msgs}  净增: ${netLinesText(sEnv)}`,
                             sT3Origin
                               ? `T3 编排源: ${
                                   sT3Origin.t3_title ||
@@ -3153,11 +3158,13 @@ export function App() {
                                   prev === origIdx ? null : origIdx,
                                 )
                               }
-                              onDoubleClick={() => {
+                              onDoubleClick={(e) => {
+                                if ((e.target as Element).closest("button")) return;
                                 setSelectedSessionIdx(origIdx);
                                 setStageTab("transcript");
                               }}
                               onKeyDown={(e) => {
+                                if (e.target !== e.currentTarget) return;
                                 if (e.key === "Enter" || e.key === " ") {
                                   e.preventDefault();
                                   setSelectedSessionIdx((prev) =>
@@ -3639,25 +3646,25 @@ export function App() {
                         </button>
                       )}
 
-                      {analysis.n_subagents > 0 && (
+                      {subagentCount > 0 && (
                         <Badge
                           tone="neutral"
-                          title={`已自动折叠并入 ${analysis.n_subagents} 个子代理会话${
-                            analysis.n_killed_subagents > 0
-                              ? `（含废弃执行体 ${analysis.n_killed_subagents} 个）`
+                          title={`已自动折叠并入 ${subagentCount} 个子代理会话${
+                            killedSubagentCount > 0
+                              ? `（含废弃执行体 ${killedSubagentCount} 个）`
                               : ""
                           }`}
                         >
                           <GitFork size={11} />
                           <span className="tcer-num">
-                            {analysis.n_subagents}
+                            {subagentCount}
                           </span>
                         </Badge>
                       )}
                     </>
                   ) : (
                     <span style={{ color: "var(--fg-secondary)" }}>
-                      {analyzing ? "正在解析会话…" : "请选择左侧项目"}
+                      {noSourceProjects ? emptySourceTitle : analyzing ? "正在解析会话…" : "请选择左侧项目"}
                     </span>
                   )}
                 </div>
@@ -3686,7 +3693,7 @@ export function App() {
                       <button
                         type="button"
                         className={`live-pulse-btn ${liveWatch ? "active" : ""} ${
-                          liveSyncedPulse ? "synced" : ""
+                          liveWatch && liveSyncedPulse ? "synced" : ""
                         }`}
                         title={
                           liveWatch
@@ -3700,7 +3707,7 @@ export function App() {
                         onClick={toggleLiveWatch}
                       >
                         <span className="live-dot" />
-                        <span>{liveSyncedPulse ? "已同步" : "实时"}</span>
+                        <span>{!liveWatch ? "已暂停" : liveSyncedPulse ? "已同步" : "实时"}</span>
                       </button>
 
                       <button
@@ -3769,7 +3776,7 @@ export function App() {
               {/* Stage Content */}
               <div className="wb-stage">
                 <ErrorBoundary
-                  resetKey={`${route}:${activeSource}:${stageTab}:${selectedSessionIdx}`}
+                  resetKey={`${route}:${activeWorkspaceKey}:${stageTab}:${selectedSessionIdx}`}
                 >
                   {analyzeError && (
                     <div
@@ -3784,7 +3791,18 @@ export function App() {
                     </div>
                   )}
 
-                  {!analysis || !activeEnvelope ? (
+                  {noSourceProjects ? (
+                    <EmptyState
+                      title={emptySourceTitle}
+                      description="请确认此来源已在本机生成会话记录，也可以切换到其他来源。"
+                      action={
+                        <button type="button" className="btn btn-sm btn-primary"
+                          onClick={() => refreshProjects(activeSource)}>
+                          重新扫描
+                        </button>
+                      }
+                    />
+                  ) : !analysis || !activeEnvelope ? (
                     <EmptyState
                       title={
                         analyzing
@@ -3988,20 +4006,20 @@ export function App() {
                                 }}
                               >
                                 <SessionTrendChart
-                                  title="各会话成本演进"
+                                  title={meteredChronoSessions.length === chronoSessions.length
+                                    ? "各会话成本演进"
+                                    : "各会话成本演进（已排除未计量会话）"}
                                   unit="USD"
                                   color="#f59e0b"
-                                  points={chronoSessions.map((c, seqIdx) => ({
+                                  points={meteredChronoSessions.map((c, seqIdx) => ({
                                     label: fmtAxisDateLabel(c.ts, seqIdx),
                                     title: c.title,
                                     value: c.env.report.cost,
-                                    sub: `${fmtShortSessionTime(c.ts)}  净增 ${
-                                      c.env.report.net_loc ?? 0
-                                    } 行`,
+                                    sub: `${fmtShortSessionTime(c.ts)}  净增 ${netLinesText(c.env)}`,
                                     marker: c.hasAnomaly ? "error" : null,
                                   }))}
                                   onSelectIndex={(chartIdx) => {
-                                    const hit = chronoSessions[chartIdx];
+                                    const hit = meteredChronoSessions[chartIdx];
                                     if (hit) {
                                       setSelectedSessionIdx(hit.origIdx);
                                     }
@@ -4017,9 +4035,7 @@ export function App() {
                                       label: fmtAxisDateLabel(c.ts, seqIdx),
                                       title: c.title,
                                       value: c.env.report.tcer ?? 0,
-                                      sub: `$${c.env.report.cost.toFixed(
-                                        2,
-                                      )}  净增 ${c.env.report.net_loc ?? 0} 行`,
+                                      sub: `${meteredText(c.env, "cost")}  净增 ${netLinesText(c.env)}`,
                                       marker: c.hasAnomaly ? "error" : null,
                                     }),
                                   )}
@@ -4043,9 +4059,7 @@ export function App() {
                                   tokens: c.totTok,
                                   anomaly: c.hasAnomaly,
                                   label: c.title,
-                                  sub: `${fmtShortSessionTime(c.ts)}  净增 ${
-                                    c.env.report.net_loc ?? 0
-                                  } 行`,
+                                  sub: `${fmtShortSessionTime(c.ts)}  净增 ${netLinesText(c.env)}`,
                                 }))}
                                 onSelectPoint={(ptIdx) => {
                                   const hit = validTcerChronoSessions[ptIdx];
@@ -4323,10 +4337,7 @@ export function App() {
                                             color: "var(--fg-secondary)",
                                           }}
                                         >
-                                          {(s.report.net_loc ?? 0) >= 0
-                                            ? `+${s.report.net_loc ?? 0}`
-                                            : s.report.net_loc}{" "}
-                                          行
+                                          {netLinesText(s)}
                                         </span>
                                       </span>
                                     </button>
@@ -4336,11 +4347,13 @@ export function App() {
                             </div>
                           ) : (
                             <TranscriptReader
+                              key={sessionMarkKey(activeEnvelope.report.meta)}
                               source={String(activeEnvelope.report.meta.source)}
                               path={activeEnvelope.report.meta.path}
                               sessionId={activeEnvelope.report.meta.session_id}
-                              jumpToTurn={jumpTurn}
-                              jumpToFile={jumpFile}
+                              jump={transcriptJump?.session === sessionMarkKey(activeEnvelope.report.meta)
+                                ? transcriptJump : null}
+                              onJumpConsumed={consumeTranscriptJump}
                             />
                           )}
                         </>
@@ -4515,10 +4528,7 @@ export function App() {
                   }}
                   title="代码净增行数"
                 >
-                  {statusNetLoc >= 0
-                    ? `+${statusNetLoc.toLocaleString()}`
-                    : statusNetLoc.toLocaleString()}{" "}
-                  行
+                  {netLinesText(activeEnvelope)}
                 </span>
               )}
 
@@ -4911,11 +4921,6 @@ export function App() {
         onCompleted={(nextHidden) => {
           setHiddenEntries(nextHidden);
           refreshProjects(activeSource, selectedRef);
-          if (watchedRefs.length > 0) {
-            runAnalyzeRefs(watchedRefs, {
-              preserveSelection: !deleteTarget.wholeProject,
-            });
-          }
         }}
       />
 
@@ -4971,11 +4976,6 @@ export function App() {
                                 setHiddenEntries(next);
                                 notifyToast("已恢复隐藏记录", "success");
                                 refreshProjects(activeSource, selectedRef);
-                                if (watchedRefs.length > 0) {
-                                  runAnalyzeRefs(watchedRefs, {
-                                    preserveSelection: true,
-                                  });
-                                }
                               })
                               .catch(() => {});
                           }}

@@ -1,3 +1,4 @@
+import { meteredText, netLinesText } from "./summaryValues";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
@@ -79,19 +80,6 @@ function resolveCommandIcon(cmd: CommandItem): React.ReactNode {
   return <Terminal size={14} />;
 }
 
-function fmtUsdShort(v: number): string {
-  if (v >= 10) return `$${v.toFixed(1)}`;
-  if (v >= 0.01) return `$${v.toFixed(2)}`;
-  if (v > 0) return `$${v.toFixed(3)}`;
-  return "$0.00";
-}
-
-function fmtTokensCompact(v: number): string {
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`;
-  return String(v);
-}
-
 type UnifiedEntry =
   | { kind: "cmd"; section: string; id: string; cmd: CommandItem }
   | { kind: "ws"; section: string; id: string; ws: GlobalWorkspaceHitDto }
@@ -145,8 +133,10 @@ export function CommandPalette({
     if (open) {
       setQuery("");
       setActiveIdx(0);
-      setTimeout(() => inputRef.current?.focus(), 10);
+      const timer = window.setTimeout(() => inputRef.current?.focus(), 10);
+      return () => window.clearTimeout(timer);
     } else {
+      setSearching(false);
       setGlobalRes(null);
       setPreviewMap({});
       setLoadingPreviewKey(null);
@@ -156,9 +146,10 @@ export function CommandPalette({
   useEffect(() => {
     if (!open || !onGlobalSearch) return;
     const seq = ++reqSeqRef.current;
+    setGlobalRes(null);
+    setSearching(true);
     const delay = query.trim() === "" ? 0 : 80;
     const timer = window.setTimeout(() => {
-      setSearching(true);
       onGlobalSearch(query)
         .then((res) => {
           if (seq === reqSeqRef.current) {
@@ -172,7 +163,10 @@ export function CommandPalette({
           }
         });
     }, delay);
-    return () => window.clearTimeout(timer);
+    return () => {
+      reqSeqRef.current += 1;
+      window.clearTimeout(timer);
+    };
   }, [open, query, onGlobalSearch]);
 
   const filteredCommands = useMemo(() => {
@@ -225,7 +219,7 @@ export function CommandPalette({
         list.push({
           kind: "file",
           section: "代码变更与触达文件直达",
-          id: `file:${f.source}:${f.session_path}:${f.file_path}:${f.turn_index}`,
+          id: `file:${f.source}:${f.session_path}:${f.session_id ?? ""}:${f.file_path}:${f.turn_index}`,
           file: f,
         });
       }
@@ -297,6 +291,7 @@ export function CommandPalette({
       setLoadingPreviewKey(key);
       onPreviewTarget(activePreviewReq.req)
         .then((dto) => {
+          if (seq !== previewSeqRef.current) return;
           setPreviewMap((prev) => {
             const next: Record<string, SpotlightPreviewDto> = { ...prev };
             delete next[key];
@@ -315,7 +310,10 @@ export function CommandPalette({
           }
         });
     }, 55);
-    return () => window.clearTimeout(timer);
+    return () => {
+      previewSeqRef.current += 1;
+      window.clearTimeout(timer);
+    };
   }, [open, onPreviewTarget, activePreviewReq, previewMap]);
 
   if (!open) return null;
@@ -338,6 +336,7 @@ export function CommandPalette({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       e.stopPropagation();
@@ -396,7 +395,10 @@ export function CommandPalette({
             }}
             placeholder="跨全部工作区搜索项目、会话标题、用户提问、变更文件路径或快捷命令…"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setGlobalRes(null);
+              setQuery(e.target.value);
+            }}
           />
           <span
             className="wb-pane-count tcer-num"
@@ -642,12 +644,10 @@ export function CommandPalette({
                                     : "var(--fg-muted)",
                               }}
                             >
-                              {entry.sess.net_loc > 0
-                                ? `+${entry.sess.net_loc}`
-                                : entry.sess.net_loc}
+                              {netLinesText(entry.sess, false)}
                             </span>
                             <span style={{ color: "var(--metric-cost)" }}>
-                              {fmtUsdShort(entry.sess.cost_usd)}
+                              {meteredText(entry.sess, "cost")}
                             </span>
                           </div>
                         </div>
@@ -1016,7 +1016,7 @@ export function CommandPalette({
                         }}
                       >
                         {activeEntry.kind === "sess"
-                          ? fmtUsdShort(activeEntry.sess.cost_usd)
+                          ? meteredText(activeEntry.sess, "cost")
                           : `U${activeEntry.file.turn_index} / ${activePreview?.turn_count ?? "…"}`}
                       </span>
                     </div>
@@ -1026,7 +1026,7 @@ export function CommandPalette({
                       </span>
                       <span className="cmdk-preview-kpi-val">
                         {activeEntry.kind === "sess"
-                          ? fmtTokensCompact(activeEntry.sess.total_tokens)
+                          ? meteredText(activeEntry.sess, "total_tokens")
                           : activePreview
                             ? `+${activePreview.added_lines} / -${activePreview.removed_lines}`
                             : "…"}
@@ -1039,7 +1039,7 @@ export function CommandPalette({
                         style={{ color: "#86efac" }}
                       >
                         {activeEntry.kind === "sess"
-                          ? `${activeEntry.sess.net_loc >= 0 ? "+" : ""}${activeEntry.sess.net_loc} 行`
+                          ? netLinesText(activeEntry.sess)
                           : activePreview
                             ? `${activePreview.touched_files.length} 文件`
                             : "…"}

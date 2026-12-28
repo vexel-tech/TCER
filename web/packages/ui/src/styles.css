@@ -647,6 +647,7 @@ input[type="checkbox"]:checked::before {
 }
 
 .wb-main {
+  container: main-stage / inline-size;
   flex: 1;
   min-width: 0;
   min-height: 0;
@@ -671,6 +672,27 @@ input[type="checkbox"]:checked::before {
   min-height: 0;
   overflow-y: auto;
   padding: 20px 24px 40px;
+}
+
+@container main-stage (max-width: 960px) {
+  .wb-topbar {
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 12px;
+  }
+  .wb-topbar > div:first-child {
+    flex: 1 1 100%;
+  }
+  .wb-topbar > div:last-child {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  .wb-topbar .seg-tabs {
+    flex-shrink: 0;
+  }
+  .wb-stage {
+    padding: 14px;
+  }
 }
 
 .wb-stage-flush {
@@ -1808,9 +1830,9 @@ input[type="checkbox"]:checked::before {
   box-shadow: var(--shadow-card);
 }
 
-@media (max-width: 1040px) {
+@container main-stage (max-width: 1120px) {
   .obs-kpi-strip {
-    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
   }
 }
 
@@ -1838,6 +1860,7 @@ input[type="checkbox"]:checked::before {
 
 .obs-kpi-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -1847,13 +1870,15 @@ input[type="checkbox"]:checked::before {
 
 .obs-kpi-main {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   justify-content: space-between;
   gap: 10px;
 }
 
 .obs-kpi-val {
-  font-size: 21px;
+  font-size: clamp(17px, 1.8cqi, 21px);
+  overflow-wrap: anywhere;
   font-weight: 650;
   line-height: 1.15;
   letter-spacing: -0.02em;
@@ -1902,7 +1927,7 @@ input[type="checkbox"]:checked::before {
   grid-template-columns: minmax(0, 1.3fr) minmax(290px, 1fr);
 }
 
-@media (max-width: 1080px) {
+@container main-stage (max-width: 1000px) {
   .obs-bento-primary,
   .obs-bento-secondary {
     grid-template-columns: 1fr;
@@ -2237,6 +2262,7 @@ input[type="checkbox"]:checked::before {
 
 .obs-kpi-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -3696,7 +3722,7 @@ input[type="checkbox"]:checked::before {
 
 .cmdk-preview-kpis {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -3720,7 +3746,7 @@ input[type="checkbox"]:checked::before {
   font-size: 12px;
   font-weight: 650;
   color: var(--fg-primary);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .cmdk-preview-prompt {

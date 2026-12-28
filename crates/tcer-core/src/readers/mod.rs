@@ -160,13 +160,38 @@ fn extract_text_from_item(item: &serde_json::Map<String, Value>) -> Option<Strin
     }
 }
 
-/// Parse a JSON line from raw bytes with Python `errors="replace"` UTF-8 fallback.
+/// Recover malformed text without discarding the rest of a JSONL event.
 pub fn parse_json_line_lossy(raw: &[u8]) -> Option<Value> {
     if let Ok(v) = serde_json::from_slice::<Value>(raw) {
         return Some(v);
     }
     let lossy = String::from_utf8_lossy(raw);
-    serde_json::from_str::<Value>(&lossy).ok()
+    let mut bytes = lossy.into_owned().into_bytes();
+    // JS can serialize a string truncated between UTF-16 code units. Keep pairs
+    // and escaped backslashes intact. Let serde reject any other syntax errors.
+    fn unit(bytes: &[u8]) -> Option<u16> {
+        let hex = bytes.strip_prefix(br"\u")?.get(..4)?;
+        hex.iter().all(u8::is_ascii_hexdigit).then_some(())?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        match unit(&bytes[i..]) {
+            Some(0xd800..=0xdbff) if matches!(unit(&bytes[i + 6..]), Some(0xdc00..=0xdfff)) => {
+                i += 12;
+            }
+            Some(0xd800..=0xdfff) => {
+                bytes[i..i + 6].copy_from_slice(br"\ufffd");
+                i += 6;
+            }
+            _ => i += 2,
+        }
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 // Wired to `readers::t3` Orchestration Flow reader.

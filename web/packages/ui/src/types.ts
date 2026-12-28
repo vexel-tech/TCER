@@ -585,8 +585,8 @@ export interface CohortRowDto {
   total_tokens: number;
   net_loc: number;
   loc_share_pct: number;
-  p50_cost: number;
-  p90_cost: number;
+  p50_cost: number | null;
+  p90_cost: number | null;
   cache_net_savings_usd: number;
   agg_tcer: number | null;
   agg_cpe: number | null;
@@ -777,6 +777,8 @@ export interface GlobalSessionHitDto {
   cost_usd: number;
   net_loc: number;
   total_tokens: number;
+  display_values: Record<string, string>;
+  metering_badge: MeteringBadgeDto;
   ended_at: number | null;
   match_kind: string;
   match_snippet: string | null;

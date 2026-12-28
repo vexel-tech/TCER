@@ -12,7 +12,7 @@
 //! 3. **Cooperative Cancellation**: Switching projects or sessions atomically flips the active
 //!    `AtomicBool` flag so background threads abort cleanly within milliseconds.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -218,8 +217,8 @@ pub struct CohortRowDto {
     pub total_tokens: i64,
     pub net_loc: i64,
     pub loc_share_pct: f64,
-    pub p50_cost: f64,
-    pub p90_cost: f64,
+    pub p50_cost: Option<f64>,
+    pub p90_cost: Option<f64>,
     pub cache_net_savings_usd: f64,
     pub agg_tcer: Option<f64>,
     pub agg_cpe: Option<f64>,
@@ -425,7 +424,7 @@ pub struct GlobalSessionHitDto {
     pub icon_key: String,
     pub plane: SourcePlane,
     pub workspace_name: String,
-    pub project_ref: ProjectRef,
+    pub project_ref: Arc<ProjectRef>,
     pub session_id: Option<String>,
     pub path: String,
     pub title: String,
@@ -433,6 +432,8 @@ pub struct GlobalSessionHitDto {
     pub cost_usd: f64,
     pub net_loc: i64,
     pub total_tokens: i64,
+    pub display_values: BTreeMap<String, String>,
+    pub metering_badge: MeteringBadgeDto,
     pub ended_at: Option<i64>,
     pub match_kind: String,
     pub match_snippet: Option<String>,
@@ -447,7 +448,7 @@ pub struct GlobalFileHitDto {
     pub icon_key: String,
     pub plane: SourcePlane,
     pub workspace_name: String,
-    pub project_ref: ProjectRef,
+    pub project_ref: Arc<ProjectRef>,
     pub session_id: Option<String>,
     pub session_path: String,
     pub session_title: String,
@@ -720,85 +721,12 @@ fn mask_ui_prefs(mut m: Map<String, Value>) -> Map<String, Value> {
     m
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PreviewTranscriptKey {
-    source: String,
-    path: String,
-    session_id: Option<String>,
-    compute_diff: bool,
-    mtime_ns: u128,
-    file_len: u64,
-    wal_mtime_ns: u128,
-    wal_len: u64,
-}
-
-const PREVIEW_TRANSCRIPT_CACHE_CAP: usize = 24;
-static PREVIEW_TRANSCRIPT_CACHE: Lazy<Mutex<VecDeque<(PreviewTranscriptKey, Arc<Transcript>)>>> =
-    Lazy::new(|| Mutex::new(VecDeque::with_capacity(PREVIEW_TRANSCRIPT_CACHE_CAP)));
-
-fn stat_sig(path: &Path) -> (u128, u64) {
-    let Ok(md) = fs::metadata(path) else {
-        return (0, 0);
-    };
-    let mtime_ns = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    (mtime_ns, md.len())
-}
-
-fn load_preview_transcript_cached(
-    source: &str,
-    path: &Path,
-    session_id: Option<&str>,
-    compute_diff: bool,
-) -> Result<Arc<Transcript>, String> {
-    let (mtime_ns, file_len) = stat_sig(path);
-    let mut wal_os = path.as_os_str().to_os_string();
-    wal_os.push("-wal");
-    let (wal_mtime_ns, wal_len) = stat_sig(&PathBuf::from(wal_os));
-    let key = PreviewTranscriptKey {
-        source: source.to_string(),
-        path: path.to_string_lossy().into_owned(),
-        session_id: session_id.map(ToString::to_string),
-        compute_diff,
-        mtime_ns,
-        file_len,
-        wal_mtime_ns,
-        wal_len,
-    };
-    if mtime_ns > 0 || wal_mtime_ns > 0 {
-        if let Ok(mut guard) = PREVIEW_TRANSCRIPT_CACHE.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                let entry = guard.remove(pos).unwrap();
-                let tr = entry.1.clone();
-                guard.push_back(entry);
-                return Ok(tr);
-            }
-        }
-    }
-    let loaded = Arc::new(transcript::load_transcript(
-        source,
-        path,
-        session_id,
-        compute_diff,
-        true,
-        None,
-    )?);
-    if mtime_ns > 0 || wal_mtime_ns > 0 {
-        if let Ok(mut guard) = PREVIEW_TRANSCRIPT_CACHE.lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
-                guard.remove(pos);
-            }
-            if guard.len() >= PREVIEW_TRANSCRIPT_CACHE_CAP {
-                guard.pop_front();
-            }
-            guard.push_back((key, loaded.clone()));
-        }
-    }
-    Ok(loaded)
+fn transcript_for_display(tr: &Transcript, path: &Path, session_id: Option<&str>) -> Transcript {
+    let mut wire = tr.for_display();
+    tcer_core::transcript_sources::apply_usage_header(
+        &mut wire, &tr.source, path, tr.session_id.as_deref().or(session_id),
+    );
+    wire
 }
 
 // ---------------------------------------------------------------------------
@@ -835,27 +763,33 @@ pub fn compute_metering_badge(report: &SessionReport) -> MeteringBadgeDto {
     let u = &report.usage;
     let total_tok = u.total();
     let unattr = u.unattributed_input_tokens + u.unattributed_output_tokens;
-    if total_tok == 0 && unattr == 0 && u.assistant_msgs > 0 && u.empty_usage_skipped > 0 {
+    // T3 counts only metered turns in assistant_msgs. A thread with no
+    // available usage therefore has zero assistant messages, even with prompts.
+    if total_tok == 0 && u.empty_usage_skipped > 0 {
         return MeteringBadgeDto {
             kind: "unmetered".to_string(),
             label: "无用量记录".to_string(),
             detail: format!(
-                "共 {} 个回合未返回 Token 用量（跳过 {} 条空记录），对应指标显示为「不适用」",
-                u.assistant_msgs, u.empty_usage_skipped
+                "有 {} 个回合缺少可计价用量，对应指标显示为「不适用」",
+                u.empty_usage_skipped
             ),
         };
     }
-    if u.partial_usage_turns > 0 || unattr > 0 {
+    let missing_turns = report.meta.source == "t3" && u.empty_usage_skipped > 0;
+    if u.partial_usage_turns > 0 || unattr > 0 || missing_turns {
         let mut reasons = Vec::new();
         if u.partial_usage_turns > 0 {
             reasons.push(format!("{} 个部分记录回合", u.partial_usage_turns));
+        }
+        if missing_turns {
+            reasons.push(format!("{} 个未计量回合", u.empty_usage_skipped));
         }
         if unattr > 0 {
             reasons.push(format!("{} 未归因 Token", unattr));
         }
         return MeteringBadgeDto {
             kind: "lower_bound".to_string(),
-            label: format!("≥${:.2} 下限", report.cost),
+            label: format!("≥{} 下限", metric_defs::display(report, "cost")),
             detail: format!(
                 "成本与用量为已归因下限（含 {}），未归因部分不计入模型单价",
                 reasons.join("，")
@@ -1152,7 +1086,9 @@ fn build_cohort_row(
         let r = &env.report;
         let u = &r.usage;
         total_cost += r.cost;
-        costs.push(r.cost);
+        if env.metering_badge.kind != "unmetered" {
+            costs.push(r.cost);
+        }
         total_tokens += u.total();
         net_loc += r.net_loc.unwrap_or(0);
         cache_net_savings_usd += env.economics.cache_net_savings_usd;
@@ -1203,8 +1139,8 @@ fn build_cohort_row(
         total_tokens,
         net_loc,
         loc_share_pct,
-        p50_cost: dist.as_ref().map_or(0.0, |d| d.p50),
-        p90_cost: dist.as_ref().map_or(0.0, |d| d.p90),
+        p50_cost: dist.as_ref().map(|d| d.p50),
+        p90_cost: dist.as_ref().map(|d| d.p90),
         cache_net_savings_usd,
         agg_tcer,
         agg_cpe,
@@ -1219,7 +1155,8 @@ pub fn compute_project_analytics(sessions: &[ReportEnvelopeDto]) -> ProjectAnaly
         return ProjectAnalyticsDto::default();
     }
 
-    let costs: Vec<f64> = sessions.iter().map(|s| s.report.cost).collect();
+    let metered = || sessions.iter().filter(|s| s.metering_badge.kind != "unmetered");
+    let costs: Vec<f64> = metered().map(|s| s.report.cost).collect();
     if let Some(d) = compute_distribution_stats(&costs) {
         distributions.insert("cost".to_string(), d);
     }
@@ -1258,8 +1195,7 @@ pub fn compute_project_analytics(sessions: &[ReportEnvelopeDto]) -> ProjectAnaly
     if let Some(d) = compute_distribution_stats(&durs) {
         distributions.insert("duration_min".to_string(), d);
     }
-    let toks: Vec<f64> = sessions
-        .iter()
+    let toks: Vec<f64> = metered()
         .map(|s| s.report.usage.total() as f64)
         .collect();
     if let Some(d) = compute_distribution_stats(&toks) {
@@ -1278,9 +1214,14 @@ pub fn compute_project_analytics(sessions: &[ReportEnvelopeDto]) -> ProjectAnaly
             let prior_row = build_cohort_row("prior", "前期", prior, 1.0, 1);
             let recent_row = build_cohort_row("recent", "近期", recent, 1.0, 1);
 
-            let p_mean_cost = prior_row.total_cost / (prior.len() as f64);
-            let r_mean_cost = recent_row.total_cost / (recent.len() as f64);
-            let cost_delta = if p_mean_cost > 1e-6 {
+            let sample_count = |rows: &[&ReportEnvelopeDto]| {
+                rows.iter().filter(|s| s.metering_badge.kind != "unmetered").count()
+            };
+            let prior_n = sample_count(prior);
+            let recent_n = sample_count(recent);
+            let cost_delta = if prior_n > 0 && recent_n > 0 && prior_row.total_cost > 1e-6 {
+                let p_mean_cost = prior_row.total_cost / prior_n as f64;
+                let r_mean_cost = recent_row.total_cost / recent_n as f64;
                 Some(((r_mean_cost - p_mean_cost) / p_mean_cost) * 100.0)
             } else {
                 None
@@ -1487,11 +1428,8 @@ fn compute_subagent_breakdown(report: &SessionReport) -> Option<SubagentBreakdow
             "claude" | "" => {
                 Some(tcer_core::readers::claude::scan_session(&report.meta.path, true, false, true, None).0)
             }
-            "codex" => Some(tcer_core::cache::get_or_compute(
-                &report.meta.path,
-                "codex_main_only",
-                || tcer_core::readers::codex::aggregate_single(&report.meta.path),
-            )),
+            "codex" => tcer_core::readers::codex::scan_file(&report.meta.path, None)
+                .map(|scan| scan.0),
             "omp" | "pi" => Some(tcer_core::cache::get_or_compute(
                 &report.meta.path,
                 "omp_main_only",
@@ -1499,7 +1437,7 @@ fn compute_subagent_breakdown(report: &SessionReport) -> Option<SubagentBreakdow
             )),
             "antigravity" => Some(tcer_core::cache::get_or_compute(
                 &report.meta.path,
-                "agy_main_only",
+                &format!("agy_main_only:{:?}", tcer_core::cache::sqlite_wal_signature(&report.meta.path)),
                 || tcer_core::readers::antigravity::aggregate_single(&report.meta.path),
             )),
             "opencode" => report.meta.session_id.as_deref().and_then(|sid| {
@@ -2024,11 +1962,10 @@ fn build_dialogue_lines_for_report(report: &SessionReport) -> Vec<String> {
     } else {
         report.meta.source.as_str()
     };
-    let Ok(tr) = transcript::load_transcript(
+    let Ok(tr) = transcript::load_shared_body(
         src,
         &report.meta.path,
         report.meta.session_id.as_deref(),
-        false,
         true,
         None,
     ) else {
@@ -2579,19 +2516,25 @@ pub fn analyze_project_inner(
         period_comparison,
     };
 
-    if cancel_flag.load(Ordering::Relaxed) {
+    publish_analysis(state, &cancel_flag, analysis)?;
+    Ok(dto)
+}
+
+fn publish_analysis(
+    state: &DesktopState,
+    request: &Arc<AtomicBool>,
+    analysis: ProjectAnalysis,
+) -> Result<(), String> {
+    // Check the request and replace export state atomically with respect to
+    // starting the next analysis. A refresh leaves the open reader intact.
+    let current = state.analysis_cancel.lock().unwrap_or_else(|e| e.into_inner());
+    if !Arc::ptr_eq(&current, request) || request.load(Ordering::Relaxed) {
         return Err("cancelled".to_string());
     }
-    if let Ok(mut tr_guard) = state.loaded_transcript.lock() {
-        *tr_guard = None;
-    }
-    let mut last_guard = state
-        .last_analysis
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *last_guard = Some(analysis);
-
-    Ok(dto)
+    let old = state.last_analysis.lock().unwrap_or_else(|e| e.into_inner()).replace(analysis);
+    drop(current);
+    drop(old);
+    Ok(())
 }
 
 /// Analyze and merge multiple native harness `ProjectRef`s belonging to the same physical workspace
@@ -2922,18 +2865,7 @@ pub fn analyze_workspace_inner(
         project_ref: Some(synth_ref),
     };
 
-    if cancel_flag.load(Ordering::Relaxed) {
-        return Err("cancelled".to_string());
-    }
-    if let Ok(mut tr_guard) = state.loaded_transcript.lock() {
-        *tr_guard = None;
-    }
-    let mut last_guard = state
-        .last_analysis
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *last_guard = Some(merged_analysis);
-
+    publish_analysis(state, &cancel_flag, merged_analysis)?;
     Ok(dto)
 }
 
@@ -2977,25 +2909,42 @@ pub fn poll_live_telemetry_inner(watched_refs: &[ProjectRef]) -> LiveTelemetryTi
     for r in watched_refs {
         for sp in &r.session_paths {
             inspect_file(sp);
+            if r.source == "antigravity" {
+                let mut wal = sp.as_os_str().to_owned();
+                wal.push("-wal");
+                inspect_file(Path::new(&wal));
+            }
+        }
+        // For these sources ProjectRef.path is the working directory, not a log directory.
+        if r.source == "codex" {
+            for child in tcer_core::readers::codex::known_children(&r.session_paths) {
+                inspect_file(&child);
+            }
+            continue;
+        }
+        if matches!(r.source.as_str(), "omp" | "pi") {
+            for child in r.session_paths.iter().flat_map(|p| tcer_core::readers::omp::subagent_files(p)) {
+                inspect_file(&child);
+            }
+            continue;
         }
         if let Some(ref p) = r.path {
             if p.is_file() {
                 inspect_file(p);
-                // Also inspect SQLite WAL/SHM companions for OpenCode / Antigravity / T3
+                // SHM is a reader coordination index, not evidence of new data.
                 let s = p.to_string_lossy();
                 let wal = PathBuf::from(format!("{s}-wal"));
-                let shm = PathBuf::from(format!("{s}-shm"));
                 if wal.exists() {
                     inspect_file(&wal);
-                }
-                if shm.exists() {
-                    inspect_file(&shm);
                 }
             } else if p.is_dir() {
                 inspect_file(p);
                 if let Ok(rd) = fs::read_dir(p) {
                     for entry in rd.flatten().take(512) {
                         let ep = entry.path();
+                        if ep.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.ends_with("-shm")) {
+                            continue;
+                        }
                         if ep.is_file() {
                             inspect_file(&ep);
                         } else if ep.is_dir() {
@@ -3228,6 +3177,16 @@ pub fn scan_real_projects_inner(
     .map_err(|e| e.to_string())
 }
 
+fn project_contains_session_path(r: &ProjectRef, path: &Path) -> bool {
+    // Antigravity, Codex and omp projects can share a storage directory.
+    // Only Claude uses a project-specific directory as the membership test.
+    r.session_paths.iter().any(|p| p == path)
+        || r.path.as_ref().is_some_and(|p| {
+            (r.source == "claude" && path.starts_with(p))
+                || (matches!(r.source.as_str(), "opencode" | "t3") && p == path)
+        })
+}
+
 pub fn resolve_native_session_inner(
     source: &str,
     native_id: &str,
@@ -3277,10 +3236,7 @@ pub fn resolve_native_session_inner(
     for r in refs {
         // Match by explicit or cross_source-resolved path first if present
         if let Some(wp) = effective_path {
-            let wp_buf = PathBuf::from(wp);
-            if r.session_paths.iter().any(|p| p == &wp_buf)
-                || r.path.as_ref().is_some_and(|p| p == &wp_buf || wp_buf.starts_with(p))
-            {
+            if project_contains_session_path(&r, Path::new(wp)) {
                 if src == "opencode" && !trimmed_id.is_empty() {
                     if !tcer_core::readers::opencode::sessions_for_ref(&r)
                         .iter()
@@ -3356,7 +3312,7 @@ pub fn resolve_native_session_inner(
                     };
                 }
             }
-            if let Some(ref dir) = r.path {
+            if let Some(dir) = r.path.as_ref().filter(|_| src == "claude") {
                 let cand_jsonl = dir.join(format!("{trimmed_id}.jsonl"));
                 if cand_jsonl.is_file() {
                     return NativeSessionTargetDto {
@@ -3405,14 +3361,7 @@ pub fn load_session_transcript_inner(
     };
 
     let p = PathBuf::from(path);
-    let tr = transcript::load_transcript(
-        source,
-        &p,
-        session_id.as_deref(),
-        true,
-        true,
-        Some(&cancel_flag),
-    )?;
+    let tr = transcript::load_shared_body(source, &p, session_id.as_deref(), true, Some(&cancel_flag))?;
 
     let auto_show_injected = !show_injected
         && !tr.turns.is_empty()
@@ -3446,17 +3395,16 @@ pub fn load_session_transcript_inner(
     if cancel_flag.load(Ordering::Relaxed) {
         return Err("cancelled".to_string());
     }
-    let arc_tr = Arc::new(tr.clone());
+    let wire_tr = transcript_for_display(&tr, &p, session_id.as_deref());
     {
-        let mut guard = state
-            .loaded_transcript
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = Some(arc_tr);
+        // A newer request may have superseded this one during header replay.
+        let current = state.transcript_cancel.lock().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(&current, &cancel_flag) || cancel_flag.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        let mut guard = state.loaded_transcript.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(tr);
     }
-
-    let mut wire_tr = tr;
-    wire_tr.messages = Vec::new();
 
     Ok(TranscriptBundleDto {
         transcript: wire_tr,
@@ -3480,7 +3428,7 @@ pub fn peek_session_transcript_inner(
     session_id: Option<String>,
 ) -> Result<TranscriptBundleDto, String> {
     let p = PathBuf::from(path);
-    let tr_arc = load_preview_transcript_cached(source, &p, session_id.as_deref(), true)?;
+    let tr_arc = transcript::load_shared_body(source, &p, session_id.as_deref(), true, None)?;
     let tr = tr_arc.as_ref();
     let auto_show_injected = !tr.turns.is_empty()
         && tr.turns.iter().all(|t| t.question.is_none())
@@ -3506,8 +3454,7 @@ pub fn peek_session_transcript_inner(
         transcript::cd_resume_command(tr.cwd.as_deref(), resume_cli.as_deref(), "bash");
     let cd_resume_powershell =
         transcript::cd_resume_command(tr.cwd.as_deref(), resume_cli.as_deref(), "powershell");
-    let mut wire_tr = tr.clone();
-    wire_tr.messages = Vec::new();
+    let wire_tr = transcript_for_display(tr, &p, session_id.as_deref());
     Ok(TranscriptBundleDto {
         transcript: wire_tr,
         turn_index,
@@ -3548,7 +3495,7 @@ pub fn spotlight_preview_inner(
     file_path: Option<String>,
 ) -> Result<SpotlightPreviewDto, String> {
     let p = PathBuf::from(path);
-    let tr_arc = load_preview_transcript_cached(source, &p, session_id.as_deref(), false)?;
+    let tr_arc = transcript::load_shared_body(source, &p, session_id.as_deref(), true, None)?;
     let tr = tr_arc.as_ref();
     let file_changes = transcript::summarize_file_changes(tr);
     let resume_cli = transcript::resume_command(
@@ -3689,7 +3636,7 @@ fn extract_transcript_first_prompt_and_role(
     path: &Path,
     session_id: Option<&str>,
 ) -> (Option<String>, Option<String>) {
-    let Ok(tr) = load_preview_transcript_cached(source, path, session_id, false) else {
+    let Ok(tr) = transcript::load_shared_body(source, path, session_id, true, None) else {
         return (None, None);
     };
     let mut first_prompt: Option<String> = None;
@@ -3823,7 +3770,7 @@ fn extract_parent_agent_calls(
     path: &Path,
     session_id: Option<&str>,
 ) -> Vec<ParentAgentCallHint> {
-    let Ok(tr) = load_preview_transcript_cached(source, path, session_id, false) else {
+    let Ok(tr) = transcript::load_shared_body(source, path, session_id, true, None) else {
         return Vec::new();
     };
     let mut calls = Vec::new();
@@ -4385,7 +4332,7 @@ pub fn session_context_anatomy_inner(
     session_id: Option<String>,
 ) -> Result<ContextBloatAnatomyDto, String> {
     let p = PathBuf::from(path);
-    let tr_arc = load_preview_transcript_cached(source, &p, session_id.as_deref(), true)?;
+    let tr_arc = transcript::load_shared_body(source, &p, session_id.as_deref(), true, None)?;
     let tr = tr_arc.as_ref();
     let telems = transcript::compute_turn_telemetries(tr);
     let mut telem_by_turn: HashMap<usize, &TurnTelemetry> = HashMap::new();
@@ -4824,194 +4771,16 @@ fn build_or_get_global_search_index(state: &DesktopState) -> Arc<GlobalSearchInd
     }
     workspaces.sort_by_key(|w| std::cmp::Reverse(w.latest_activity_ms.unwrap_or(0)));
 
-    // Parallel cached analysis across active project entries to index session titles, prompts, and touched files
+    // Reduce each project to index entries on its worker. Do not keep the
+    // full report trees for every project alive until the last scan finishes.
     use rayon::prelude::*;
-    let analyzed_batches: Vec<(ProjectEntryDto, Vec<SessionReport>)> = all_entries
-        .into_par_iter()
-        .filter_map(|entry| {
-            let src = if entry.project_ref.source.is_empty() {
-                "claude"
-            } else {
-                entry.project_ref.source.as_str()
-            };
-            let hidden = hidden_store::hidden_keys(src);
-            analyze::analyze_project(
-                &entry.project_ref.key,
-                &AnalyzeOptions {
-                    source: src,
-                    project_ref: Some(&entry.project_ref),
-                    task_type: Some("auto"),
-                    exclude_keys: if hidden.is_empty() {
-                        None
-                    } else {
-                        Some(&hidden)
-                    },
-                    ..Default::default()
-                },
-            )
-            .ok()
-            .map(|pa| (entry, pa.reports))
-        })
-        .collect();
-
-    let mut sessions: Vec<IndexedSessionEntry> = Vec::new();
-    let mut files: Vec<GlobalFileHitDto> = Vec::new();
-
-    for (entry, reports) in analyzed_batches {
-        let ws_name = if !entry.workspace_display.is_empty() {
-            entry
-                .workspace_display
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(&entry.workspace_display)
-                .to_string()
-        } else {
-            entry.project_ref.display_name.clone()
-        };
-        for rep in reports {
-            let title = rep
-                .meta
-                .title
-                .clone()
-                .filter(|t| !t.trim().is_empty())
-                .or_else(|| rep.meta.session_id.clone())
-                .unwrap_or_else(|| "未命名会话".to_string());
-            let model = dominant_model_from_usage(&rep.usage);
-            let path_str = rep.meta.path.to_string_lossy().into_owned();
-            let prompts: Vec<String> = rep
-                .usage
-                .user_message_texts
-                .iter()
-                .take(6)
-                .map(|p| transcript::snippet(p.trim(), 140))
-                .filter(|p| !p.is_empty())
-                .collect();
-
-            let base = GlobalSessionHitDto {
-                source: entry.project_ref.source.clone(),
-                icon_key: entry.icon_key.clone(),
-                plane: entry.plane,
-                workspace_name: ws_name.clone(),
-                project_ref: entry.project_ref.clone(),
-                session_id: rep.meta.session_id.clone(),
-                path: path_str.clone(),
-                title: title.clone(),
-                model: model.clone(),
-                cost_usd: rep.cost,
-                net_loc: rep.net_loc.unwrap_or(0),
-                total_tokens: rep.usage.total(),
-                ended_at: rep.usage.ended_at.or(rep.usage.started_at),
-                match_kind: "标题".to_string(),
-                match_snippet: None,
-            };
-
-            sessions.push(IndexedSessionEntry {
-                title_lower: title.to_lowercase(),
-                id_lower: rep
-                    .meta
-                    .session_id
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_lowercase(),
-                ws_lower: ws_name.to_lowercase(),
-                model_lower: model.as_deref().unwrap_or("").to_lowercase(),
-                prompts,
-                base,
-            });
-
-            // Collect unique file paths touched in this session (first turn wins).
-            // Clamp folded subagent rebased user turns into parent session `1..=max_parent_user_turn`.
-            let max_parent_user_turn = (rep.usage.user_msgs.max(1)) as usize;
-            let expanded_user_turns: Option<Vec<usize>> = {
-                let sum_calls: usize = rep
-                    .usage
-                    .turn_stats
-                    .iter()
-                    .map(|ts| ts.tool_calls.max(0) as usize)
-                    .sum();
-                if sum_calls == rep.usage.tool_ops.len() && sum_calls > 0 {
-                    let mut v = Vec::with_capacity(sum_calls);
-                    for ts in &rep.usage.turn_stats {
-                        let ut = (ts.user_turn.unwrap_or(1).max(1) as usize).min(max_parent_user_turn);
-                        for _ in 0..(ts.tool_calls.max(0) as usize) {
-                            v.push(ut);
-                        }
-                    }
-                    Some(v)
-                } else {
-                    None
-                }
-            };
-            let is_edit_op = |tool_name: &str| -> bool {
-                matches!(
-                    tool_name.to_ascii_lowercase().as_str(),
-                    "write"
-                        | "edit"
-                        | "multiedit"
-                        | "notebookedit"
-                        | "patch"
-                        | "apply_patch"
-                        | "write_to_file"
-                        | "replace_file_content"
-                        | "multi_replace_file_content"
-                )
-            };
-            let mut file_slots: HashMap<String, (usize, bool)> = HashMap::new();
-            for (op_idx, op) in rep.usage.tool_ops.iter().enumerate() {
-                let fp = op.path.trim();
-                if fp.is_empty() {
-                    continue;
-                }
-                let raw_ut = expanded_user_turns
-                    .as_ref()
-                    .and_then(|v| v.get(op_idx).copied())
-                    .or_else(|| {
-                        rep.usage
-                            .turn_stats
-                            .iter()
-                            .find(|ts| ts.turn == op.turn)
-                            .or_else(|| rep.usage.turn_stats.get(op.turn.max(0) as usize))
-                            .and_then(|ts| ts.user_turn)
-                            .map(|u| u.max(1) as usize)
-                    })
-                    .unwrap_or(1);
-                let is_parent_op = raw_ut <= max_parent_user_turn;
-                let user_turn = raw_ut.clamp(1, max_parent_user_turn);
-                let op_edits = is_edit_op(&op.tool);
-
-                if let Some(&(slot_idx, prev_edited)) = file_slots.get(fp) {
-                    if !prev_edited && op_edits && is_parent_op {
-                        if let Some(existing) = files.get_mut(slot_idx) {
-                            existing.turn_index = user_turn;
-                            existing.tool = op.tool.clone();
-                        }
-                        file_slots.insert(fp.to_string(), (slot_idx, true));
-                    }
-                    continue;
-                }
-                if file_slots.len() >= 24 {
-                    continue;
-                }
-                let slot_idx = files.len();
-                file_slots.insert(fp.to_string(), (slot_idx, op_edits && is_parent_op));
-                files.push(GlobalFileHitDto {
-                    file_path: fp.to_string(),
-                    turn_index: user_turn,
-                    tool: op.tool.clone(),
-                    source: entry.project_ref.source.clone(),
-                    icon_key: entry.icon_key.clone(),
-                    plane: entry.plane,
-                    workspace_name: ws_name.clone(),
-                    project_ref: entry.project_ref.clone(),
-                    session_id: rep.meta.session_id.clone(),
-                    session_path: path_str.clone(),
-                    session_title: title.clone(),
-                    cost_usd: rep.cost,
-                });
-            }
-        }
+    let batches: Vec<_> = all_entries.into_par_iter().filter_map(index_project).collect();
+    let mut sessions = Vec::new();
+    let mut files = Vec::new();
+    for (mut session_rows, mut file_rows) in batches {
+        sessions.append(&mut session_rows);
+        files.append(&mut file_rows);
     }
-
     sessions.sort_by_key(|s| std::cmp::Reverse(s.base.ended_at.unwrap_or(0)));
 
     let built = Arc::new(GlobalSearchIndex {
@@ -5023,6 +4792,172 @@ fn build_or_get_global_search_index(state: &DesktopState) -> Arc<GlobalSearchInd
         *guard = Some((fp, Instant::now(), built.clone()));
     }
     built
+}
+
+fn index_project(entry: ProjectEntryDto) -> Option<(Vec<IndexedSessionEntry>, Vec<GlobalFileHitDto>)> {
+    let hidden = hidden_store::hidden_keys(&entry.project_ref.source);
+    let reports = analyze::reports_for_search(&entry.project_ref, &hidden).ok()?;
+    let mut sessions = Vec::with_capacity(reports.len());
+    let mut files: Vec<GlobalFileHitDto> = Vec::new();
+    let ws_name = if !entry.workspace_display.is_empty() {
+        entry
+            .workspace_display
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&entry.workspace_display)
+            .to_string()
+    } else {
+        entry.project_ref.display_name.clone()
+    };
+    let project_ref = Arc::new(entry.project_ref);
+    for rep in reports {
+        let title = rep
+            .meta
+            .title
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| rep.meta.session_id.clone())
+            .unwrap_or_else(|| "未命名会话".to_string());
+        let model = dominant_model_from_usage(&rep.usage);
+        let path_str = rep.meta.path.to_string_lossy().into_owned();
+        let prompts: Vec<String> = rep
+            .usage
+            .user_message_texts
+            .iter()
+            .take(6)
+            .map(|p| transcript::snippet(p.trim(), 140))
+            .filter(|p| !p.is_empty())
+            .collect();
+
+        let base = GlobalSessionHitDto {
+            source: project_ref.source.clone(),
+            icon_key: entry.icon_key.clone(),
+            plane: entry.plane,
+            workspace_name: ws_name.clone(),
+            project_ref: Arc::clone(&project_ref),
+            session_id: rep.meta.session_id.clone(),
+            path: path_str.clone(),
+            title: title.clone(),
+            model: model.clone(),
+            cost_usd: rep.cost,
+            net_loc: rep.net_loc.unwrap_or(0),
+            total_tokens: rep.usage.total(),
+            display_values: ["cost", "total_tokens", "net_loc"]
+                .into_iter()
+                .map(|key| (key.to_string(), metric_defs::display(&rep, key)))
+                .collect(),
+            metering_badge: compute_metering_badge(&rep),
+            ended_at: rep.usage.ended_at.or(rep.usage.started_at),
+            match_kind: "标题".to_string(),
+            match_snippet: None,
+        };
+
+        sessions.push(IndexedSessionEntry {
+            title_lower: title.to_lowercase(),
+            id_lower: rep
+                .meta
+                .session_id
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase(),
+            ws_lower: ws_name.to_lowercase(),
+            model_lower: model.as_deref().unwrap_or("").to_lowercase(),
+            prompts,
+            base,
+        });
+
+        // Collect unique file paths touched in this session (first turn wins).
+        // Clamp folded subagent rebased user turns into parent session `1..=max_parent_user_turn`.
+        let max_parent_user_turn = (rep.usage.user_msgs.max(1)) as usize;
+        let expanded_user_turns: Option<Vec<usize>> = {
+            let sum_calls: usize = rep
+                .usage
+                .turn_stats
+                .iter()
+                .map(|ts| ts.tool_calls.max(0) as usize)
+                .sum();
+            if sum_calls == rep.usage.tool_ops.len() && sum_calls > 0 {
+                let mut v = Vec::with_capacity(sum_calls);
+                for ts in &rep.usage.turn_stats {
+                    let ut = (ts.user_turn.unwrap_or(1).max(1) as usize).min(max_parent_user_turn);
+                    for _ in 0..(ts.tool_calls.max(0) as usize) {
+                        v.push(ut);
+                    }
+                }
+                Some(v)
+            } else {
+                None
+            }
+        };
+        let is_edit_op = |tool_name: &str| -> bool {
+            matches!(
+                tool_name.to_ascii_lowercase().as_str(),
+                "write"
+                    | "edit"
+                    | "multiedit"
+                    | "notebookedit"
+                    | "patch"
+                    | "apply_patch"
+                    | "write_to_file"
+                    | "replace_file_content"
+                    | "multi_replace_file_content"
+            )
+        };
+        let mut file_slots: HashMap<String, (usize, bool)> = HashMap::new();
+        for (op_idx, op) in rep.usage.tool_ops.iter().enumerate() {
+            let fp = op.path.trim();
+            if fp.is_empty() {
+                continue;
+            }
+            let raw_ut = expanded_user_turns
+                .as_ref()
+                .and_then(|v| v.get(op_idx).copied())
+                .or_else(|| {
+                    rep.usage
+                        .turn_stats
+                        .iter()
+                        .find(|ts| ts.turn == op.turn)
+                        .or_else(|| rep.usage.turn_stats.get(op.turn.max(0) as usize))
+                        .and_then(|ts| ts.user_turn)
+                        .map(|u| u.max(1) as usize)
+                })
+                .unwrap_or(1);
+            let is_parent_op = raw_ut <= max_parent_user_turn;
+            let user_turn = raw_ut.clamp(1, max_parent_user_turn);
+            let op_edits = is_edit_op(&op.tool);
+
+            if let Some(&(slot_idx, prev_edited)) = file_slots.get(fp) {
+                if !prev_edited && op_edits && is_parent_op {
+                    if let Some(existing) = files.get_mut(slot_idx) {
+                        existing.turn_index = user_turn;
+                        existing.tool = op.tool.clone();
+                    }
+                    file_slots.insert(fp.to_string(), (slot_idx, true));
+                }
+                continue;
+            }
+            if file_slots.len() >= 24 {
+                continue;
+            }
+            let slot_idx = files.len();
+            file_slots.insert(fp.to_string(), (slot_idx, op_edits && is_parent_op));
+            files.push(GlobalFileHitDto {
+                file_path: fp.to_string(),
+                turn_index: user_turn,
+                tool: op.tool.clone(),
+                source: project_ref.source.clone(),
+                icon_key: entry.icon_key.clone(),
+                plane: entry.plane,
+                workspace_name: ws_name.clone(),
+                project_ref: Arc::clone(&project_ref),
+                session_id: rep.meta.session_id.clone(),
+                session_path: path_str.clone(),
+                session_title: title.clone(),
+                cost_usd: rep.cost,
+            });
+        }
+    }
+    Some((sessions, files))
 }
 
 /// Raycast-grade cross-workspace instant search across all 7 sources (workspaces, sessions/prompts, touched files).
@@ -5083,9 +5018,9 @@ pub fn global_search_inner(
         })
     });
 
-    let mut sess_hits: Vec<(i32, GlobalSessionHitDto)> = Vec::new();
+    let mut sess_hits = Vec::new();
     for s in &idx.sessions {
-        let mut matched_prompt: Option<String> = None;
+        let mut matched_prompt = None;
         let all_match = terms.iter().all(|t| {
             if s.title_lower.contains(t)
                 || s.ws_lower.contains(t)
@@ -5097,7 +5032,7 @@ pub fn global_search_inner(
             }
             if let Some(p) = s.prompts.iter().find(|p| p.to_lowercase().contains(t)) {
                 if matched_prompt.is_none() {
-                    matched_prompt = Some(p.clone());
+                    matched_prompt = Some(p);
                 }
                 return true;
             }
@@ -5106,29 +5041,27 @@ pub fn global_search_inner(
         if !all_match {
             continue;
         }
-        let mut hit = s.base.clone();
-        let score = if terms.iter().all(|t| s.title_lower.contains(t)) {
-            hit.match_kind = "标题".to_string();
-            90
+        let (score, kind, snippet) = if terms.iter().all(|t| s.title_lower.contains(t)) {
+            (90, "标题", None)
         } else if let Some(snip) = matched_prompt {
-            hit.match_kind = "提问".to_string();
-            hit.match_snippet = Some(snip);
-            75
+            (75, "提问", Some(snip))
         } else if terms.iter().any(|t| !s.id_lower.is_empty() && s.id_lower.contains(t)) {
-            hit.match_kind = "会话 ID".to_string();
-            70
+            (70, "会话 ID", None)
         } else {
-            hit.match_kind = "模型 / 工作区".to_string();
-            50
+            (50, "模型 / 工作区", None)
         };
-        sess_hits.push((score, hit));
+        sess_hits.push((score, &s.base, kind, snippet));
     }
-    sess_hits.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.ended_at.unwrap_or(0).cmp(&a.1.ended_at.unwrap_or(0)))
-    });
+    // Index order is already newest first. Stable sorting preserves ties.
+    sess_hits.sort_by_key(|hit| std::cmp::Reverse(hit.0));
+    let sessions = sess_hits.into_iter().take(cap).map(|(_, base, kind, snippet)| {
+        let mut hit = base.clone();
+        hit.match_kind = kind.into();
+        hit.match_snippet = snippet.cloned();
+        hit
+    }).collect();
 
-    let mut file_hits: Vec<(i32, GlobalFileHitDto)> = Vec::new();
+    let mut file_hits = Vec::new();
     for f in &idx.files {
         let fp_l = f.file_path.to_lowercase();
         let base_name = fp_l.rsplit(['/', '\\']).next().unwrap_or(&fp_l);
@@ -5143,15 +5076,15 @@ pub fn global_search_inner(
             } else {
                 55
             };
-            file_hits.push((score, f.clone()));
+            file_hits.push((score, f));
         }
     }
     file_hits.sort_by(|a, b| b.0.cmp(&a.0));
 
     GlobalSearchResultsDto {
         workspaces: ws_hits.into_iter().take(6).map(|(_, w)| w).collect(),
-        sessions: sess_hits.into_iter().take(cap).map(|(_, s)| s).collect(),
-        files: file_hits.into_iter().take(8).map(|(_, f)| f).collect(),
+        sessions,
+        files: file_hits.into_iter().take(8).map(|(_, f)| f.clone()).collect(),
     }
 }
 
@@ -7804,6 +7737,70 @@ mod tests {
     use tcer_core::models::{SessionMeta, TokenUsage};
 
     #[test]
+    fn refresh_keeps_open_reader_and_rejects_superseded_results() {
+        let state = DesktopState::default();
+        let active = Arc::new(Transcript::default());
+        *state.loaded_transcript.lock().unwrap() = Some(active.clone());
+        let analysis = ProjectAnalysis {
+            project_hash: "current".into(),
+            reports: vec![],
+            aggregate: SessionReport::default(),
+            code_dir: None,
+            n_sessions: 0,
+            n_subagents: 0,
+            n_killed_subagents: 0,
+            source: "codex".into(),
+            plane: SourcePlane::NativeHarness,
+            project_ref: None,
+        };
+        let request = state.analysis_cancel.lock().unwrap().clone();
+        publish_analysis(&state, &request, analysis.clone()).unwrap();
+        let mut stale = analysis;
+        stale.project_hash = "stale".into();
+        assert!(publish_analysis(&state, &Arc::new(AtomicBool::new(false)), stale).is_err());
+        assert_eq!(state.last_analysis.lock().unwrap().as_ref().unwrap().project_hash, "current");
+        assert!(Arc::ptr_eq(state.loaded_transcript.lock().unwrap().as_ref().unwrap(), &active));
+        update_transcript_view_inner(&state, "all", false, HashMap::new(), HashMap::new(), None, false)
+            .expect("refresh should not discard the open reader");
+    }
+
+    #[test]
+    fn live_poll_tracks_log_changes_but_ignores_workspace_writes() {
+        let dir = std::env::temp_dir().join(format!("tcer-poll-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("run.jsonl");
+        let unrelated = dir.join("code.rs");
+        fs::write(&log, "{}").unwrap();
+        let refs = [ProjectRef {
+            source: "codex".into(), key: "test".into(), display_name: "test".into(),
+            path: Some(dir.clone()), cwd: None, session_paths: vec![log.clone()], config_root: None,
+        }];
+        let before = poll_live_telemetry_inner(&refs);
+        fs::write(&unrelated, "fn main() {}").unwrap();
+        assert_eq!(before.fingerprint, poll_live_telemetry_inner(&refs).fingerprint);
+        fs::write(&log, "{}\n{}").unwrap();
+        assert_ne!(before.fingerprint, poll_live_telemetry_inner(&refs).fingerprint);
+        fs::remove_file(log).unwrap();
+        fs::remove_file(unrelated).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_storage_directory_does_not_identify_a_project() {
+        let r = ProjectRef {
+            source: "antigravity".into(),
+            key: "a".into(),
+            display_name: "a".into(),
+            cwd: None,
+            path: Some("conversations".into()),
+            session_paths: vec!["conversations/a.db".into()],
+            config_root: None,
+        };
+        assert!(project_contains_session_path(&r, Path::new("conversations/a.db")));
+        assert!(!project_contains_session_path(&r, Path::new("conversations/b.db")));
+    }
+
+    #[test]
     fn test_bootstrap_bundle_excludes_devin_and_separates_two_planes() {
         let bundle = bootstrap_bundle_inner();
         assert_eq!(bundle.native_sources.len(), 6);
@@ -7878,6 +7875,18 @@ mod tests {
         rep.usage.partial_usage_turns = 0;
         let b3 = compute_metering_badge(&rep);
         assert_eq!(b3.kind, "exact");
+
+        rep.meta.source = "t3".into();
+        assert_eq!(compute_metering_badge(&rep).kind, "lower_bound");
+        rep.usage = TokenUsage { empty_usage_skipped: 2, ..Default::default() };
+        rep.cost = 0.0;
+        let env = wrap_report_envelope(rep, &metric_defs::schema_bundle(), false);
+        assert_eq!(env.metering_badge.kind, "unmetered");
+        assert_eq!(env.display_values["cost"], "不适用");
+        assert_eq!(env.raw_values["total_tokens"], None);
+        let stats = compute_project_analytics(&[env]);
+        assert!(!stats.distributions.contains_key("cost"));
+        assert!(!stats.distributions.contains_key("tokens"));
     }
 
     #[test]

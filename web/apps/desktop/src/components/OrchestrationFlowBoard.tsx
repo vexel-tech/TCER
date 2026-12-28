@@ -19,6 +19,8 @@ import {
   SourceIcon,
   VendorIcon,
   dominantModelId,
+  meteredText,
+  netLinesText,
   shortenModelId,
   sourceDisplayName,
   type AnalyzedProjectDto,
@@ -592,7 +594,7 @@ export function OrchestrationFlowBoard({
       };
     });
 
-    const maxCost = Math.max(1e-6, ...rows.map((r) => r.cost));
+    const maxCost = rows.reduce((max, r) => Math.max(max, r.cost), 1e-6);
 
     const sorted = [...rows].sort((a, b) => {
       if (matrixSort === "cost") return b.cost - a.cost;
@@ -848,14 +850,10 @@ export function OrchestrationFlowBoard({
       <div className="kpi-grid">
         <KpiCard
           label="已归因成本"
-          value={
-            effectiveEnvelope.display_values.cost ?? `$${rep.cost.toFixed(2)}`
-          }
-          sub={
-            rep.usage.partial_usage_turns > 0
-              ? `含 ${rep.usage.partial_usage_turns} 个部分记录回合`
-              : "按精确模型单价分桶计算"
-          }
+          value={meteredText(effectiveEnvelope, "cost")}
+          sub={effectiveEnvelope.metering_badge.kind === "exact"
+            ? "按逐模型用量计价"
+            : effectiveEnvelope.metering_badge.label}
         />
         <KpiCard
           label="未归因 Token"
@@ -1062,12 +1060,7 @@ export function OrchestrationFlowBoard({
                 <tbody>
                   {workflowMatrixRows.sorted.map((row) => {
                     const badgeKind = row.env.metering_badge.kind;
-                    const costStr =
-                      badgeKind === "unmetered"
-                        ? "-"
-                        : badgeKind === "lower_bound"
-                          ? `≥ $${row.cost.toFixed(2)}`
-                          : `$${row.cost.toFixed(2)}`;
+                    const costStr = meteredText(row.env, "cost");
                     const costBarPct = Math.min(
                       100,
                       (row.cost / workflowMatrixRows.maxCost) * 100,
@@ -1236,7 +1229,7 @@ export function OrchestrationFlowBoard({
                               color: "var(--fg-secondary)",
                             }}
                           >
-                            {fmtTok(row.totTok)} tok
+                            用量 {meteredText(row.env, "total_tokens")}
                           </div>
                           {row.cost > 0 && (
                             <div
@@ -1270,7 +1263,7 @@ export function OrchestrationFlowBoard({
                                   : "var(--fg-secondary)",
                             }}
                           >
-                            {row.netLoc >= 0 ? `+${row.netLoc}` : row.netLoc} 行
+                            {netLinesText(row.env)}
                           </div>
                           {(row.added > 0 || row.deleted > 0) && (
                             <div style={{ fontSize: 10.5 }}>

@@ -447,7 +447,7 @@ impl<'a> ClaudeTranscriptBuilder<'a> {
             if s.is_empty() {
                 continue;
             }
-            let Ok(obj) = serde_json::from_str::<Value>(s) else {
+            let Some(obj) = crate::readers::parse_json_line_lossy(s.as_bytes()) else {
                 continue;
             };
             if !obj.is_object() {
@@ -1909,7 +1909,7 @@ impl<'a> CodexTranscriptBuilder<'a> {
                 return false;
             }
             self.n = idx;
-            if idx % 512 == 0 {
+            if idx % 32 == 0 {
                 if let Err(e) = check_cancel(self.cancel) {
                     cancel_err = Some(e);
                     return false;
@@ -2152,7 +2152,10 @@ impl<'a> CodexTranscriptBuilder<'a> {
             "function_call" => self.handle_function_call(pl, ts_val),
             "custom_tool_call" => self.handle_custom_call(pl, ts_val),
             "local_shell_call" => self.handle_local_shell(pl, ts_val),
-            "function_call_output" | "custom_tool_call_output" => self.handle_output(pl, ts_val),
+            "function_call_output" if codex::is_goal_injection(pl) => {}
+            "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
+                self.handle_output(pl, ts_val)
+            }
             "web_search_call" => self.handle_web_search(pl, ts_val),
             "compaction" => self.compaction_event(ts_val, None),
             "agent_message" => self.handle_agent_message(pl, ts_val),
@@ -2380,7 +2383,10 @@ impl<'a> CodexTranscriptBuilder<'a> {
             }
         } else if name == "apply_patch" {
             flavor = "apply_patch";
-            let files = parse_apply_patch(inp);
+            let files: Vec<_> = inp
+                .split("\n*** Begin Patch")
+                .flat_map(parse_apply_patch)
+                .collect();
             kind = if !files.is_empty() && files.iter().all(|f| f.op == "add") {
                 ts::KIND_WRITE.into()
             } else {
@@ -2585,7 +2591,10 @@ impl<'a> CodexTranscriptBuilder<'a> {
         };
 
         if let Some((m_idx, b_idx, flavor)) = entry {
-            if flavor == "apply_patch" && apply_patch_rejected(&text) {
+            if flavor == "apply_patch"
+                && (status == ts::ST_ERROR || apply_patch_rejected(&text)
+                    || (exit_code.is_none() && codex::output_is_error(&text)))
+            {
                 status = ts::ST_ERROR;
                 if let Some(Block::ToolCall(call)) = self
                     .messages
@@ -4587,6 +4596,17 @@ fn convo_to_messages(convo: &[Value], style: &str) -> Vec<Message> {
         let mid = opt_str(item.get("id"));
 
         match itype {
+            "compaction" => msgs.push(Message {
+                role: "system".into(),
+                ts: ts_val,
+                blocks: vec![Block::Event(EventBlock {
+                    kind: ts::EV_COMPACTION.into(),
+                    text: None,
+                    url: None,
+                    full: None,
+                })],
+                ..Default::default()
+            }),
             "text" => {
                 let txt = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
                 msgs.push(Message {
@@ -4822,7 +4842,7 @@ fn usage_of(src: &str, path: &Path, sid: Option<&str>) -> Option<TokenUsage> {
                 .collect();
             Some(TokenUsage::merge_many(usages.iter()))
         }
-        "codex" => Some(codex::aggregate_usage(path)),
+        "codex" => codex::scan_with_children(path, &codex::folded_children(path), None).map(|s| s.0),
         "opencode" => opencode::aggregate_usage(path, sid.unwrap_or("")),
         "omp" => Some(omp::scan_folded(path).0),
         "pi" => Some(omp::scan_folded(path).0),

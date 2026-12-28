@@ -774,11 +774,12 @@ pub fn real_projects_scan(
     hidden_by_source: Option<&HashMap<String, HashSet<String>>>,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<(Vec<RealProjectSummaryRow>, usize), AnalyzeError> {
-    let active_refs: Vec<ProjectRef> = projects
+    let mut active_refs: Vec<ProjectRef> = projects
         .iter()
         .filter(|p| project_has_sessions(p))
         .cloned()
         .collect();
+    antigravity::deduplicate_rollup_refs(&mut active_refs);
     let groups = real_projects(&active_refs);
     let mut rows: Vec<RealProjectSummaryRow> = Vec::new();
     let mut errors = 0usize;
@@ -1280,6 +1281,27 @@ pub fn analyze_project(
     project: &str,
     opts: &AnalyzeOptions<'_>,
 ) -> Result<ProjectAnalysis, AnalyzeError> {
+    analyze_project_impl(project, opts, true)
+}
+
+/// Indexing needs the ordinary session measurements but never consumes the
+/// orchestration tree or its potentially very large native reconciliation rows.
+pub fn reports_for_search(pref: &ProjectRef, excluded: &HashSet<String>) -> Result<Vec<SessionReport>, AnalyzeError> {
+    let opts = AnalyzeOptions {
+        source: &pref.source,
+        project_ref: Some(pref),
+        task_type: Some("auto"),
+        exclude_keys: Some(excluded),
+        ..Default::default()
+    };
+    Ok(analyze_project_impl(&pref.key, &opts, false)?.reports)
+}
+
+fn analyze_project_impl(
+    project: &str,
+    opts: &AnalyzeOptions<'_>,
+    reconcile: bool,
+) -> Result<ProjectAnalysis, AnalyzeError> {
     let eff_source = opts
         .project_ref
         .map(|r| r.source.as_str())
@@ -1311,120 +1333,11 @@ pub fn analyze_project(
 
     match eff_source {
         "claude" => analyze_claude_project(project, opts, ctx),
-        "codex" => analyze_path_adapter(
-            "codex",
-            "codex",
-            project,
-            opts,
-            ctx,
-            codex::resolve_project,
-            codex::sessions_for_ref,
-            codex::read_session_meta,
-            |f| {
-                let sub = sub_files_sig(&codex::folded_children(f));
-                cache::get_or_compute(f, &format!("codex_usage:{sub}"), || {
-                    codex::aggregate_usage(f)
-                })
-            },
-            None,
-            |f| {
-                let sub = sub_files_sig(&codex::folded_children(f));
-                cache::get_or_compute(f, &format!("codex_loc:{sub}"), || codex::loc_scan(f))
-            },
-            |f| codex::folded_children(f).len(),
-            |_| (0, Vec::new()),
-            &format!("codex project '{project}' not found under ~/.codex/sessions"),
-            "no Codex session files",
-            "no Codex session matches",
-        ),
-        "omp" => analyze_path_adapter(
-            "omp",
-            "omp",
-            project,
-            opts,
-            ctx,
-            omp::resolve_project,
-            omp::sessions_for_ref,
-            omp::read_session_meta,
-            |f| {
-                let sub = sub_files_sig(&omp::subagent_files(f));
-                cache::get_or_compute(f, &format!("omp_folded:{sub}"), || omp::scan_folded(f)).0
-            },
-            None,
-            |f| {
-                let sub = sub_files_sig(&omp::subagent_files(f));
-                cache::get_or_compute(f, &format!("omp_folded:{sub}"), || omp::scan_folded(f)).1
-            },
-            |f| omp::subagent_files(f).len(),
-            |_| (0, Vec::new()),
-            &format!("omp project '{project}' not found under ~/.omp/agent/sessions"),
-            "no omp session files",
-            "no omp session matches",
-        ),
-        "pi" => analyze_path_adapter(
-            "pi",
-            "pi",
-            project,
-            opts,
-            ctx,
-            pi::resolve_project,
-            pi::sessions_for_ref,
-            pi::read_session_meta,
-            |f| {
-                let sub = sub_files_sig(&omp::subagent_files(f));
-                cache::get_or_compute(f, &format!("pi_folded:{sub}"), || omp::scan_folded(f)).0
-            },
-            None,
-            |f| {
-                let sub = sub_files_sig(&omp::subagent_files(f));
-                cache::get_or_compute(f, &format!("pi_folded:{sub}"), || omp::scan_folded(f)).1
-            },
-            |f| omp::subagent_files(f).len(),
-            |_| (0, Vec::new()),
-            &format!("pi project '{project}' not found under ~/.pi/agent/sessions"),
-            "no pi session files",
-            "no pi session matches",
-        ),
-        "antigravity" => analyze_path_adapter(
-            "antigravity",
-            "agy",
-            project,
-            opts,
-            ctx,
-            antigravity::resolve_project,
-            antigravity::discover_sessions_for_ref,
-            antigravity::read_session_meta,
-            |f| {
-                let main_wal = cache::sqlite_wal_signature(f);
-                let sub = sub_files_sig(&antigravity::subagent_dbs(f));
-                cache::get_or_compute(f, &format!("antigravity_scan:{main_wal:?}:{sub}"), || {
-                    antigravity::scan_usage_loc(f, None)
-                })
-                .0
-            },
-            Some(&|f: &Path| {
-                let main_wal = cache::sqlite_wal_signature(f);
-                let sub = sub_files_sig(&antigravity::subagent_dbs(f));
-                cache::get_or_compute(f, &format!("antigravity_usage:{main_wal:?}:{sub}"), || {
-                    antigravity::aggregate_usage(f, None)
-                })
-            }),
-            |f| {
-                let main_wal = cache::sqlite_wal_signature(f);
-                let sub = sub_files_sig(&antigravity::subagent_dbs(f));
-                cache::get_or_compute(f, &format!("antigravity_scan:{main_wal:?}:{sub}"), || {
-                    antigravity::scan_usage_loc(f, None)
-                })
-                .1
-            },
-            |f| antigravity::subagent_dbs(f).len(),
-            |f| (antigravity::killed_subagent_count(f), antigravity::subagent_names(f)),
-            &format!("antigravity project '{project}' not found"),
-            "no antigravity session files",
-            "no antigravity session matches",
-        ),
+        "codex" | "omp" | "pi" | "antigravity" => {
+            analyze_path_adapter(eff_source, project, opts, ctx)
+        }
         "opencode" => analyze_opencode_project(project, opts, ctx),
-        "t3" => analyze_t3_project(project, opts, ctx),
+        "t3" => analyze_t3_project(project, opts, ctx, reconcile),
         other => Err(AnalyzeError::NotFound(format!("unsupported source '{other}'"))),
     }
 }
@@ -1739,40 +1652,44 @@ fn analyze_claude_project(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn analyze_path_adapter<FRes, FSess, FMeta, FUsage, FLoc, FSubs, FSubDet>(
+struct PathScan {
+    meta: SessionMeta,
+    usage: TokenUsage,
+    loc: (SessionLoc, bool),
+    children: usize,
+    killed: i64,
+    names: Vec<String>,
+}
+
+fn analyze_path_adapter(
     source: &str,
-    entrypoint: &str,
     project: &str,
     opts: &AnalyzeOptions<'_>,
     ctx: MetricCtx<'_>,
-    resolve_fn: FRes,
-    sessions_fn: FSess,
-    meta_fn: FMeta,
-    usage_fn: FUsage,
-    usage_no_loc_fn: Option<&(dyn Fn(&Path) -> TokenUsage + Sync)>,
-    loc_fn: FLoc,
-    subs_fn: FSubs,
-    sub_detail_fn: FSubDet,
-    not_found_msg: &str,
-    no_sessions_prefix: &str,
-    no_match_prefix: &str,
-) -> Result<ProjectAnalysis, AnalyzeError>
-where
-    FRes: Fn(&str) -> Option<ProjectRef>,
-    FSess: Fn(&ProjectRef) -> Vec<PathBuf>,
-    FMeta: Fn(&Path) -> SessionMeta + Sync,
-    FUsage: Fn(&Path) -> TokenUsage + Sync,
-    FLoc: Fn(&Path) -> (SessionLoc, bool) + Sync,
-    FSubs: Fn(&Path) -> usize + Sync,
-    FSubDet: Fn(&Path) -> (i64, Vec<String>) + Sync,
-{
+) -> Result<ProjectAnalysis, AnalyzeError> {
+    type Resolver = fn(&str) -> Option<ProjectRef>;
+    type Sessions = fn(&ProjectRef) -> Vec<PathBuf>;
+    let (resolve_fn, sessions_fn, entrypoint): (Resolver, Sessions, &str) = match source {
+        "codex" => (codex::resolve_project, codex::sessions_for_ref, "codex"),
+        "omp" => (omp::resolve_project, omp::sessions_for_ref, "omp"),
+        "pi" => (pi::resolve_project, pi::sessions_for_ref, "pi"),
+        "antigravity" => (antigravity::resolve_project, antigravity::discover_sessions_for_ref, "agy"),
+        _ => unreachable!("not a path-based source"),
+    };
+    let label = if source == "codex" { "Codex" } else { source };
+    let not_found_msg = if source == "codex" {
+        format!("Codex project '{project}' not found under ~/.codex/sessions")
+    } else {
+        format!("{label} project '{project}' not found")
+    };
+    let no_sessions_prefix = format!("no {label} session files");
+    let no_match_prefix = format!("no {label} session matches");
     let (since_ms, until_ms) = parse_window_bounds(opts.since, opts.until)?;
     let pref = match opts.project_ref {
         Some(r) => r.clone(),
-        None => resolve_fn(project).ok_or_else(|| AnalyzeError::NotFound(not_found_msg.to_string()))?,
+        None => resolve_fn(project).ok_or(AnalyzeError::NotFound(not_found_msg))?,
     };
-    let mut handles = sessions_fn(&pref);
+    let handles = sessions_fn(&pref);
     if handles.is_empty() {
         return Err(AnalyzeError::NotFound(format!(
             "{no_sessions_prefix} for '{}'",
@@ -1781,119 +1698,90 @@ where
     }
 
     let cancel_flag = opts.cancel_flag;
-    let scanned: Vec<(PathBuf, SessionMeta, String, TokenUsage)> = handles
-        .par_iter()
-        .map(|h| {
-            check_cancel(cancel_flag)?;
-            let meta = meta_fn(h);
-            let skey = meta
-                .session_id
-                .clone()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    h.file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                });
-            let u = if opts.no_loc {
-                if let Some(f_fast) = usage_no_loc_fn {
-                    f_fast(h)
-                } else {
-                    usage_fn(h)
-                }
-            } else {
-                usage_fn(h)
-            };
-            Ok((h.clone(), meta, skey, u))
-        })
-        .collect::<Result<Vec<_>, AnalyzeError>>()?;
-
-    let mut filtered: Vec<(PathBuf, SessionMeta, String, TokenUsage)> = scanned
-        .into_iter()
-        .filter(|(_, _, skey, _)| {
-            opts.exclude_keys
-                .is_none_or(|ex| !ex.contains(skey.as_str()))
-        })
-        .filter(|(_, _, _, u)| usage_overlaps_window(u, since_ms, until_ms))
-        .collect();
-
-    if let Some(sess_needle) = opts.session.filter(|s| !s.is_empty()) {
-        filtered.retain(|(_, _, skey, _)| skey.contains(sess_needle));
-        if filtered.is_empty() {
-            return Err(AnalyzeError::NotFound(format!(
-                "{no_match_prefix} '{sess_needle}'"
-            )));
-        }
-    }
-
-    handles = filtered.iter().map(|(h, _, _, _)| h.clone()).collect();
-    let code_dir = pref.cwd.as_deref().filter(|c| !c.is_empty()).map(PathBuf::from);
-
-    let per_session: Vec<(SessionReport, TokenUsage, Option<SessionLoc>)> = filtered
-        .into_par_iter()
-        .map(|(h, meta, _skey, u)| {
-            check_cancel(cancel_flag)?;
-            let n_sub = subs_fn(&h);
-            let (n_killed, names) = sub_detail_fn(&h);
-            if opts.no_loc {
-                let rep = mk_report(
-                    meta,
-                    u.clone(),
-                    None,
-                    None,
-                    None,
-                    ctx,
-                    n_sub,
-                    n_killed,
-                    names,
-                    0,
-                    None,
-                    false,
-                    None,
-                );
-                Ok((rep, u, None))
-            } else {
-                let (mut sloc, has_sig) = loc_fn(&h);
-                if !has_sig {
-                    sloc = SessionLoc::default();
-                }
-                let unseen = sloc.unseen_writes;
-                let rep = mk_report(
-                    meta,
-                    u.clone(),
-                    Some(sloc.added - sloc.deleted),
-                    Some(sloc.added),
-                    Some(sloc.deleted),
-                    ctx,
-                    n_sub,
-                    n_killed,
-                    names,
-                    unseen,
-                    Some(&sloc),
-                    false,
-                    None,
-                );
-                Ok((rep, u, Some(sloc)))
+    check_cancel(cancel_flag)?;
+    // Capture the directory index once per analysis. Rebuilding the full
+    // signature for every root session was quadratic on large Codex archives.
+    let threads = (source == "codex").then(codex::thread_index);
+    let scanned = handles.par_iter().map(|h| {
+        check_cancel(cancel_flag)?;
+        let scan = if let Some((children, paths)) = &threads {
+            let subs = codex::children_in_index(h, children, paths);
+            let (usage, loc) = codex::scan_with_children(h, &subs, cancel_flag)
+                .ok_or(AnalyzeError::Cancelled)?;
+            PathScan {
+                meta: codex::read_session_meta(h), usage, loc,
+                children: subs.len(), killed: 0, names: Vec::new(),
             }
-        })
-        .collect::<Result<Vec<_>, AnalyzeError>>()?;
+        } else if source == "antigravity" {
+            let subs = antigravity::subagent_dbs(h);
+            let sub = sub_files_sig(&subs);
+            let wal = cache::sqlite_wal_signature(h);
+            let cancelled = || cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed));
+            let (usage, loc) = if opts.no_loc {
+                let usage = cache::get_or_try_compute(h, &format!("antigravity_usage:{wal:?}:{sub}"), || {
+                    let u = antigravity::aggregate_usage(h, Some(&cancelled));
+                    check_cancel(cancel_flag)?;
+                    Ok::<_, AnalyzeError>(u)
+                })?;
+                (usage, (SessionLoc::default(), false))
+            } else {
+                let (usage, loc, _) = cache::get_or_try_compute(h, &format!("antigravity_scan:{wal:?}:{sub}"), || {
+                    let result = antigravity::scan_with_children(h, &subs, Some(&cancelled));
+                    check_cancel(cancel_flag)?;
+                    Ok::<_, AnalyzeError>(result)
+                })?;
+                (usage, loc)
+            };
+            let (killed, names) = antigravity::child_details(&subs);
+            PathScan {
+                meta: antigravity::read_session_meta(h), usage, loc,
+                children: subs.len(), killed, names,
+            }
+        } else {
+            let meta = if source == "pi" { pi::read_session_meta(h) } else { omp::read_session_meta(h) };
+            let subs = omp::subagent_files(h);
+            let sub = sub_files_sig(&subs);
+            let (usage, loc) = cache::get_or_compute(h, &format!("{source}_folded:{sub}"), || omp::scan_folded(h));
+            PathScan { meta, usage, loc, children: subs.len(), killed: 0, names: Vec::new() }
+        };
+        check_cancel(cancel_flag)?;
+        Ok(scan)
+    }).collect::<Result<Vec<_>, AnalyzeError>>()?;
 
-    let mut reports = Vec::with_capacity(per_session.len());
-    let mut usages = Vec::with_capacity(per_session.len());
+    let filtered: Vec<_> = scanned.into_iter().filter(|scan| {
+        let key = scan.meta.session_id.as_deref().filter(|s| !s.is_empty())
+            .or_else(|| scan.meta.path.file_stem().and_then(|s| s.to_str())).unwrap_or("");
+        opts.exclude_keys.is_none_or(|ex| !ex.contains(key))
+            && usage_overlaps_window(&scan.usage, since_ms, until_ms)
+            && opts.session.is_none_or(|needle| key.contains(needle))
+    }).collect();
+    if let Some(needle) = opts.session.filter(|s| !s.is_empty() && filtered.is_empty()) {
+        return Err(AnalyzeError::NotFound(format!("{no_match_prefix} '{needle}'")));
+    }
+    let code_dir = pref.cwd.as_deref().filter(|c| !c.is_empty()).map(PathBuf::from);
     let mut totals = LocTotals::default();
-    for (rep, u, sl_opt) in per_session {
-        if let Some(sl) = &sl_opt {
+    let mut reports = Vec::with_capacity(filtered.len());
+    for scan in filtered {
+        check_cancel(cancel_flag)?;
+        let sloc = (!opts.no_loc).then(|| if scan.loc.1 { scan.loc.0 } else { SessionLoc::default() });
+        if let Some(sl) = &sloc {
             totals.accumulate(sl);
         }
-        usages.push(u);
-        reports.push(rep);
+        reports.push(mk_report(
+            scan.meta, scan.usage,
+            sloc.as_ref().map(SessionLoc::net),
+            sloc.as_ref().map(|l| l.added),
+            sloc.as_ref().map(|l| l.deleted),
+            ctx, scan.children, scan.killed, scan.names,
+            sloc.as_ref().map_or(0, |l| l.unseen_writes),
+            sloc.as_ref(), false, None,
+        ));
     }
-
-    let agg_u = TokenUsage::merge_many(&usages);
+    let agg_u = TokenUsage::merge_many(reports.iter().map(|r| &r.usage));
     let agg_path = pref
         .path
         .clone()
-        .or_else(|| handles.first().and_then(|p| p.parent().map(Path::to_path_buf)))
+        .or_else(|| reports.first().and_then(|r| r.meta.path.parent().map(Path::to_path_buf)))
         .unwrap_or_else(|| PathBuf::from("."));
     let agg_meta = SessionMeta {
         session_id: Some("(aggregate)".to_string()),
@@ -2169,6 +2057,7 @@ fn analyze_t3_project(
     project: &str,
     opts: &AnalyzeOptions<'_>,
     ctx: MetricCtx<'_>,
+    reconcile: bool,
 ) -> Result<ProjectAnalysis, AnalyzeError> {
     let (since_ms, until_ms) = parse_window_bounds(opts.since, opts.until)?;
     let pref = match opts.project_ref {
@@ -2206,9 +2095,11 @@ fn analyze_t3_project(
         .map(|tid| {
             check_cancel(cancel_flag)?;
             let extra = format!("t3_usage:{tid}|wal:{wal:?}");
-            let u = cache::get_or_compute(&db_path, &extra, || {
-                t3::aggregate_usage(&db_path, tid).unwrap_or_default()
-            });
+            let u = cache::get_or_try_compute(&db_path, &extra, || {
+                t3::aggregate_usage(&db_path, tid).ok_or_else(|| {
+                    AnalyzeError::NotFound(format!("无法读取编排线程 {tid} 的用量，请刷新后重试"))
+                })
+            })?;
             Ok((tid.clone(), u))
         })
         .collect::<Result<Vec<_>, AnalyzeError>>()?;
@@ -2280,10 +2171,12 @@ fn analyze_t3_project(
                 );
                 (r, Some(sloc))
             };
-            let orch = t3::orchestration_info(&db_path, &tid);
-            let recon = cross_source::reconcile_orchestration(&db_path, &tid, &orch);
-            rep.orchestration = Some(orch);
-            rep.reconciliation = recon;
+            if reconcile {
+                check_cancel(cancel_flag)?;
+                let orch = t3::orchestration_info(&db_path, &tid);
+                rep.reconciliation = cross_source::reconcile_orchestration(&db_path, &tid, &orch);
+                rep.orchestration = Some(orch);
+            }
             Ok((rep, u, sl_opt))
         })
         .collect::<Result<Vec<_>, AnalyzeError>>()?;

@@ -556,14 +556,10 @@ pub fn collect_weekly_data(
     mut progress: Option<&mut dyn FnMut(usize, usize, &str)>,
 ) -> WeeklyAggregate {
     let (start_ms, end_ms) = range_ms(since, until);
-    let owned_refs;
-    let projs: &[ProjectRef] = match project_refs {
-        Some(r) => r,
-        None => {
-            owned_refs = paths::list_project_refs(scope_source);
-            &owned_refs
-        }
-    };
+    let mut projs = project_refs
+        .map(<[ProjectRef]>::to_vec)
+        .unwrap_or_else(|| paths::list_project_refs(scope_source));
+    crate::readers::antigravity::deduplicate_rollup_refs(&mut projs);
 
     let mut items: Vec<SessionItem> = Vec::new();
     let mut t3_recons: Vec<(usize, Vec<crate::models::ExecutionReconciliation>)> = Vec::new();

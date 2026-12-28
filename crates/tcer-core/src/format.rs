@@ -82,6 +82,13 @@ pub fn fmt_money(x: Option<f64>) -> String {
 
 /// Epoch-milliseconds -> local-time string. `"-"` on `None` / non-positive / out-of-range.
 pub fn fmt_dt(ms: Option<i64>, fmt: &str) -> String {
+    fmt_dt_in(ms, fmt, &Local)
+}
+
+pub(crate) fn fmt_dt_in<T: TimeZone>(ms: Option<i64>, fmt: &str, zone: &T) -> String
+where
+    T::Offset: std::fmt::Display,
+{
     let Some(v) = ms else {
         return "-".to_string();
     };
@@ -91,8 +98,7 @@ pub fn fmt_dt(ms: Option<i64>, fmt: &str) -> String {
     let Some(utc) = DateTime::from_timestamp_millis(v) else {
         return "-".to_string();
     };
-    let local: DateTime<Local> = Local.from_utc_datetime(&utc.naive_utc());
-    local.format(fmt).to_string()
+    utc.with_timezone(zone).format(fmt).to_string()
 }
 
 pub fn fmt_duration_ms(ms: Option<i64>, short: bool) -> String {

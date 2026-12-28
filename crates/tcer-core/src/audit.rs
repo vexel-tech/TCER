@@ -597,7 +597,7 @@ fn audit_claude_session(report: &SessionReport) -> SessionAudit {
     sa
 }
 
-fn audit_file_session(report: &SessionReport, source: &str) -> SessionAudit {
+fn audit_file_session(report: &SessionReport, source: &str, codex_subs: &[PathBuf]) -> SessionAudit {
     let sid = report
         .meta
         .session_id
@@ -619,7 +619,7 @@ fn audit_file_session(report: &SessionReport, source: &str) -> SessionAudit {
     };
 
     let u = match source {
-        "codex" => codex::aggregate_usage(&report.meta.path),
+        "codex" => codex::aggregate_with_children(&report.meta.path, codex_subs),
         "omp" => omp::aggregate_usage(&report.meta.path),
         "pi" => pi::aggregate_usage(&report.meta.path),
         "antigravity" => antigravity::aggregate_usage(&report.meta.path, None),
@@ -722,7 +722,7 @@ fn audit_file_session(report: &SessionReport, source: &str) -> SessionAudit {
 
     if let Some(rep_net) = report.net_loc {
         let sloc = match source {
-            "codex" => codex::session_loc_full(&report.meta.path),
+            "codex" => codex::loc_with_children(&report.meta.path, codex_subs).0,
             "omp" => omp::session_loc_full(&report.meta.path),
             "pi" => pi::session_loc_full(&report.meta.path),
             "antigravity" => antigravity::session_loc_full(&report.meta.path, None).0,
@@ -886,6 +886,13 @@ fn audit_t3_session(report: &SessionReport, no_loc: bool) -> SessionAudit {
         ));
         return sa;
     };
+    let reconciled: i64 = report.reconciliation.iter().map(|row| row.t3_tokens).sum();
+    sa.checks.push(Check::truth(
+        "reconciled_tokens_within_thread",
+        reconciled <= u.total(),
+        &format!("reconciled={reconciled} thread={}", u.total()),
+        "error",
+    ));
     sa.checks
         .push(Check::eq_val("tokens_total", u.total(), report.usage.total(), ""));
     sa.checks.push(Check::eq_val(
@@ -1069,16 +1076,24 @@ pub fn audit_ref(
         "error",
     ));
 
-    let mut sorted_reports = result.reports.clone();
+    let mut sorted_reports: Vec<_> = result.reports.iter().collect();
     sorted_reports.sort_by_key(|b| std::cmp::Reverse(b.usage.total()));
     if let Some(limit) = top.filter(|&n| n > 0) {
         sorted_reports.truncate(limit);
     }
 
-    for rep in &sorted_reports {
+    // Independently rediscover the thread tree once. Each selected file is
+    // still replayed uncached on the separate usage and LOC audit paths.
+    let threads = (pref.source == "codex").then(codex::thread_index);
+    for rep in sorted_reports {
         let sa = match pref.source.as_str() {
             "claude" => audit_claude_session(rep),
-            "codex" | "omp" | "pi" | "antigravity" => audit_file_session(rep, &pref.source),
+            "codex" | "omp" | "pi" | "antigravity" => {
+                let children = threads.as_ref().map(|(by_parent, paths)| {
+                    codex::children_in_index(&rep.meta.path, by_parent, paths)
+                }).unwrap_or_default();
+                audit_file_session(rep, &pref.source, &children)
+            }
             "opencode" => audit_opencode_session(rep, no_loc),
             "t3" => audit_t3_session(rep, no_loc),
             other => SessionAudit {

@@ -150,8 +150,12 @@ fn run_coverage_cli(cli: &Cli) -> Result<i32> {
                 &rep.max_version
             };
             println!(
-                "coverage [{src}] {} · 未知/异常 {} · 失败检查 {} · 最高版本 {max_v}",
-                if rep.ok() { "PASS" } else { "FAIL" },
+                "coverage [{src}] {} · 文件 {} · 行 {} · 文本修复 {} · 解析失败 {} · 未知/异常 {} · 失败检查 {} · 最高版本 {max_v}",
+                rep.verdict(),
+                rep.files,
+                rep.lines,
+                rep.recovered_json,
+                rep.bad_json,
                 rep.issues().len(),
                 rep.failed_checks().len(),
             );
@@ -341,7 +345,7 @@ fn compare_json(path: &str, rust_val: &Value, py_val: &Value, diffs: &mut Vec<St
     }
 }
 
-fn build_rust_snapshot(repo_root: &Path) -> Result<Value> {
+fn build_rust_snapshot(repo_root: &Path, golden: bool) -> Result<Value> {
     // 1. Metric SSOT schema
     let schema = serde_json::to_value(metric_defs::schema_bundle())?;
 
@@ -682,7 +686,12 @@ fn build_rust_snapshot(repo_root: &Path) -> Result<Value> {
         report.subagent_names = vec!["scout".into(), "verifier".into()];
         report.first_pass_file_ratio = Some(0.5);
 
-        let disp_map = metric_defs::report_values(&report);
+        // The frozen fixture was recorded in UTC. A live Python oracle uses local time.
+        let disp_map = if golden {
+            metric_defs::report_values_in(&report, &chrono::Utc)
+        } else {
+            metric_defs::report_values(&report)
+        };
         let raw_map: BTreeMap<String, Option<f64>> = metric_defs::ALL_KEYS
             .iter()
             .map(|k| (k.clone(), metric_defs::raw_value(&report, k)))
@@ -2418,7 +2427,7 @@ fn run_native_readers_diff_python(repo_root: &Path) -> Result<()> {
 }
 
 fn run_diff_python(repo_root: &Path) -> Result<()> {
-    let rust_snap = build_rust_snapshot(repo_root)?;
+    let rust_snap = build_rust_snapshot(repo_root, false)?;
 
     let py_out = Command::new("python3")
         .arg("-c")
@@ -2480,7 +2489,7 @@ fn run_diff_python(repo_root: &Path) -> Result<()> {
 const PYTHON_PARITY_GOLDEN_JSON: &str = include_str!("../fixtures/python_parity_golden.json");
 
 fn verify_golden_snapshot(repo_root: &Path) -> Result<()> {
-    let rust_snap = build_rust_snapshot(repo_root)?;
+    let rust_snap = build_rust_snapshot(repo_root, true)?;
     let golden_snap: Value = serde_json::from_str(PYTHON_PARITY_GOLDEN_JSON)
         .context("failed to parse bundled python_parity_golden.json")?;
     let mut diffs = Vec::new();

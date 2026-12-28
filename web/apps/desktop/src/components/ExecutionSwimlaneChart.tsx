@@ -71,6 +71,34 @@ const CAT_LABELS: Record<AtomicSpanItem["category"], string> = {
   other: "其他工具",
 };
 
+// Keep all spans, but reuse the same small set of SVG paths as the user
+// hovers, scrolls the reader or drags a selection across a dense turn.
+const DenseSteps = React.memo(function DenseSteps({
+  turn, width, height,
+}: { turn: ParentTurnSpan; width: number; height: number }) {
+  const paths = new Map<string, string>();
+  for (const step of turn.steps) {
+    const color = step.isError ? "#ef4444" : CAT_COLORS[step.category];
+    const start = (step.x0 - turn.x0) * width;
+    const end = (step.x1 - turn.x0) * width;
+    paths.set(color, (paths.get(color) ?? "") + `M${start} 0H${end}V${height}H${start}Z`);
+  }
+  return <g pointerEvents="none">
+    {Array.from(paths, ([color, d]) => <path key={color} fill={color} d={d} />)}
+  </g>;
+});
+
+function stepAt(turn: ParentTurnSpan, x: number): AtomicSpanItem {
+  let lo = 0;
+  let hi = turn.steps.length - 1;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (turn.steps[mid].x1 <= x) lo = mid + 1;
+    else hi = mid;
+  }
+  return turn.steps[lo];
+}
+
 function classifyStep(step: TranscriptStep): {
   category: AtomicSpanItem["category"];
   label: string;
@@ -306,7 +334,7 @@ export function ExecutionSwimlaneChart({
         classified.reduce((acc, s) => acc + s.weight, 0) || 1;
 
       let sc = x0;
-      const spanW = Math.max(0.0001, x1 - x0);
+      const spanW = x1 - x0;
       const steps: AtomicSpanItem[] =
         classified.length > 0
           ? classified.map((cs) => {
@@ -477,7 +505,7 @@ export function ExecutionSwimlaneChart({
     const subRowCount =
       subTracks.length === 0
         ? 0
-        : Math.max(...subTracks.map((t) => t.trackRow)) + 1;
+        : subTracks.reduce((max, t) => Math.max(max, t.trackRow), 0) + 1;
 
     return {
       turnSpans,
@@ -555,9 +583,9 @@ export function ExecutionSwimlaneChart({
   const clientXToNorm = (clientX: number): number => {
     const svg = svgRef.current;
     if (!svg) return 0;
-    const rect = svg.getBoundingClientRect();
-    const scaleX = SVG_W / Math.max(1, rect.width);
-    const svgX = (clientX - rect.left) * scaleX;
+    const matrix = svg.getScreenCTM();
+    if (!matrix || matrix.a === 0) return 0;
+    const svgX = (clientX - matrix.e) / matrix.a;
     return Math.max(0, Math.min(1, (svgX - LABEL_W) / TRACK_W));
   };
 
@@ -807,6 +835,29 @@ export function ExecutionSwimlaneChart({
           {layout.turnSpans.map((ts) => {
             const isSelectedTurn =
               activeSubagentId === null && activeTurnIdx === ts.turnIdx;
+            const turnWidth = (ts.x1 - ts.x0) * TRACK_W;
+            if (ts.steps.length > 16 && turnWidth < ts.steps.length * 12) {
+              return (
+                <g key={ts.turnIdx} transform={`translate(${toX(ts.x0)} ${TRUNK_Y + 2})`}
+                  opacity={isSelectedTurn ? 0.92 : 0.75}>
+                  <DenseSteps turn={ts} width={TRACK_W} height={TRUNK_H - 4} />
+                  <rect width={turnWidth} height={TRUNK_H - 4}
+                    fill="transparent" stroke={isSelectedTurn ? "#f8fafc" : "none"}
+                    style={{ cursor: "pointer" }}
+                    onMouseMove={(e) => {
+                      const step = stepAt(ts, clientXToNorm(e.clientX));
+                      setHoveredTip(`${ts.uLabel} ${step.label}${step.detail && step.detail !== step.label ? ` (${step.detail})` : ""} — 本轮 ${fmtUsd(ts.costUsd)} / ${fmtTok(ts.tokens)} tok`);
+                    }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (didDragRef.current) return;
+                      onSelectSubagent(null);
+                      onJumpToParentTurn(ts.turnIdx);
+                    }}
+                  />
+                </g>
+              );
+            }
             return (
               <g key={`trunk-turn-${ts.turnIdx}`}>
                 {ts.steps.map((st, sIdx) => {

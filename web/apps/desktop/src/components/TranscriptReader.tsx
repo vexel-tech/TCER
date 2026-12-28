@@ -351,14 +351,14 @@ export function TranscriptReader({
   source,
   path,
   sessionId,
-  jumpToTurn,
-  jumpToFile,
+  jump,
+  onJumpConsumed,
 }: {
   source: string;
   path: string;
   sessionId: string | null;
-  jumpToTurn?: number | null;
-  jumpToFile?: { filePath: string; turnZero: number; seq: number } | null;
+  jump: { turnZero: number; filePath?: string } | null;
+  onJumpConsumed: () => void;
 }) {
   const [bundle, setBundle] = useState<TranscriptBundleDto | null>(null);
   const [parentBundleCache, setParentBundleCache] =
@@ -406,6 +406,8 @@ export function TranscriptReader({
   const latestSliceReqRef = useRef<number>(0);
   const latestLoadReqRef = useRef<number>(0);
   const pendingFileChipRef = useRef<string | null>(null);
+  const pendingParentJumpRef = useRef<{ index: number; byQuestion: boolean } | null>(null);
+  const pendingSliceTurn = useRef<number | null>(null);
 
   // Discover folded child subagents whenever the parent session changes
   useEffect(() => {
@@ -443,6 +445,7 @@ export function TranscriptReader({
   useEffect(() => {
     let cancelled = false;
     const loadId = ++latestLoadReqRef.current;
+    pendingSliceTurn.current = null;
     // Invalidate any in-flight `refreshSlice` from the previous parent/subagent
     latestSliceReqRef.current += 1;
     setLoading(true);
@@ -514,8 +517,9 @@ export function TranscriptReader({
       query?: string;
       showInjected?: boolean;
       resetScroll?: boolean;
+      scrollTo?: number;
     }) => {
-      if (!bundle) return;
+      if (!bundle || loading) return;
       const reqId = ++latestSliceReqRef.current;
       const v = next.view ?? view;
       const ea = next.expandAll ?? expandAll;
@@ -533,6 +537,8 @@ export function TranscriptReader({
           showInjected: si,
         });
         if (reqId !== latestSliceReqRef.current) return;
+        setError(null);
+        pendingSliceTurn.current = next.scrollTo ?? null;
         if (next.resetScroll && parentRef.current) {
           parentRef.current.scrollTop = 0;
         }
@@ -557,6 +563,7 @@ export function TranscriptReader({
     },
     [
       bundle,
+      loading,
       view,
       expandAll,
       turnOverrides,
@@ -681,10 +688,13 @@ export function TranscriptReader({
   const handleLoadFullContent = useCallback(
     async (key: string, ref: ContentRef | null) => {
       if (!ref) return;
+      const loadId = latestLoadReqRef.current;
       try {
         const full = await desktopApi.readTranscriptContent(ref);
+        if (loadId !== latestLoadReqRef.current) return;
         setLazyTexts((prev) => ({ ...prev, [key]: full }));
       } catch (err) {
+        if (loadId !== latestLoadReqRef.current) return;
         setLazyTexts((prev) => ({
           ...prev,
           [key]: `读取失败：${String(err)}`,
@@ -696,9 +706,10 @@ export function TranscriptReader({
 
   const handleLoadToolDiff = useCallback(
     async (key: string, callBlock: ToolCallBlock) => {
+      const loadId = latestLoadReqRef.current;
       try {
         const diff = await desktopApi.parseToolDiff(callBlock, true);
-        if (diff) {
+        if (diff && loadId === latestLoadReqRef.current) {
           setLazyDiffs((prev) => ({ ...prev, [key]: diff }));
         }
       } catch {
@@ -729,15 +740,8 @@ export function TranscriptReader({
     }
   }, [view, rows, virtualItems, lazyDiffs, handleLoadToolDiff]);
 
-  const visibleTurnIdx = useMemo(() => {
-    for (const vItem of virtualItems) {
-      const r = rows[vItem.index];
-      if (r && r.kind !== "turn_divider") {
-        return r.turn;
-      }
-    }
-    return rows[0]?.turn ?? 0;
-  }, [virtualItems, rows]);
+  // getVirtualItems includes ten overscan rows above the actual viewport.
+  const visibleTurnIdx = rows[virtualizer.range?.startIndex ?? 0]?.turn ?? 0;
 
   const scrollToTurn = useCallback(
     (turnIdx: number) => {
@@ -766,35 +770,49 @@ export function TranscriptReader({
     [rows, virtualizer],
   );
 
-  const pendingParentJumpRef = useRef<number | null>(null);
-
   useEffect(() => {
-    if (jumpToTurn !== undefined && jumpToTurn !== null) {
-      pendingParentJumpRef.current = jumpToTurn;
-      setSelectedSubagentId(null);
+    if (pendingSliceTurn.current === null) return;
+    const turn = pendingSliceTurn.current;
+    pendingSliceTurn.current = null;
+    scrollToTurn(turn);
+  }, [rows, scrollToTurn]);
+
+  const revealTurn = (turnZero: number) => {
+    if (view === "changes" && (changesLayout === "filetree" || !rows.some((r) => r.turn === turnZero))) {
+      setView("all");
+      void refreshSlice({ view: "all", scrollTo: turnZero });
+    } else {
+      scrollToTurn(turnZero);
     }
-  }, [jumpToTurn]);
+  };
 
   useEffect(() => {
-    if (!jumpToFile) return;
-    pendingFileChipRef.current = jumpToFile.filePath;
-    setActiveFileChip(jumpToFile.filePath);
-    pendingParentJumpRef.current = jumpToFile.turnZero;
+    if (!jump) return;
+    pendingFileChipRef.current = jump.filePath ?? null;
+    setActiveFileChip(jump.filePath ?? null);
+    pendingParentJumpRef.current = { index: jump.turnZero, byQuestion: true };
     setSelectedSubagentId(null);
-  }, [jumpToFile]);
+    onJumpConsumed();
+  }, [jump, onJumpConsumed]);
 
   useEffect(() => {
     if (
       pendingParentJumpRef.current !== null &&
       selectedSubagentId === null &&
+      bundle && bundle === parentBundleCache &&
       !loading &&
       rows.length > 0
     ) {
-      const target = pendingParentJumpRef.current;
+      const questions = bundle.transcript.turns.filter((turn) => turn.question != null);
+      const { index, byQuestion } = pendingParentJumpRef.current;
+      const target = byQuestion
+        ? questions[Math.min(questions.length - 1, index)]?.index ?? index
+        : index;
       pendingParentJumpRef.current = null;
-      scrollToTurn(target);
+      pendingFileChipRef.current = null;
+      revealTurn(target);
     }
-  }, [selectedSubagentId, loading, rows.length, scrollToTurn]);
+  }, [jump, selectedSubagentId, loading, bundle, parentBundleCache, rows, scrollToTurn]);
 
   const activeMatchedRowIdx = useMemo(() => {
     if (searchMatches.length === 0 || !activeQuery.trim()) return -1;
@@ -918,7 +936,7 @@ export function TranscriptReader({
   if (loading && !bundle && !parentBundleCache) {
     return (
       <div className="card" style={{ padding: 28, textAlign: "center" }}>
-        正在解码会话转录与逐回合遥测 AST…
+          正在加载对话与逐轮用量…
       </div>
     );
   }
@@ -1768,6 +1786,7 @@ export function TranscriptReader({
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
                     if (searchInput !== activeQuery) {
@@ -2083,15 +2102,10 @@ export function TranscriptReader({
           onSelectSubagent={(sid) => setSelectedSubagentId(sid)}
           onJumpToParentTurn={(turnZero) => {
             if (selectedSubagentId !== null) {
-              pendingParentJumpRef.current = turnZero;
+              pendingParentJumpRef.current = { index: turnZero, byQuestion: false };
               setSelectedSubagentId(null);
-            } else if (view === "changes" && changesLayout === "filetree") {
-              setView("all");
-              void refreshSlice({ view: "all" }).then(() =>
-                scrollToTurn(turnZero),
-              );
             } else {
-              scrollToTurn(turnZero);
+              revealTurn(turnZero);
             }
           }}
         />
@@ -2222,7 +2236,7 @@ export function TranscriptReader({
             color: "var(--fg-secondary)",
           }}
         >
-          正在切换执行体转录与逐回合遥测 AST…
+          正在切换会话并加载逐轮用量…
         </div>
       ) : error ? (
         <div style={{ padding: 20 }}>
@@ -2249,12 +2263,7 @@ export function TranscriptReader({
           lazyDiffs={lazyDiffs}
           onRequestToolDiff={handleLoadToolDiff}
           onSelectFile={(fp) => setActiveFileChip(fp)}
-          onJumpToConversationTurn={(turnZero) => {
-            setView("all");
-            void refreshSlice({ view: "all" }).then(() =>
-              scrollToTurn(turnZero),
-            );
-          }}
+          onJumpToConversationTurn={revealTurn}
         />
       ) : (
         /* Body: Left Turn Outline Rail + Right Virtualized Stream */
@@ -2379,16 +2388,7 @@ export function TranscriptReader({
                       width: "100%",
                       alignItems: "flex-start",
                     }}
-                    onClick={() => {
-                      if (view === "changes" && !hasChange) {
-                        setView("all");
-                        void refreshSlice({ view: "all" }).then(() =>
-                          scrollToTurn(tIdx),
-                        );
-                      } else {
-                        scrollToTurn(tIdx);
-                      }
-                    }}
+                    onClick={() => revealTurn(tIdx)}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
@@ -3049,7 +3049,7 @@ export function TranscriptReader({
                               className="btn btn-sm tcer-num"
                               onClick={() => {
                                 setFilesDrawerOpen(false);
-                                scrollToTurn(tIdx);
+                                revealTurn(tIdx);
                               }}
                             >
                               U{tIdx + 1}

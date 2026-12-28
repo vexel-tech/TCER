@@ -6,6 +6,11 @@ use std::sync::Arc;
 
 use commands::DesktopState;
 
+// The default debug build supports --web-bridge. Cargo resolves dependencies
+// for both profiles, even though the normal release omits the bridge below.
+#[cfg(not(any(debug_assertions, feature = "dev-web-bridge")))]
+use axum as _;
+
 #[cfg(any(debug_assertions, feature = "dev-web-bridge"))]
 mod dev_bridge {
     use std::path::{Component, Path, PathBuf};

@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 static MCP_PERM_RE: Lazy<BytesRegex> =
     Lazy::new(|| BytesRegex::new(r"mcp\(([A-Za-z0-9_\-]+)/").unwrap());
@@ -599,14 +599,16 @@ struct SummariesInfo {
     deep: HashSet<String>,
 }
 
-static SUMMARIES_CACHE: Lazy<Mutex<HashMap<String, (DbSig, SummariesInfo)>>> =
+static SUMMARIES_CACHE: Lazy<Mutex<HashMap<String, (DbSig, Arc<SummariesInfo>)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 static BLOB_PARENT_CACHE: Lazy<Mutex<HashMap<String, (DbSig, String)>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 type ParentIndexKey = Vec<(String, DbSig, Option<(i128, u64)>)>;
+type Parents = HashMap<String, String>;
+type Children = HashMap<String, Vec<String>>;
 static PARENT_INDEX_CACHE: Lazy<
-    Mutex<Option<(ParentIndexKey, HashMap<String, String>, HashMap<String, Vec<String>>)>>,
+    Mutex<Option<(ParentIndexKey, Arc<Parents>, Arc<Children>)>>,
 > = Lazy::new(|| Mutex::new(None));
 
 type WsCacheKey = Vec<(String, DbSig, Vec<(String, i128, u64)>)>;
@@ -628,7 +630,7 @@ pub fn reset_summaries_cache() {
     }
 }
 
-fn summaries_info(root: &Path) -> (SummariesInfo, bool) {
+fn summaries_info(root: &Path) -> (Arc<SummariesInfo>, bool) {
     let key = normcase_path(&root.to_string_lossy());
     let summaries_db = root.join("conversation_summaries.db");
     let sig = sqlite_db_signature(&summaries_db);
@@ -761,6 +763,7 @@ fn summaries_info(root: &Path) -> (SummariesInfo, bool) {
         }
     }
 
+    let info = Arc::new(info);
     if cacheable {
         if let Ok(mut g) = SUMMARIES_CACHE.lock() {
             g.insert(key, (sig, info.clone()));
@@ -847,7 +850,11 @@ fn blob_parent(db: &Path) -> Option<String> {
 }
 
 pub fn parent_index_full() -> (HashMap<String, String>, HashMap<String, Vec<String>>) {
-    let roots = antigravity_roots();
+    let (parents, children) = shared_parent_index(&antigravity_roots());
+    ((*parents).clone(), (*children).clone())
+}
+
+fn shared_parent_index(roots: &[PathBuf]) -> (Arc<Parents>, Arc<Children>) {
     let key: ParentIndexKey = roots
         .iter()
         .map(|r| {
@@ -872,19 +879,19 @@ pub fn parent_index_full() -> (HashMap<String, String>, HashMap<String, Vec<Stri
     let mut known: HashSet<String> = HashSet::new();
     let mut workerish: HashSet<String> = HashSet::new();
 
-    for root in &roots {
+    for root in roots {
         let (info, ok) = summaries_info(root);
         if !ok {
             cacheable = false;
         }
-        parents.extend(info.parents);
-        known.extend(info.cids);
-        workerish.extend(info.names.into_keys());
-        workerish.extend(info.killed);
-        workerish.extend(info.deep);
+        parents.extend(info.parents.clone());
+        known.extend(info.cids.iter().cloned());
+        workerish.extend(info.names.keys().cloned());
+        workerish.extend(info.killed.iter().cloned());
+        workerish.extend(info.deep.iter().cloned());
     }
 
-    for root in &roots {
+    for root in roots {
         let Ok(rd) = fs::read_dir(root.join("conversations")) else {
             continue;
         };
@@ -918,6 +925,8 @@ pub fn parent_index_full() -> (HashMap<String, String>, HashMap<String, Vec<Stri
         list.sort();
     }
 
+    let parents = Arc::new(parents);
+    let children = Arc::new(children);
     if cacheable {
         if let Ok(mut g) = PARENT_INDEX_CACHE.lock() {
             *g = Some((key, parents.clone(), children.clone()));
@@ -940,46 +949,38 @@ pub fn session_title(cid: &str) -> String {
 pub fn killed_subagent_cids() -> HashSet<String> {
     let mut out = HashSet::new();
     for root in antigravity_roots() {
-        out.extend(summaries_info(&root).0.killed);
+        out.extend(summaries_info(&root).0.killed.iter().cloned());
     }
     out
 }
 
 pub fn killed_subagent_count(path: &Path) -> i64 {
-    let subs = subagent_dbs(path);
-    if subs.is_empty() {
-        return 0;
-    }
-    let killed = killed_subagent_cids();
-    subs.iter()
-        .filter(|p| {
-            p.file_stem()
-                .and_then(|s| s.to_str())
-                .map_or(false, |stem| killed.contains(stem))
-        })
-        .count() as i64
+    child_details(&subagent_dbs(path)).0
 }
 
-pub fn subagent_names(path: &Path) -> Vec<String> {
-    let subs = subagent_dbs(path);
+/// Resolve both annotations from the same descendant list as the usage scan.
+pub(crate) fn child_details(subs: &[PathBuf]) -> (i64, Vec<String>) {
     if subs.is_empty() {
-        return Vec::new();
+        return (0, Vec::new());
     }
-    let mut names = HashMap::new();
-    for root in antigravity_roots() {
-        names.extend(summaries_info(&root).0.names);
-    }
-    let mut out = Vec::new();
-    for p in subs {
-        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-            if let Some(n) = names.get(stem) {
-                if !n.is_empty() && n != "self" {
-                    out.push(n.clone());
-                }
+    let summaries: Vec<_> = antigravity_roots().iter().map(|r| summaries_info(r).0).collect();
+    let mut killed = 0;
+    let mut names = Vec::new();
+    for stem in subs.iter().filter_map(|p| p.file_stem()?.to_str()) {
+        if summaries.iter().any(|s| s.killed.contains(stem)) {
+            killed += 1;
+        }
+        if let Some(name) = summaries.iter().rev().find_map(|s| s.names.get(stem)) {
+            if !name.is_empty() && name != "self" {
+                names.push(name.clone());
             }
         }
     }
-    out
+    (killed, names)
+}
+
+pub fn subagent_names(path: &Path) -> Vec<String> {
+    child_details(&subagent_dbs(path)).1
 }
 
 fn is_subagent_cid(cid: &str, index: &HashMap<String, String>, roots: &[PathBuf]) -> bool {
@@ -1000,8 +1001,8 @@ pub fn subagent_dbs(path: &Path) -> Vec<PathBuf> {
     let Some(root_stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return Vec::new();
     };
-    let (_, by_parent) = parent_index_full();
     let roots = antigravity_roots();
+    let (_, by_parent) = shared_parent_index(&roots);
     let conv_dirs: Vec<PathBuf> = roots.into_iter().map(|r| r.join("conversations")).collect();
 
     let mut visited: HashSet<String> = HashSet::new();
@@ -1190,7 +1191,7 @@ fn workspace_sessions_ordered() -> Vec<(String, Vec<PathBuf>)> {
     let mut all_entries: Vec<(String, Vec<String>)> = Vec::new();
     let mut best: HashMap<String, (i128, PathBuf)> = HashMap::new();
     let mut clean = true;
-    let (index, _) = parent_index_full();
+    let (index, _) = shared_parent_index(&roots);
 
     for root in &roots {
         let conv_dir = root.join("conversations");
@@ -1259,6 +1260,86 @@ fn workspace_sessions_ordered() -> Vec<(String, Vec<PathBuf>)> {
 
 pub fn workspace_sessions() -> HashMap<String, Vec<PathBuf>> {
     workspace_sessions_ordered().into_iter().collect()
+}
+
+/// A conversation may be listed under multiple workspaces. Only for additive
+/// reports, assign each physical DB to the first declared workspace in scope.
+/// Never modify the per-workspace discovery index used by the explorer.
+pub(crate) fn deduplicate_rollup_refs(refs: &mut Vec<ProjectRef>) {
+    let mut memberships: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    for (idx, r) in refs.iter_mut().enumerate() {
+        if r.source != "antigravity" {
+            continue;
+        }
+        if r.session_paths.is_empty() {
+            r.session_paths = discover_sessions_for_ref(r);
+        }
+        for path in &r.session_paths {
+            memberships.entry(path.clone()).or_default().push(idx);
+        }
+    }
+    for (path, indices) in memberships.into_iter().filter(|(_, ids)| ids.len() > 1) {
+        let workspaces = declared_workspaces(&path).unwrap_or_default();
+        let owner = indices.iter().copied().min_by_key(|&idx| {
+            let cwd = normcase_path(refs[idx].cwd.as_deref().unwrap_or(""));
+            let rank = workspaces.iter().position(|ws| *ws == cwd).unwrap_or(usize::MAX);
+            (rank, cwd)
+        });
+        for idx in indices {
+            if Some(idx) != owner {
+                refs[idx].session_paths.retain(|p| p != &path);
+            }
+        }
+    }
+    // Empty paths otherwise trigger rediscovery and put duplicate sessions back.
+    refs.retain(|r| r.source != "antigravity" || !r.session_paths.is_empty());
+}
+
+fn declared_workspaces(path: &Path) -> Option<Vec<String>> {
+    let db = path.parent()?.parent()?.join("conversation_summaries.db");
+    let conn = connect_ro(&db).ok()?;
+    let raw: String = conn.query_row(
+        "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?1",
+        [path.file_stem()?.to_str()?],
+        |row| row.get(0),
+    ).ok()?;
+    let uris = serde_json::from_str::<Vec<String>>(&raw).unwrap_or_else(|_| vec![raw]);
+    Some(uris.iter().map(|uri| normcase_path(&normalize_workspace_uri(uri))).collect())
+}
+
+#[cfg(test)]
+mod rollup_tests {
+    use super::*;
+
+    #[test]
+    fn shared_conversation_follows_declared_order_within_selected_scope() {
+        let root = std::env::temp_dir().join(format!("agy_rollup_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let db_path = root.join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(r#"
+            CREATE TABLE conversation_summaries(conversation_id, workspace_uris);
+            INSERT INTO conversation_summaries VALUES ('same', '["file:///C:/z","file:///C:/a"]');
+        "#).unwrap();
+        drop(conn);
+        let project = |key: &str| ProjectRef {
+            source: "antigravity".into(),
+            key: key.into(),
+            display_name: key.into(),
+            cwd: Some(normalize_workspace_uri(&format!("file:///C:/{key}"))),
+            path: None,
+            session_paths: vec![root.join("conversations/same.db")],
+            config_root: None,
+        };
+        let mut both = vec![project("a"), project("z")];
+        let mut subset = vec![project("a")];
+        deduplicate_rollup_refs(&mut both);
+        deduplicate_rollup_refs(&mut subset);
+        fs::remove_file(db_path).unwrap();
+        fs::remove_dir(&root).unwrap();
+        assert_eq!(both, [project("z")]);
+        assert_eq!(subset, [project("a")]);
+    }
 }
 
 pub fn list_project_refs() -> Vec<ProjectRef> {
@@ -1419,7 +1500,7 @@ pub fn read_session_meta(path: &Path) -> SessionMeta {
         fallback_title
     };
     let roots = antigravity_roots();
-    let (index, _) = parent_index_full();
+    let (index, _) = shared_parent_index(&roots);
     let is_subagent = is_subagent_cid(&session_id, &index, &roots);
 
     SessionMeta {
@@ -1439,8 +1520,15 @@ pub fn scan_usage_loc(
     path: &Path,
     cancel_check: Option<&dyn Fn() -> bool>,
 ) -> (TokenUsage, (SessionLoc, bool), Vec<(String, Option<i64>)>) {
-    let (mut u, sloc, has_signal, msgs) = scan_single(path, false, cancel_check);
-    let subs = subagent_dbs(path);
+    scan_with_children(path, &subagent_dbs(path), cancel_check)
+}
+
+pub(crate) fn scan_with_children(
+    path: &Path,
+    subs: &[PathBuf],
+    cancel_check: Option<&dyn Fn() -> bool>,
+) -> (TokenUsage, (SessionLoc, bool), Vec<(String, Option<i64>)>) {
+    let (u, sloc, has_signal, msgs) = scan_single(path, false, cancel_check);
     if subs.is_empty() {
         return (u, (sloc, has_signal), msgs);
     }
@@ -1449,14 +1537,19 @@ pub fn scan_usage_loc(
         slocs.push(sloc);
     }
     let mut any_signal = has_signal;
+    let mut usages = vec![u];
     for sub in subs {
-        let (su, sl, hs, _) = scan_single(&sub, true, cancel_check);
-        u = u.merge(&su);
+        if cancel_check.is_some_and(|check| check()) {
+            break;
+        }
+        let (su, sl, hs, _) = scan_single(sub, true, cancel_check);
+        usages.push(su);
         if hs {
             slocs.push(sl);
             any_signal = true;
         }
     }
+    let u = TokenUsage::merge_many(&usages);
     if slocs.is_empty() {
         return (u, (SessionLoc::default(), false), msgs);
     }
@@ -1491,7 +1584,7 @@ pub fn aggregate_usage(path: &Path, cancel_check: Option<&dyn Fn() -> bool>) -> 
 }
 
 pub fn summaries_parents(root: &Path) -> HashMap<String, String> {
-    summaries_info(root).0.parents
+    summaries_info(root).0.parents.clone()
 }
 
 pub fn aggregate_single(path: &Path) -> TokenUsage {

@@ -404,7 +404,7 @@ pub fn scan_file(path: &Path, is_subagent: bool) -> (SessionMeta, TokenUsage, (S
 
 /// Folded single-pass scan of main session + sibling `<stem>/*.jsonl` subagents.
 pub fn scan_folded(path: &Path) -> (TokenUsage, (SessionLoc, bool)) {
-    let (_meta, mut u, (sloc, has_signal)) = scan_file(path, false);
+    let (_meta, u, (sloc, has_signal)) = scan_file(path, false);
     let subs = subagent_files(path);
     if subs.is_empty() {
         return (u, (sloc, has_signal));
@@ -414,14 +414,16 @@ pub fn scan_folded(path: &Path) -> (TokenUsage, (SessionLoc, bool)) {
         slocs.push(sloc);
     }
     let mut any_signal = has_signal;
+    let mut usages = vec![u];
     for sub in subs {
         let (_m, su, (sl, hs)) = scan_file(&sub, true);
-        u = u.merge(&su);
+        usages.push(su);
         if hs {
             slocs.push(sl);
             any_signal = true;
         }
     }
+    let u = TokenUsage::merge_many(&usages);
     if slocs.is_empty() {
         return (u, (SessionLoc::default(), false));
     }

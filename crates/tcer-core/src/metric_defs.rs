@@ -606,6 +606,16 @@ pub fn report_source(report: &SessionReport) -> &str {
 }
 
 pub fn is_supported(report: &SessionReport, key: &str) -> bool {
+    // Older T3 projections never emitted compaction items. Only expose the
+    // capability for reports with actual event evidence (including cancellations).
+    if report_source(report) == "t3" && report.usage.compaction_event_count > 0 {
+        if key == "compactions" {
+            return true;
+        }
+        if key == "compaction_cost" {
+            return report.usage.compaction_pre_tokens_max > 0;
+        }
+    }
     match SOURCE_SUPPORT_MAP.get(key) {
         Some(allowed) => allowed.contains(report_source(report)),
         None => true,
@@ -841,6 +851,13 @@ fn native_value<'a>(r: &'a SessionReport, key: &str) -> NativeVal<'a> {
 }
 
 pub fn display(report: &SessionReport, key: &str) -> String {
+    display_in(report, key, &chrono::Local)
+}
+
+fn display_in<T: chrono::TimeZone>(report: &SessionReport, key: &str, zone: &T) -> String
+where
+    T::Offset: std::fmt::Display,
+{
     if !is_supported(report, key) {
         return UNSUPPORTED_LABEL.to_string();
     }
@@ -859,14 +876,8 @@ pub fn display(report: &SessionReport, key: &str) -> String {
         "subagent" => subagent_display(report),
         "code_loc" => fmt::fmt_int(code_loc_native(report)),
         "turns" => fmt::fmt_int(Some(u.assistant_msgs)),
-        "started" => match u.started_at {
-            Some(ts) if ts != 0 => fmt::fmt_dt(Some(ts), "%H:%M"),
-            _ => "-".to_string(),
-        },
-        "last_time" => match u.ended_at {
-            Some(ts) if ts != 0 => fmt::fmt_dt(Some(ts), "%H:%M"),
-            _ => "-".to_string(),
-        },
+        "started" => fmt::fmt_dt_in(u.started_at, "%H:%M", zone),
+        "last_time" => fmt::fmt_dt_in(u.ended_at, "%H:%M", zone),
         "duration" => duration_hours_display(report),
         "active_duration" => active_duration_display(report),
         "models" => {
@@ -931,9 +942,20 @@ pub fn display(report: &SessionReport, key: &str) -> String {
 }
 
 pub fn report_values(report: &SessionReport) -> BTreeMap<String, String> {
+    report_values_in(report, &chrono::Local)
+}
+
+/// Use the same metric definitions for timezone-independent audit snapshots.
+pub fn report_values_in<T: chrono::TimeZone>(
+    report: &SessionReport,
+    zone: &T,
+) -> BTreeMap<String, String>
+where
+    T::Offset: std::fmt::Display,
+{
     ALL_KEYS
         .iter()
-        .map(|k| (k.clone(), display(report, k)))
+        .map(|k| (k.clone(), display_in(report, k, zone)))
         .collect()
 }
 

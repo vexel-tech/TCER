@@ -2321,6 +2321,36 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    /// The desktop renders turns and lazy content references, never the
+    /// redundant raw messages. Keep those exclusively in the shared body.
+    pub fn for_display(&self) -> Self {
+        Self {
+            source: self.source.clone(),
+            path: self.path.clone(),
+            session_id: self.session_id.clone(),
+            title: self.title.clone(),
+            cwd: self.cwd.clone(),
+            started_ts: self.started_ts,
+            ended_ts: self.ended_ts,
+            models: self.models.clone(),
+            model: self.model.clone(),
+            question_count: self.question_count,
+            tool_call_count: self.tool_call_count,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            total_tokens: self.total_tokens,
+            cost_usd: self.cost_usd,
+            reported_cost_usd: self.reported_cost_usd,
+            resume_command: self.resume_command.clone(),
+            style: self.style.clone(),
+            messages: Vec::new(),
+            turns: self.turns.clone(),
+            warnings: self.warnings.clone(),
+        }
+    }
+
     pub fn agent_style(&self) -> AgentStyle {
         ts::get_style(&self.style)
     }
@@ -2396,49 +2426,67 @@ pub fn load_transcript(
     use_cache: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<Transcript, String> {
+    let base = load_shared_body(source, path, session_id, use_cache, cancel)?;
+    let mut out = Arc::unwrap_or_clone(base);
+    if with_usage {
+        let sid = out.session_id.clone();
+        let src = out.source.clone();
+        crate::transcript_sources::apply_usage_header(&mut out, &src, path, sid.as_deref().or(session_id));
+    }
+    Ok(out)
+}
+
+/// A transcript body is independent of the folded usage header. Share it across
+/// the inspector, search preview, context analysis and the full reader.
+pub fn load_shared_body(
+    source: &str,
+    path: &Path,
+    session_id: Option<&str>,
+    use_cache: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Arc<Transcript>, String> {
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if cancelled() {
+        return Err(TranscriptCancelled.to_string());
+    }
     let src = if source.is_empty() {
         "claude".to_string()
     } else {
         source.to_lowercase()
     };
     let key = cache_key(&src, path, session_id);
-    let mut cached: Option<Arc<Transcript>> = None;
-    if use_cache {
+    let cacheable = use_cache && key.3[0].is_some();
+    if cacheable {
         let mut guard = TRANSCRIPT_LRU.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
             let entry = guard.remove(pos).unwrap();
-            cached = Some(entry.1.clone());
+            let body = Arc::clone(&entry.1);
             guard.push_back(entry);
+            return Ok(body);
         }
     }
 
-    let base = match cached {
-        Some(arc_tr) => (*arc_tr).clone(),
-        None => {
-            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
-                return Err(TranscriptCancelled.to_string());
-            }
-            let built = crate::transcript_sources::build_transcript(&src, path, session_id, cancel)?;
-            if use_cache {
-                let mut guard = TRANSCRIPT_LRU.lock().unwrap_or_else(|e| e.into_inner());
-                guard.retain(|(k, _)| *k != key);
-                guard.push_back((key, Arc::new(built.clone())));
-                while guard.len() > LRU_CACHE_MAX {
-                    guard.pop_front();
-                }
-            }
-            built
-        }
-    };
-
-    if !with_usage {
-        return Ok(base);
+    let body = Arc::new(crate::transcript_sources::build_transcript(&src, path, session_id, cancel)?);
+    if cancelled() {
+        return Err(TranscriptCancelled.to_string());
     }
-    let mut out = base;
-    let sid_owned = out.session_id.clone();
-    let eff_sid = sid_owned.as_deref().or(session_id);
-    crate::transcript_sources::apply_usage_header(&mut out, &src, path, eff_sid);
-    Ok(out)
+    if cacheable && key == cache_key(&src, path, session_id) {
+        let mut guard = TRANSCRIPT_LRU.lock().unwrap_or_else(|e| e.into_inner());
+        // Replace previous revisions of a growing session rather than letting
+        // them fill the entire LRU. Drop large evicted trees outside the lock.
+        let pos = guard.iter().position(|(k, _)| k.0 == key.0 && k.1 == key.1 && k.2 == key.2);
+        let evicted = if let Some(pos) = pos {
+            guard.remove(pos)
+        } else if guard.len() >= LRU_CACHE_MAX {
+            guard.pop_front()
+        } else {
+            None
+        };
+        guard.push_back((key, Arc::clone(&body)));
+        drop(guard);
+        drop(evicted);
+    }
+    Ok(body)
 }
 
 // ---------------------------------------------------------------------------

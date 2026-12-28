@@ -1,5 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { ReportEnvelopeDto, TurnStat } from "./types";
+import { meteredText, netLinesText } from "./summaryValues";
+
+// Spreading a long session into Math.min/max exceeds the engine's argument limit.
+const minimum = (values: number[], initial = Infinity) =>
+  values.reduce((lo, value) => Math.min(lo, value), initial);
+const maximum = (values: number[], floor = -Infinity) =>
+  values.reduce((hi, value) => Math.max(hi, value), floor);
+
+function columnIndex(e: React.MouseEvent<SVGElement>, count: number): number {
+  const rect = e.currentTarget.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / Math.max(1, rect.width);
+  return Math.max(0, Math.min(count - 1, Math.floor(x * count)));
+}
 
 export function compactTelemetryNum(v: number): string {
   if (!Number.isFinite(v)) return "-";
@@ -110,8 +123,8 @@ export function MiniSparkline({
 
   if (clean.length < 2) return null;
 
-  const minV = Math.min(...clean);
-  const maxV = Math.max(...clean);
+  const minV = minimum(clean);
+  const maxV = maximum(clean);
   const span = Math.max(1e-9, maxV - minV);
   const padX = 2;
   const padY = 3;
@@ -169,6 +182,25 @@ export interface PulseBucketItem {
   detail?: string;
 }
 
+// One SVG path per color instead of a pair of DOM nodes per bucket.
+const DensePulseBars = React.memo(function DensePulseBars({
+  buckets, maxV, mode,
+}: { buckets: PulseBucketItem[]; maxV: number; mode: string }) {
+  const paths = ["", "", ""];
+  buckets.forEach((bucket, i) => {
+    const v = Math.max(0, bucket.value);
+    if (v === 0 && !bucket.count) return;
+    const y = v > 0 ? 100 - Math.max(12, Math.sqrt(v / maxV) * 100) : 92;
+    paths[v === 0 ? 2 : bucket.hasAnomaly ? 1 : 0] += `M${i + 0.5} 100V${y.toFixed(2)}`;
+  });
+  const color = mode === "cost" ? "#f59e0b" : mode === "dur" ? "#38bdf8" : "#3b82f6";
+  return <g fill="none" strokeWidth={0.92}>
+    <path d={paths[0]} stroke={color} />
+    <path d={paths[1]} stroke="#ef4444" />
+    <path d={paths[2]} stroke="#64748b" />
+  </g>;
+});
+
 /**
  * Langfuse v4-inspired `Pulse` Outlier Strip:
  * - Uses square-root height scaling (sqrt(v / maxV)) so baseline load remains legible while spikes stand out
@@ -202,9 +234,8 @@ export function PulseOutlierStrip({
   const [dragCur, setDragCur] = useState<number | null>(null);
   const [localHover, setLocalHover] = useState<number | null>(null);
 
+  const maxV = useMemo(() => buckets?.reduce((max, b) => Math.max(max, b.value), 1e-9), [buckets]);
   if (!buckets || buckets.length < 2) return null;
-
-  const maxV = Math.max(1e-9, ...buckets.map((b) => Math.max(0, b.value)));
   const activeRange: [number, number] | null =
     dragStart !== null && dragCur !== null
       ? [Math.min(dragStart, dragCur), Math.max(dragStart, dragCur)]
@@ -267,7 +298,33 @@ export function PulseOutlierStrip({
         role="region"
         aria-label={modeLabel || "异常脉冲条"}
       >
-        {buckets.map((b, i) => {
+        {buckets.length > 128 ? (
+          <svg
+            viewBox={`0 0 ${buckets.length} 100`}
+            preserveAspectRatio="none"
+            style={{ width: "100%", height: "100%", cursor: "crosshair" }}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              const i = columnIndex(e, buckets.length);
+              setDragStart(i);
+              setDragCur(i);
+            }}
+            onMouseMove={(e) => {
+              const i = columnIndex(e, buckets.length);
+              if (i === localHover) return;
+              setLocalHover(i);
+              onHoverIndex?.(i);
+              if (dragStart !== null) setDragCur(i);
+            }}
+          >
+            <DensePulseBars buckets={buckets} maxV={maxV} mode={activeMode} />
+            {activeRange && <g fill="var(--bg-2)" opacity={0.76}>
+              <rect width={activeRange[0]} height={100} />
+              <rect x={activeRange[1] + 1} width={Math.max(0, buckets.length - activeRange[1] - 1)} height={100} />
+            </g>}
+            {effHover !== null && <rect x={effHover} width={Math.max(1, buckets.length / 600)} height={100} fill="white" opacity={0.6} />}
+          </svg>
+        ) : buckets.map((b, i) => {
           const v = Math.max(0, b.value);
           const sqrtPct = v > 0 ? Math.sqrt(v / maxV) * 100 : 0;
           const inSel =
@@ -407,6 +464,14 @@ function selectNonCollidingAxisTicks(
   getSubtitle?: (i: number) => string | undefined,
 ): PlacedAxisTick[] {
   if (count <= 0) return [];
+  // Only labels are thinned. Preserve source indices and both end points.
+  if (count > 256) {
+    const index = (i: number) => Math.round(i * (count - 1) / 255);
+    return selectNonCollidingAxisTicks(
+      256, (i) => getRawLabel(index(i)), (i) => xAt(index(i)), plotW, maxTicks,
+      getSubtitle ? (i) => getSubtitle(index(i)) : undefined,
+    ).map((tick) => ({ ...tick, idx: index(tick.idx) }));
+  }
   if (count === 1) {
     const label = shortAxisLabel(getRawLabel(0), 0, 18);
     return [makePlacedAxisTick(0, xAt(0), "middle", label)];
@@ -621,18 +686,18 @@ export function MultiSeriesLineChart({
       )
     : [];
 
-  const min1 = Math.min(0, ...y1Vals);
+  const min1 = minimum(y1Vals, 0);
   const rawMax1 = Math.max(
     min1 + 1e-6,
-    ...y1Vals,
+    maximum(y1Vals),
     percentiles ? percentiles.p90 : 0,
-    !dualAxis ? Math.max(0, ...y2Vals) : 0,
+    !dualAxis ? maximum(y2Vals, 0) : 0,
   );
   const max1 = min1 + (rawMax1 - min1) * 1.13;
 
-  const min2 = hasSecondary && dualAxis ? Math.min(0, ...y2Vals) : min1;
+  const min2 = hasSecondary && dualAxis ? minimum(y2Vals, 0) : min1;
   const rawMax2 =
-    hasSecondary && dualAxis ? Math.max(min2 + 1e-6, ...y2Vals) : max1;
+    hasSecondary && dualAxis ? maximum(y2Vals, min2 + 1e-6) : max1;
   const max2 =
     hasSecondary && dualAxis ? min2 + (rawMax2 - min2) * 1.13 : max1;
 
@@ -1309,12 +1374,47 @@ export function MultiSeriesLineChart({
   );
 }
 
-/**
- * Synchronized multi-turn Token Stacked Bar + High-Contrast Compaction Pill/Flag + Optional CHR% Overlay Line.
- */
+// Keep every turn, including errors and compactions. In dense mode one path
+// per series is sufficient and mouse movement only updates the cursor.
+const DenseTurnBars = React.memo(function DenseTurnBars({
+  turns, maximum, step, height, compactions, chr,
+}: {
+  turns: TurnStat[]; maximum: number; step: number; height: number;
+  compactions: Set<number>; chr: (number | null)[] | null;
+}) {
+  const paths = ["", "", "", ""];
+  let errors = "";
+  let boundaries = "";
+  let hits = "";
+  turns.forEach((turn, i) => {
+    const x = i + 0.5;
+    let y = height;
+    const values = [turn.cache_read, turn.cache_write, turn.input_tokens, turn.output_tokens];
+    for (let k = 0; k < 4; k++) {
+      if (values[k] <= 0) continue;
+      const next = y - height * values[k] / maximum;
+      paths[k] += `M${x} ${y.toFixed(2)}V${next.toFixed(2)}`;
+      y = next;
+    }
+    if (turn.errors > 0) errors += `M${x} ${Math.max(0, y - 5).toFixed(2)}v4`;
+    if (compactions.has(turn.turn)) boundaries += `M${x} 0V${height}`;
+    const rate = chr?.[i];
+    if (rate != null) {
+      hits += `${hits ? "L" : "M"}${x} ${(height * (1 - rate / 100)).toFixed(2)}`;
+    }
+  });
+  return <g transform={`scale(${step} 1)`} fill="none" pointerEvents="none">
+    {["#10b981", "#f59e0b", "#3b82f6", "#38bdf8"].map((color, i) =>
+      <path key={color} stroke={color} strokeWidth={0.9} d={paths[i]} />)}
+    <path d={hits} stroke="#fde047" vectorEffect="non-scaling-stroke" strokeWidth={1.5} />
+    <path d={boundaries} stroke="#67e8f9" vectorEffect="non-scaling-stroke" strokeDasharray="3 3" />
+    <path d={errors} stroke="#ef4444" vectorEffect="non-scaling-stroke" strokeWidth={2} />
+  </g>;
+});
+
 export function TurnTimelineChart({
   turns,
-  compactionTurns = [],
+  compactionTurns,
   showChrOverlay = true,
   onSelectTurn,
 }: {
@@ -1345,6 +1445,9 @@ export function TurnTimelineChart({
     [chrByTurn],
   );
 
+  const maxTok = useMemo(() => turns?.reduce((max, t) =>
+    Math.max(max, t.input_tokens + t.cache_write + t.cache_read + t.output_tokens), 1), [turns]);
+
   if (!turns || turns.length === 0) {
     return (
       <div className="card" style={{ color: "var(--fg-secondary)" }}>
@@ -1353,15 +1456,9 @@ export function TurnTimelineChart({
     );
   }
 
-  const maxTok = Math.max(
-    1,
-    ...turns.map(
-      (t) => t.input_tokens + t.cache_write + t.cache_read + t.output_tokens,
-    ),
-  );
-
+  const dense = turns.length > 256;
   const showChr = chrVisible && hasChrSeries;
-  const hasCompAny = turns.some((t) => compSet.has(t.turn));
+  const hasCompAny = compSet.size > 0;
 
   const W = 880;
   const H = 236;
@@ -1384,7 +1481,7 @@ export function TurnTimelineChart({
     14,
   );
 
-  const chrPts = showChr
+  const chrPts = showChr && !dense
     ? chrByTurn
         .map((val, i) =>
           val !== null
@@ -1419,7 +1516,7 @@ export function TurnTimelineChart({
   let lastFlagRow = 0;
   const pillW = 34;
   const pillH = 15;
-  turns.forEach((t, i) => {
+  if (hasCompAny && (!dense || compSet.size <= 32)) turns.forEach((t, i) => {
     if (!compSet.has(t.turn)) return;
     const cx = barCenterAt(i);
     const pillX = Math.max(
@@ -1482,7 +1579,7 @@ export function TurnTimelineChart({
             />
             报错
           </span>
-          {(compactionTurns.length > 0 || hasCompAny) && (
+          {(compSet.size > 0 || hasCompAny) && (
             <span className="chart-legend-item">
               <span
                 style={{
@@ -1576,7 +1673,16 @@ export function TurnTimelineChart({
           })}
 
           {/* Column backdrops + stacked Token bars */}
-          {turns.map((t, i) => {
+          {dense ? (
+            <g transform={`translate(${padL} ${padT})`}>
+              <DenseTurnBars turns={turns} maximum={maxTok} step={barStep}
+                height={plotH} compactions={compSet} chr={showChr ? chrByTurn : null} />
+              {hovered && hoverIdx !== null && (
+                <line x1={(hoverIdx + 0.5) * barStep} x2={(hoverIdx + 0.5) * barStep}
+                  y2={plotH} stroke="#fff" strokeOpacity={0.65} />
+              )}
+            </g>
+          ) : turns.map((t, i) => {
             const x = padL + i * barStep + (barStep - barW) / 2;
             const hCr = (t.cache_read / maxTok) * plotH;
             const hCw = (t.cache_write / maxTok) * plotH;
@@ -1761,21 +1867,14 @@ export function TurnTimelineChart({
             </text>
           ))}
 
-          {/* Full-column pointer hit targets */}
-          {turns.map((t, i) => (
-            <rect
-              key={`hit-${t.turn}-${i}`}
-              x={padL + i * barStep}
-              y={0}
-              width={barStep}
-              height={H}
-              fill="transparent"
-              style={{ cursor: onSelectTurn ? "pointer" : "default" }}
-              onMouseEnter={() => setHoverIdx(i)}
-              onMouseLeave={() => setHoverIdx(null)}
-              onClick={() => onSelectTurn?.(t.turn)}
-            />
-          ))}
+          <rect
+            x={padL} y={0} width={plotW} height={H}
+            fill="transparent"
+            style={{ cursor: onSelectTurn ? "pointer" : "default" }}
+            onMouseMove={(e) => setHoverIdx(columnIndex(e, turns.length))}
+            onMouseLeave={() => setHoverIdx(null)}
+            onClick={(e) => onSelectTurn?.(turns[columnIndex(e, turns.length)].turn)}
+          />
         </svg>
 
         {hovered && (
@@ -1957,7 +2056,7 @@ const CORR_AXES: {
     key: "cost",
     label: "成本 ($)",
     shortLabel: "成本",
-    get: (e) => e.report.cost,
+    get: (e) => e.metering_badge.kind === "unmetered" ? null : e.raw_values.cost,
   },
   {
     key: "chr",
@@ -2026,10 +2125,6 @@ export function CorrelationMatrixChart({
     for (const a of CORR_AXES) {
       res[a.key] = {};
       for (const b of CORR_AXES) {
-        if (a.key === b.key) {
-          res[a.key][b.key] = 1;
-          continue;
-        }
         const xs: number[] = [];
         const ys: number[] = [];
         for (const s of sessions) {
@@ -2093,7 +2188,7 @@ export function CorrelationMatrixChart({
           tokens: totTok,
           anomaly: hasAnom,
           label: s.report.meta.title || `#${idx + 1}`,
-          sub: `$${s.report.cost.toFixed(2)}  净增 ${s.report.net_loc ?? 0} 行`,
+          sub: `${meteredText(s, "cost")}  净增 ${netLinesText(s)}`,
         });
       }
     });
@@ -2310,8 +2405,8 @@ export function BubbleScatterChart({
 
   const xs = points.map((p) => (Number.isFinite(p.x) ? p.x : 0));
   const ys = points.map((p) => (Number.isFinite(p.y) ? p.y : 0));
-  const rawMinX = Math.min(...xs);
-  const rawMaxX = Math.max(...xs);
+  const rawMinX = minimum(xs);
+  const rawMaxX = maximum(xs);
   const spanX =
     rawMaxX === rawMinX
       ? Math.max(1, Math.abs(rawMaxX) * 0.25)
@@ -2319,8 +2414,8 @@ export function BubbleScatterChart({
   const minX = rawMinX - spanX * 0.18;
   const maxX = rawMaxX + spanX * 0.2;
 
-  const rawMinY = Math.min(...ys);
-  const rawMaxY = Math.max(...ys);
+  const rawMinY = minimum(ys);
+  const rawMaxY = maximum(ys);
   const spanY =
     rawMaxY === rawMinY
       ? Math.max(1, Math.abs(rawMaxY) * 0.25)
@@ -2338,9 +2433,9 @@ export function BubbleScatterChart({
     (p) => typeof p.tokens === "number" && p.tokens > 0,
   );
   const maxTokenVal = hasTokenField
-    ? Math.max(1, ...points.map((p) => Math.max(0, p.tokens ?? 0)))
+    ? points.reduce((m, p) => Math.max(m, p.tokens ?? 0), 1)
     : 1;
-  const maxRawSize = Math.max(0, ...points.map((p) => p.size ?? 0));
+  const maxRawSize = points.reduce((m, p) => Math.max(m, p.size ?? 0), 0);
   const sizeIsVolume = !hasTokenField && maxRawSize > 32;
   const hasAnyAnomaly = points.some((p) => Boolean(p.anomaly || p.hasAnomaly));
 

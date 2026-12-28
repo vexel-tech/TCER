@@ -2453,7 +2453,7 @@ export function WeeklyView({
       };
     });
 
-    const maxScore = Math.max(1, ...list.map((x) => x.activityScore));
+    const maxScore = list.reduce((max, x) => Math.max(max, x.activityScore), 1);
     return list.map((x) => ({
       ...x,
       heightPct: (x.activityScore / maxScore) * 100,

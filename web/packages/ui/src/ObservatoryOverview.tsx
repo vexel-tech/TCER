@@ -16,6 +16,7 @@ import {
   shortenModelId,
 } from "./BrandIcons";
 import { MetricGrid, buildMetricLookup } from "./MetricGrid";
+import { meteredText, netLinesText } from "./summaryValues";
 import {
   MiniSparkline,
   MultiSeriesLineChart,
@@ -447,7 +448,7 @@ export function ObservatoryOverview({
           );
         if (!hasMod) return false;
       }
-      if (tailOnly && r.cost < p90CostThreshold) return false;
+      if (tailOnly && (item.env.metering_badge.kind === "unmetered" || r.cost < p90CostThreshold)) return false;
       return true;
     });
   }, [
@@ -731,7 +732,7 @@ export function ObservatoryOverview({
       const r = env.report;
       const u2 = r.usage;
       cost += r.cost;
-      costVals.push(r.cost);
+      if (env.metering_badge.kind !== "unmetered") costVals.push(r.cost);
       if (r.tcer !== null && Number.isFinite(r.tcer)) tcerVals.push(r.tcer);
       if (r.chr !== null && Number.isFinite(r.chr)) chrVals.push(r.chr * 100);
       uncached += env.economics?.uncached_cost_usd ?? r.cost;
@@ -785,6 +786,8 @@ export function ObservatoryOverview({
         : null;
     return {
       count: filteredChronoSessions.length,
+      meteredCount: costVals.length,
+      lowerBound: filteredChronoSessions.some(({ env }) => env.metering_badge.kind !== "exact"),
       cost,
       uncached,
       savings,
@@ -945,15 +948,10 @@ export function ObservatoryOverview({
   // Sparkline data
   const sparkData = useMemo(() => {
     if (isAggregate) {
+      const metered = filteredChronoSessions.filter(({ env }) => env.metering_badge.kind !== "unmetered");
       return {
-        cost: filteredChronoSessions.map((x) => x.env.report.cost),
-        tokens: filteredChronoSessions.map(
-          (x) =>
-            x.env.report.usage.input_tokens +
-            x.env.report.usage.cache_creation_input_tokens +
-            x.env.report.usage.cache_read_input_tokens +
-            x.env.report.usage.output_tokens,
-        ),
+        cost: metered.map((x) => x.env.report.cost),
+        tokens: metered.map((x) => x.env.raw_values.total_tokens).filter((v): v is number => v != null),
         tcer: filteredChronoSessions
           .map((x) => x.env.report.tcer)
           .filter((v): v is number => v !== null && Number.isFinite(v)),
@@ -965,7 +963,8 @@ export function ObservatoryOverview({
         const t = u.turn_stats[i];
         return t.input_tokens + t.cache_write + t.cache_read + t.output_tokens;
       }),
-      tcer: visibleTurnIndices.map((i) => u.turn_stats[i].output_tokens),
+      // Output tokens are not an efficiency measurement.
+      tcer: [],
     };
   }, [
     isAggregate,
@@ -991,7 +990,7 @@ export function ObservatoryOverview({
         label: "计费成本",
         color: "#f59e0b",
         fmt: fmtUsd,
-        extract: (e) => e.report.cost,
+        extract: (e) => e.metering_badge.kind === "unmetered" ? null : e.raw_values.cost,
       },
       net_loc: {
         label: "代码净增",
@@ -1017,7 +1016,8 @@ export function ObservatoryOverview({
         label: "缓存净省",
         color: "#22c55e",
         fmt: fmtUsd,
-        extract: (e) => e.economics?.cache_net_savings_usd ?? 0,
+        extract: (e) => e.metering_badge.kind === "unmetered"
+          ? null : e.economics?.cache_net_savings_usd ?? null,
       },
       churn: {
         label: "自返工率",
@@ -1101,7 +1101,7 @@ export function ObservatoryOverview({
                   ? "error"
                   : null,
               extraLines: [
-                `单次 ${fmtUsd(r.cost)}  净增 ${(r.net_loc ?? 0) >= 0 ? "+" : ""}${r.net_loc ?? 0} 行`,
+                `单次 ${meteredText(item.env, "cost")}  净增 ${netLinesText(item.env)}`,
               ],
             };
           },
@@ -1152,6 +1152,7 @@ export function ObservatoryOverview({
       if (projSlice === "daily") {
         const byDay = new Map<string, typeof filteredChronoSessions>();
         for (const item of filteredChronoSessions) {
+          if (!Number.isFinite(mm.extract(item.env))) continue;
           const dk = fmtDayKey(
             item.env.report.usage.ended_at ?? item.env.report.usage.started_at,
           );
@@ -1225,7 +1226,11 @@ export function ObservatoryOverview({
           return {
             xLabel: day.slice(5),
             title: day,
-            subtitle: `${items.length} 个会话  总成本 ${fmtUsd(dayCost)}`,
+            subtitle: `${items.length} 个会话  总成本 ${
+              items.every(({ env }) => env.metering_badge.kind === "unmetered")
+                ? "不适用"
+                : (items.some(({ env }) => env.metering_badge.kind !== "exact") ? "≥ " : "") + fmtUsd(dayCost)
+            }`,
             y1: yVal,
           };
         });
@@ -1277,7 +1282,7 @@ export function ObservatoryOverview({
           pointColor: seg.color,
           segmentLabel: seg.label,
           extraLines: [
-            `成本 ${fmtUsd(r.cost)}  净增 ${r.net_loc ?? 0} 行`,
+            `成本 ${meteredText(item.env, "cost")}  净增 ${netLinesText(item.env)}`,
           ],
         };
       });
@@ -1373,7 +1378,10 @@ export function ObservatoryOverview({
         .map((pos) => visibleTurnIndices[pos])
         .filter((v): v is number => v !== undefined);
       if (mapped.length > 0) {
-        setSessPulseRange([Math.min(...mapped), Math.max(...mapped)]);
+        setSessPulseRange([
+          mapped.reduce((lo, v) => Math.min(lo, v)),
+          mapped.reduce((hi, v) => Math.max(hi, v)),
+        ]);
       }
     };
 
@@ -1649,20 +1657,12 @@ export function ObservatoryOverview({
   // Project Session Workbench Table Rows (sorted over filteredChronoSessions)
   const tableSessions = useMemo(() => {
     const items = [...filteredChronoSessions];
-    const maxTok = Math.max(
-      1,
-      ...items.map(
-        (x) =>
-          x.env.report.usage.input_tokens +
-          x.env.report.usage.cache_creation_input_tokens +
-          x.env.report.usage.cache_read_input_tokens +
-          x.env.report.usage.output_tokens,
-      ),
-    );
-    const maxCost = Math.max(
-      1e-6,
-      ...items.map((x) => Math.max(0, x.env.report.cost)),
-    );
+    const maxTok = items.reduce((max, { env }) => {
+      const usage = env.report.usage;
+      return Math.max(max, usage.input_tokens + usage.cache_creation_input_tokens +
+        usage.cache_read_input_tokens + usage.output_tokens);
+    }, 1);
+    const maxCost = items.reduce((max, x) => Math.max(max, x.env.report.cost), 1e-6);
 
     items.sort((a, b) => {
       if (listSort === "cost") return b.env.report.cost - a.env.report.cost;
@@ -1762,21 +1762,15 @@ export function ObservatoryOverview({
       const prev = locMap.get(tIdx) ?? [0, 0];
       locMap.set(tIdx, [prev[0] + add, prev[1] + del]);
     }
-    const maxTurnTok = Math.max(
-      1,
-      ...u.turn_stats.map(
-        (t) => t.input_tokens + t.cache_write + t.cache_read + t.output_tokens,
-      ),
-    );
+    const maxTurnTok = u.turn_stats.reduce((max, t) =>
+      Math.max(max, t.input_tokens + t.cache_write + t.cache_read + t.output_tokens), 1);
     const durQs = calcQuantiles(
       u.turn_stats
         .map((t) => (t.duration_ms ? t.duration_ms / 1000 : 0))
         .filter((v) => v > 0),
     );
-    const maxDurS = Math.max(
-      1,
-      ...u.turn_stats.map((t) => (t.duration_ms ? t.duration_ms / 1000 : 0)),
-    );
+    const maxDurS = u.turn_stats.reduce((max, t) =>
+      Math.max(max, (t.duration_ms ?? 0) / 1000), 1);
 
     return visibleTurnIndices.map((idx) => {
       const t = u.turn_stats[idx];
@@ -1874,19 +1868,17 @@ export function ObservatoryOverview({
     : activeEnvelope.insights;
 
   // Context numbers for Layer 1 Hero KPI Strip
-  const kpiCostVal =
-    isAggregate && hasActiveProjFilter
-      ? fmtUsd(sliceSummary.cost)
-      : (dv.cost ?? "-");
-  const kpiTokVal =
-    isAggregate && hasActiveProjFilter
-      ? compactTelemetryNum(sliceSummary.tok)
-      : compactTelemetryNum(
-          (u.input_tokens || 0) +
-            (u.cache_creation_input_tokens || 0) +
-            (u.cache_read_input_tokens || 0) +
-            (u.output_tokens || 0),
-        );
+  const filtered = isAggregate && hasActiveProjFilter;
+  const unmetered = filtered
+    ? sliceSummary.meteredCount === 0
+    : activeEnvelope.metering_badge.kind === "unmetered";
+  const slicePrefix = sliceSummary.lowerBound ? "≥ " : "";
+  const kpiCostVal = filtered
+    ? unmetered ? "不适用" : slicePrefix + fmtUsd(sliceSummary.cost)
+    : meteredText(activeEnvelope, "cost");
+  const kpiTokVal = filtered
+    ? unmetered ? "不适用" : slicePrefix + compactTelemetryNum(sliceSummary.tok)
+    : meteredText(activeEnvelope, "total_tokens");
   const kpiNetVal =
     isAggregate && hasActiveProjFilter
       ? sliceSummary.hasLoc
@@ -2003,7 +1995,7 @@ export function ObservatoryOverview({
               </div>
 
               <span className="tcer-num cohort-stat metric-val-cost">
-                {fmtUsd(c.p50_cost)}
+                {c.p50_cost === null ? "不适用" : fmtUsd(c.p50_cost)}
               </span>
 
               <span className="tcer-num cohort-stat metric-val-compound">
@@ -2507,10 +2499,10 @@ export function ObservatoryOverview({
         {/* Card 2: Helicone Cache Net Savings & Token Volume */}
         <div
           className="obs-kpi-tile"
-          title={`无缓存按标准输入价计费需 ${fmtUsd(effUncached)}，实际含缓存读写溢价后计费 ${cleanText(kpiCostVal)}，缓存净${effSavings >= 0 ? "省" : "增"} ${fmtUsd(Math.abs(effSavings))}`}
+          title={unmetered ? "缺少可计价用量，无法计算缓存节省" : `无缓存按标准输入价计费需 ${fmtUsd(effUncached)}，实际含缓存读写溢价后计费 ${cleanText(kpiCostVal)}，缓存净${effSavings >= 0 ? "省" : "增"} ${fmtUsd(Math.abs(effSavings))}`}
         >
           <div className="obs-kpi-head">
-            <span>缓存经济</span>
+            <span>总 Token 与缓存</span>
             {Math.abs(effSavings) >= 0.001 ? (
               <span
                 className={`obs-kpi-pill tcer-num ${
@@ -2553,7 +2545,7 @@ export function ObservatoryOverview({
                   : `增支 ${Math.abs(effSavingsPct).toFixed(0)}%`}
               </span>
             ) : (
-              chrDist && <span>P50 {chrDist.p50.toFixed(0)}%</span>
+              isAggregate && chrDist && <span>P50 {chrDist.p50.toFixed(0)}%</span>
             )}
           </div>
         </div>
@@ -2683,7 +2675,7 @@ export function ObservatoryOverview({
                 cleanText(kpiTcerVal)
               )}
             </span>
-            <MiniSparkline values={sparkData.tcer} color="#eab308" />
+            {isAggregate && <MiniSparkline values={sparkData.tcer} color="#eab308" />}
           </div>
           <div className="obs-kpi-foot tcer-num">
             {isAggregate && tcerDist ? (
@@ -3809,6 +3801,7 @@ export function ObservatoryOverview({
                         const isPickA = compareIdxA === origIdx;
                         const isPickB = compareIdxB === origIdx;
                         const isP90 =
+                          env.metering_badge.kind !== "unmetered" &&
                           tableSessions.length >= 4 &&
                           r.cost >= p90CostThreshold;
                         const net = r.net_loc ?? 0;
@@ -3909,7 +3902,7 @@ export function ObservatoryOverview({
                                     label: "复制会话指标摘要",
                                     onSelect: () =>
                                       copyToClipboardToast(
-                                        `${title} — 成本 ${fmtUsd(r.cost)} / 净增 ${net} 行 / TCER ${r.tcer !== null ? Math.round(r.tcer) : "-"}`,
+                                        `${title} — 成本 ${meteredText(env, "cost")} / 净增 ${netLinesText(env)} / TCER ${env.display_values.tcer}`,
                                         "已复制会话指标摘要",
                                       ),
                                   },
@@ -3957,7 +3950,7 @@ export function ObservatoryOverview({
                             <td>
                               <div
                                 className="mini-waterfall-cell"
-                                title={`总计 ${compactTelemetryNum(totalTok)} (缓存读 ${crPct.toFixed(0)}% / 缓存写 ${cwPct.toFixed(0)}% / 输入 ${inPct.toFixed(0)}% / 输出 ${outPct.toFixed(0)}%)`}
+                                title={totalTok ? `总计 ${meteredText(env, "total_tokens")} (缓存读 ${crPct.toFixed(0)}% / 缓存写 ${cwPct.toFixed(0)}% / 输入 ${inPct.toFixed(0)}% / 输出 ${outPct.toFixed(0)}%)` : meteredText(env, "total_tokens")}
                               >
                                 <div
                                   className="mini-waterfall-bar"
@@ -4012,11 +4005,7 @@ export function ObservatoryOverview({
                                         : "var(--fg-muted)",
                                 }}
                               >
-                                {net > 0
-                                  ? `+${compactTelemetryNum(net)}`
-                                  : net === 0
-                                    ? "0"
-                                    : compactTelemetryNum(net)}
+                                {netLinesText(env, false)}
                               </span>
                               {r.churn_ratio !== null &&
                                 r.churn_ratio >= 0.25 && (
@@ -4050,9 +4039,7 @@ export function ObservatoryOverview({
                             </td>
 
                             <td className="num metric-val-compound">
-                              {r.tcer !== null
-                                ? compactTelemetryNum(Math.round(r.tcer))
-                                : "-"}
+                              {env.display_values.tcer ?? "-"}
                             </td>
 
                             <td className="num">
@@ -4072,7 +4059,7 @@ export function ObservatoryOverview({
                                   <div
                                     className="share-bar-fill"
                                     style={{
-                                      width: `${Math.max(4, costWidthPct)}%`,
+                                      width: `${costWidthPct > 0 ? Math.max(4, costWidthPct) : 0}%`,
                                       background: isP90 ? "#ef4444" : "#f59e0b",
                                     }}
                                   />
@@ -4081,7 +4068,7 @@ export function ObservatoryOverview({
                                   className="metric-val-cost"
                                   style={{ fontWeight: 600, minWidth: 48 }}
                                 >
-                                  {fmtUsd(r.cost)}
+                                  {meteredText(env, "cost")}
                                 </span>
                               </div>
                             </td>
@@ -5090,7 +5077,7 @@ export function ObservatoryOverview({
           const curveA = buildCurve(envA);
           const curveB = buildCurve(envB);
           const maxTurns = Math.max(2, curveA.length, curveB.length);
-          const maxY = Math.max(1e-6, ...curveA, ...curveB);
+          const maxY = curveB.reduce((max, v) => Math.max(max, v), curveA.reduce((max, v) => Math.max(max, v), 1e-6));
           const svgW = 620;
           const svgH = 148;
           const padX = 16;

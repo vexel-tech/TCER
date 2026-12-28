@@ -20,9 +20,8 @@ tauri-build = { version = "2.0", features = [] }
 tcer-core = { path = "../tcer-core" }
 axum.workspace = true
 chrono.workspace = true
-once_cell.workspace = true
 rayon.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
 tauri = { version = "2.2", features = [] }

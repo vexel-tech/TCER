@@ -83,7 +83,7 @@ pub fn parse_json_col(val: rusqlite::types::ValueRef<'_>) -> Value {
             if bytes.is_empty() {
                 json!({})
             } else {
-                serde_json::from_slice(bytes).unwrap_or_else(|_| json!({}))
+                crate::readers::parse_json_line_lossy(bytes).unwrap_or_else(|| json!({}))
             }
         }
         _ => json!({}),
@@ -443,7 +443,7 @@ pub fn read_session_meta(db_path: &Path, thread_id: &str) -> Option<SessionMeta>
     })
 }
 
-fn parse_native_ref(
+pub(crate) fn parse_native_ref(
     obj: &Value,
     kind: &str,
     provider_instance_id: Option<&str>,
@@ -875,7 +875,7 @@ fn orchestration_info_uncached(db_path: &Path, thread_id: &str) -> Orchestration
 
 fn map_t3_tool(lower: &str) -> Option<&'static str> {
     match lower {
-        "read" | "read_terminal" | "view" => Some("Read"),
+        "read" | "read_terminal" | "view" | "view_image" => Some("Read"),
         "edit" | "multiedit" | "multi_edit" => Some("Edit"),
         "write" => Some("Write"),
         "notebookedit" | "notebook_edit" => Some("NotebookEdit"),
@@ -1003,6 +1003,7 @@ pub fn canonical_tool(item_type: &str, payload: &Value) -> String {
     match item_type {
         "command_execution" => "Bash".to_string(),
         "file_change" => "Edit".to_string(),
+        "web_search" => "WebSearch".to_string(),
         "todo_list" => "TodoWrite".to_string(),
         _ => String::new(),
     }
@@ -1136,25 +1137,6 @@ pub fn aggregate_single(
         }
     }
 
-    let mut items: Vec<(String, String, String, Value)> = Vec::new();
-    if has_table_cached(db_path, &con, T3_ITEMS) {
-        if let Ok(mut stmt) = con.prepare(&format!(
-            "select type, status, provider_turn_id, cast(payload_json as blob) \
-             from {T3_ITEMS} where thread_id = ?1 order by ordinal"
-        )) {
-            if let Ok(rows) = stmt.query_map(params![thread_id], |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    parse_json_col(row.get_ref(3)?),
-                ))
-            }) {
-                items.extend(rows.flatten());
-            }
-        }
-    }
-
     let srow: Option<(Option<String>, Value)> = if has_table_cached(db_path, &con, T3_PSESSIONS) {
         con.query_row(
             &format!(
@@ -1173,7 +1155,6 @@ pub fn aggregate_single(
     } else {
         None
     };
-    drop(con);
 
     let mut u = TokenUsage::default();
     let sel_model = t_payload
@@ -1201,33 +1182,19 @@ pub fn aggregate_single(
         }
     }
 
-    let mut gen_ms_of: HashMap<String, i64> = HashMap::new();
-    for (itype, _status, pturn_col, o) in &items {
-        if itype != "assistant_message" && itype != "reasoning" {
-            continue;
-        }
-        let s = ts_opt(o.get("startedAt"));
-        let e = ts_opt(o.get("completedAt"));
-        let pid = if !pturn_col.is_empty() {
-            pturn_col.as_str()
-        } else {
-            o.get("providerTurnId").and_then(|v| v.as_str()).unwrap_or("")
-        };
-        if !pid.is_empty() {
-            if let (Some(sv), Some(ev)) = (s, e) {
-                if ev > sv {
-                    *gen_ms_of.entry(pid.to_string()).or_insert(0) += ev - sv;
-                }
-            }
-        }
+    let mut gen_ms_of = HashMap::new();
+    if has_table_cached(db_path, &con, T3_ITEMS) {
+        let turn_of = ptrows.iter().enumerate()
+            .map(|(i, (id, ..))| (id.as_str(), i as i64))
+            .collect();
+        scan_usage_items(&con, thread_id, legacy_user_messages, &turn_of, &mut gen_ms_of, &mut u)?;
     }
+    drop(con);
 
-    let mut turn_of: HashMap<String, i64> = HashMap::new();
     let mut turn_no = -1i64;
     for (pid, started_at, completed_at, p) in &ptrows {
         let usage = p.get("turnTokenUsage").filter(|v| v.is_object());
         turn_no += 1;
-        turn_of.insert(pid.clone(), turn_no);
         let tm = turn_model(usage, p, &model);
         if !tm.is_empty() {
             u.models.insert(tm.clone());
@@ -1289,7 +1256,35 @@ pub fn aggregate_single(
         });
     }
 
-    for (itype, status_col, pturn_col, o) in &items {
+    Some(u)
+}
+
+// Stream projected items in ordinal order. Command output and image payloads
+// can dwarf the metering records and must not be kept for the entire thread.
+fn scan_usage_items(
+    con: &Connection,
+    thread_id: &str,
+    legacy_user_messages: bool,
+    turn_of: &HashMap<&str, i64>,
+    gen_ms_of: &mut HashMap<String, i64>,
+    u: &mut TokenUsage,
+) -> Option<()> {
+    let mut stmt = con.prepare(&format!(
+        "select type, status, provider_turn_id, cast(payload_json as blob) \
+         from {T3_ITEMS} where thread_id = ?1 order by ordinal"
+    )).ok()?;
+    let rows = stmt.query_map(params![thread_id], |row| {
+        Ok((
+            row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+            row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            parse_json_col(row.get_ref(3)?),
+        ))
+    }).ok()?;
+    for row in rows {
+        let (itype, status_col, pturn_col, payload) = row.ok()?;
+        let itype = itype.as_str();
+        let o = &payload;
         if is_skip_item_type(itype) {
             continue;
         }
@@ -1304,6 +1299,13 @@ pub fn aggregate_single(
             o.get("providerTurnId").and_then(|v| v.as_str()).unwrap_or("")
         };
         let turn = turn_of.get(pturn).copied().unwrap_or(0);
+        if !pturn.is_empty() && matches!(itype, "assistant_message" | "reasoning") {
+            if let (Some(start), Some(end)) = (ts_opt(o.get("startedAt")), ts_opt(o.get("completedAt"))) {
+                if end > start {
+                    *gen_ms_of.entry(pturn.to_owned()).or_default() += end - start;
+                }
+            }
+        }
 
         if itype == "user_message" {
             let text = o.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -1322,6 +1324,27 @@ pub fn aggregate_single(
         }
         if itype == "reasoning" {
             u.thinking_count += 1;
+            continue;
+        }
+        if itype == "compaction" {
+            u.compaction_event_count += 1;
+            if status == "completed" {
+                u.compaction_count += 1;
+                if let Some(&idx) = turn_of.get(pturn).filter(|_| !pturn.is_empty()) {
+                    u.compaction_turns.push(idx);
+                }
+                if let Some(before) = o.get("beforeTokenCount").and_then(Value::as_i64) {
+                    u.compaction_pre_tokens_max = u.compaction_pre_tokens_max.max(before);
+                    if let Some(after) = o.get("afterTokenCount").and_then(Value::as_i64) {
+                        if after >= 0 && before > after {
+                            u.compaction_discarded_tokens += before - after;
+                        }
+                    }
+                }
+                if let (Some(s), Some(e)) = (ts_opt(o.get("startedAt")), ts_opt(o.get("completedAt"))) {
+                    u.compaction_duration_ms_total += (e - s).max(0);
+                }
+            }
             continue;
         }
         if itype == "assistant_message" || itype == "plan" {
@@ -1356,7 +1379,7 @@ pub fn aggregate_single(
             }
         }
     }
-    Some(u)
+    Some(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1407,6 +1430,68 @@ pub fn unified_diff_counts(diff: &str) -> (i64, i64) {
         }
     }
     (adds, dels)
+}
+
+/// In a multi-file patch, fileName is only the first affected path. Use the
+/// per-file headers before each hunk, including Git-quoted Windows paths.
+pub(crate) fn file_change_counts(o: &Value) -> Vec<(String, i64, i64)> {
+    let diff = o.get("diffStr").and_then(Value::as_str).unwrap_or("");
+    if diff.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut starts = vec![0];
+    starts.extend(diff.match_indices("\ndiff --git ").map(|(i, _)| i + 1));
+    let multi = starts.len() > 1;
+    starts.push(diff.len());
+    let mut counts = Vec::new();
+    for bounds in starts.windows(2) {
+        let section = &diff[bounds[0]..bounds[1]];
+        let (adds, dels) = unified_diff_counts(section);
+        if adds == 0 && dels == 0 {
+            continue;
+        }
+        let mut path = String::new();
+        if multi {
+            for line in section.lines().take_while(|l| !l.starts_with("@@ ")) {
+                let Some(raw) = line.strip_prefix("+++ ").or_else(|| line.strip_prefix("--- ")) else {
+                    continue;
+                };
+                let raw = raw.split('\t').next().unwrap_or("").trim();
+                if raw == "/dev/null" {
+                    continue;
+                }
+                let decoded = if raw.starts_with('"') {
+                    serde_json::from_str::<String>(raw).unwrap_or_default()
+                } else {
+                    raw.to_owned()
+                };
+                path = decoded.strip_prefix("a/").or_else(|| decoded.strip_prefix("b/"))
+                    .unwrap_or(&decoded).to_owned();
+            }
+        } else {
+            path = item_path(o);
+        }
+        if !path.is_empty() {
+            counts.push((path, adds, dels));
+        }
+    }
+    counts
+}
+
+pub(crate) fn replay_file_change(acc: &mut LocAccumulator, o: &Value) -> bool {
+    let changes = file_change_counts(o);
+    for (path, adds, dels) in &changes {
+        acc.on_tool_use(
+            "Edit",
+            &json!({
+                "file_path": path,
+                "old_string": "x\n".repeat(*dels as usize),
+                "new_string": "x\n".repeat(*adds as usize),
+            }),
+            None,
+        );
+    }
+    !changes.is_empty()
 }
 
 pub fn loc_scan(db_path: &Path, thread_id: &str) -> (SessionLoc, bool) {
@@ -1464,33 +1549,11 @@ pub fn loc_scan_single(db_path: &Path, thread_id: &str) -> (SessionLoc, bool) {
     }) else {
         return (acc.finish(), false);
     };
-    let collected: Vec<(String, Value)> = rows.flatten().collect();
-    drop(stmt);
-    drop(con);
-
-    for (status, o) in collected {
+    for (status, o) in rows.flatten() {
         if !status.eq_ignore_ascii_case("completed") {
             continue;
         }
-        let diff = o.get("diffStr").and_then(|v| v.as_str()).unwrap_or("");
-        let fp = item_path(&o);
-        if diff.trim().is_empty() || fp.is_empty() {
-            continue;
-        }
-        let (adds, dels) = unified_diff_counts(diff);
-        if adds == 0 && dels == 0 {
-            continue;
-        }
-        saw = true;
-        acc.on_tool_use(
-            "Edit",
-            &json!({
-                "file_path": fp,
-                "old_string": "x\n".repeat(dels.max(0) as usize),
-                "new_string": "x\n".repeat(adds.max(0) as usize),
-            }),
-            None,
-        );
+        saw |= replay_file_change(&mut acc, &o);
     }
     (acc.finish(), saw)
 }
@@ -1577,12 +1640,8 @@ pub fn read_conversation(db_path: &Path, thread_id: &str) -> Vec<Value> {
     }) else {
         return Vec::new();
     };
-    let collected: Vec<(String, String, Value)> = rows.flatten().collect();
-    drop(stmt);
-    drop(con);
-
     let mut convo: Vec<Value> = Vec::new();
-    for (itype, status_col, o) in collected {
+    for (itype, status_col, o) in rows.flatten() {
         if is_skip_item_type(&itype) {
             continue;
         }
@@ -1627,6 +1686,12 @@ pub fn read_conversation(db_path: &Path, thread_id: &str) -> Vec<Value> {
                     }
                 }
             }
+            "compaction" => {
+                let status = first_nonempty(&[Some(&status_col), o.get("status").and_then(Value::as_str)]);
+                if status.eq_ignore_ascii_case("completed") {
+                    convo.push(json!({"role": "system", "type": "compaction", "ts": ts}));
+                }
+            }
             "todo_list" => continue,
             _ => {
                 let tool = canonical_tool(&itype, &o);
@@ -1644,6 +1709,7 @@ pub fn read_conversation(db_path: &Path, thread_id: &str) -> Vec<Value> {
                     Some(cid_raw)
                 };
                 let inp_val = match o.get("input") {
+                    None if itype == "web_search" => json!({ "patterns": o.get("patterns") }),
                     Some(v) if v.is_object() => v.clone(),
                     Some(v) if !v.is_null() && v.as_str() != Some("") => json!({ "command": v }),
                     _ => json!({}),

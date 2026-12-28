@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
-const DISK_FORMAT_VERSION: u32 = 1;
+// Invalidate scans that skipped malformed UTF-16 events and T3 item types.
+const DISK_FORMAT_VERSION: u32 = 2;
 const DISK_MAX_BYTES: u64 = 1_500_000_000;
 const MAX_ENTRIES: usize = 256;
 
@@ -294,12 +295,10 @@ where
         extra
     );
 
-    if let Ok(mut guard) = MEM_CACHE.lock() {
-        if let Some(any_arc) = guard.get(&mem_key) {
-            if let Ok(typed) = any_arc.downcast::<T>() {
-                return Ok((*typed).clone());
-            }
-        }
+    // Do not serialize large per-session clones across unrelated Rayon workers.
+    let hit = MEM_CACHE.lock().ok().and_then(|mut g| g.get(&mem_key));
+    if let Some(typed) = hit.and_then(|v| v.downcast::<T>().ok()) {
+        return Ok((*typed).clone());
     }
 
     let mut disk_ctx: Option<(PathBuf, String)> = None;
@@ -307,8 +306,9 @@ where
         if let Some(dir) = disk_dir() {
             let dkey = disk_key(&mem_key);
             if let Some(val) = disk_read::<T>(&dir, &dkey) {
+                let cached = Arc::new(val.clone());
                 if let Ok(mut guard) = MEM_CACHE.lock() {
-                    guard.insert(mem_key, Arc::new(val.clone()));
+                    guard.insert(mem_key, cached);
                 }
                 return Ok(val);
             }
@@ -317,8 +317,9 @@ where
     }
 
     let value = factory()?;
+    let cached = Arc::new(value.clone());
     if let Ok(mut guard) = MEM_CACHE.lock() {
-        guard.insert(mem_key, Arc::new(value.clone()));
+        guard.insert(mem_key, cached);
     }
     if let Some((dir, dkey)) = disk_ctx {
         disk_write(&dir, &dkey, &value);

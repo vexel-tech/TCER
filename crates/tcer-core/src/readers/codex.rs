@@ -22,7 +22,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 pub const NO_CWD_KEY: &str = "__codex_no_cwd__";
@@ -74,6 +75,8 @@ where
         return;
     };
     let mut buf = Vec::with_capacity(8192);
+    let mut ordinal = 0u64;
+    let mut history_start = 0u64;
     loop {
         if buf.capacity() > 131_072 {
             buf = Vec::with_capacity(8192);
@@ -90,9 +93,19 @@ where
         if trimmed.is_empty() {
             continue;
         }
+        // Preserve the child's own header at ordinal 0. The copied prefix can
+        // contain the parent's session_meta, prompts, tool calls and edits.
+        let current = ordinal;
+        ordinal += 1;
+        if current > 0 && current < history_start {
+            continue;
+        }
         let Some(obj) = parse_json_line_lossy(trimmed) else {
             continue;
         };
+        if current == 0 {
+            history_start = child_history_start(&obj);
+        }
         if !obj.is_object() {
             continue;
         }
@@ -100,6 +113,15 @@ where
             break;
         }
     }
+}
+
+pub(crate) fn child_history_start(header: &Value) -> u64 {
+    if header.get("type").and_then(Value::as_str) != Some("session_meta")
+        || parent_thread_id(header.get("payload")).is_none()
+    {
+        return 0;
+    }
+    header["payload"]["subagent_history_start_ordinal"].as_u64().unwrap_or(0)
 }
 
 fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
@@ -272,9 +294,13 @@ pub fn events_with_user_messages<F>(path: &Path, mut callback: F)
 where
     F: FnMut(Value, Option<CodexUserMsg>) -> bool,
 {
+    paired_events(path, |obj, msg, _| callback(obj, msg));
+}
+
+fn paired_events(path: &Path, mut callback: impl FnMut(Value, Option<CodexUserMsg>, usize) -> bool) {
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut pending: Option<(String, String)> = None;
-    iter_events(path, |obj| {
+    execution_events(path, |obj, wrapped| {
         let mut msg = parse_user_message(&obj);
         let otype = obj
             .get("type")
@@ -322,7 +348,7 @@ where
                 pending = None;
             }
         }
-        callback(obj, msg)
+        callback(obj, msg, wrapped)
     });
 }
 
@@ -360,17 +386,17 @@ pub fn discover_sessions() -> Vec<PathBuf> {
     jsonls
 }
 
-static INDEX_TITLES_CACHE: Lazy<Mutex<Option<(String, (i128, u64), HashMap<String, String>)>>> =
+static INDEX_TITLES_CACHE: Lazy<Mutex<Option<(String, (i128, u64), Arc<HashMap<String, String>>)>>> =
     Lazy::new(|| Mutex::new(None));
 
-fn index_titles() -> HashMap<String, String> {
+fn index_titles() -> Arc<HashMap<String, String>> {
     let p = codex_dir().join("session_index.jsonl");
     let pstr = p.to_string_lossy().into_owned();
     let Some(sig) = crate::cache::stat_signature(&p) else {
         if let Ok(mut g) = INDEX_TITLES_CACHE.lock() {
             *g = None;
         }
-        return HashMap::new();
+        return Arc::default();
     };
     if let Ok(g) = INDEX_TITLES_CACHE.lock() {
         if let Some((ref cp, csig, ref map)) = *g {
@@ -400,6 +426,7 @@ fn index_titles() -> HashMap<String, String> {
             }
         }
     }
+    let titles = Arc::new(titles);
     if let Ok(mut g) = INDEX_TITLES_CACHE.lock() {
         *g = Some((pstr, sig, titles.clone()));
     }
@@ -524,6 +551,17 @@ pub fn reset_thread_index_cache() {
     }
 }
 
+/// Reuse the last discovery snapshot for metadata-only live polling. Never
+/// enumerate or read the user's source tree to watch an execution log.
+pub fn known_children(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let Ok(guard) = THREAD_INDEX_CACHE.lock() else { return Vec::new() };
+    let Some((_, children, by_path)) = guard.as_ref() else { return Vec::new() };
+    paths.iter()
+        .filter(|p| by_path.get(*p).is_some_and(Option::is_some))
+        .flat_map(|p| children_in_index(p, children, by_path))
+        .collect()
+}
+
 pub fn thread_index() -> (
     HashMap<String, Vec<PathBuf>>,
     HashMap<PathBuf, Option<String>>,
@@ -583,6 +621,14 @@ pub fn thread_index() -> (
 /// All descendant sub-agent rollout files folded into `path`.
 pub fn folded_children(path: &Path) -> Vec<PathBuf> {
     let (children, tid_by_path) = thread_index();
+    children_in_index(path, &children, &tid_by_path)
+}
+
+pub(crate) fn children_in_index(
+    path: &Path,
+    children: &HashMap<String, Vec<PathBuf>>,
+    tid_by_path: &HashMap<PathBuf, Option<String>>,
+) -> Vec<PathBuf> {
     let tid = tid_by_path
         .get(path)
         .and_then(|t| t.clone())
@@ -1079,9 +1125,13 @@ impl RequestTimer {
 
 /// Aggregate Codex usage from a main rollout, recursively folding its sub-agent threads.
 pub fn aggregate_usage(path: &Path) -> TokenUsage {
+    aggregate_with_children(path, &folded_children(path))
+}
+
+pub(crate) fn aggregate_with_children(path: &Path, subs: &[PathBuf]) -> TokenUsage {
     let mut u = aggregate_single(path);
-    for sub in folded_children(path) {
-        let mut su = aggregate_single(&sub);
+    for sub in subs {
+        let mut su = aggregate_single(sub);
         su.user_msgs = 0;
         su.image_count = 0;
         su.local_image_count = 0;
@@ -1187,6 +1237,10 @@ fn add_token_usage_counts(
 }
 
 pub fn aggregate_single(path: &Path) -> TokenUsage {
+    usage_single_with(path, |_, _| true)
+}
+
+fn usage_single_with(path: &Path, mut observe: impl FnMut(&Value, usize) -> bool) -> TokenUsage {
     let mut u = TokenUsage::default();
     let mut current_model = String::new();
     let mut turn_idx = 0i64;
@@ -1196,7 +1250,10 @@ pub fn aggregate_single(path: &Path) -> TokenUsage {
     let mut saw_task_started = false;
     let mut timer = RequestTimer::default();
 
-    events_with_user_messages(path, |obj, user_msg| {
+    paired_events(path, |obj, user_msg, wrapped| {
+        if !observe(&obj, wrapped) {
+            return false;
+        }
         if let Some(um) = user_msg {
             u.user_msgs += 1;
             u.image_count += um.images;
@@ -1387,6 +1444,7 @@ pub fn aggregate_single(path: &Path) -> TokenUsage {
                     u.tool_ops.push(ToolOp::new(turn_idx, tool_name, path_hint));
                 }
             }
+            "function_call_output" if is_goal_injection(pl) => return true,
             "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
                 let out_s = output_text(pl.get("output"));
                 let is_err = match exit_code(&out_s) {
@@ -1478,12 +1536,13 @@ pub fn aggregate_single(path: &Path) -> TokenUsage {
         for op in &u.tool_ops {
             *calls_by_turn.entry(op.turn).or_insert(0) += 1;
         }
-        for (turn_k, cnt) in calls_by_turn {
-            if let Some(st) = u.turn_stats.iter_mut().find(|s| s.turn == turn_k) {
-                st.tool_calls += cnt;
-            } else if let Some(last) = u.turn_stats.last_mut() {
-                last.tool_calls += cnt;
+        for stat in &mut u.turn_stats {
+            if let Some(count) = calls_by_turn.remove(&stat.turn) {
+                stat.tool_calls += count;
             }
+        }
+        if let Some(last) = u.turn_stats.last_mut() {
+            last.tool_calls += calls_by_turn.values().sum::<i64>();
         }
     }
 
@@ -1557,6 +1616,14 @@ fn tool_input(arguments: Option<&Value>) -> Value {
         }
         _ => json!({}),
     }
+}
+
+/// Codex can inject the current goal as a standalone item with its own id,
+/// without a corresponding tool request or call_id.
+pub(crate) fn is_goal_injection(pl: &serde_json::Map<String, Value>) -> bool {
+    pl.get("namespace").and_then(Value::as_str) == Some("agent")
+        && pl.get("name").and_then(Value::as_str) == Some("goal_objective")
+        && pl.get("call_id").and_then(Value::as_str).is_none_or(str::is_empty)
 }
 
 /// Extract ordered conversation blocks from a Codex session JSONL.
@@ -1658,6 +1725,7 @@ pub fn read_conversation(path: &Path) -> Vec<Value> {
                     }));
                 }
             }
+            "function_call_output" if is_goal_injection(pl) => return true,
             "function_call_output" | "custom_tool_call_output" | "local_shell_call_output" => {
                 let output = pl.get("output");
                 let text = match output {
@@ -1685,8 +1753,11 @@ pub fn read_conversation(path: &Path) -> Vec<Value> {
 
 /// `(SessionLoc, has_signal)` for a main Codex rollout merged with folded sub-agent rollouts.
 pub fn loc_scan(path: &Path) -> (SessionLoc, bool) {
+    loc_with_children(path, &folded_children(path))
+}
+
+pub(crate) fn loc_with_children(path: &Path, subs: &[PathBuf]) -> (SessionLoc, bool) {
     let (sloc, has_signal) = loc_scan_single(path);
-    let subs = folded_children(path);
     if subs.is_empty() {
         return (sloc, has_signal);
     }
@@ -1696,7 +1767,7 @@ pub fn loc_scan(path: &Path) -> (SessionLoc, bool) {
     }
     let mut any_signal = has_signal;
     for sub in subs {
-        let (sl, hs) = loc_scan_single(&sub);
+        let (sl, hs) = loc_scan_single(sub);
         if hs {
             slocs.push(sl);
             any_signal = true;
@@ -1708,14 +1779,91 @@ pub fn loc_scan(path: &Path) -> (SessionLoc, bool) {
     (merge_session_locs(&slocs), any_signal)
 }
 
-pub fn loc_scan_single(path: &Path) -> (SessionLoc, bool) {
-    let mut patch_calls: Vec<(Option<String>, Vec<(String, i64, i64)>)> = Vec::new();
-    let mut failed_calls: HashSet<String> = HashSet::new();
-    let mut pae_deltas: Vec<(String, i64, i64)> = Vec::new();
+// Some exec rollouts contain JavaScript wrappers around literal patches.
+// Only recognize explicit calls and exact pass-through functions. No eval.
+static PATCH_ALIAS: Lazy<Regex> = Lazy::new(|| Regex::new(
+    r#"(?m)(?:^|[;\n])\s*store\(["'](\w+)["'],\s*\x60async (\w+)\s*=>\s*(?:text\(await tools\.apply_patch\((\w+)\)\)|\{const r=await tools\.apply_patch\((\w+)\);text\(r\)\})\x60\)"#
+).unwrap());
+static EXEC_PATCH: Lazy<Regex> = Lazy::new(|| Regex::new(
+    r#"(?m)(?:^|[;\n])\s*(?:text\(\s*await tools\.apply_patch|await eval\(load\(["'](\w+)["']\)\))\(\s*(String\.raw)?\x60(\*\*\* Begin Patch\r?\n(?:[^\x60\\]|\\(?s:.))*?)\x60\s*\)"#
+).unwrap());
 
-    iter_events(path, |obj| {
+fn literal_patch(body: &str, raw: bool) -> Option<String> {
+    if !body.trim_end().ends_with("*** End Patch") || body.contains("\x24{") {
+        return None;
+    }
+    if raw {
+        return Some(body.to_owned());
+    }
+    let mut chars = body.chars();
+    let mut patch = String::with_capacity(body.len());
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            patch.push(ch);
+            continue;
+        }
+        patch.push(match chars.next()? {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            c @ ('\\' | '"' | '\'' | '\x60' | '$') => c,
+            _ => return None,
+        });
+    }
+    Some(patch)
+}
+
+fn execution_events(path: &Path, mut callback: impl FnMut(Value, usize) -> bool) {
+    let mut aliases = HashSet::<String>::new();
+    iter_events(path, |mut event| {
+        let mut count = 0;
+        if event["type"] == "response_item" && event["payload"]["type"] == "custom_tool_call"
+            && event["payload"]["name"] == "exec"
+        {
+            let input = event["payload"]["input"].as_str().unwrap_or("");
+            if input.contains("store(") {
+                aliases.retain(|name| !input.contains(&format!("store('{name}'"))
+                    && !input.contains(&format!("store(\"{name}\"")));
+                for cap in PATCH_ALIAS.captures_iter(input) {
+                    if cap.get(3).or_else(|| cap.get(4)).is_some_and(|arg| arg.as_str() == &cap[2]) {
+                        aliases.insert(cap[1].to_owned());
+                    }
+                }
+            }
+            if input.contains("*** Begin Patch") {
+                let patches: Vec<_> = EXEC_PATCH.captures_iter(input).filter_map(|cap| {
+                    if cap.get(1).is_some_and(|name| !aliases.contains(name.as_str())) {
+                        return None;
+                    }
+                    literal_patch(&cap[3], cap.get(2).is_some())
+                }).collect();
+                if !patches.is_empty() && patches.len() == input.matches("*** Begin Patch").count() {
+                    count = patches.len();
+                    event["payload"]["name"] = json!("apply_patch");
+                    event["payload"]["input"] = Value::String(patches.join("\n"));
+                }
+            }
+        }
+        callback(event, count)
+    });
+}
+
+type PatchDeltas = (Option<String>, Vec<(String, i64, i64)>);
+
+#[derive(Default)]
+struct PatchReplay {
+    patch_calls: Vec<PatchDeltas>,
+    failed_calls: HashSet<String>,
+    confirmed_calls: HashSet<String>,
+    wrapped: HashMap<String, usize>,
+    fallback: Vec<PatchDeltas>,
+}
+
+impl PatchReplay {
+    fn observe(&mut self, obj: &Value, wrapped_count: usize) {
+        let Self { patch_calls, failed_calls, confirmed_calls, wrapped, fallback } = self;
         let Some(pl) = obj.get("payload").and_then(|v| v.as_object()) else {
-            return true;
+            return;
         };
         let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
         let cid = pl
@@ -1727,7 +1875,7 @@ pub fn loc_scan_single(path: &Path) -> (SessionLoc, bool) {
 
         if typ == "event_msg" {
             if pl.get("type").and_then(|v| v.as_str()) != Some("patch_apply_end") {
-                return true;
+                return;
             }
             if pl.get("success").and_then(|v| v.as_bool()) == Some(false)
                 || pl.get("status").and_then(|v| v.as_str()) == Some("failed")
@@ -1735,13 +1883,16 @@ pub fn loc_scan_single(path: &Path) -> (SessionLoc, bool) {
                 if let Some(c) = cid {
                     failed_calls.insert(c);
                 }
-                return true;
+                return;
             }
-            pae_deltas.extend(patch_apply_end_deltas(pl.get("changes")));
-            return true;
+            if let Some(c) = &cid {
+                confirmed_calls.insert(c.clone());
+            }
+            fallback.push((cid, patch_apply_end_deltas(pl.get("changes"))));
+            return;
         }
         if typ != "response_item" {
-            return true;
+            return;
         }
         let ptype = pl.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if matches!(ptype, "function_call_output" | "custom_tool_call_output") {
@@ -1751,17 +1902,27 @@ pub fn loc_scan_single(path: &Path) -> (SessionLoc, bool) {
                 None => output_is_error(&out_s),
             };
             if let Some(c) = cid {
+                let confirmed = wrapped.get(&c).is_none_or(|&expected| {
+                    // Each text(await tools.apply_patch(...)) emits its own
+                    // empty-object result. A completed outer script alone is insufficient.
+                    out_s.starts_with("Script completed")
+                        && pl.get("output").and_then(Value::as_array).is_some_and(|items| {
+                            items.iter().filter(|item| item["text"] == "{}").count() == expected
+                        })
+                });
                 if is_err
                     || pl.get("success").and_then(|v| v.as_bool()) == Some(false)
                     || pl.get("status").and_then(|v| v.as_str()) == Some("failed")
                 {
                     failed_calls.insert(c);
+                } else if confirmed {
+                    confirmed_calls.insert(c);
                 }
             }
-            return true;
+            return;
         }
         if pl.get("name").and_then(|v| v.as_str()) != Some("apply_patch") {
-            return true;
+            return;
         }
         let patch = match ptype {
             "function_call" => extract_patch(pl.get("arguments")),
@@ -1775,70 +1936,144 @@ pub fn loc_scan_single(path: &Path) -> (SessionLoc, bool) {
             _ => String::new(),
         };
         if !patch.is_empty() {
+            if let Some(c) = &cid {
+                if wrapped_count > 0 {
+                    wrapped.insert(c.clone(), wrapped_count);
+                }
+            }
             patch_calls.push((cid, patch_file_deltas(&patch)));
-        }
-        true
-    });
-
-    let has_response_patch = patch_calls.iter().any(|(_, deltas)| !deltas.is_empty());
-    let ri_deltas: Vec<(String, i64, i64)> = patch_calls
-        .into_iter()
-        .filter(|(cid, _)| cid.as_ref().map_or(true, |c| !failed_calls.contains(c)))
-        .flat_map(|(_, deltas)| deltas)
-        .collect();
-    let deltas = if has_response_patch {
-        ri_deltas
-    } else {
-        pae_deltas.clone()
-    };
-    let has_signal = has_response_patch || !pae_deltas.is_empty();
-
-    let mut added = 0i64;
-    let mut deleted = 0i64;
-    let mut rework = 0i64;
-    let mut file_edit_counts: BTreeMap<String, i64> = BTreeMap::new();
-    let mut session_authored: HashMap<String, i64> = HashMap::new();
-    let mut test_added = 0i64;
-    let mut test_deleted = 0i64;
-    let mut doc_added = 0i64;
-    let mut doc_deleted = 0i64;
-
-    for (fp, a, d) in deltas {
-        if !is_code(&fp) {
-            continue;
-        }
-        added += a;
-        deleted += d;
-        let auth_before = session_authored.get(&fp).copied().unwrap_or(0);
-        let rework_part = d.min(auth_before);
-        rework += rework_part;
-        session_authored.insert(fp.clone(), (auth_before - rework_part + a).max(0));
-        *file_edit_counts.entry(fp.clone()).or_insert(0) += 1;
-        if is_test_file(&fp) {
-            test_added += a;
-            test_deleted += d;
-        } else if is_doc_file(&fp) {
-            doc_added += a;
-            doc_deleted += d;
         }
     }
 
-    let high_churn_files = file_edit_counts.values().filter(|&&c| c >= 3).count() as i64;
-    (
-        SessionLoc {
-            added,
-            deleted,
-            unseen_writes: 0,
-            rework_deleted: rework,
-            high_churn_files,
-            test_added,
-            test_deleted,
-            doc_added,
-            doc_deleted,
-            file_edit_counts,
-        },
-        has_signal,
-    )
+    fn finish(self) -> (SessionLoc, bool) {
+        let Self { patch_calls, failed_calls, confirmed_calls, fallback, .. } = self;
+        let mut deltas = Vec::new();
+        let mut replayed = HashSet::new();
+        for (cid, changes) in patch_calls {
+            let Some(id) = cid else { continue };
+            if !changes.is_empty() && confirmed_calls.contains(&id)
+                && !failed_calls.contains(&id) && replayed.insert(id)
+            {
+                deltas.extend(changes);
+            }
+        }
+        let has_response_patch = !replayed.is_empty();
+        for (cid, changes) in fallback {
+            if cid.map_or(!has_response_patch, |id| !failed_calls.contains(&id) && replayed.insert(id)) {
+                deltas.extend(changes);
+            }
+        }
+        let has_signal = !deltas.is_empty();
+
+        let mut added = 0i64;
+        let mut deleted = 0i64;
+        let mut rework = 0i64;
+        let mut file_edit_counts: BTreeMap<String, i64> = BTreeMap::new();
+        let mut session_authored: HashMap<String, i64> = HashMap::new();
+        let mut test_added = 0i64;
+        let mut test_deleted = 0i64;
+        let mut doc_added = 0i64;
+        let mut doc_deleted = 0i64;
+
+        for (fp, a, d) in deltas {
+            if !is_code(&fp) {
+                continue;
+            }
+            added += a;
+            deleted += d;
+            let auth_before = session_authored.get(&fp).copied().unwrap_or(0);
+            let rework_part = d.min(auth_before);
+            rework += rework_part;
+            session_authored.insert(fp.clone(), (auth_before - rework_part + a).max(0));
+            *file_edit_counts.entry(fp.clone()).or_insert(0) += 1;
+            if is_test_file(&fp) {
+                test_added += a;
+                test_deleted += d;
+            } else if is_doc_file(&fp) {
+                doc_added += a;
+                doc_deleted += d;
+            }
+        }
+
+        let high_churn_files = file_edit_counts.values().filter(|&&c| c >= 3).count() as i64;
+        (
+            SessionLoc {
+                added,
+                deleted,
+                unseen_writes: 0,
+                rework_deleted: rework,
+                high_churn_files,
+                test_added,
+                test_deleted,
+                doc_added,
+                doc_deleted,
+                file_edit_counts,
+            },
+            has_signal,
+        )
+    }
+}
+
+pub fn loc_scan_single(path: &Path) -> (SessionLoc, bool) {
+    let mut replay = PatchReplay::default();
+    execution_events(path, |obj, wrapped| {
+        replay.observe(&obj, wrapped);
+        true
+    });
+    replay.finish()
+}
+
+type FileScan = (TokenUsage, (SessionLoc, bool));
+
+/// Cache each physical rollout separately. A child append must never require
+/// decoding the (possibly hundreds of MB) unchanged parent all over again.
+pub fn scan_file(path: &Path, cancel: Option<&AtomicBool>) -> Option<FileScan> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    if cancelled() {
+        return None;
+    }
+    crate::cache::get_or_try_compute(path, "codex_usage_loc_v1", || {
+        let mut replay = PatchReplay::default();
+        let usage = usage_single_with(path, |event, wrapped| {
+            if cancelled() {
+                return false;
+            }
+            replay.observe(event, wrapped);
+            true
+        });
+        if cancelled() {
+            return Err(());
+        }
+        Ok((usage, replay.finish()))
+    }).ok()
+}
+
+pub(crate) fn scan_with_children(
+    path: &Path,
+    children: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+) -> Option<FileScan> {
+    let (main, (loc, signal)) = scan_file(path, cancel)?;
+    if children.is_empty() {
+        return Some((main, (loc, signal)));
+    }
+    let mut usages = Vec::with_capacity(children.len() + 1);
+    usages.push(main);
+    let mut locs = Vec::new();
+    if signal {
+        locs.push(loc);
+    }
+    for child in children {
+        let (mut child_usage, (loc, signal)) = scan_file(child, cancel)?;
+        child_usage.user_msgs = 0;
+        child_usage.image_count = 0;
+        child_usage.local_image_count = 0;
+        usages.push(child_usage);
+        if signal {
+            locs.push(loc);
+        }
+    }
+    Some((TokenUsage::merge_many(&usages), (merge_session_locs(&locs), !locs.is_empty())))
 }
 
 pub fn session_loc_full(path: &Path) -> SessionLoc {
@@ -1855,7 +2090,7 @@ pub fn classify_tool(name: &str, arguments: Option<&Value>) -> (String, String) 
         "shell_command" => Some("Bash"),
         "write_stdin" => Some("Bash"),
         "update_plan" => Some("TodoWrite"),
-        "request_user_input" => Some("AskUserQuestion"),
+        "request_user_input" | "request_user_input_async" => Some("AskUserQuestion"),
         "view_image" => Some("Read"),
         _ => None,
     };
@@ -2177,21 +2412,53 @@ pub fn exit_code(output: &str) -> Option<i64> {
 }
 
 pub fn output_is_error(output: &str) -> bool {
-    let head = output.trim_start().to_lowercase();
+    let head = output.trim_start().as_bytes();
     [
         "execution error",
+        "script failed",
+        "apply_patch verification failed",
+        "patch rejected",
         "error:",
         "failed:",
         "traceback (most recent call last)",
     ]
     .iter()
-    .any(|p| head.starts_with(p))
+    .any(|p| head.get(..p.len()).is_some_and(|v| v.eq_ignore_ascii_case(p.as_bytes())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn folded_scan_refreshes_only_changed_rollouts_and_obeys_cancellation() {
+        let dir = std::env::temp_dir().join(format!("tcer-codex-fold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("root.jsonl");
+        let child = dir.join("child.jsonl");
+        let event = |n: i64| json!({
+            "type":"event_msg", "payload":{"type":"token_count",
+                "info":{"total_token_usage":{"input_tokens":n,"output_tokens":10}}}
+        }).to_string();
+        std::fs::write(&root, event(100)).unwrap();
+        std::fs::write(&child, event(50)).unwrap();
+        let flag = AtomicBool::new(true);
+        let scan = || scan_with_children(&root, std::slice::from_ref(&child), Some(&flag));
+        assert!(scan().is_none());
+        flag.store(false, Ordering::Relaxed);
+        assert_eq!(scan().unwrap().0.total(), 170);
+        std::fs::write(&child, format!("{}\n{}", event(50), event(80))).unwrap();
+        let (usage, loc) = scan().unwrap();
+        assert_eq!(usage.total(), 200);
+        assert_eq!(usage, aggregate_with_children(&root, std::slice::from_ref(&child)));
+        assert_eq!(loc, loc_with_children(&root, std::slice::from_ref(&child)));
+        flag.store(true, Ordering::Relaxed);
+        assert!(scan().is_none());
+        std::fs::remove_file(root).unwrap();
+        std::fs::remove_file(child).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn test_codex_turn_stat_cache_write_conservation() {

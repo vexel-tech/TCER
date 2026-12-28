@@ -23,7 +23,7 @@ use crate::user_input;
 use once_cell::sync::Lazy;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -193,14 +193,13 @@ fn index_for(source: &str) -> HashMap<String, PathBuf> {
     }
 }
 
+fn native_source(r: &NativeExecutionRef) -> String {
+    t3::provider_key(Some(t3::first_nonempty(&[Some(&r.provider_instance_id), Some(&r.driver)])))
+}
+
 pub fn resolve_native_ref(nref: Option<&NativeExecutionRef>) -> Option<NativeLink> {
     let r = nref?;
-    let inst_or_drv = if !r.provider_instance_id.is_empty() {
-        r.provider_instance_id.as_str()
-    } else {
-        r.driver.as_str()
-    };
-    let source = t3::provider_key(Some(inst_or_drv));
+    let source = native_source(r);
     if r.kind != "thread" {
         return Some(NativeLink {
             r#ref: r.clone(),
@@ -402,6 +401,7 @@ fn resolve_t3_thread_default_model(
 fn t3_segments_for_native(
     db_path: &Path,
     root_thread_id: &str,
+    source: &str,
     native_id: &str,
 ) -> (Vec<String>, Option<TokenUsage>) {
     let Ok(con) = t3::connect_ro(db_path) else {
@@ -411,7 +411,7 @@ fn t3_segments_for_native(
         return (Vec::new(), None);
     }
     let sql = format!(
-        "select provider_thread_id, thread_id, payload_json from {} where thread_id = ?1",
+        "select provider_thread_id, provider_instance_id, payload_json from {} where thread_id = ?1",
         t3::T3_PTHREADS
     );
     let Ok(mut stmt) = con.prepare(&sql) else {
@@ -420,7 +420,7 @@ fn t3_segments_for_native(
     let Ok(rows) = stmt.query_map(params![root_thread_id], |row| {
         Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(1)?.unwrap_or_default(),
             t3::parse_json_col(row.get_ref(2)?),
         ))
     }) else {
@@ -429,30 +429,25 @@ fn t3_segments_for_native(
     let collected: Vec<(String, String, Value)> = rows.flatten().collect();
     drop(stmt);
 
-    let mut matched: Vec<(String, String)> = Vec::new();
-    for (ptid, tid, payload) in collected {
-        let nid = payload
-            .get("nativeThreadRef")
-            .and_then(|r| r.get("nativeId"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if nid != native_id {
+    let mut ptids = Vec::new();
+    for (ptid, inst, payload) in collected {
+        let Some(r) = t3::parse_native_ref(&payload, "thread", Some(&inst), "nativeThreadRef") else {
             continue;
+        };
+        if r.native_id == native_id && r.strength.eq_ignore_ascii_case("strong")
+            && native_source(&r) == source
+        {
+            ptids.push(ptid);
         }
-        let default_model = resolve_t3_thread_default_model(&con, db_path, &tid);
-        matched.push((ptid, default_model));
     }
-    drop(con);
-
-    if matched.is_empty() {
+    if ptids.is_empty() {
         return (Vec::new(), None);
     }
-    let mut ptids = Vec::with_capacity(matched.len());
-    let mut usages = Vec::with_capacity(matched.len());
-    for (ptid, default_model) in matched {
-        usages.push(t3_segment_usage(db_path, &ptid, &default_model));
-        ptids.push(ptid);
-    }
+    let default_model = resolve_t3_thread_default_model(&con, db_path, root_thread_id);
+    drop(con);
+    let usages: Vec<_> = ptids.iter()
+        .map(|ptid| t3_segment_usage(db_path, ptid, &default_model))
+        .collect();
     (ptids, Some(TokenUsage::merge_many(&usages)))
 }
 
@@ -462,26 +457,10 @@ fn scan_t3_diff_rows(rows: &[(String, String)]) -> SessionLoc {
         if !status.eq_ignore_ascii_case("completed") {
             continue;
         }
-        let Ok(o) = serde_json::from_str::<Value>(payload_str) else {
+        let Some(o) = crate::readers::parse_json_line_lossy(payload_str.as_bytes()) else {
             continue;
         };
-        let diff = o.get("diffStr").and_then(|v| v.as_str()).unwrap_or("");
-        let fp = t3::item_path(&o);
-        if diff.trim().is_empty() || fp.is_empty() {
-            continue;
-        }
-        let (adds, dels) = t3::unified_diff_counts(diff);
-        if adds != 0 || dels != 0 {
-            acc.on_tool_use(
-                "Edit",
-                &json!({
-                    "file_path": fp,
-                    "old_string": "x\n".repeat(dels.max(0) as usize),
-                    "new_string": "x\n".repeat(adds.max(0) as usize),
-                }),
-                None,
-            );
-        }
+        t3::replay_file_change(&mut acc, &o);
     }
     acc.finish()
 }
@@ -556,18 +535,9 @@ pub fn t3_write_event_overlap(
         if !status.eq_ignore_ascii_case("completed") {
             continue;
         }
-        let Ok(o) = serde_json::from_str::<Value>(payload_str) else {
+        let Some(o) = crate::readers::parse_json_line_lossy(payload_str.as_bytes()) else {
             continue;
         };
-        let diff = o.get("diffStr").and_then(|v| v.as_str()).unwrap_or("");
-        let fp = t3::item_path(&o);
-        if diff.trim().is_empty() || fp.is_empty() {
-            continue;
-        }
-        let (ta, td) = t3::unified_diff_counts(diff);
-        if ta == 0 && td == 0 {
-            continue;
-        }
         let Some(ref_obj) = o.get("nativeItemRef").and_then(|v| v.as_object()) else {
             continue;
         };
@@ -588,12 +558,14 @@ pub fn t3_write_event_overlap(
         let Some((nfp, na, nd)) = native_events.get(cid) else {
             continue;
         };
-        if (ta, td) != (*na, *nd) || norm_file_identity(&fp) != norm_file_identity(nfp) {
+        if !t3::file_change_counts(&o).iter().any(|(fp, ta, td)| {
+            (ta, td) == (na, nd) && norm_file_identity(fp) == norm_file_identity(nfp)
+        }) {
             continue;
         }
         used.insert(cid.to_string());
-        added += ta;
-        deleted += td;
+        added += na;
+        deleted += nd;
         matched += 1;
     }
     (added, deleted, matched)
@@ -782,19 +754,6 @@ fn claude_sub_sig(subs: &[PathBuf]) -> String {
     parts.join(",")
 }
 
-fn codex_sub_sig(path: &Path) -> String {
-    let mut parts = Vec::new();
-    for sub in codex::folded_children(path) {
-        let name = sub
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let (mt, sz) = cache::stat_signature(&sub).unwrap_or((0, 0));
-        parts.push(format!("{name}:{mt}:{sz}"));
-    }
-    parts.join(",")
-}
-
 pub fn load_native_user_messages(link: &NativeLink) -> Vec<(String, Option<i64>)> {
     let Some(path) = link.path.as_deref().filter(|_| link.exists) else {
         return Vec::new();
@@ -859,14 +818,11 @@ pub fn load_native_usage_and_loc(link: &NativeLink) -> (Option<TokenUsage>, Opti
             (Some(scan.0), Some(scan.1.0))
         }
         "codex" => {
-            let sub = codex_sub_sig(path);
-            let u = cache::get_or_compute(path, &format!("codex_usage:{sub}"), || {
-                codex::aggregate_usage(path)
-            });
-            let (sl, _) = cache::get_or_compute(path, &format!("codex_loc:{sub}"), || {
-                codex::loc_scan(path)
-            });
-            (Some(u), Some(sl))
+            let children = codex::folded_children(path);
+            match codex::scan_with_children(path, &children, None) {
+                Some((usage, (loc, _))) => (Some(usage), Some(loc)),
+                None => (None, None),
+            }
         }
         _ => (None, None),
     }
@@ -998,18 +954,19 @@ pub fn reconcile_orchestration(
     info: &OrchestrationInfo,
 ) -> Vec<ExecutionReconciliation> {
     let mut out = Vec::new();
+    let mut seen_roots = HashSet::new();
     for nref in &info.native_refs {
         if nref.kind != "thread" || !nref.strength.eq_ignore_ascii_case("strong") {
             continue;
         }
+        // A resumed thread may have several provider segments. Each lookup
+        // already combines all its segments, so reconcile the execution once.
+        let source = native_source(nref);
+        if !seen_roots.insert((source.clone(), &nref.native_id)) {
+            continue;
+        }
         let link = resolve_native_ref(Some(nref));
-        let inst_or_drv = if !nref.provider_instance_id.is_empty() {
-            nref.provider_instance_id.as_str()
-        } else {
-            nref.driver.as_str()
-        };
-        let source = t3::provider_key(Some(inst_or_drv));
-        let (ptids, t3u) = t3_segments_for_native(db_path, root_thread_id, &nref.native_id);
+        let (ptids, t3u) = t3_segments_for_native(db_path, root_thread_id, &source, &nref.native_id);
         let (nu, nl) = link
             .as_ref()
             .map_or((None, None), load_native_usage_and_loc);
@@ -1058,12 +1015,7 @@ pub fn reconcile_orchestration(
             continue;
         }
         let link = resolve_native_ref(Some(nref));
-        let inst_or_drv = if !nref.provider_instance_id.is_empty() {
-            nref.provider_instance_id.as_str()
-        } else {
-            nref.driver.as_str()
-        };
-        let source = t3::provider_key(Some(inst_or_drv));
+        let source = native_source(nref);
         let t3u = t3::direct_usage_cached(db_path, &unit.unit_id, false).unwrap_or_else(|| {
             let mut fallback = TokenUsage {
                 input_tokens: unit.input_tokens,

@@ -4,11 +4,19 @@
   <img src="img/tcer_logo.png" width="200" alt="TCER">
 </p>
 
-# TCER v3.0
+# TCER v3.0.1
 
 > **Token-to-Code Efficiency Ratio** — 基于本地真实会话回放的 AI 编程效率精密观测台
 
-基于 **Rust 遥测内核（`tcer-core`）+ Tauri v2 + React 19（Workbench 3.0 精密暗色观测台）** 构建，纯离线运行、零 git 依赖，多维度量化「每消耗多少 Token 与成本、产出多少有效代码与返工」。
+TCER 从本地 AI 编程助手的会话记录中回放工具调用，统计 Token 用量、估算成本、净增行数和返工情况。核心指标 **TCER** 表示每百万 Token 对应的净增行数。分析在本机完成，无需 Git 历史。
+
+## v3.0.1 更新
+
+- **计量与对账**：修正 Codex 子线程继承历史、Antigravity 多工作区和 T3 恢复执行引起的重复统计。补充可核实的补丁回放和多文件改动归因。
+- **会话定位**：刷新后保留选中的任务，支持在 T3 工作流和原生会话之间往返。最近 7 天和 30 天均按本地自然日计算，包含今天。
+- **大型项目**：复用线程索引和转录正文，减少全局搜索及长会话的内存开销。密集图表保留全部回合，后台刷新时可以继续搜索和导出当前转录。
+
+详见[本版发布说明](RELEASE_NOTES.md)。
 
 ## 双平面数据源架构（Two-Plane Architecture）
 
@@ -24,33 +32,48 @@
 
 ## 快速开始
 
-### 方式一：下载预编译桌面版（零环境依赖）
+### 方式一：下载预编译桌面版
 
 从 [Releases](https://github.com/vexel-tech/TCER/releases) 下载对应平台产物：
 
-- **Windows**：`TCER-windows-x64-v3.0.0.exe`（绿色单文件便携版，双击即用，配置优先存于同目录）
-- **macOS（Apple Silicon）**：`TCER-macos-arm64-v3.0.0.zip`（解压得 `TCER.app`；首次打开可在 Finder 右键 → 打开，或执行 `xattr -dr com.apple.quarantine /路径/TCER.app`）
-- **Linux**：`TCER-linux-x64-v3.0.0`（`chmod +x` 后运行）
+- **Windows x64**：`TCER-windows-x64-v3.0.1.exe`，单文件便携版，配置优先保存在程序所在目录。
+- **macOS（Apple Silicon）**：`TCER-macos-arm64-v3.0.1.zip`，解压后打开 `TCER.app`。
+- **Linux x64**：`TCER-linux-x64-v3.0.1`，使用 `chmod +x` 添加执行权限后运行。
+
+首次启动后，在「工作台」选择项目查看汇总，单击会话查看指标，双击阅读对话。按 `Ctrl+K` 搜索工作区、会话或文件。使用 T3 Code 时，进入「编排流」查看委派任务，进入「聚合」查看扣除重叠后的项目总计。
+
+**如何读数**：无用量记录时，成本和总 Token 显示「不适用」。带「≥」的数值表示已知下限。未归因 Token 单独列出，无法确认执行成功的动态补丁不推算行数。一个 Antigravity 会话可从多个工作区打开，项目聚合和周报只统计一次。
 
 ### 方式二：从源码构建与开发
 
-环境要求：Rust stable（Edition 2024）、Node.js ≥ 22、`pnpm`。
+构建环境采用 Rust stable（Edition 2024）、Node.js 24、pnpm 12.21.0 和对应平台的 Tauri v2 构建依赖。请先完成前端构建，再启动 Rust 测试。
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
+node --test web/apps/desktop/tests/*.test.mjs
 pnpm -r typecheck && pnpm -r build
-cargo test --workspace
+cargo test --workspace --locked
+cargo run -p tcer-audit -- verify-golden
 cargo run -p tcer-desktop          # 启动桌面端
 cargo run -p tcer-server           # 启动 Axum 团队服务端 (http://127.0.0.1:8890)
-cargo run -p tcer-audit -- --ci    # 运行本地会话闭环审计
 ```
+
+### 用本机会话验证
+
+```bash
+cargo run -p tcer-audit -- --list
+cargo run -p tcer-audit -- --coverage --source all -q
+cargo run -p tcer-audit -- --all-projects --top 0 --strict-pricing -q
+```
+
+覆盖普查会区分「通过」「无样本」和「失败」。最后一条命令逐项目核对所有会话、代码行数与计价，耗时取决于数据量。比对两次结果时建议使用同一份静态输入，避免运行中的会话在两次读取之间继续增长。
 
 ## 核心特性
 
 - **6 组 89 项指标唯一真理源（SSOT）**：Rust 内核统一格式化，白色字体代表实测真值、琥珀色代表含基准参考值；对不支持的数据源严格显示「不适用」。
 - **编排流专属工作台**：完整呈现多执行器调度链路（如 `Claude Code → Antigravity → Codex`）、层级委派节点耗时/成本，以及跨平面对账抽屉。
 - **双平面项目聚合**：按规范化真实工作区目录合并同一工程在所有工具下的活动，并列展示「原生平面总计」、「编排流重叠扣除」与「去重后真实总计」（比率恒按 `Σ分子 ÷ Σ分母` 重算）。
-- **虚拟化取证级会话转录器 2.0**：万级回合 60fps 流畅滚动、左侧异常/变更标记轨、非可选行号的代码 Diff 阅读器、续聊 CLI 一键复制与 Markdown 导出。
+- **会话转录与代码审阅**：长列表按可见范围渲染。可按异常、压缩或文件变更定位回合，复制代码时不带行号，并可导出 Markdown。
 - **纯离线洞察 + 显式 Opt-in 相空间动力学**：内置零幻觉规则诊断与可复制 `CLAUDE.md` 约束建议；可选接入 OpenAI 兼容 LLM 或 TypeSafe Jev 渲染 2D Waddington 势能地形图（每次外发均经不可跳过的明文载荷确认门禁）。
 - **Axum 团队服务端与概念对齐（红线 R1–R5）**：`tcer-server` 单二进制提供团队 ROI 看板、分层 Bootstrap 决策实验室与满足 R1–R5 隐私红线的团队概念对齐中心。
 

@@ -30,11 +30,11 @@ pub const UNKNOWN: &str = "unknown";
 pub const UNEXPECTED: &str = "unexpected";
 
 pub const CLAUDE_CENSUS_VERSION: &str = "2.1.353";
-pub const CODEX_CENSUS_VERSION: &str = "0.174.0";
+pub const CODEX_CENSUS_VERSION: &str = "0.180.0";
 pub const OMP_CENSUS_VERSION: &str = "19.7.0";
 pub const PI_CENSUS_VERSION: &str = "";
 pub const OPENCODE_CENSUS_VERSION: &str = "1.19.4";
-pub const T3_CENSUS_MIGRATION: i64 = 168;
+pub const T3_CENSUS_MIGRATION: i64 = 190;
 
 const EXAMPLES_PER_ISSUE: usize = 3;
 
@@ -75,6 +75,8 @@ pub struct CoverageReport {
     pub files: usize,
     pub lines: usize,
     pub bad_json: usize,
+    #[serde(default)]
+    pub recovered_json: usize,
     pub max_version: String,
     pub census_version: String,
     pub entries: Vec<CoverageEntry>,
@@ -88,11 +90,30 @@ impl CoverageReport {
             files: 0,
             lines: 0,
             bad_json: 0,
+            recovered_json: 0,
             max_version: String::new(),
             census_version: census_version.to_string(),
             entries: Vec::new(),
             checks: Vec::new(),
         }
+    }
+
+    fn parse_line(&mut self, line: &[u8]) -> Option<Value> {
+        let line = line.trim_ascii();
+        if line.is_empty() {
+            return None;
+        }
+        self.lines += 1;
+        if let Ok(v) = serde_json::from_slice(line) {
+            return Some(v);
+        }
+        let recovered = crate::readers::parse_json_line_lossy(line);
+        if recovered.is_some() {
+            self.recovered_json += 1;
+        } else {
+            self.bad_json += 1;
+        }
+        recovered
     }
 
     pub fn issues(&self) -> Vec<&CoverageEntry> {
@@ -110,7 +131,17 @@ impl CoverageReport {
     }
 
     pub fn ok(&self) -> bool {
-        self.issues().is_empty() && self.failed_checks().is_empty()
+        self.bad_json == 0 && self.issues().is_empty() && self.failed_checks().is_empty()
+    }
+
+    pub fn verdict(&self) -> &'static str {
+        if !self.ok() {
+            "FAIL"
+        } else if self.files == 0 || self.lines == 0 {
+            "无样本"
+        } else {
+            "PASS"
+        }
     }
 
     pub fn newer_than_census(&self) -> bool {
@@ -123,9 +154,11 @@ impl CoverageReport {
             "files": self.files,
             "lines": self.lines,
             "bad_json": self.bad_json,
+            "recovered_json": self.recovered_json,
             "max_version": self.max_version,
             "census_version": self.census_version,
             "ok": self.ok(),
+            "has_samples": self.files > 0 && self.lines > 0,
             "entries": self.entries,
             "checks": self.checks,
         })
@@ -224,8 +257,8 @@ fn status_label(s: &str) -> &'static str {
 }
 
 pub fn format_report(rep: &CoverageReport, verbose: bool) -> String {
-    let bad_part = if rep.bad_json > 0 {
-        format!(" · JSON 解析失败 {}", rep.bad_json)
+    let bad_part = if rep.bad_json > 0 || rep.recovered_json > 0 {
+        format!(" · 文本修复 {} · JSON 解析失败 {}", rep.recovered_json, rep.bad_json)
     } else {
         String::new()
     };
@@ -301,15 +334,13 @@ pub fn format_report(rep: &CoverageReport, verbose: bool) -> String {
         String::new()
     } else {
         format!(
-            "（未知/异常 {} 项，失败检查 {} 项）",
+            "（未知/异常 {} 项，失败检查 {} 项，解析失败 {} 行）",
             issues.len(),
-            failed.len()
+            failed.len(),
+            rep.bad_json
         )
     };
-    lines.push(format!(
-        "  结论：{}{tail}",
-        if rep.ok() { "PASS" } else { "FAIL" }
-    ));
+    lines.push(format!("  结论：{}{tail}", rep.verdict()));
     lines.join("\n")
 }
 
@@ -531,18 +562,13 @@ pub fn claude_coverage(files: Option<&[PathBuf]>, cross_check_reader: bool) -> C
             continue;
         };
         let reader = BufReader::new(file);
-        for (idx, line_res) in reader.lines().enumerate() {
+        for (idx, line_res) in reader.split(b'\n').enumerate() {
             let ln = idx + 1;
             let Ok(raw_line) = line_res else {
-                continue;
-            };
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            rep.lines += 1;
-            let Ok(o) = serde_json::from_str::<Value>(line) else {
                 rep.bad_json += 1;
+                break;
+            };
+            let Some(o) = rep.parse_line(&raw_line) else {
                 continue;
             };
             let Some(obj) = o.as_object() else {
@@ -904,7 +930,8 @@ fn agy_lookup(dim: &str, val: &str) -> (&'static str, &'static str) {
         ) => (HANDLED, "会话目录与父指针表"),
         (
             "summaries.table",
-            "search_schema_version"
+            "summarystore_meta"
+            | "search_schema_version"
             | "conversations_fts"
             | "conversations_fts_data"
             | "conversations_fts_idx"
@@ -1417,7 +1444,7 @@ pub fn antigravity_coverage(
 }
 
 // ===========================================================================
-// 3. Codex coverage census (0.174.0)
+// 3. Codex coverage census
 // ===========================================================================
 
 fn codex_lookup(dim: &str, val: &str) -> (&'static str, &'static str) {
@@ -1433,7 +1460,8 @@ fn codex_lookup(dim: &str, val: &str) -> (&'static str, &'static str) {
         ) => (HANDLED, "核心 rollout 行类型"),
         (
             "type",
-            "ghost_snapshot" | "turn_diff" | "list_mcp_templates" | "world_state",
+            "ghost_snapshot" | "turn_diff" | "list_mcp_templates" | "world_state"
+            | "inter_agent_communication_metadata",
         ) => (IGNORED, "非计量快照/目录行"),
         (
             "event",
@@ -1476,7 +1504,10 @@ fn codex_lookup(dim: &str, val: &str) -> (&'static str, &'static str) {
             | "reasoning"
             | "web_search_call",
         ) => (HANDLED, "模型输出项"),
-        ("item", "additional_tools" | "item_reference" | "ghost_snapshot") => {
+        ("event", "thread_goal_updated") => (IGNORED, "目标状态更新，无独立用量"),
+        ("injection", "agent.goal_objective") => (IGNORED, "目标上下文注入，无工具调用"),
+        ("item", "local_shell_call_output") => (HANDLED, "本地命令结果"),
+        ("item", "additional_tools" | "item_reference" | "ghost_snapshot" | "agent_message") => {
             (IGNORED, "非工具调用项")
         }
         ("role", "user" | "assistant") => (HANDLED, "对话角色"),
@@ -1496,6 +1527,13 @@ fn codex_lookup(dim: &str, val: &str) -> (&'static str, &'static str) {
 }
 
 fn codex_tool_status(name: &str) -> (&'static str, String) {
+    if matches!(
+        name,
+        "wait" | "send_message" | "spawn_agent" | "list_agents" | "followup_task"
+            | "send_message_to_user_async"
+    ) {
+        return (HANDLED, "协作工具按原名统计，代码变更由实际执行会话回放".into());
+    }
     if matches!(
         name,
         "exec" | "exec_command" | "shell_command" | "local_shell_call"
@@ -1571,39 +1609,42 @@ pub fn codex_coverage(files: Option<&[PathBuf]>, cross_check_reader: bool) -> Co
         let mut prev_total = [0i64; 5];
         let mut expect = [0i64; 5];
         let mut saw_meta = false;
+        let mut ver = String::new();
+        let mut history_start = 0;
+        let first_line = rep.lines + 1;
 
-        let mut buf = String::new();
+        let mut buf = Vec::new();
         let mut ln = 0usize;
         loop {
             buf.clear();
-            let Ok(n) = reader.read_line(&mut buf) else {
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+                rep.bad_json += 1;
                 break;
             };
             if n == 0 {
                 break;
             }
             ln += 1;
-            let line = buf.trim();
-            if line.is_empty() {
-                continue;
-            }
-            rep.lines += 1;
-            let Ok(o) = serde_json::from_str::<Value>(line) else {
-                rep.bad_json += 1;
+            let Some(o) = rep.parse_line(&buf) else {
                 continue;
             };
+            let ordinal = (rep.lines - first_line) as u64;
+            if ordinal == 0 {
+                history_start = codex::child_history_start(&o);
+            }
+            // Census every raw type, but compare only the child's own work.
+            let inherited = ordinal > 0 && ordinal < history_start;
             let Some(obj) = o.as_object() else {
                 continue;
             };
             let where_loc = format!("{}:{ln}", path.display());
-            let mut ver = String::new();
             let typ_val = obj.get("type");
             let typ = typ_val.and_then(|v| v.as_str()).unwrap_or("");
-            tally.add_val("type", typ_val, "", &where_loc);
+            tally.add_val("type", typ_val, &ver, &where_loc);
             let Some(pl) = obj.get("payload").and_then(|v| v.as_object()) else {
                 continue;
             };
-            if typ == "session_meta" {
+            if typ == "session_meta" && !inherited {
                 saw_meta = true;
                 if let Some(cv) = pl.get("cli_version").and_then(|v| v.as_str()) {
                     ver = cv.to_string();
@@ -1645,6 +1686,9 @@ pub fn codex_coverage(files: Option<&[PathBuf]>, cross_check_reader: bool) -> Co
                             for uk in total.keys() {
                                 tally.add_str("usage", uk, &ver, &where_loc);
                             }
+                            if inherited {
+                                continue;
+                            }
                             let mut cur = [0i64; 5];
                             let mut delta = [0i64; 5];
                             for (idx_k, k) in TOK_KEYS.iter().enumerate() {
@@ -1672,6 +1716,9 @@ pub fn codex_coverage(files: Option<&[PathBuf]>, cross_check_reader: bool) -> Co
                         } else if let Some(last) =
                             info.get("last_token_usage").and_then(|v| v.as_object())
                         {
+                            if inherited {
+                                continue;
+                            }
                             for (idx_k, k) in TOK_KEYS.iter().enumerate() {
                                 expect[idx_k] += last.get(*k).map_or(0, as_int);
                             }
@@ -1713,19 +1760,21 @@ pub fn codex_coverage(files: Option<&[PathBuf]>, cross_check_reader: bool) -> Co
                 if !nm.is_empty() {
                     tally.add_str("tool", nm, &ver, &where_loc);
                 }
-                if !cid.is_empty() {
+                if !inherited && !cid.is_empty() {
                     uses.insert(
                         cid.to_string(),
                         if nm.is_empty() { pt } else { nm }.to_string(),
                     );
                 }
-            } else if matches!(pt, "function_call_output" | "custom_tool_call_output") {
+            } else if pt == "function_call_output" && codex::is_goal_injection(pl) {
+                tally.add_str("injection", "agent.goal_objective", &ver, &where_loc);
+            } else if matches!(pt, "function_call_output" | "custom_tool_call_output" | "local_shell_call_output") {
                 let cid = pl
                     .get("call_id")
                     .and_then(|v| v.as_str())
                     .or_else(|| pl.get("id").and_then(|v| v.as_str()))
                     .unwrap_or("");
-                if !cid.is_empty() {
+                if !inherited && !cid.is_empty() {
                     results.insert(cid.to_string());
                 }
             }
@@ -1783,6 +1832,10 @@ pub fn codex_coverage(files: Option<&[PathBuf]>, cross_check_reader: bool) -> Co
     }
 
     for ((dim, value), cnt) in tally.sorted_items() {
+        let (min_version, max_version) = tally
+            .vrange
+            .remove(&(dim.clone(), value.clone()))
+            .unwrap_or_default();
         let (status, note) = if dim == "tool" {
             codex_tool_status(&value)
         } else {
@@ -1804,8 +1857,8 @@ pub fn codex_coverage(files: Option<&[PathBuf]>, cross_check_reader: bool) -> Co
             count: cnt,
             status: status.to_string(),
             note,
-            min_version: String::new(),
-            max_version: String::new(),
+            min_version,
+            max_version,
             example,
         });
     }
@@ -2055,18 +2108,13 @@ pub fn omp_pi_coverage(
         let mut results: HashMap<String, usize> = HashMap::new();
         let mut saw_session = false;
 
-        for (idx, line_res) in reader.lines().enumerate() {
+        for (idx, line_res) in reader.split(b'\n').enumerate() {
             let ln = idx + 1;
             let Ok(raw_line) = line_res else {
-                continue;
-            };
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            rep.lines += 1;
-            let Ok(o) = serde_json::from_str::<Value>(line) else {
                 rep.bad_json += 1;
+                break;
+            };
+            let Some(o) = rep.parse_line(&raw_line) else {
                 continue;
             };
             let Some(obj) = o.as_object() else {
@@ -2826,7 +2874,7 @@ pub fn opencode_coverage(
 }
 
 // ===========================================================================
-// 6. T3 Orchestration Flow coverage census (schema migration 168)
+// 6. T3 Orchestration Flow coverage census
 // ===========================================================================
 
 fn t3_lookup(dim: &str, val: &str) -> (&'static str, &'static str) {
@@ -2877,6 +2925,8 @@ fn t3_lookup(dim: &str, val: &str) -> (&'static str, &'static str) {
             | "orchestration_events"
             | "orchestration_command_receipts"
             | "effect_sql_migrations"
+            | "launch_notices"
+            | "provider_auto_update_releases"
             | "auth_sessions"
             | "auth_connect_devices"
             | "auth_pairing_links"
@@ -2922,6 +2972,8 @@ fn t3_lookup(dim: &str, val: &str) -> (&'static str, &'static str) {
             | "reasoning"
             | "command_execution"
             | "dynamic_tool"
+            | "web_search"
+            | "compaction"
             | "file_change"
             | "file_search"
             | "todo_list"
@@ -3026,6 +3078,17 @@ fn t3_tool_status(name: &str, mcp_tools: &HashMap<String, String>) -> (&'static 
                 | "t3_background_wait"
                 | "html_preview"
                 | "html_render"
+                | "preview_snapshot"
+                | "preview_act"
+                | "preview_evaluate"
+                | "preview_navigate"
+                | "preview_resize"
+                | "preview_status"
+                | "preview_open"
+                | "t3_preview_close"
+                | "t3_thread_list"
+                | "request_secret"
+                | "pull_request_list"
                 | "run schedule"
                 | "run ask_question"
         )
@@ -3184,10 +3247,26 @@ pub fn t3_coverage(db_paths: Option<&[PathBuf]>, cross_check_reader: bool) -> Co
             }
 
             let mut n_tool_items = 0usize;
+            let mut completed_compactions = 0;
             for (itype, status, o) in &items {
                 tally.add_str("item.type", itype, "", &where_t);
                 if !status.is_empty() {
                     tally.add_str("item.status", &status.to_lowercase(), "", &where_t);
+                }
+                if itype == "compaction" {
+                    let state = if status.is_empty() {
+                        o.get("status").and_then(Value::as_str).unwrap_or("")
+                    } else {
+                        status.as_str()
+                    };
+                    if state.eq_ignore_ascii_case("completed") {
+                        completed_compactions += 1;
+                    }
+                    continue;
+                }
+                if itype == "web_search" {
+                    n_tool_items += 1;
+                    continue;
                 }
                 if matches!(
                     itype.as_str(),
@@ -3251,13 +3330,19 @@ pub fn t3_coverage(db_paths: Option<&[PathBuf]>, cross_check_reader: bool) -> Co
                     }
                     let got_tools: usize =
                         u.tool_calls.values().map(|&v| v.max(0) as usize).sum();
-                    if got_tools != n_tool_items {
+                    if got_tools != n_tool_items || u.compaction_count != completed_compactions {
                         n_tool_bad += 1;
                         if tool_bad.len() < EXAMPLES_PER_ISSUE {
                             tool_bad.push(format!(
-                                "{where_t} reader={got_tools} 独立={n_tool_items}"
+                                "{where_t} 工具 reader={got_tools} 独立={n_tool_items}，压缩 reader={} 独立={completed_compactions}",
+                                u.compaction_count
                             ));
                         }
+                    }
+                } else {
+                    n_usage_bad += 1;
+                    if usage_bad.len() < EXAMPLES_PER_ISSUE {
+                        usage_bad.push(format!("{where_t} 线程读取失败"));
                     }
                 }
             }
@@ -3307,7 +3392,7 @@ pub fn t3_coverage(db_paths: Option<&[PathBuf]>, cross_check_reader: bool) -> Co
             name: "tool_calls_conservation".to_string(),
             ok: n_tool_bad == 0,
             level: "warn".to_string(),
-            detail: format!("工具项独立计数与 reader 不符的线程 {n_tool_bad} 个"),
+            detail: format!("工具或压缩项独立计数与 reader 不符的线程 {n_tool_bad} 个"),
             examples: tool_bad,
         },
         CoverageCheck {

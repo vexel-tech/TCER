@@ -1,4 +1,4 @@
-# TCER — Token-to-Code Efficiency Ratio
+# TCER v3.0.1 — Token-to-Code Efficiency Ratio
 
 ## 项目目标
 
@@ -25,7 +25,8 @@
 ## 快速开始
 
 ```bash
-pnpm install                          # 安装前端工作区依赖
+pnpm install --frozen-lockfile        # 使用 Node.js 24 和根 package.json 固定的 pnpm 版本
+node --test web/apps/desktop/tests/*.test.mjs  # 会话定位、缺失值与大序列绘图回归
 pnpm -r typecheck && pnpm -r build    # 类型检查并构建桌面端与服务端前端静态资源
 cargo test --workspace                # 运行全栈 Rust 单元/集成测试与黄金快照零差异校验
 cargo run -p tcer-desktop             # 启动 Tauri v2 桌面观测台（开发态可配 cargo tauri dev）
@@ -42,8 +43,11 @@ cargo run -p tcer-audit -- --list                            # 列出本机全�
 cargo run -p tcer-audit -- --source claude --project TCER --top 5 -v
 cargo run -p tcer-audit -- --source all --project TCER --json audit-out.json
 cargo run -p tcer-audit -- --ci --summary-json audit-summary.json
+cargo run -p tcer-audit -- --all-projects --top 0 --strict-pricing -q  # 逐项目检查全部会话及 LOC
 cargo run -p tcer-audit -- --coverage --source all           # 七源原始数据逐值普查 vs 登记表（未知项必须为 0）
 ```
+
+先完成前端构建，再运行 Rust 测试，避免 Tauri 嵌入资源期间重写 `dist`。黄金快照以 UTC 复核，桌面保留本地时间。`--ci` 默认抽查且跳过 LOC，完整走查使用 `--all-projects --top 0 --strict-pricing`。普查中区分「无样本」与「通过」，核对 `has_samples`、`recovered_json` 与 `bad_json`。比较前后结果时固定输入，活跃 SQLite 库使用一致备份，另设 `TCER_CACHE_DIR` 隔离缓存。原始会话、私有路径、凭据及本机审计报告不得提交。
 
 库入口：`tcer_core::audit::{audit_project, audit_ref, audit_many, summarize}` 与 `tcer_core::coverage::run_source_coverage`。检查项含：会话 Token 与原始文件独立重算一致、子代理折叠、LOC/`unseen_writes`、聚合 Token 求和、聚合综合效率分重算一致（`aggregate_score_recompute`；core 评分计算保留供 CSV/上传/服务端，GUI 不展示人为拟合评分）、`cost_usd` 逐模型加总、`abort_reasons` 求和 == `aborted_task_count`、`turn_stats_match_total`、`all_models_priced`。`paths::project_has_sessions` 统一判断空项目。
 
@@ -97,13 +101,19 @@ TCER/
 3. **纯离线与外发门禁**：桌面端默认零联网。两处 opt-in 例外：①团队上传（`upload_client`）；②LLM / TypeSafe Jev 语义解读（`llm_client` / `typesafe_client`），**每次外发必须经不可跳过的明文载荷确认框且由 Rust 校验 `confirmed == true`**。
 4. **核心层改动必跑审计**：修改 `crates/tcer-core` 后必须通过 `cargo test --workspace` 与 `cargo run -p tcer-audit -- verify-golden`。
 5. **绿色便携兼容**：Windows 发布版优先使用 `.exe` 同目录存储 `tcer_*.json` / `termbase.json`，不可写时回退 `~/.tcer/`，并与历史 JSON 配置 100% 兼容。
-6. **单一 `main` 分支**：日常维护只保留 `main`；发版前同步覆写仓库根 `RELEASE_NOTES.md` 与 `doc/RELEASE_NOTES.md`（仅含当前版本）并同步版本号。
+6. **单一 `main` 分支**：发版前同步工作区 `Cargo.toml`、`Cargo.lock` 中四个 TCER 包、Tauri 配置、根目录及三个前端包的版本，更新本文件与 README。两份 `RELEASE_NOTES.md`（根目录和 `doc/`）保持相同且仅含本版。将 `vX.Y.Z` 标签指向已验证的发布提交，推送标签触发三平台构建。
 
 ## 关键不变量
 
 编号沿用历史编号（`doc/` 各节标题「原 #N」可追溯）：
 
 ### 数据真实与完整性（第一优先）
+
+**v3.0.1 回归重点**（与下列编号一并适用，详见 [格式基线](doc/data-format.md#version-baseline)）
+
+- Codex 0.180.0 子线程保留首行会话头，仅在父指针和 `subagent_history_start_ordinal` 都存在时跳过继承区。只静态识别可还原的补丁，按调用编号核实执行结果，禁止运行会话中的脚本。
+- Antigravity 多工作区入口保留在项目列表。项目聚合和周报对同一物理会话只计一次，优先按 `workspace_uris` 在选定范围内的声明顺序归属。
+- T3 迁移 190 的独立搜索项和已完成压缩项分别计数，多文件差异按文件头和 hunk 切分。同一根线程按来源和原生线程编号合并强引用，对恢复执行产生的多个段只对账一次。缺失用量不参与成本分位数，部分计量标出下限。
 
 1. **按 `message.id` 去重**：同一 API 响应拆多行携带 usage 只计一次；`tool_use` id 另行去重防 rewind 双计；`""` 视为无 id；零 usage 行释放 id 锁；`usage.estimated` 占位不计。Codex 对累计 `total_token_usage` 做差分；`cache_write` 是 `input` 的子集。OpenCode 多回合无 `step-finish` 时 peak 留 0。[data-format.md#dedup](doc/data-format.md#dedup)。
 2. **LOC 不依赖 git、不读磁盘**：净增只来自会话内工具调用回放；首写假定 `old=0` 并 `unseen_writes++`，`originalFile` 到达回溯修正。产出 = 代码 ∪ 文本 ∪ 配置；Office 二进制排除。[data-format.md#loc](doc/data-format.md#loc)。
@@ -136,6 +146,9 @@ TCER/
 47. **删除走官方命令（`tcer_core::delete`）**：四种模式（`official` / `physical` / `hidden` / `unsupported`）——Claude 项目级 `claude purge -y`（规范根 `~/.claude` 剥除 `CLAUDE_CONFIG_DIR`）、`codex delete --force <uuid>`、Antigravity CLI 根 `agy conversations clean --yes`；官方执行失败不回退直接删除；Windows `.cmd` 垫片安全引号包裹与不可传参检测；Antigravity 非 CLI 根如实提示无官方删除途径；TCER 级隐藏（`hidden_store.rs`）仅用于 T3 事件溯源库。[architecture.md#delete](doc/architecture.md#delete)。
 
 ### 性能、GUI、语义层与服务端
+
+- Codex 每次项目分析复用一次线程索引，单文件缓存按各自签名失效。取消或过期请求不得写入残缺结果或覆盖当前导出状态。项目刷新保留阅读器快照，全局搜索与转录预览不得替换正在阅读的会话。
+- T3 与 OpenCode 共用数据库的记录按来源和会话编号定位。时间范围按本地自然日计算并含当天。转录高亮依据可见行，密集图表保留全部数据点和原始编号，避免把长数组展开为函数参数。详见 [交互回归](doc/gui-notes.md) 与 [性能验证](doc/architecture.md#file-cache)。
 
 12. **单次扫描与独立审计路径**：快路径单趟扫描（`rayon` 并行文件级回放 + `AtomicBool` 毫秒级协作取消），公开的 `aggregate_usage` / `session_loc_full` 保持不走缓存的独立实现供 `audit` 交叉验证。[architecture.md#single-scan](doc/architecture.md#single-scan)。
 14. **磁盘持久化缓存 `tcer_core::cache`**：按路径、mtime、文件大小、子代理签名与配置 SHA-256 哈希做线程安全 LRU + 原子落盘。[architecture.md#file-cache](doc/architecture.md#file-cache)。

@@ -449,7 +449,17 @@ T3 Code 是元编排器（驱动 `acpRegistry_devin`/`antigravity`/`claudeAgent`
   - **reasoning/output 归并（已闭环）**：上游 `packages/ai/src/types.ts` 明示 reasoning 是 `output` 的子集（docs/message-types.md：「already included in output; do not add it again」），omp 本机 32757 条响应 `input+output+cacheRead+cacheWrite == totalTokens` 全成立——reader 只填比率字段、**不**加进 output。工具映射 `_PI_TOOL_MAP = _OMP_TOOL_MAP`（同源子集，未知名 pass-through）；子代理折叠复用 `_is_subagent_file`（布局相同则折叠，否则当主会话不崩）。能力映射（`metric_defs._SOURCE_SUPPORT`）：pi 支持 reasoning/reasoning_ratio/web_searches/cache_write/cache_write_ratio/cache_efficiency，**不支持** ttft/ttft_p95（无 ttft 字段）及 context_window/rate_limit 等。GUI 显示名「Pi」，与 omp 并存（不同目录/用户群）。
 
 <a id="version-baseline"></a>
-### 原 #33 数据源版本漂移基线（2026-10-22 校准；2026-12-21 复核八源）
+### 原 #33 数据源版本漂移基线（2026-12-28 复核）
+
+当前 Rust 工作区使用 `cargo run -p tcer-audit -- --coverage --source all` 普查原始记录，使用 `cargo run -p tcer-audit -- --all-projects --top 0 --strict-pricing` 逐项目检查全部会话、代码行数和计价。两次扫描应使用相同的静态数据。活跃 SQLite 数据库要通过在线备份接口生成一致副本，逐文件拷贝主库可能漏掉尚在 WAL 的写入。项目审计中的会话数按项目入口计数，跨项目物理用量以去重汇总为准。
+
+以下结论来自本地样本，字段假设未经上游核实。未发现样本的来源会单列「无样本」，JSON 中可检查 `has_samples`。原始文本中孤立的 UTF-16 代理码元按替换字符读取，`recovered_json` 记录修复行数。仍无法解析的记录记入 `bad_json` 并使普查失败。
+
+- **Codex 0.180.0** 的子线程可能复制父线程头和历史记录。保留第 0 条子线程头，只有存在父指针和 `subagent_history_start_ordinal` 时才跳过两者之间的继承记录。普查仍检查原始类型。无调用编号的 `agent.goal_objective` 是目标上下文。直接补丁和 `exec` 内可静态识别的字面量补丁按调用编号核对结果。仅识别直接调用和明确的透传函数，外层脚本须完成且逐个补丁有返回记录。动态生成、插值或结果不明的补丁不推算产出。
+- **T3 Code 迁移 190** 新增的 `launch_notices`、`provider_auto_update_releases` 属于元数据。独立的 `web_search` 项计入搜索。压缩次数仅计已完成的 `compaction` 项，前后用量用于计算压缩丢弃量。多文件 `file_change` 按文件头和 hunk 分段，删除文件取旧路径。恢复执行后，一个原生线程可能对应多个执行段。每个根线程按来源和原生线程编号合并强引用后只对账一次，弱引用不参与扣减。
+- **Antigravity** 的 `summarystore_meta` 是摘要库元数据。一个会话可以在多个工作区中浏览，项目聚合与周报只计一次。归属优先采用 `workspace_uris` 在所选范围内列出的第一个工作区，缺少可用顺序时按规范路径排序。跳转按会话数据库文件匹配。
+
+下列内容保留历次复核时的版本和环境记录。
 
 - 各源按此基线核对，下次升级先比对再改。
 - **复核办法（2026-12-21 定型）**：`--coverage` 的登记表只盯与指标相关的维度，报「未知 0」**不等于**格式没变——当日 Claude / Antigravity / T3 三个源都有登记表维度之外的新增而审计全 PASS（逐条核实后均不影响计量）。所以某源版本前进后分两步：①重跑 `python -m tcer.audit --coverage --source all`，把新类型 / 取值登记入表并提升普查版本；②做一次**新旧分桶的结构对比**，脚本一次性、不进仓库——按版本给每条记录分桶，对比两桶的键路径 / 值类型 / 低基数字符串取值，列出仅新桶出现的项，再逐条确认 reader 消费的路径形态没变、新结构不带计量。分桶取法：Claude 用行上的 `version`（`call-started` 等少数行不带，归入它所在文件的版本）；omp 用行上的 `runtime.version`（会话头没有；无 `runtime` 的更早行算旧）；Antigravity 没有逐记录版本，用各根日志里「Language server version」的启动时间线给步骤分桶（CLI 日志保留完整；桌面 App 的语言服务器日志每次启动覆盖，只补得到安装时间，按 `bin/` 目录更新时间切）；T3 按行时间切、以迁移号为锚。最后对 reader 的每个入口做「保留 vs 剔除新记录」的同刻快照对比（正在写入的会话必须同一时刻取两份，否则差异全是它自己长出来的）。
