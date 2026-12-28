@@ -1,7 +1,7 @@
 # 指标体系
 
-> **指标全集以 `TCER/gui/metric_defs.py` 的 `GROUPS` 为准**（名称/提示/单位/格式/好坏方向的唯一真理源）；本文只讲公式、算例与关键口径，不追求覆盖每一个指标。
-> 评分体系自 v1.1.0 起为**综合效率分 v2**（三正交轴），旧 CTEI（三因子乘积）与 `ctei()` 已整体移除；参数以 `TCER/config/composite_baselines.json` 为唯一真理源。
+> **指标全集以 `crates/tcer-core/src/metric_defs.rs` 的 `GROUPS` 为准**（名称/提示/单位/格式/好坏方向的唯一真理源）；本文只讲公式、算例与关键口径，不追求覆盖每一个指标。
+> 评分体系自 v1.1.0 起为**综合效率分 v2**（三正交轴），旧 CTEI（三因子乘积）与 `ctei()` 已整体移除；参数以 `crates/tcer-core/config/composite_baselines.json` 为唯一真理源。
 
 ## 基础指标
 
@@ -17,10 +17,10 @@
 
 ## 成本估算（按模型计价）
 
-成本按模型分别计价再求和：每个模型的 token 用各自 `$/MTok` 价表算钱。价表 `TCER/config/model_pricing.json`（当前 414 个模型条目；数量以文件 `_meta.model_count` 为准），
-`pricing.resolve(model)` 按「精确 → 归一化精确 → 前缀 → 反向前缀 → default」四级匹配（详见 [#pricing](#pricing)）。未知模型回退 default（Anthropic 标价 input $3 / output $15 / cache-write $3.75 / cache-read $0.30 每百万 Token）。
+成本按模型分别计价再求和：每个模型的 token 用各自 `$/MTok` 价表算钱。价表 `crates/tcer-core/config/model_pricing.json`（数量以文件 `_meta.model_count` 为准），
+`pricing::resolve(model)` 按「精确 → 归一化精确 → 前缀 → 反向前缀 → default」四级匹配（详见 [#pricing](#pricing)）。未知模型回退 default（Anthropic 标价 input $3 / output $15 / cache-write $3.75 / cache-read $0.30 每百万 Token）。
 
-```python
+```text
 cost = (input × r["input"] + cache_write × r["cache_write"] + cache_read × r["cache_read"] + output × r["output"]) / 1_000_000
 ```
 
@@ -39,7 +39,7 @@ Claude 缓存写按 TTL 分档：1h 档单价 = 5m 档 × 1.6（`CACHE_1H_PREMIU
 
 > **GUI 展示已移除**（效率榜与看板评分随人为拟合评判清理下线）。本章公式保留——`core/metrics` 仍按此计算，供 CSV 导出、上传与服务端聚合消费；勿据本章恢复 GUI 展示。
 
-代码入口：`core/metrics.py` 的 `score_axes` / `efficiency_score` / `_half_sat` / `output_axis` / `cost_axis` / `quality_axis` / `_shrink` / `tier`；GUI 构成面板标签取自 `metric_defs.SCORE_AXES`。
+评分计算见 [metrics.rs](../crates/tcer-core/src/metrics.rs) 的 `score_axes` 和 `efficiency_score`。综合评分供导出、上传和服务端聚合使用，桌面端不展示。
 
 **1. 三条正交轴**，各经半饱和变换 `Φ(x)=x/(x+b) ∈ [0,1)`（基准 b 处恰 0.5 = 与基准持平；单调、有界，自动饱和重尾，无需截尾）：
 
@@ -132,14 +132,12 @@ Claude 缓存写按 TTL 分档：1h 档单价 = 5m 档 × 1.6（`CACHE_1H_PREMIU
 
 > 本算例已用 `metrics.score_axes` / `metrics.efficiency_score` 以同样输入实算核对（2026-10）：三轴 0.6688 / 0.5661 / 0.7756，综合 65.93，评级「良好」。
 
-## 实现不变量详述（自 CLAUDE.md 迁移）
-
-> 本节自 CLAUDE.md 迁移而来（2026-10 瘦身）：CLAUDE.md 只保留一行硬规则，完整细节、实测数据与历史缘由在此。条目前缀「原 #N」= 瘦身前 CLAUDE.md 的「关键注意事项」编号，可据此追溯。
+## 实现不变量
 
 <a id="pricing"></a>
 ### 原 #3 逐模型计价
 
-- TokenUsage.per_model 按 message.model 分桶，混用多模型会话也精确。价表 `tcer/config/model_pricing.json`（414 条；每轮同步的改动清单与不采信项记在文件 `_meta.ref`）。
+- TokenUsage.per_model 按 message.model 分桶，混用多模型会话也精确。价表 `crates/tcer-core/config/model_pricing.json`（每轮同步的改动清单与不采信项记在文件 `_meta.ref`）。
   - **定价口径**：
   - ①录厂商**当前实际生效价**（2026-11-13 裁决：促销/介绍价生效期间即为主价，到期须翻改）；
   - ②峰谷分时录**高峰档**（2026-11-13 先例即 DeepSeek 高峰档，闲时档记入 `_note`）；
@@ -228,26 +226,23 @@ Claude 缓存写按 TTL 分档：1h 档单价 = 5m 档 × 1.6（`CACHE_1H_PREMIU
 - **逐响应样本门槛**（`TokenUsage.add_est_gen_sample`，常量见 `models.EST_*`）：输出 ≥ 200 token 且耗时 ≥ 1s，且耗时落在 100ms–1h（再长多半夹了休眠/重试）。聚合一律 Σ/Σ（`est_gen_*` 两个计数字段可加，`merge` 直接求和），**不做逐条平均**。无合格样本 → None（显示 "-"）；数据源根本不产生（Antigravity）→「不适用」。
 - **各源耗时口径**：
   - **Claude**（`reader.scan_session` 单次扫描内采集，独立路径 `aggregate_usage` 不涉及）：起点 = 该响应首块沿 `parentUuid` 向上第一个**非 attachment** 行的时间戳（最多 32 跳；`isMeta` 行也进链，否则起点解析不出）；终点 = 同 `message.id` 各行最晚时间戳；要求某一行带 `stop_reason` 且最先见到的块 `apiBlockIndex==0`（旧日志无此字段按首块处理）；输出取 `booked[mid].o`（流式快照补差后的最终值）。按 `message.id` 一个样本，rewind 重放同 id 不重复计，终点取所有重复行最晚值（与 cc-switch 同；重放行若时间戳更晚会拉长耗时，靠 1h 上限兜底）。子代理文件各自在文件内解析链，merge 求和。
-  - **Codex**（`codex_reader._RequestTimer`，移植 cc-switch `RequestTimer` 的耗时部分）：起点 = 本次请求第一个输出项前最近的「起点行」（上次 token_count / 工具结果 / user·developer 消息 / turn_context）；终点 = 同请求的 `token_usage_record`（新版），否则 token_count 时刻，若 token_count 紧跟工具结果（等工具跑完才写，差 ≤100ms）则取最后一个输出项时刻；旧布局补写在上一 token_count 之后（≤100ms）的输出项忽略；`task_started`/`turn_aborted` 作废未结算请求。输出 = 该 token_count 的 total 差分输出增量；重复投递的 token_count（差分为 0）不结算。
+  - **Codex**（`codex::RequestTimer`，移植 cc-switch `RequestTimer` 的耗时部分）：起点 = 本次请求第一个输出项前最近的「起点行」（上次 token_count / 工具结果 / user·developer 消息 / turn_context）；终点 = 同请求的 `token_usage_record`（新版），否则 token_count 时刻，若 token_count 紧跟工具结果（等工具跑完才写，差 ≤100ms）则取最后一个输出项时刻；旧布局补写在上一 token_count 之后（≤100ms）的输出项忽略；`task_started`/`turn_aborted` 作废未结算请求。输出 = 该 token_count 的 total 差分输出增量；重复投递的 token_count（差分为 0）不结算。
   - **OpenCode**：`message.data.time` 的 `streamed`（不晚于 created 时退回 `completed`）− `created`，要求有 `completed`；输出 = `output + reasoning`（与 TCER 把 reasoning 折入 output 一致）。
   - **omp / Pi**：每响应自报 `duration` / `durationMs` + 该响应 usage.output。
-  - **Devin**：每响应自报 `total_time_ms`（`metadata.metrics`，按 request_id 去重后逐响应采样）+ 该响应 `output_tokens`。
   - **T3 Code**：provider_turn 的 completed−started 是**整轮墙钟**（含工具执行）不可用；改取回合内 `assistant_message`/`reasoning` 项自身 startedAt→completedAt 之和 + 该回合 `outputTokens`（仅 `usageStatus=complete`）。
 - **与 cc-switch 差异**：不推首字（TCER 有 Codex/omp 自报 TTFT）；OpenCode 输出含 reasoning（cc-switch 单列）；Codex 不读 `item_completed.started_at_ms`；其余门槛逐项一致。
-- **`output_tps`**：仅 omp/Pi/Devin（自报逐响应耗时：omp `duration`、Pi `durationMs`、Devin `metrics.total_time_ms`，不设门槛）；Codex 的 `task_complete.duration_ms` 是任务级墙钟、Claude 只有整轮墙钟（不变量 #17）、T3 的 provider_turn 同为整轮墙钟，均不适用；单位文案由「字/秒」更正为「token/秒」。跨源可比请用 `est_output_tps`。
+- **`output_tps`**：仅 omp/Pi（自报逐响应耗时：omp `duration`、Pi `durationMs`，不设门槛）；Codex 的 `task_complete.duration_ms` 是任务级墙钟、Claude 只有整轮墙钟（不变量 #17）、T3 的 provider_turn 同为整轮墙钟，均不适用；单位文案由「字/秒」更正为「token/秒」。跨源可比请用 `est_output_tps`。
 - **首字延迟 `ttft`** 显示改为逐回合样本中位数（`metrics.ttft_primary_sec`），无样本回退会话最小值；`TokenUsage.time_to_first_token_ms`（min）与 merge 规则不变，`ttft_p95` 不变。Codex 在每个 `task_complete.time_to_first_token_ms` 都追加 `ttft_ms_samples`（已有）。
 - **实测量级（本机 2026-10）**：Claude 中位 ≈52 tok/s（有值会话 188/499）、Codex ≈37、omp ≈71、OpenCode ≈22；个别经代理的快模型（qwen 系）可到 800–1100 tok/s，逐响应一致、非缓冲假象，按原值显示。
 
 ## 补充：洞察引擎（旧 AGENTS.md 独有）
 
-> 以下条目来自旧 AGENTS.md（CLAUDE.md 的较早分叉，2026-10 已改为短索引文件）。其中 CLAUDE.md 原本没有的内容迁入此处；与 CLAUDE.md 重复的条目以后者为准，不再重复收录。
-
 <a id="insights"></a>
-### 原 AGENTS #32 洞察与意见（可执行诊断，`core/insights.py`）
+### 原 AGENTS #32 洞察与意见（可执行诊断，`crates/tcer-core/src/insights.rs`）
 
 - 排名/分数告诉「好不好」，洞察引擎告诉「具体改什么」。参考 Claude Code 的 `/insights`（What's Working / What's Hindering / Quick Wins 三类，每条给可复制的下一步）与 `/doctor`（发现问题→给修复）。
   - **纯离线、确定性规则引擎**（不调 LLM）：`session_insights(report)` 读一个 `SessionReport`，按阈值表 `_TH`（一处可调）产出 `Insight(kind, title, evidence, action, metric)`——kind∈{good 亮点, drag 拖累项, tip 快速改进}，evidence 用实际数值串（如「返工率 46%」，可核对），action 是一句话下一步（drag 必带），metric 指向 metric_defs 指标供 GUI 上色/跳转。规则覆盖：三轴强弱（>0.65 亮点 / <0.35 拖累）、返工率、工具错误率（需 ≥10 次调用样本，避噪声）、先读后写、盲写覆盖(unseen_writes)、缓存命中率、Edit 占比。UI 文案集中在 `_COPY` 表（一处改词）。
-  - **严格聚合不臆测**：仅指标确有数据才判断，缺失不产生洞察；未评分会话只给「不可评分」一条指向排查方向。GUI 在排名页「与项目均值对比」下方新增 `ScoreRankingView._build_insights_section`，按 亮点/拖累项/快速改进 分组渲染（✓/!/→ 标记 + kind 上色 + 证据灰行 + → 建议行），默认展开。护栏测试 `tests/test_insights.py` + `test_gui_smoke.py::test_ranking_insights_section_renders`。设计依据与同类指令（/insights、7阶段流水线、facet schema）调研见 [doc/insights-research.md](insights-research.md)。跨会话（项目级）：`project_insights(reports)` 复用 session 规则、按 (kind,metric) 统计普遍度（每会话每类只计一次），drag 在 ≥40%会话、good ≥ 60%会话才升为「系统性/稳定优势」（evidence 换为「N/M 会话出现」，< 2 会话返回 []）；只统计普遍度、不做 LLM 归因。排名页空态（未选会话）先展「项目洞察（跨会话）」再提示钻取单会话（仿 /insights At-a-Glance）；GUI 渲染走共享 `_render_insight_items`。
+  - **严格聚合不臆测**：仅指标确有数据才判断，缺失不产生洞察；未评分会话只给「不可评分」一条指向排查方向。设计依据与同类指令（/insights、7阶段流水线、facet schema）调研见 [doc/insights-research.md](insights-research.md)。跨会话（项目级）：`project_insights(reports)` 复用 session 规则、按 (kind,metric) 统计普遍度（每会话每类只计一次），drag 在 ≥40%会话、good ≥ 60%会话才升为「系统性/稳定优势」（evidence 换为「N/M 会话出现」，< 2 会话返回 []）；只统计普遍度、不做 LLM 归因。
 
 ## 历史与教训（指标与计价）
 

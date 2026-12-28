@@ -1,5 +1,7 @@
 # 调研：Jev — TypeSafe System One 判定模型深度剖析
 
+> 历史设计与调研资料，保留当时的文件路径和技术选型。当前实现见 [语义层说明](llm-layer.md)。
+
 > 目的：TCER v1.9.2 已接入 Jev 作「TypeSafe System One 判定引擎」（`core/typesafe_client.py`，
 > 相空间收敛动力学报告的两阶段级联判定）。本文档对 Jev 做系统调研：官网发布文、官方手册
 > （docs.typesafe.ai）、社区最佳实践雷达（awesome-jev-projects，358 个开源项目）、底层原理

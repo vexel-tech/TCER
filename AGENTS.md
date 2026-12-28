@@ -53,6 +53,8 @@ cargo run -p tcer-audit -- --coverage --source all           # 七源原始数�
 
 ## 仓库结构
 
+当前构建只使用 Cargo 和 pnpm 工作区。历史 Python 对照快照 `crates/tcer-audit/fixtures/python_parity_golden.json` 由审计程序编译时嵌入，须保留。清理时区分前端生成目录和根目录 `dist/` 中的本地包与报告。旧版界面截图和 Tkinter 实现说明可在 `v3.0.1` 标签查阅。
+
 ```
 TCER/
 ├── Cargo.toml                 Rust 工作区根配置

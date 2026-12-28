@@ -1,5 +1,7 @@
 # 调研：Claude Code `/insights` · `/doctor` · `/optimize` 类指令
 
+> 历史设计与调研资料，保留当时的文件路径和技术选型。当前实现见 [洞察引擎](../crates/tcer-core/src/insights.rs)。
+
 > 目的：为 TCER「洞察与意见」面板（`core/insights.py` + 排名页 `ScoreRankingView._build_insights_section`）
 > 提供设计依据。调研这些「把使用数据翻译成可执行改进」的指令：它们看什么、怎么算、
 > 输出什么结构、如何落到行动。文末给出对 TCER 的映射与取舍。

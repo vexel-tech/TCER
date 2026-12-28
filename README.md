@@ -46,7 +46,7 @@ TCER 从本地 AI 编程助手的会话记录中回放工具调用，统计 Toke
 
 ### 方式二：从源码构建与开发
 
-构建环境采用 Rust stable（Edition 2024）、Node.js 24、pnpm 12.21.0 和对应平台的 Tauri v2 构建依赖。请先完成前端构建，再启动 Rust 测试。
+构建环境采用 Rust stable（Edition 2024）、Node.js 24、pnpm 12.21.0 和对应平台的 Tauri v2 构建依赖。项目构建和审计无需 Python 环境。请先完成前端构建，再启动 Rust 测试。
 
 ```bash
 pnpm install --frozen-lockfile
@@ -57,6 +57,12 @@ cargo run -p tcer-audit -- verify-golden
 cargo run -p tcer-desktop          # 启动桌面端
 cargo run -p tcer-server           # 启动 Axum 团队服务端 (http://127.0.0.1:8890)
 ```
+
+### 工作区清理
+
+`cargo clean` 清理 Rust 构建结果。前端生成目录为 `web/apps/desktop/dist/` 和 `web/apps/server/dist/`，Tauri 生成目录为 `crates/tcer-desktop/gen/`。清理前端资源后需重新执行 `pnpm -r build`。
+
+仓库根目录的 `dist/` 可能包含本地便携包、配置和报告，请单独保留。审计使用的历史黄金快照随源码提交，不能当作缓存删除。
 
 ### 用本机会话验证
 
@@ -80,6 +86,7 @@ cargo run -p tcer-audit -- --all-projects --top 0 --strict-pricing -q
 ## 文档索引
 
 - [项目规格与关键不变量](AGENTS.md)
+- [构建、发版与便携配置](doc/release-ops.md)
 - [工作区架构与模块设计](doc/architecture.md)
 - [各源数据格式与对账规则](doc/data-format.md)
 - [指标公式与计价算例](doc/metrics.md)
