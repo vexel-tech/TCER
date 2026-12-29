@@ -16,12 +16,14 @@ import {
   DiffViewer,
   Keycap,
   MarkdownBlock,
+  Skeleton,
   SourceIcon,
   VendorIcon,
   compactTelemetryNum,
-  hasActiveOverlay,
+  copyToClipboardToast,
   prettifyHomePath,
   shortenModelId,
+  useOverlayLayer,
   type ReportEnvelopeDto,
   type ToolCallBlock,
 } from "@tcer/ui";
@@ -64,12 +66,29 @@ export function DockedTurnInspector({
   const [bundle, setBundle] = useState<TranscriptBundleDto | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [err, setErr] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState<number>(0);
   const [diffs, setDiffs] = useState<Record<string, ToolDiffDto>>({});
   const [openSteps, setOpenSteps] = useState<Record<string, boolean>>({});
+  const [expandedDiffs, setExpandedDiffs] = useState<Record<string, boolean>>(
+    {},
+  );
   const [showThinking, setShowThinking] = useState<boolean>(false);
 
+  const shellRef = useRef<HTMLElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const cacheRef = useRef<Map<string, TranscriptBundleDto>>(new Map());
   const requestedDiffsRef = useRef<Set<string>>(new Set());
+
+  // Integrate Esc cleanly with the unified LIFO overlay stack (includes IME guard)
+  useOverlayLayer(true, onClose);
+
+  // Guarantee drag resize listeners & rAF are released on unmount (even if closed via Esc mid-drag)
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
 
   const meta = sessionEnvelope.report.meta;
   const usage = sessionEnvelope.report.usage;
@@ -85,10 +104,11 @@ export function DockedTurnInspector({
     setErr(null);
     setDiffs({});
     setOpenSteps({});
+    setExpandedDiffs({});
     setShowThinking(false);
     requestedDiffsRef.current.clear();
 
-    const hit = cacheRef.current.get(cacheKey);
+    const hit = reloadNonce === 0 ? cacheRef.current.get(cacheKey) : undefined;
     if (hit) {
       cacheRef.current.delete(cacheKey);
       cacheRef.current.set(cacheKey, hit);
@@ -122,7 +142,7 @@ export function DockedTurnInspector({
     return () => {
       cancelled = true;
     };
-  }, [cacheKey, source, path, sessionId]);
+  }, [cacheKey, source, path, sessionId, reloadNonce]);
 
   const turns = bundle?.transcript.turns ?? [];
   const clampedTurnIdx =
@@ -163,10 +183,17 @@ export function DockedTurnInspector({
     }
   }, [activeTurn, cacheKey, diffs]);
 
-  // Keyboard J / K turn stepping and Esc to close (deferred whenever any Modal / Drawer / ContextMenu / Palette is active)
+  // Keyboard J / K turn stepping (IME-guarded and deferred whenever a Modal / Drawer / Popover / Menu is active)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (hasActiveOverlay()) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (
+        document.querySelector(
+          '[aria-modal="true"], [role="menu"], [role="listbox"], .tcer-popover-panel',
+        )
+      ) {
+        return;
+      }
       const activeEl = document.activeElement as HTMLElement | null;
       const tag = activeEl?.tagName ?? "";
       if (
@@ -177,10 +204,7 @@ export function DockedTurnInspector({
       ) {
         return;
       }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      } else if (
+      if (
         (e.key === "j" || e.key === "J") &&
         !e.ctrlKey &&
         !e.metaKey &&
@@ -204,22 +228,62 @@ export function DockedTurnInspector({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [turns.length, clampedTurnIdx, onChangeTurn, onClose]);
+  }, [turns.length, clampedTurnIdx, onChangeTurn]);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
+    dragCleanupRef.current?.();
     const startX = e.clientX;
     const startW = width;
-    const onMove = (ev: MouseEvent) => {
-      const delta = startX - ev.clientX;
-      setWidth(Math.max(360, Math.min(600, startW + delta)));
-    };
-    const onUp = () => {
+    let latestW = startW;
+    let rafId: number | null = null;
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+
+    const cleanup = (commit: boolean) => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+      dragCleanupRef.current = null;
+      if (commit) {
+        if (shellRef.current) {
+          shellRef.current.style.setProperty("--docked-width", `${latestW}px`);
+        }
+        setWidth(latestW);
+      }
     };
+
+    const onMove = (ev: MouseEvent) => {
+      latestW = Math.max(360, Math.min(600, startW + (startX - ev.clientX)));
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          if (shellRef.current) {
+            shellRef.current.style.setProperty(
+              "--docked-width",
+              `${latestW}px`,
+            );
+          }
+        });
+      }
+    };
+
+    const onUp = () => {
+      cleanup(true);
+    };
+
+    dragCleanupRef.current = () => cleanup(false);
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
   };
 
   const sessTitle =
@@ -241,8 +305,14 @@ export function DockedTurnInspector({
 
   return (
     <aside
+      ref={shellRef}
       className="docked-trace-shell"
-      style={{ width }}
+      style={
+        {
+          width: "var(--docked-width)",
+          "--docked-width": `${width}px`,
+        } as React.CSSProperties
+      }
       data-testid="docked-turn-inspector"
     >
       <div
@@ -266,7 +336,7 @@ export function DockedTurnInspector({
               }}
             >
               <SourceIcon source={source} size={12} />
-              <span style={{ fontWeight: 650, color: "#93c5fd" }}>
+              <span style={{ fontWeight: 650, color: "var(--fg-primary)" }}>
                 同屏取证检视
               </span>
               {turnModel && (
@@ -320,7 +390,7 @@ export function DockedTurnInspector({
         <div
           style={{
             padding: "6px 12px",
-            background: "rgba(17, 22, 33, 0.9)",
+            background: "var(--surface-raised)",
             borderBottom: "1px solid var(--border-subtle)",
             display: "flex",
             alignItems: "center",
@@ -347,8 +417,8 @@ export function DockedTurnInspector({
                 fontWeight: 650,
                 padding: "2px 8px",
                 borderRadius: 5,
-                background: "rgba(59, 130, 246, 0.16)",
-                color: "#bfdbfe",
+                background: "rgba(255, 255, 255, 0.08)",
+                color: "var(--fg-primary)",
               }}
             >
               U{clampedTurnIdx + 1} / {Math.max(1, turns.length)}
@@ -410,30 +480,67 @@ export function DockedTurnInspector({
         </div>
 
         {/* Scrollable Forensic Turn Body */}
-        <div className="docked-trace-body">
+        <div className="docked-trace-body" style={{ overflowX: "hidden" }}>
           {loading ? (
             <div
               style={{
-                padding: "28px 12px",
-                textAlign: "center",
-                fontSize: 12,
-                color: "var(--fg-muted)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+                padding: "8px 2px",
               }}
+              aria-busy="true"
+              aria-label="正在加载本地原始会话轨迹"
             >
-              正在加载本地原始会话轨迹…
+              <Skeleton width="100%" height={48} radius={8} />
+              <div className="tcer-user-bubble" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <Skeleton width="35%" height={11} />
+                <Skeleton width="90%" height={13} />
+                <Skeleton width="68%" height={13} />
+              </div>
+              <div className="tcer-worklog-rail" style={{ gap: 6 }}>
+                <Skeleton width="78%" height={12} />
+                <Skeleton width="60%" height={12} />
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <Skeleton width="28%" height={11} />
+                <Skeleton width="96%" height={13} />
+                <Skeleton width="84%" height={13} />
+              </div>
             </div>
           ) : err ? (
             <div
               style={{
-                padding: "14px 12px",
-                borderRadius: 7,
-                background: "rgba(239, 68, 68, 0.12)",
-                border: "1px solid rgba(239, 68, 68, 0.35)",
+                padding: "12px",
+                borderRadius: 8,
+                background: "rgba(239, 68, 68, 0.08)",
+                border: "1px solid rgba(239, 68, 68, 0.3)",
                 color: "#fca5a5",
                 fontSize: 12,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
               }}
             >
-              {err}
+              <div style={{ overflowWrap: "anywhere" }}>{err}</div>
+              <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-xs btn-primary"
+                  onClick={() => setReloadNonce((n) => n + 1)}
+                >
+                  重试
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() =>
+                    void copyToClipboardToast(err, "已复制错误信息")
+                  }
+                >
+                  复制错误信息
+                </button>
+              </div>
             </div>
           ) : !activeTurn ? (
             <div
@@ -489,14 +596,7 @@ export function DockedTurnInspector({
 
               {/* User Question U# */}
               {activeTurn.question ? (
-                <div
-                  style={{
-                    padding: "9px 11px",
-                    borderRadius: 8,
-                    background: "rgba(59, 130, 246, 0.11)",
-                    border: "1px solid rgba(59, 130, 246, 0.28)",
-                  }}
-                >
+                <div className="tcer-user-bubble" style={{ padding: "10px 12px" }}>
                   <div
                     style={{
                       display: "flex",
@@ -504,23 +604,29 @@ export function DockedTurnInspector({
                       justifyContent: "space-between",
                       marginBottom: 4,
                       fontSize: 11,
-                      color: "#93c5fd",
+                      color: "var(--fg-secondary)",
                     }}
                   >
-                    <strong className="tcer-num">
+                    <strong
+                      className="tcer-num"
+                      style={{ color: "var(--fg-primary)" }}
+                    >
                       用户提问 U{clampedTurnIdx + 1}
                     </strong>
-                    <CopyButton
-                      text={activeTurn.question.text}
-                      label="复制"
-                      className="btn btn-xs btn-ghost"
-                    />
+                    <div className="tcer-user-bubble-actions">
+                      <CopyButton
+                        text={activeTurn.question.text}
+                        label="复制"
+                        className="btn btn-xs btn-ghost"
+                      />
+                    </div>
                   </div>
                   <div
                     style={{
                       fontSize: 12.5,
                       lineHeight: 1.55,
                       whiteSpace: "pre-wrap",
+                      overflowWrap: "anywhere",
                       color: "var(--fg-primary)",
                     }}
                   >
@@ -541,9 +647,9 @@ export function DockedTurnInspector({
                 </div>
               )}
 
-              {/* Steps: Thinking + Tool Calls + Inline Diffs */}
+              {/* Steps: Borderless WorkLog Trajectory + Collapsible Compact Patch Summary */}
               {activeTurn.steps && activeTurn.steps.length > 0 && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="tcer-worklog-group">
                   <div
                     style={{
                       fontSize: 11,
@@ -552,10 +658,11 @@ export function DockedTurnInspector({
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "space-between",
+                      padding: "2px 0 4px",
                     }}
                   >
-                    <span>
-                      本轮原子执行步骤 ({activeTurn.steps.length})
+                    <span className="tcer-num">
+                      本轮原子执行步骤 {activeTurn.steps.length} 步
                     </span>
                     {activeTurn.steps.some((s) => s.kind === "thinking") && (
                       <button
@@ -569,6 +676,7 @@ export function DockedTurnInspector({
                     )}
                   </div>
 
+                  <div className="tcer-worklog-rail">
                   {activeTurn.steps.map((st) => {
                     if (st.kind === "thinking") {
                       if (!showThinking) return null;
@@ -577,12 +685,14 @@ export function DockedTurnInspector({
                           key={st.id}
                           style={{
                             padding: "7px 10px",
+                            margin: "2px 0",
                             borderRadius: 6,
-                            background: "rgba(6, 182, 212, 0.08)",
-                            border: "1px solid rgba(6, 182, 212, 0.24)",
+                            background: "rgba(255, 255, 255, 0.03)",
+                            border: "1px solid var(--border-subtle)",
                             fontSize: 11.5,
                             color: "var(--fg-secondary)",
                             whiteSpace: "pre-wrap",
+                            overflowWrap: "anywhere",
                           }}
                         >
                           {st.text || st.summary || "（内部推理已脱敏或省略）"}
@@ -603,23 +713,26 @@ export function DockedTurnInspector({
                         c.kind === "write";
                       const isExpanded =
                         openSteps[st.id] ?? (hasDiff || isErr);
+                      const isDiffInlineOpen = Boolean(expandedDiffs[st.id]);
+                      const diffAdded =
+                        c.diff?.added ??
+                        loadedDiff?.lines.filter(
+                          (l) => (l.type || l.line_type || l.kind) === "add",
+                        ).length ??
+                        0;
+                      const diffRemoved =
+                        c.diff?.removed ??
+                        loadedDiff?.lines.filter(
+                          (l) => (l.type || l.line_type || l.kind) === "del",
+                        ).length ??
+                        0;
 
                       return (
-                        <div
-                          key={st.id}
-                          style={{
-                            borderRadius: 7,
-                            border: `1px solid ${
-                              isErr
-                                ? "rgba(239, 68, 68, 0.42)"
-                                : "var(--border-subtle)"
-                            }`,
-                            background: "rgba(18, 22, 32, 0.84)",
-                            overflow: "hidden",
-                          }}
-                        >
+                        <div key={st.id} style={{ minWidth: 0 }}>
                           <button
                             type="button"
+                            className={`tcer-worklog-row${isErr ? " is-error" : ""}`}
+                            aria-expanded={isExpanded}
                             onClick={() =>
                               setOpenSteps((prev) => ({
                                 ...prev,
@@ -627,17 +740,8 @@ export function DockedTurnInspector({
                               }))
                             }
                             style={{
-                              appearance: "none",
-                              border: "none",
-                              background: "transparent",
                               width: "100%",
-                              padding: "6px 9px",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 6,
                               cursor: "pointer",
-                              color: "var(--fg-primary)",
                               textAlign: "left",
                             }}
                           >
@@ -651,14 +755,14 @@ export function DockedTurnInspector({
                               }}
                             >
                               {isExpanded ? (
-                                <ChevronDown size={12} />
+                                <ChevronDown size={12} style={{ flexShrink: 0 }} />
                               ) : (
-                                <ChevronRight size={12} />
+                                <ChevronRight size={12} style={{ flexShrink: 0 }} />
                               )}
                               <Terminal
                                 size={11.5}
                                 style={{
-                                  color: isErr ? "#f87171" : "#38bdf8",
+                                  color: isErr ? "#f87171" : "var(--fg-muted)",
                                   flexShrink: 0,
                                 }}
                               />
@@ -666,6 +770,7 @@ export function DockedTurnInspector({
                                 style={{
                                   fontSize: 11.5,
                                   fontWeight: 600,
+                                  color: isErr ? "#fca5a5" : "var(--fg-primary)",
                                   flexShrink: 0,
                                 }}
                               >
@@ -674,6 +779,7 @@ export function DockedTurnInspector({
                               {c.detail && (
                                 <span
                                   className="tcer-mono"
+                                  title={prettifyHomePath(c.detail)}
                                   style={{
                                     fontSize: 11,
                                     color: "var(--fg-muted)",
@@ -695,16 +801,16 @@ export function DockedTurnInspector({
                                 flexShrink: 0,
                               }}
                             >
-                              {c.diff && (
+                              {(diffAdded > 0 || diffRemoved > 0) && (
                                 <span
                                   className="tcer-num"
                                   style={{ fontSize: 10.5 }}
                                 >
                                   <span style={{ color: "#86efac" }}>
-                                    +{c.diff.added}
+                                    +{diffAdded}
                                   </span>{" "}
                                   <span style={{ color: "#fca5a5" }}>
-                                    -{c.diff.removed}
+                                    -{diffRemoved}
                                   </span>
                                 </span>
                               )}
@@ -720,18 +826,104 @@ export function DockedTurnInspector({
                           {isExpanded && (
                             <div
                               style={{
-                                padding: "0 9px 9px",
+                                padding: "4px 4px 8px 18px",
                                 display: "flex",
                                 flexDirection: "column",
                                 gap: 6,
+                                minWidth: 0,
                               }}
                             >
-                              {loadedDiff ? (
-                                <DiffViewer
-                                  lines={loadedDiff.lines}
-                                  rawDiff={loadedDiff.raw_diff}
-                                  newCode={loadedDiff.new_code}
-                                />
+                              {hasDiff ? (
+                                <>
+                                  {/* Compact narrow-column patch summary bar (eliminates horizontal scrollbars by default) */}
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: 6,
+                                      flexWrap: "wrap",
+                                      padding: "6px 8px",
+                                      borderRadius: 6,
+                                      background: "rgba(255, 255, 255, 0.03)",
+                                      border: "1px solid var(--border-subtle)",
+                                      fontSize: 11,
+                                    }}
+                                  >
+                                    <span
+                                      className="tcer-num"
+                                      style={{
+                                        color: "var(--fg-secondary)",
+                                        display: "inline-flex",
+                                        alignItems: "center",
+                                        gap: 6,
+                                        minWidth: 0,
+                                      }}
+                                    >
+                                      <span>补丁摘要</span>
+                                      <span style={{ color: "#86efac" }}>
+                                        +{diffAdded}
+                                      </span>
+                                      <span style={{ color: "#fca5a5" }}>
+                                        -{diffRemoved}
+                                      </span>
+                                      {loadedDiff && (
+                                        <span style={{ color: "var(--fg-muted)" }}>
+                                          {loadedDiff.lines.length} 行
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span
+                                      style={{
+                                        display: "inline-flex",
+                                        alignItems: "center",
+                                        gap: 4,
+                                        flexShrink: 0,
+                                      }}
+                                    >
+                                      {loadedDiff && (
+                                        <button
+                                          type="button"
+                                          className="btn btn-xs"
+                                          onClick={() =>
+                                            setExpandedDiffs((prev) => ({
+                                              ...prev,
+                                              [st.id]: !isDiffInlineOpen,
+                                            }))
+                                          }
+                                        >
+                                          {isDiffInlineOpen
+                                            ? "收起补丁"
+                                            : "展开补丁"}
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        className="btn btn-xs btn-ghost"
+                                        title="在全屏对话中查看完整代码差异"
+                                        onClick={() =>
+                                          onOpenFullTranscript(
+                                            sessionOrigIdx,
+                                            clampedTurnIdx,
+                                          )
+                                        }
+                                      >
+                                        <span>全屏查看</span>
+                                        <ArrowUpRight size={10.5} />
+                                      </button>
+                                    </span>
+                                  </div>
+
+                                  {loadedDiff && isDiffInlineOpen && (
+                                    <div style={{ minWidth: 0, maxWidth: "100%" }}>
+                                      <DiffViewer
+                                        lines={loadedDiff.lines}
+                                        rawDiff={loadedDiff.raw_diff}
+                                        newCode={loadedDiff.new_code}
+                                      />
+                                    </div>
+                                  )}
+                                </>
                               ) : (
                                 <>
                                   {c.input_preview && (
@@ -741,13 +933,15 @@ export function DockedTurnInspector({
                                         margin: 0,
                                         padding: "6px 8px",
                                         borderRadius: 5,
-                                        background: "#0a0d13",
+                                        background: "var(--surface-raised)",
+                                        border: "1px solid var(--border-subtle)",
                                         fontSize: 11,
                                         color: "var(--fg-secondary)",
                                         maxHeight: 130,
-                                        overflow: "auto",
+                                        overflowY: "auto",
+                                        overflowX: "hidden",
                                         whiteSpace: "pre-wrap",
-                                        wordBreak: "break-all",
+                                        overflowWrap: "anywhere",
                                       }}
                                     >
                                       {c.input_preview}
@@ -762,15 +956,17 @@ export function DockedTurnInspector({
                                         borderRadius: 5,
                                         background: isErr
                                           ? "rgba(127, 29, 29, 0.24)"
-                                          : "#0a0d13",
+                                          : "var(--surface-raised)",
+                                        border: "1px solid var(--border-subtle)",
                                         fontSize: 11,
                                         color: isErr
                                           ? "#fecaca"
                                           : "var(--fg-muted)",
                                         maxHeight: 150,
-                                        overflow: "auto",
+                                        overflowY: "auto",
+                                        overflowX: "hidden",
                                         whiteSpace: "pre-wrap",
-                                        wordBreak: "break-all",
+                                        overflowWrap: "anywhere",
                                       }}
                                     >
                                       {st.result.preview.slice(0, 1400)}
@@ -785,17 +981,18 @@ export function DockedTurnInspector({
                     }
                     return null;
                   })}
+                  </div>
                 </div>
               )}
 
               {/* Assistant Final Reply */}
               {activeTurn.final_reply?.text && (
                 <div
+                  className="tcer-assistant-turn"
                   style={{
-                    padding: "10px 12px",
-                    borderRadius: 8,
-                    background: "var(--bg-2)",
-                    border: "1px solid var(--border-default)",
+                    padding: "6px 2px 4px",
+                    minWidth: 0,
+                    overflowWrap: "anywhere",
                   }}
                 >
                   <div
@@ -819,7 +1016,7 @@ export function DockedTurnInspector({
                     >
                       <Sparkles
                         size={11.5}
-                        style={{ color: "var(--accent-native-bright)" }}
+                        style={{ color: "var(--fg-secondary)" }}
                       />
                       <span>助手回复</span>
                     </span>

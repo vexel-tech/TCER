@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  Activity,
   ChevronRight,
   GitCompareArrows,
   GitFork,
   Layers,
+  MessageSquare,
   PanelRightOpen,
+  Wrench,
 } from "lucide-react";
 import {
   SourceIcon,
@@ -20,6 +23,7 @@ import {
   MiniSparkline,
   MultiSeriesLineChart,
   PulseOutlierStrip,
+  TurnTimelineChart,
   compactTelemetryNum,
   type LineSeriesPoint,
   type PercentileOverlay,
@@ -102,8 +106,27 @@ type CohortDimension = "task" | "model" | "scale" | "health";
 type SessionMeasure = "turn_cost" | "context" | "converge" | "dur";
 type SessionPulseMode = "cost" | "tokens" | "anomaly" | "dur";
 type ProjectPulseMode = "cost" | "tokens" | "anomaly" | "loc";
-type SessionTableTab = "waterfall" | "files_tools";
 type SessionListSort = "recent" | "cost" | "savings" | "loc" | "tcer" | "churn";
+
+function computeSessionTurnCosts(env: ReportEnvelopeDto): number[] {
+  const rep = env.report;
+  const u = rep.usage;
+  const raw = env.economics?.turn_costs_usd || [];
+  if (raw.length === u.turn_stats.length) return raw;
+  const tot = Math.max(
+    1,
+    u.input_tokens +
+      u.cache_creation_input_tokens +
+      u.cache_read_input_tokens +
+      u.output_tokens,
+  );
+  return u.turn_stats.map(
+    (t) =>
+      rep.cost *
+      ((t.input_tokens + t.cache_write + t.cache_read + t.output_tokens) /
+        tot),
+  );
+}
 
 const TASK_META: Record<string, { label: string; short: string; color: string }> =
   {
@@ -242,13 +265,12 @@ export function ObservatoryOverview({
   showTelemetryInspector = true,
   onSelectSession,
   onOpenTranscript,
-  onJumpTurn,
-  onJumpUserTurn,
   onOpenModels,
+  onOpenInsights,
+  onOpenTimeline,
   onJumpT3Origin,
   drillDownFilter,
   onClearDrillDown,
-  contextAnatomy,
   externalModelFilter,
   onConsumeExternalModelFilter,
   inspectedTarget,
@@ -267,6 +289,7 @@ export function ObservatoryOverview({
   onJumpUserTurn?: (oneBasedTurn: number) => void;
   onOpenModels?: () => void;
   onOpenInsights?: () => void;
+  onOpenTimeline?: () => void;
   onJumpT3Origin?: (origin: T3OriginLinkDto) => void;
   drillDownFilter?: { indices: number[]; label: string } | null;
   onClearDrillDown?: () => void;
@@ -303,19 +326,10 @@ export function ObservatoryOverview({
   const [modelFilter, setModelFilter] = useState<string | null>(null);
   const [tailOnly, setTailOnly] = useState<boolean>(false);
 
-  // Single-Session Controls
-  const [sessMeasure, setSessMeasure] = useState<SessionMeasure>("turn_cost");
-  const [sessPulseMode, setSessPulseMode] = useState<SessionPulseMode>("cost");
-  const [sessPulseRange, setSessPulseRange] = useState<[number, number] | null>(
-    null,
-  );
-  const [sessTableTab, setSessTableTab] = useState<SessionTableTab>("waterfall");
-
-  // Bidirectional Chart <-> Table Hover Linking
+  // Bidirectional Chart <-> Table Hover Linking (Project Aggregate)
   const [linkedSessionOrigIdx, setLinkedSessionOrigIdx] = useState<
     number | null
   >(null);
-  const [linkedTurnIdx, setLinkedTurnIdx] = useState<number | null>(null);
 
   const [listSort, setListSort] = useState<SessionListSort>("recent");
   const [showAllRows, setShowAllRows] = useState(false);
@@ -847,133 +861,11 @@ export function ObservatoryOverview({
     };
   }, [filteredChronoSessions]);
 
-  // Single-Session Turn Costs & Pulse Buckets
-  const turnCosts = useMemo(() => {
-    const raw = econ?.turn_costs_usd || [];
-    if (raw.length === u.turn_stats.length) return raw;
-    const tot = Math.max(
-      1,
-      u.input_tokens +
-        u.cache_creation_input_tokens +
-        u.cache_read_input_tokens +
-        u.output_tokens,
-    );
-    return u.turn_stats.map(
-      (t) =>
-        rep.cost *
-        ((t.input_tokens + t.cache_write + t.cache_read + t.output_tokens) /
-          tot),
-    );
-  }, [econ?.turn_costs_usd, u, rep.cost]);
-
-  const sessionPulseBuckets: PulseBucketItem[] = useMemo(() => {
-    const compSet = new Set(u.compaction_turns || []);
-    return u.turn_stats.map((t, i) => {
-      const tok =
-        t.input_tokens + t.cache_write + t.cache_read + t.output_tokens;
-      const c = turnCosts[i] ?? 0;
-      const durS = t.duration_ms ? t.duration_ms / 1000 : 0;
-      const anom = (t.errors || 0) * 2 + (compSet.has(t.turn) ? 1 : 0);
-      const val =
-        sessPulseMode === "cost"
-          ? c
-          : sessPulseMode === "tokens"
-            ? tok
-            : sessPulseMode === "anomaly"
-              ? anom
-              : durS;
-      return {
-        label: `#${t.turn + 1}`,
-        value: val,
-        count: 1,
-        hasAnomaly: t.errors > 0,
-        detail: t.model ? shortenModelId(t.model) : undefined,
-      };
-    });
-  }, [u.turn_stats, u.compaction_turns, turnCosts, sessPulseMode]);
-
-  const visibleTurnIndices = useMemo(() => {
-    return u.turn_stats
-      .map((_, i) => i)
-      .filter(
-        (i) =>
-          !sessPulseRange ||
-          (i >= sessPulseRange[0] && i <= sessPulseRange[1]),
-      );
-  }, [u.turn_stats, sessPulseRange]);
-
-  const turnBrushAttribution = useMemo(() => {
-    if (
-      isAggregate ||
-      !sessPulseRange ||
-      visibleTurnIndices.length === 0 ||
-      visibleTurnIndices.length >= u.turn_stats.length
-    ) {
-      return null;
-    }
-    const selSet = new Set(visibleTurnIndices);
-    const restIndices = u.turn_stats
-      .map((_, i) => i)
-      .filter((i) => !selSet.has(i));
-    if (restIndices.length === 0) return null;
-
-    const sumTurns = (idxs: number[]) => {
-      let cost = 0;
-      let ctx = 0;
-      let cr = 0;
-      let cw = 0;
-      let errs = 0;
-      let peakIdx = idxs[0];
-      let peakCost = -1;
-      for (const i of idxs) {
-        const t = u.turn_stats[i];
-        const c = turnCosts[i] ?? 0;
-        cost += c;
-        if (c > peakCost) {
-          peakCost = c;
-          peakIdx = i;
-        }
-        ctx += t.input_tokens + t.cache_write + t.cache_read;
-        cr += t.cache_read;
-        cw += t.cache_write;
-        errs += t.errors || 0;
-      }
-      const peakApiTurnZero = u.turn_stats[peakIdx]?.turn ?? peakIdx;
-      return {
-        n: idxs.length,
-        totalCost: cost,
-        meanCost: cost / idxs.length,
-        meanCtx: ctx / idxs.length,
-        chr: ctx > 0 ? (cr / ctx) * 100 : null,
-        cwShare: ctx > 0 ? (cw / ctx) * 100 : 0,
-        errs,
-        peakTurnZero: peakApiTurnZero,
-        peakUserTurnZero: apiTurnToUserTurnZero(u, peakApiTurnZero),
-      };
-    };
-
-    const sub = sumTurns(visibleTurnIndices);
-    const base = sumTurns(restIndices);
-    const costMult = base.meanCost > 1e-6 ? sub.meanCost / base.meanCost : null;
-    const ctxMult = base.meanCtx > 1 ? sub.meanCtx / base.meanCtx : null;
-    const chrDiff =
-      sub.chr !== null && base.chr !== null ? sub.chr - base.chr : null;
-
-    return {
-      sub,
-      base,
-      costMult,
-      ctxMult,
-      chrDiff,
-      rangeLabel: `#${sessPulseRange[0] + 1} ~ #${sessPulseRange[1] + 1}`,
-    };
-  }, [
-    isAggregate,
-    sessPulseRange,
-    visibleTurnIndices,
-    u,
-    turnCosts,
-  ]);
+  // Single-Session Turn Costs (for compact KPI sparklines)
+  const turnCosts = useMemo(
+    () => computeSessionTurnCosts(activeEnvelope),
+    [activeEnvelope],
+  );
 
   // Sparkline data
   const sparkData = useMemo(() => {
@@ -988,18 +880,16 @@ export function ObservatoryOverview({
       };
     }
     return {
-      cost: visibleTurnIndices.map((i) => turnCosts[i] ?? 0),
-      tokens: visibleTurnIndices.map((i) => {
-        const t = u.turn_stats[i];
-        return t.input_tokens + t.cache_write + t.cache_read + t.output_tokens;
-      }),
+      cost: u.turn_stats.map((_, i) => turnCosts[i] ?? 0),
+      tokens: u.turn_stats.map(
+        (t) => t.input_tokens + t.cache_write + t.cache_read + t.output_tokens,
+      ),
       // Output tokens are not an efficiency measurement.
       tcer: [],
     };
   }, [
     isAggregate,
     filteredChronoSessions,
-    visibleTurnIndices,
     turnCosts,
     u.turn_stats,
   ]);
@@ -1351,225 +1241,8 @@ export function ObservatoryOverview({
       };
     }
 
-    // Single-Session View: Turn-level Analytical Chart
-    const compSet = new Set(u.compaction_turns || []);
-    const locByTurn = new Map<number, [number, number]>();
-    for (const [tIdx, add, del] of u.turn_net_locs || []) {
-      const prev = locByTurn.get(tIdx) ?? [0, 0];
-      locByTurn.set(tIdx, [prev[0] + add, prev[1] + del]);
-    }
-
-    const activeTurnLink =
-      linkedTurnIdx ??
-      (inspectedTarget &&
-      (activeSessionOrigIdx === null ||
-        activeSessionOrigIdx === undefined ||
-        inspectedTarget.sessionOrigIdx === activeSessionOrigIdx)
-        ? (() => {
-            const hitI = u.turn_stats.findIndex(
-              (st) =>
-                (st.user_turn !== null &&
-                st.user_turn !== undefined &&
-                st.user_turn > 0
-                  ? st.user_turn - 1
-                  : st.turn) === inspectedTarget.turnZeroIdx,
-            );
-            return hitI >= 0 ? hitI : inspectedTarget.turnZeroIdx;
-          })()
-        : null);
-
-    const extTurnPos =
-      activeTurnLink !== null ? visibleTurnIndices.indexOf(activeTurnLink) : -1;
-
-    const handleSingleSessionTurnPick = (pos: number) => {
-      const origI = visibleTurnIndices[pos];
-      const t = origI !== undefined ? u.turn_stats[origI] : undefined;
-      if (!t) return;
-      const userTurnZero =
-        t.user_turn !== null && t.user_turn !== undefined && t.user_turn > 0
-          ? t.user_turn - 1
-          : t.turn;
-      if (
-        onInspectTarget &&
-        activeSessionOrigIdx !== null &&
-        activeSessionOrigIdx !== undefined
-      ) {
-        onInspectTarget({
-          sessionOrigIdx: activeSessionOrigIdx,
-          turnZeroIdx: userTurnZero,
-        });
-      } else if (onJumpTurn) {
-        onJumpTurn(t.turn);
-      }
-    };
-
-    const handleSingleSessionTurnBrush = (indices: number[]) => {
-      const mapped = indices
-        .map((pos) => visibleTurnIndices[pos])
-        .filter((v): v is number => v !== undefined);
-      if (mapped.length > 0) {
-        setSessPulseRange([
-          mapped.reduce((lo, v) => Math.min(lo, v)),
-          mapped.reduce((hi, v) => Math.max(hi, v)),
-        ]);
-      }
-    };
-
-    if (sessMeasure === "turn_cost") {
-      const pts: LineSeriesPoint[] = visibleTurnIndices.map((i) => {
-        const t = u.turn_stats[i];
-        const c = turnCosts[i] ?? 0;
-        const share = rep.cost > 1e-9 ? (c / rep.cost) * 100 : 0;
-        return {
-          xLabel: `#${t.turn + 1}`,
-          title: `回合 #${t.turn + 1}`,
-          subtitle: t.model ? shortenModelId(t.model) : undefined,
-          y1: c,
-          marker: compSet.has(t.turn)
-            ? "compaction"
-            : t.errors > 0
-              ? "error"
-              : null,
-          extraLines: [
-            `占全会话 ${share.toFixed(1)}%${t.tool_calls > 0 ? `  工具 ${t.tool_calls}` : ""}${t.errors > 0 ? `  报错 ${t.errors}` : ""}`,
-          ],
-        };
-      });
-      return {
-        points: pts,
-        primary: {
-          label: "单轮成本",
-          color: "#f59e0b",
-          format: fmtUsd,
-        },
-        secondary: undefined,
-        dualAxis: false,
-        percentiles: calcQuantiles(pts.map((p) => p.y1)),
-        segmentLegend: [],
-        externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
-        onHoverIdx: (pos: number | null) =>
-          setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
-        onPick: handleSingleSessionTurnPick,
-        onBrush: handleSingleSessionTurnBrush,
-      };
-    }
-
-    if (sessMeasure === "converge") {
-      let cumCost = 0;
-      let cumLoc = 0;
-      const pts: LineSeriesPoint[] = visibleTurnIndices.map((i) => {
-        const t = u.turn_stats[i];
-        cumCost += turnCosts[i] ?? 0;
-        const ld = locByTurn.get(t.turn);
-        cumLoc += ld ? ld[0] - ld[1] : 0;
-        return {
-          xLabel: `#${t.turn + 1}`,
-          title: `回合 #${t.turn + 1}`,
-          subtitle: t.model ? shortenModelId(t.model) : undefined,
-          y1: cumCost,
-          y2: cumLoc,
-          marker: compSet.has(t.turn)
-            ? "compaction"
-            : t.errors > 0
-              ? "error"
-              : null,
-        };
-      });
-      return {
-        points: pts,
-        primary: {
-          label: "累计成本",
-          color: "#f59e0b",
-          format: fmtUsd,
-        },
-        secondary: {
-          label: "累计净增行",
-          color: "#3b82f6",
-          unit: "行",
-          format: (v: number) => compactTelemetryNum(Math.round(v)),
-        },
-        dualAxis: true,
-        percentiles: null,
-        segmentLegend: [],
-        externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
-        onHoverIdx: (pos: number | null) =>
-          setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
-        onPick: handleSingleSessionTurnPick,
-        onBrush: handleSingleSessionTurnBrush,
-      };
-    }
-
-    if (sessMeasure === "dur") {
-      const pts: LineSeriesPoint[] = visibleTurnIndices.map((i) => {
-        const t = u.turn_stats[i];
-        return {
-          xLabel: `#${t.turn + 1}`,
-          title: `回合 #${t.turn + 1}`,
-          subtitle: t.model ? shortenModelId(t.model) : undefined,
-          y1: t.duration_ms ? Number((t.duration_ms / 1000).toFixed(1)) : 0,
-          marker: t.errors > 0 ? "error" : null,
-        };
-      });
-      return {
-        points: pts,
-        primary: {
-          label: "响应耗时",
-          color: "#38bdf8",
-          format: (v: number) => `${v.toFixed(1)}s`,
-        },
-        secondary: undefined,
-        dualAxis: false,
-        percentiles: calcQuantiles(pts.map((p) => p.y1)),
-        segmentLegend: [],
-        externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
-        onHoverIdx: (pos: number | null) =>
-          setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
-        onPick: handleSingleSessionTurnPick,
-        onBrush: handleSingleSessionTurnBrush,
-      };
-    }
-
-    // sessMeasure === "context"
-    const pts: LineSeriesPoint[] = visibleTurnIndices.map((i) => {
-      const t = u.turn_stats[i];
-      const totalIn = t.input_tokens + t.cache_write + t.cache_read;
-      return {
-        xLabel: `#${t.turn + 1}`,
-        title: `回合 #${t.turn + 1}`,
-        subtitle: t.model ? shortenModelId(t.model) : undefined,
-        y1: totalIn,
-        y2: t.output_tokens,
-        marker: compSet.has(t.turn)
-          ? "compaction"
-          : t.errors > 0
-            ? "error"
-            : null,
-        extraLines: [
-          `单轮 ${fmtUsd(turnCosts[i] ?? 0)}${compSet.has(t.turn) ? "  上下文压缩" : ""}`,
-        ],
-      };
-    });
-    return {
-      points: pts,
-      primary: {
-        label: "输入上下文",
-        color: "#3b82f6",
-        format: compactTelemetryNum,
-      },
-      secondary: {
-        label: "输出 Token",
-        color: "#22d3ee",
-        format: compactTelemetryNum,
-      },
-      dualAxis: true,
-      percentiles: null,
-      segmentLegend: [],
-      externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
-      onHoverIdx: (pos: number | null) =>
-        setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
-      onPick: handleSingleSessionTurnPick,
-      onBrush: handleSingleSessionTurnBrush,
-    };
+    // Single-session trajectory charts now live in SessionTimelineDeepDive (「趋势」tab)
+    return null;
   }, [
     isAggregate,
     projMeasure,
@@ -1578,18 +1251,6 @@ export function ObservatoryOverview({
     bucketAgg,
     filteredChronoSessions,
     linkedSessionOrigIdx,
-    sessMeasure,
-    visibleTurnIndices,
-    u.turn_stats,
-    u.compaction_turns,
-    u.turn_net_locs,
-    turnCosts,
-    rep.cost,
-    linkedTurnIdx,
-    inspectedTarget,
-    activeSessionOrigIdx,
-    onInspectTarget,
-    onJumpTurn,
     onSelectSession,
   ]);
 
@@ -1792,98 +1453,6 @@ export function ObservatoryOverview({
     setCompareOpen(true);
   };
 
-  // Single-Session Turn Waterfall Data
-  const turnWaterfallRows = useMemo(() => {
-    const compSet = new Set(u.compaction_turns || []);
-    const locMap = new Map<number, [number, number]>();
-    for (const [tIdx, add, del] of u.turn_net_locs || []) {
-      const prev = locMap.get(tIdx) ?? [0, 0];
-      locMap.set(tIdx, [prev[0] + add, prev[1] + del]);
-    }
-    const maxTurnTok = u.turn_stats.reduce((max, t) =>
-      Math.max(max, t.input_tokens + t.cache_write + t.cache_read + t.output_tokens), 1);
-    const durQs = calcQuantiles(
-      u.turn_stats
-        .map((t) => (t.duration_ms ? t.duration_ms / 1000 : 0))
-        .filter((v) => v > 0),
-    );
-    const maxDurS = u.turn_stats.reduce((max, t) =>
-      Math.max(max, (t.duration_ms ?? 0) / 1000), 1);
-
-    return visibleTurnIndices.map((idx) => {
-      const t = u.turn_stats[idx];
-      const tot =
-        t.input_tokens + t.cache_write + t.cache_read + t.output_tokens;
-      const c = turnCosts[idx] ?? 0;
-      const costShare = rep.cost > 1e-9 ? (c / rep.cost) * 100 : 0;
-      const ld = locMap.get(t.turn);
-      const durS = t.duration_ms ? t.duration_ms / 1000 : null;
-      return {
-        idx,
-        turn: t,
-        tot,
-        barScalePct: (tot / maxTurnTok) * 100,
-        crPct: tot > 0 ? (t.cache_read / tot) * 100 : 0,
-        cwPct: tot > 0 ? (t.cache_write / tot) * 100 : 0,
-        inPct: tot > 0 ? (t.input_tokens / tot) * 100 : 0,
-        outPct: tot > 0 ? (t.output_tokens / tot) * 100 : 0,
-        cost: c,
-        costShare,
-        locAdd: ld ? ld[0] : 0,
-        locDel: ld ? ld[1] : 0,
-        isCompaction: compSet.has(t.turn),
-        isSpike:
-          rep.turn_cost_spike_turn !== null &&
-          rep.turn_cost_spike_turn === t.turn,
-        durS,
-        durBarPct: durS !== null ? (durS / maxDurS) * 100 : 0,
-        isSlowTail: durS !== null && durQs !== null && durS >= durQs.p90,
-      };
-    });
-  }, [
-    visibleTurnIndices,
-    u.turn_stats,
-    u.compaction_turns,
-    u.turn_net_locs,
-    turnCosts,
-    rep.cost,
-    rep.turn_cost_spike_turn,
-  ]);
-
-  const waterfallScrollRef = useRef<HTMLDivElement | null>(null);
-  const displayedWaterfallRows = useMemo(
-    () => (showAllRows ? turnWaterfallRows : turnWaterfallRows.slice(0, 14)),
-    [showAllRows, turnWaterfallRows],
-  );
-  const useWaterfallVirtual = showAllRows && displayedWaterfallRows.length > 50;
-  const waterfallVirtualizer = useVirtualizer({
-    count: useWaterfallVirtual ? displayedWaterfallRows.length : 0,
-    getScrollElement: () => waterfallScrollRef.current,
-    estimateSize: () => 40,
-    overscan: 14,
-  });
-
-  // Tool Calls & Session Files for secondary tab / panel
-  const toolRows = useMemo(() => {
-    const calls = u.tool_calls || {};
-    const errs = u.tool_errors_by_tool || {};
-    const arr = Object.entries(calls)
-      .map(([name, cnt]) => ({
-        name,
-        count: Number(cnt || 0),
-        errors: Number(errs[name] || 0),
-      }))
-      .filter((x) => x.count > 0)
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-    const total = arr.reduce((acc, x) => acc + x.count, 0);
-    const maxCnt = arr[0]?.count || 1;
-    return arr.slice(0, 7).map((r) => ({
-      ...r,
-      pct: total > 0 ? (r.count / total) * 100 : 0,
-      barPct: (r.count / maxCnt) * 100,
-    }));
-  }, [u.tool_calls, u.tool_errors_by_tool]);
-
   const sessionFileRows = useMemo(() => {
     const ftd = rep.files_touched_details || {};
     const churn = rep.high_churn_details || {};
@@ -1895,7 +1464,7 @@ export function ObservatoryOverview({
       }))
       .sort((a, b) => b.ops - a.ops || a.path.localeCompare(b.path));
     const maxOps = entries[0]?.ops || 1;
-    return entries.slice(0, 8).map((e) => ({
+    return entries.slice(0, 5).map((e) => ({
       ...e,
       barPct: (e.ops / maxOps) * 100,
     }));
@@ -1915,15 +1484,6 @@ export function ObservatoryOverview({
     }
     return { collected, total };
   }, [schema.groups, dv]);
-
-  const showContextAnatomyBlock = useMemo(() => {
-    if (isAggregate || !contextAnatomy) return false;
-    if (contextAnatomy.culprits.length > 0) return true;
-    const activeCats = contextAnatomy.categories.filter(
-      (c) => c.share_pct > 0.5,
-    );
-    return activeCats.length >= 2;
-  }, [isAggregate, contextAnatomy]);
 
   // Context numbers for Layer 1 Hero KPI Strip
   const filtered = isAggregate && hasActiveProjFilter;
@@ -2463,12 +2023,12 @@ export function ObservatoryOverview({
                 ) : (
                   <span>{u.user_msgs} 次提问</span>
                 )}
-                {visibleTurnIndices.length > 1 &&
+                {u.turn_stats.length > 1 &&
                   rep.turn_cost_max_share !== null && (
                     <span title="最高单回合占全会话总成本比例">
                       峰值 {(rep.turn_cost_max_share * 100).toFixed(0)}%
                       {rep.turn_cost_spike_turn !== null
-                        ? ` (#${rep.turn_cost_spike_turn + 1})`
+                        ? ` #${rep.turn_cost_spike_turn + 1}`
                         : ""}
                     </span>
                   )}
@@ -2748,7 +2308,7 @@ export function ObservatoryOverview({
             <span className="obs-kpi-val metric-val-basic tcer-num">
               {isAggregate
                 ? `${sliceSummary.count} 会话`
-                : `${visibleTurnIndices.length} 轮`}
+                : `${u.turn_stats.length} 轮`}
             </span>
             {isAggregate ? (
               sliceSummary.anomalies > 0 ? (
@@ -2811,7 +2371,7 @@ export function ObservatoryOverview({
         </div>
       </div>
 
-      {/* Layer 2: Langfuse `Pulse` Square-Root Outlier Strip (only shown when >= 6 buckets so tiny samples never show giant empty blocks) */}
+      {/* Layer 2: Project Aggregate `Pulse` Outlier Strip (single-session pulse moved to 「趋势」tab) */}
       {isAggregate && projectPulseBuckets.length >= 6 && (
         <PulseOutlierStrip
           buckets={projectPulseBuckets}
@@ -2841,49 +2401,6 @@ export function ObservatoryOverview({
           }
           formatValue={
             projPulseMode === "cost" ? fmtUsd : compactTelemetryNum
-          }
-        />
-      )}
-
-      {!isAggregate && sessionPulseBuckets.length >= 6 && (
-        <PulseOutlierStrip
-          buckets={sessionPulseBuckets}
-          modes={[
-            { id: "cost", label: "单轮成本" },
-            { id: "tokens", label: "上下文" },
-            { id: "anomaly", label: "异常" },
-            { id: "dur", label: "耗时" },
-          ]}
-          activeMode={sessPulseMode}
-          onModeChange={(id) => setSessPulseMode(id as SessionPulseMode)}
-          selectedRange={sessPulseRange}
-          onSelectRange={setSessPulseRange}
-          highlightedIndex={
-            linkedTurnIdx ??
-            (inspectedTarget &&
-            (activeSessionOrigIdx === null ||
-              activeSessionOrigIdx === undefined ||
-              inspectedTarget.sessionOrigIdx === activeSessionOrigIdx)
-              ? (() => {
-                  const hitI = u.turn_stats.findIndex(
-                    (st) =>
-                      (st.user_turn !== null &&
-                      st.user_turn !== undefined &&
-                      st.user_turn > 0
-                        ? st.user_turn - 1
-                        : st.turn) === inspectedTarget.turnZeroIdx,
-                  );
-                  return hitI >= 0 ? hitI : inspectedTarget.turnZeroIdx;
-                })()
-              : null)
-          }
-          onHoverIndex={setLinkedTurnIdx}
-          formatValue={
-            sessPulseMode === "cost"
-              ? fmtUsd
-              : sessPulseMode === "dur"
-                ? (v) => `${v.toFixed(1)}s`
-                : compactTelemetryNum
           }
         />
       )}
@@ -3020,214 +2537,85 @@ export function ObservatoryOverview({
         </div>
       )}
 
-      {/* Paradigm 5B: Single-Session Turn Brush vs Rest-of-Session Attribution */}
-      {!isAggregate && turnBrushAttribution && (
-        <div
-          className="brush-diff-strip tcer-num"
-          data-testid="turn-brush-diff-attribution"
-        >
-          <div className="brush-diff-head">
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-                flexWrap: "wrap",
-              }}
-            >
-              <Badge tone="native">
-                框选回合归因 ({turnBrushAttribution.rangeLabel} 共{" "}
-                {turnBrushAttribution.sub.n} 轮 vs 其余{" "}
-                {turnBrushAttribution.base.n} 轮)
-              </Badge>
-              <span style={{ fontSize: 12 }}>
-                单轮均摊{" "}
-                <strong style={{ color: "var(--metric-cost)" }}>
-                  {fmtUsd(turnBrushAttribution.sub.meanCost)}
-                </strong>{" "}
-                vs 其余 {fmtUsd(turnBrushAttribution.base.meanCost)}
-                {turnBrushAttribution.costMult !== null && (
-                  <strong
-                    style={{
-                      marginLeft: 5,
-                      color:
-                        turnBrushAttribution.costMult > 1.25
-                          ? "#fcd34d"
-                          : "#6ee7b7",
-                    }}
-                  >
-                    ({turnBrushAttribution.costMult.toFixed(2)}×)
-                  </strong>
-                )}
-              </span>
-              {turnBrushAttribution.ctxMult !== null && (
-                <span className="brush-driver-chip">
-                  <span>上下文水位</span>
-                  <strong>{turnBrushAttribution.ctxMult.toFixed(2)}×</strong>
-                </span>
-              )}
-              {turnBrushAttribution.chrDiff !== null && (
-                <span className="brush-driver-chip">
-                  <span>缓存命中差</span>
-                  <strong
-                    style={{
-                      color:
-                        turnBrushAttribution.chrDiff < -2
-                          ? "#fcd34d"
-                          : "#6ee7b7",
-                    }}
-                  >
-                    {turnBrushAttribution.chrDiff >= 0 ? "+" : ""}
-                    {turnBrushAttribution.chrDiff.toFixed(1)}pt
-                  </strong>
-                </span>
-              )}
-              {turnBrushAttribution.sub.errs > 0 && (
-                <span className="brush-driver-chip" style={{ color: "#fca5a5" }}>
-                  工具报错 {turnBrushAttribution.sub.errs} 次
-                </span>
-              )}
-            </div>
-
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              {onInspectTarget &&
-                activeSessionOrigIdx !== null &&
-                activeSessionOrigIdx !== undefined && (
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-subtle-accent"
-                    onClick={() =>
-                      onInspectTarget({
-                        sessionOrigIdx: activeSessionOrigIdx,
-                        turnZeroIdx: turnBrushAttribution.sub.peakUserTurnZero,
-                      })
-                    }
-                  >
-                    <PanelRightOpen size={11} />
-                    <span>
-                      同屏检视峰值轮 #
-                      {turnBrushAttribution.sub.peakTurnZero + 1} (U
-                      {turnBrushAttribution.sub.peakUserTurnZero + 1})
-                    </span>
-                  </button>
-                )}
-              <button
-                type="button"
-                className="btn btn-xs"
-                onClick={() => setSessPulseRange(null)}
-              >
-                清除框选
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Layer 3: Signal-Gated Flush Trajectory Chart (hidden when < 3 points so 1–2 point sessions stay clean) */}
-      {explorerChart.points.length >= 3 && (
+      {/* Layer 3: Project Aggregate Flush Trajectory Chart (single-session trajectory lives in 「趋势」tab) */}
+      {isAggregate && explorerChart && explorerChart.points.length >= 3 && (
         <div className="obs-chart-flush">
         <MultiSeriesLineChart
           title={
-            isAggregate ? (
-              <div className="explorer-grammar-bar">
-                <div className="pill-strip">
-                  {(
-                    [
-                      ["burnup", "累计收敛"],
-                      ["sessions", "会话分布"],
-                      ["daily", "按日聚合"],
-                    ] as [ProjectSlice, string][]
-                  ).map(([id, lbl]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      className={`pill-btn ${projSlice === id ? "active" : ""}`}
-                      onClick={() => setProjSlice(id)}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-
-                {projSlice !== "burnup" && (
-                  <select
-                    className="explorer-select"
-                    title="选择纵轴度量指标 (Measure)"
-                    value={projMeasure}
-                    onChange={(e) =>
-                      setProjMeasure(e.target.value as ProjectMeasure)
-                    }
-                  >
-                    <option value="cost">度量：计费成本 ($)</option>
-                    <option value="net_loc">度量：代码净增 (行)</option>
-                    <option value="tcer">度量：TCER (行/MT)</option>
-                    <option value="chr">度量：缓存命中率 (%)</option>
-                    <option value="savings">度量：缓存净省 ($)</option>
-                    <option value="churn">度量：自返工率 (%)</option>
-                  </select>
-                )}
-              </div>
-            ) : (
-              "单会话轨迹演进"
-            )
-          }
-          headerRight={
-            isAggregate ? (
-              projSlice === "sessions" ? (
-                <select
-                  className="explorer-select"
-                  title="按维度对散点/节点着色分组 (Segment)"
-                  value={projSegment}
-                  onChange={(e) =>
-                    setProjSegment(e.target.value as ProjectSegment)
-                  }
-                >
-                  <option value="task">分组：任务形态</option>
-                  <option value="scale">分组：会话规模</option>
-                  <option value="health">分组：健康状态</option>
-                  <option value="none">分组：不分组</option>
-                </select>
-              ) : projSlice === "daily" ? (
-                <div className="pill-strip" title="日桶统计聚合口径">
-                  {(
-                    [
-                      ["agg", "聚合"],
-                      ["p50", "P50"],
-                      ["p90", "P90"],
-                    ] as [BucketAgg, string][]
-                  ).map(([id, lbl]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      className={`pill-btn ${bucketAgg === id ? "active" : ""}`}
-                      onClick={() => setBucketAgg(id)}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-              ) : undefined
-            ) : (
+            <div className="explorer-grammar-bar">
               <div className="pill-strip">
                 {(
                   [
-                    ["turn_cost", "单轮成本"],
-                    ["context", "上下文"],
-                    ["converge", "累计收敛"],
-                    ["dur", "耗时"],
-                  ] as [SessionMeasure, string][]
+                    ["burnup", "累计收敛"],
+                    ["sessions", "会话分布"],
+                    ["daily", "按日聚合"],
+                  ] as [ProjectSlice, string][]
                 ).map(([id, lbl]) => (
                   <button
                     key={id}
                     type="button"
-                    className={`pill-btn ${sessMeasure === id ? "active" : ""}`}
-                    onClick={() => setSessMeasure(id)}
+                    className={`pill-btn ${projSlice === id ? "active" : ""}`}
+                    onClick={() => setProjSlice(id)}
                   >
                     {lbl}
                   </button>
                 ))}
               </div>
-            )
+
+              {projSlice !== "burnup" && (
+                <select
+                  className="explorer-select"
+                  title="选择纵轴度量指标"
+                  value={projMeasure}
+                  onChange={(e) =>
+                    setProjMeasure(e.target.value as ProjectMeasure)
+                  }
+                >
+                  <option value="cost">度量：计费成本 ($)</option>
+                  <option value="net_loc">度量：代码净增 (行)</option>
+                  <option value="tcer">度量：TCER (行/MT)</option>
+                  <option value="chr">度量：缓存命中率 (%)</option>
+                  <option value="savings">度量：缓存净省 ($)</option>
+                  <option value="churn">度量：自返工率 (%)</option>
+                </select>
+              )}
+            </div>
+          }
+          headerRight={
+            projSlice === "sessions" ? (
+              <select
+                className="explorer-select"
+                title="按维度对散点或节点着色分组"
+                value={projSegment}
+                onChange={(e) =>
+                  setProjSegment(e.target.value as ProjectSegment)
+                }
+              >
+                <option value="task">分组：任务形态</option>
+                <option value="scale">分组：会话规模</option>
+                <option value="health">分组：健康状态</option>
+                <option value="none">分组：不分组</option>
+              </select>
+            ) : projSlice === "daily" ? (
+              <div className="pill-strip" title="日桶统计聚合口径">
+                {(
+                  [
+                    ["agg", "聚合"],
+                    ["p50", "P50"],
+                    ["p90", "P90"],
+                  ] as [BucketAgg, string][]
+                ).map(([id, lbl]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    className={`pill-btn ${bucketAgg === id ? "active" : ""}`}
+                    onClick={() => setBucketAgg(id)}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            ) : undefined
           }
           points={explorerChart.points}
           primary={explorerChart.primary}
@@ -3810,844 +3198,241 @@ export function ObservatoryOverview({
           </div>
         </div>
       ) : (
-        /* Single-Session View: Signal-Gated Context Anatomy + Quiet Turn Waterfall */
-        <>
-          {showContextAnatomyBlock && contextAnatomy && (
-              <div className="bloat-anatomy-shell">
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <div
-                    style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
-                  >
-                    <Layers size={13} style={{ color: "var(--fg-secondary)" }} />
-                    <strong style={{ fontSize: 13, fontWeight: 550 }}>上下文构成与膨胀归因</strong>
-                  </div>
-                  <div
-                    className="tcer-num"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 14,
-                      fontSize: 11.5,
-                      color: "var(--fg-muted)",
-                    }}
-                  >
-                    <span>
-                      峰值{" "}
-                      <strong style={{ color: "var(--fg-primary)" }}>
-                        {compactTelemetryNum(contextAnatomy.peak_context_tokens)} tok
-                      </strong>{" "}
-                      (U{contextAnatomy.peak_turn})
-                    </span>
-                    <span>
-                      新增输入{" "}
-                      <strong style={{ color: "var(--fg-primary)" }}>
-                        {compactTelemetryNum(
-                          contextAnatomy.total_fresh_input_tokens,
-                        )}{" "}
-                        tok
-                      </strong>
-                    </span>
-                    {contextAnatomy.compaction_count > 0 && (
-                      <span style={{ color: "#eab308" }}>
-                        压缩 {contextAnatomy.compaction_count} 次 (
-                        {fmtUsd(contextAnatomy.compaction_rebuild_cost_usd)})
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div>
-                  <div className="bloat-cat-strip">
-                    {contextAnatomy.categories
-                      .filter((cat) => cat.share_pct > 0.2)
-                      .map((cat) => (
-                        <div
-                          key={cat.key}
-                          title={`${cat.label}: ${cat.share_pct.toFixed(1)}% (~${compactTelemetryNum(cat.est_tokens)} tok)`}
-                          style={{
-                            width: `${cat.share_pct}%`,
-                            background: cat.color,
-                          }}
-                        />
-                      ))}
-                  </div>
-                  <div
-                    className="tcer-num"
-                    style={{
-                      display: "flex",
-                      flexWrap: "wrap",
-                      gap: "6px 16px",
-                      marginTop: 7,
-                      fontSize: 11.5,
-                      color: "var(--fg-secondary)",
-                    }}
-                  >
-                    {contextAnatomy.categories
-                      .filter((cat) => cat.share_pct > 0.1)
-                      .map((cat) => (
-                      <span
-                        key={cat.key}
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 5,
-                        }}
-                      >
-                        <i
-                          style={{
-                            width: 7,
-                            height: 7,
-                            borderRadius: 2,
-                            background: cat.color,
-                            display: "inline-block",
-                          }}
-                        />
-                        <span>{cat.label}</span>
-                        <strong style={{ color: "var(--fg-primary)" }}>
-                          {cat.share_pct.toFixed(0)}%
-                        </strong>
-                        <span style={{ color: "var(--fg-muted)" }}>
-                          (~{compactTelemetryNum(cat.est_tokens)})
-                        </span>
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                {contextAnatomy.culprits.length > 0 && (
-                  <div className="bloat-culprit-list">
-                    {contextAnatomy.culprits.slice(0, 6).map((c, idx) => (
-                      <div
-                        key={`${c.turn_index}-${c.step_id ?? idx}`}
-                        className="bloat-culprit-row"
-                        title={`${c.category} — ${c.title}\n载荷体积: ${(c.payload_chars / 1024).toFixed(1)} KB${c.line_count > 0 ? ` (${c.line_count} 行)` : ""}\n优化建议: ${c.advice}`}
-                      >
-                        <span
-                          className="tcer-mono tcer-num"
-                          style={{
-                            fontSize: 11,
-                            padding: "2px 6px",
-                            borderRadius: 5,
-                            background: "rgba(56, 189, 248, 0.12)",
-                            color: "#7dd3fc",
-                            textAlign: "center",
-                          }}
-                        >
-                          U{c.turn_index}
-                        </span>
-
-                        <div style={{ minWidth: 0, overflow: "hidden" }}>
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 6,
-                              minWidth: 0,
-                            }}
-                          >
-                            <Badge
-                              tone={
-                                c.category.includes("压缩")
-                                  ? "warn"
-                                  : c.category.includes("命令") ||
-                                      c.category.includes("搜索")
-                                    ? "orch"
-                                    : "neutral"
-                              }
-                            >
-                              {c.category}
-                            </Badge>
-                            <span
-                              className="tcer-mono"
-                              style={{
-                                fontWeight: 550,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                                color: "var(--fg-primary)",
-                              }}
-                            >
-                              {c.title}
-                            </span>
-                            {c.detail && c.detail !== c.title && (
-                              <span
-                                style={{
-                                  fontSize: 11,
-                                  color: "var(--fg-muted)",
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                              >
-                                {c.detail}
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 11,
-                              color: "var(--fg-muted)",
-                              marginTop: 2,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {c.advice}
-                          </div>
-                        </div>
-
-                        <div className="bloat-culprit-bar-col">
-                          <div className="share-bar-track">
-                            <div
-                              className="share-bar-fill"
-                              style={{
-                                width: `${Math.max(5, Math.min(100, c.share_pct * 1.6))}%`,
-                                background: c.category.includes("压缩")
-                                  ? "#ef4444"
-                                  : c.category.includes("命令")
-                                    ? "#f59e0b"
-                                    : "#3b82f6",
-                              }}
-                            />
-                          </div>
-                        </div>
-
-                        <div
-                          className="tcer-num"
-                          style={{ textAlign: "right", whiteSpace: "nowrap" }}
-                        >
-                          <strong style={{ color: "var(--fg-white)" }}>
-                            +{compactTelemetryNum(c.impact_tokens)}
-                          </strong>
-                          <span
-                            style={{
-                              marginLeft: 4,
-                              fontSize: 10.5,
-                              color: "var(--fg-muted)",
-                            }}
-                          >
-                            {c.share_pct.toFixed(0)}%
-                          </span>
-                        </div>
-
-                        <div
-                          style={{
-                            textAlign: "right",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            justifyContent: "flex-end",
-                            gap: 4,
-                          }}
-                        >
-                          {onInspectTarget &&
-                            activeSessionOrigIdx !== null &&
-                            activeSessionOrigIdx !== undefined && (
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                title="在右侧同屏检视窗查看该轮完整提示词与工具输出"
-                                style={{
-                                  height: 22,
-                                  padding: "0 7px",
-                                  fontSize: 11,
-                                  gap: 3,
-                                }}
-                                onClick={() =>
-                                  onInspectTarget({
-                                    sessionOrigIdx: activeSessionOrigIdx,
-                                    turnZeroIdx: Math.max(0, c.turn_index - 1),
-                                  })
-                                }
-                              >
-                                <PanelRightOpen size={11} />
-                                <span>同屏</span>
-                              </button>
-                            )}
-                          {onJumpUserTurn && (
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              style={{
-                                height: 22,
-                                padding: "0 7px",
-                                fontSize: 11,
-                                gap: 3,
-                              }}
-                              onClick={() => onJumpUserTurn(c.turn_index)}
-                            >
-                              <span>定位</span>
-                              <ChevronRight size={11} strokeWidth={1.6} />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
+        /* Single-Session View: Calm, Scannable Summary + Direct Links to Dedicated Deep-Dive Tabs */
+        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+          {/* Quiet Empirical Quality & Efficiency Highlights */}
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))",
+              gap: 12,
+              padding: "14px 0",
+              borderTop: "1px solid var(--border-subtle)",
+              borderBottom: "1px solid var(--border-subtle)",
+            }}
+          >
+            <div>
+              <div style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+                缓存命中率
               </div>
-            )}
-
-          <div className="obs-quiet-table-shell obs-quiet-table">
-            <div className="obs-quiet-table-head">
-            <div className="pill-strip">
-              <button
-                type="button"
-                className={`pill-btn ${
-                  sessTableTab === "waterfall" ? "active" : ""
-                }`}
-                onClick={() => setSessTableTab("waterfall")}
+              <div
+                className="tcer-num metric-val-basic"
+                style={{ fontSize: 16, fontWeight: 600, marginTop: 4 }}
               >
-                逐轮调用 ({turnWaterfallRows.length})
-              </button>
-              <button
-                type="button"
-                className={`pill-btn ${
-                  sessTableTab === "files_tools" ? "active" : ""
-                }`}
-                onClick={() => setSessTableTab("files_tools")}
-              >
-                文件与工具 ({rep.files_touched})
-              </button>
+                {cleanText(dv.chr ?? "-")}
+              </div>
             </div>
-
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-              {sessTableTab === "waterfall" && rep.cost > 0 && (
-                <span
-                  className="tcer-num"
-                  style={{ fontSize: 11.5, color: "var(--fg-muted)" }}
-                  title="主线程逐轮成本与折叠子代理/1h缓存分档合计对齐会话总计费"
-                >
-                  {sessPulseRange
-                    ? `区间小计 ${fmtUsd(
-                        turnWaterfallRows.reduce((a, r) => a + r.cost, 0),
-                      )}`
-                    : `会话总计 ${fmtUsd(rep.cost)} (100%)`}
-                </span>
-              )}
-              {sessTableTab === "waterfall" && turnWaterfallRows.length > 14 && (
-                <button
-                  type="button"
-                  className="btn-link tcer-num"
-                  onClick={() => setShowAllRows((v) => !v)}
-                >
-                  {showAllRows ? "收起" : `展开全部 (${turnWaterfallRows.length})`}
-                </button>
-              )}
+            <div>
+              <div style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+                先读后写率
+              </div>
+              <div
+                className="tcer-num metric-val-basic"
+                style={{ fontSize: 16, fontWeight: 600, marginTop: 4 }}
+              >
+                {cleanText(dv.read_before_write ?? "-")}
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+                自返工率
+              </div>
+              <div
+                className="tcer-num metric-val-basic"
+                style={{ fontSize: 16, fontWeight: 600, marginTop: 4 }}
+              >
+                {cleanText(dv.churn_ratio ?? "-")}
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+                单次提问均耗
+              </div>
+              <div
+                className="tcer-num metric-val-cost"
+                style={{ fontSize: 16, fontWeight: 600, marginTop: 4 }}
+              >
+                {unmetered
+                  ? "不适用"
+                  : econ?.cost_per_prompt_usd !== undefined &&
+                      econ?.cost_per_prompt_usd !== null
+                    ? fmtUsd(econ.cost_per_prompt_usd)
+                    : u.user_msgs > 0 && rep.cost > 0
+                      ? fmtUsd(rep.cost / u.user_msgs)
+                      : "-"}
+              </div>
             </div>
           </div>
 
-          {sessTableTab === "waterfall" ? (
-            <div
-              ref={waterfallScrollRef}
-              style={{
-                overflowX: "auto",
-                maxHeight: useWaterfallVirtual ? 540 : undefined,
-                overflowY: useWaterfallVirtual ? "auto" : undefined,
-              }}
-            >
-              <table className="data-table linked-telemetry-table">
-                <thead>
-                  <tr>
-                    <th style={{ width: 96 }}>回合</th>
-                    <th style={{ width: 146 }}>模型</th>
-                    <th title="条长代表该轮上下文总规模；绿=缓存读，橙=缓存写，蓝=非缓存输入，青=输出">
-                      上下文增长瀑布
-                    </th>
-                    <th className="num" style={{ width: 92 }}>
-                      代码变更
-                    </th>
-                    <th className="num" style={{ width: 76 }}>
-                      工具
-                    </th>
-                    <th className="num" style={{ width: 82 }}>
-                      耗时
-                    </th>
-                    <th className="num" style={{ width: 132 }}>
-                      单轮成本 / 占比
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(() => {
-                    const wfVItems = useWaterfallVirtual
-                      ? waterfallVirtualizer.getVirtualItems()
-                      : null;
-                    const wfPadTop =
-                      wfVItems && wfVItems.length > 0 ? wfVItems[0].start : 0;
-                    const wfPadBottom =
-                      wfVItems && wfVItems.length > 0
-                        ? Math.max(
-                            0,
-                            waterfallVirtualizer.getTotalSize() -
-                              wfVItems[wfVItems.length - 1].end,
-                          )
-                        : 0;
-                    const wfToRender = wfVItems
-                      ? wfVItems.map((vi) => displayedWaterfallRows[vi.index])
-                      : displayedWaterfallRows;
-                    return (
-                      <>
-                        {wfPadTop > 0 && (
-                          <tr aria-hidden="true">
-                            <td
-                              colSpan={7}
-                              style={{
-                                height: wfPadTop,
-                                padding: 0,
-                                border: "none",
-                              }}
-                            />
-                          </tr>
-                        )}
-                        {wfToRender.map((row) => {
-                          if (!row) return null;
-                          const t = row.turn;
-                          const userTurnZero = apiTurnToUserTurnZero(u, t.turn);
-                          const isLinked = linkedTurnIdx === row.idx;
-                          const isInspectedTurn = Boolean(
-                            inspectedTarget &&
-                              (activeSessionOrigIdx === null ||
-                                activeSessionOrigIdx === undefined ||
-                                inspectedTarget.sessionOrigIdx ===
-                                  activeSessionOrigIdx) &&
-                              inspectedTarget.turnZeroIdx === userTurnZero,
-                          );
-                          return (
-                            <tr
-                              key={`${t.turn}-${row.idx}`}
-                              className={[
-                                isLinked ? "is-linked-hover" : "",
-                                isInspectedTurn ? "is-inspected-row" : "",
-                              ]
-                                .filter(Boolean)
-                                .join(" ")}
-                              style={{
-                                cursor:
-                                  onInspectTarget || onJumpTurn
-                                    ? "pointer"
-                                    : "default",
-                              }}
-                              title="点击在右侧同屏检视该回合取证细节（J/K 步进，全屏可切对话标签）"
-                              onMouseEnter={() => setLinkedTurnIdx(row.idx)}
-                              onMouseLeave={() => setLinkedTurnIdx(null)}
-                              onClick={() => {
-                                if (
-                                  onInspectTarget &&
-                                  activeSessionOrigIdx !== null &&
-                                  activeSessionOrigIdx !== undefined
-                                ) {
-                                  onInspectTarget({
-                                    sessionOrigIdx: activeSessionOrigIdx,
-                                    turnZeroIdx: userTurnZero,
-                                  });
-                                } else {
-                                  onJumpTurn?.(t.turn);
-                                }
-                              }}
-                            >
-                              <td className="tcer-num">
-                                <span style={{ fontWeight: 600 }}>
-                                  #{t.turn + 1}
-                                </span>
-                                {t.user_turn !== null && (
-                                  <span
-                                    style={{
-                                      marginLeft: 5,
-                                      fontSize: 10.5,
-                                      color: "var(--fg-muted)",
-                                    }}
-                                  >
-                                    U{t.user_turn}
-                                  </span>
-                                )}
-                                {row.isCompaction && (
-                                  <span
-                                    className="p90-tail-tag"
-                                    style={{
-                                      marginLeft: 5,
-                                      color: "#67e8f9",
-                                      background: "rgba(6,182,212,0.16)",
-                                    }}
-                                  >
-                                    压缩
-                                  </span>
-                                )}
-                                {turnWaterfallRows.length >= 2 && row.isSpike && (
-                                  <span
-                                    className="p90-tail-tag"
-                                    style={{ marginLeft: 5 }}
-                                  >
-                                    峰值
-                                  </span>
-                                )}
-                              </td>
-
-                              <td>
-                                <div
-                                  style={{
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: 6,
-                                  }}
-                                >
-                                  {t.model && (
-                                    <VendorIcon model={t.model} size={13} />
-                                  )}
-                                  <span style={{ fontSize: 12 }}>
-                                    {shortenModelId(t.model) || "-"}
-                                  </span>
-                                </div>
-                              </td>
-
-                              <td>
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: 8,
-                                  }}
-                                  title={`总计 ${row.tot.toLocaleString()} (缓存读 ${compactTelemetryNum(t.cache_read)} / 缓存写 ${compactTelemetryNum(t.cache_write)} / 输入 ${compactTelemetryNum(t.input_tokens)} / 输出 ${compactTelemetryNum(t.output_tokens)})`}
-                                >
-                                  <div
-                                    className="mini-waterfall-bar"
-                                    style={{
-                                      width: `${Math.max(8, row.barScalePct * 0.78)}%`,
-                                      minWidth: 16,
-                                      maxWidth: 220,
-                                    }}
-                                  >
-                                    {row.crPct > 0 && (
-                                      <i
-                                        style={{
-                                          width: `${row.crPct}%`,
-                                          background: "#10b981",
-                                        }}
-                                      />
-                                    )}
-                                    {row.cwPct > 0 && (
-                                      <i
-                                        style={{
-                                          width: `${row.cwPct}%`,
-                                          background: "#f59e0b",
-                                        }}
-                                      />
-                                    )}
-                                    {row.inPct > 0 && (
-                                      <i
-                                        style={{
-                                          width: `${row.inPct}%`,
-                                          background: "#3b82f6",
-                                        }}
-                                      />
-                                    )}
-                                    {row.outPct > 0 && (
-                                      <i
-                                        style={{
-                                          width: `${row.outPct}%`,
-                                          background: "#38bdf8",
-                                        }}
-                                      />
-                                    )}
-                                  </div>
-                                  <span
-                                    className="tcer-num"
-                                    style={{
-                                      fontSize: 11,
-                                      color: "var(--fg-secondary)",
-                                    }}
-                                  >
-                                    {compactTelemetryNum(row.tot)}
-                                  </span>
-                                </div>
-                              </td>
-
-                              <td className="num">
-                                {row.locAdd > 0 || row.locDel > 0 ? (
-                                  <span>
-                                    <span style={{ color: "#86efac" }}>
-                                      +{row.locAdd}
-                                    </span>
-                                    {row.locDel > 0 && (
-                                      <span style={{ color: "#fca5a5" }}>
-                                        {" "}
-                                        -{row.locDel}
-                                      </span>
-                                    )}
-                                  </span>
-                                ) : (
-                                  <span style={{ color: "var(--fg-muted)" }}>
-                                    -
-                                  </span>
-                                )}
-                              </td>
-
-                              <td className="num">
-                                {t.tool_calls > 0 ? (
-                                  <span>
-                                    {t.tool_calls}
-                                    {t.errors > 0 && (
-                                      <span
-                                        className="tool-err-dot"
-                                        style={{ marginLeft: 5 }}
-                                      >
-                                        错 {t.errors}
-                                      </span>
-                                    )}
-                                  </span>
-                                ) : (
-                                  <span style={{ color: "var(--fg-muted)" }}>
-                                    -
-                                  </span>
-                                )}
-                              </td>
-
-                              <td className="num">
-                                {row.durS !== null ? (
-                                  <span
-                                    style={{
-                                      color: row.isSlowTail
-                                        ? "#fcd34d"
-                                        : "var(--fg-secondary)",
-                                    }}
-                                  >
-                                    {row.durS.toFixed(1)}s
-                                  </span>
-                                ) : (
-                                  <span style={{ color: "var(--fg-muted)" }}>
-                                    -
-                                  </span>
-                                )}
-                              </td>
-
-                              <td className="num">
-                                <span
-                                  className="metric-val-cost"
-                                  style={{ fontWeight: 600 }}
-                                >
-                                  {fmtUsd(row.cost)}
-                                </span>
-                                <span
-                                  style={{
-                                    marginLeft: 6,
-                                    fontSize: 11,
-                                    color: "var(--fg-muted)",
-                                  }}
-                                >
-                                  {row.costShare.toFixed(0)}%
-                                </span>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                        {wfPadBottom > 0 && (
-                          <tr aria-hidden="true">
-                            <td
-                              colSpan={7}
-                              style={{
-                                height: wfPadBottom,
-                                padding: 0,
-                                border: "none",
-                              }}
-                            />
-                          </tr>
-                        )}
-                      </>
-                    );
-                  })()}
-
-                  {/* Accounting Reconciliation Row: Folded Subagents / 1h Cache TTL Premium */}
-                  {(() => {
-                    if (sessPulseRange) return null;
-                    const sumTurnCost = turnCosts.reduce((a, b) => a + b, 0);
-                    const residual = rep.cost - sumTurnCost;
-                    if (residual <= 0.001) return null;
-                    const resShare =
-                      rep.cost > 1e-9 ? (residual / rep.cost) * 100 : 0;
-                    const subBd = activeEnvelope.subagent_breakdown;
-                    const hasSub = rep.subagent_count > 0 || (subBd?.subagent_tokens ?? 0) > 0;
-                    const has1h = (u.cache_write_1h_tokens ?? 0) > 0;
-                    const label =
-                      hasSub && has1h
-                        ? `子代理并入 (${rep.subagent_count}) 与 1h 缓存溢价`
-                        : hasSub
-                          ? `子代理折叠消耗 (${rep.subagent_count} 个子代理)`
-                          : has1h
-                            ? "1h 长期缓存写分档溢价"
-                            : "会话级附加计费差额";
-                    return (
-                      <tr
-                        className="waterfall-reconcile-row"
-                        title="子代理独立轨迹与 1 小时 TTL 缓存写溢价计入会话真实总成本，在此单列以确保逐轮账本 100% 守恒"
-                      >
-                        <td className="tcer-num" style={{ color: "var(--accent-orch-bright)" }}>
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                            <GitFork size={12} />
-                            <span>并入</span>
-                          </span>
-                        </td>
-                        <td colSpan={2} style={{ color: "var(--fg-secondary)", fontSize: 12 }}>
-                          <span>{label}</span>
-                          {subBd && subBd.subagent_tokens > 0 && (
-                            <span
-                              className="tcer-num"
-                              style={{ marginLeft: 8, fontSize: 11, color: "var(--fg-muted)" }}
-                            >
-                              ({compactTelemetryNum(subBd.subagent_tokens)} tok)
-                            </span>
-                          )}
-                        </td>
-                        <td className="num" style={{ color: "var(--fg-muted)" }}>
-                          -
-                        </td>
-                        <td className="num" style={{ color: "var(--fg-muted)" }}>
-                          -
-                        </td>
-                        <td className="num" style={{ color: "var(--fg-muted)" }}>
-                          -
-                        </td>
-                        <td className="num">
-                          <span
-                            className="metric-val-cost"
-                            style={{ fontWeight: 600 }}
-                          >
-                            {fmtUsd(residual)}
-                          </span>
-                          <span
-                            style={{
-                              marginLeft: 6,
-                              fontSize: 11,
-                              color: "var(--fg-muted)",
-                            }}
-                          >
-                            {resShare.toFixed(0)}%
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })()}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div
-              className="obs-bento-row obs-bento-secondary"
-              style={{ padding: 16 }}
-            >
-              <div>
-                <div
-                  style={{
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    marginBottom: 8,
-                    color: "var(--fg-secondary)",
-                  }}
-                >
-                  涉及文件 ({sessionFileRows.length})
+          {/* Concise Multi-Model Share (only when session used >= 2 models) */}
+          {modelList.length >= 2 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ fontSize: 13, fontWeight: 600, color: "var(--fg-primary)" }}>
+                    本会话模型分布
+                  </span>
+                  <Badge tone="neutral">{modelList.length}</Badge>
                 </div>
-                {sessionFileRows.length === 0 ? (
-                  <div style={{ fontSize: 12, color: "var(--fg-muted)" }}>
-                    无文件编辑记录
-                  </div>
-                ) : (
-                  <div className="ranked-list">
-                    {sessionFileRows.map((f) => (
-                      <div
-                        key={f.path}
-                        className="ranked-row"
-                        title={`${f.path}\n编辑 ${f.ops} 次${f.churnCount > 0 ? `（自返工 ${f.churnCount} 次）` : ""}`}
-                      >
-                        <div className="ranked-row-label">
-                          <span className="tcer-mono" style={{ fontSize: 11.5 }}>
-                            {shortFileName(f.path)}
-                          </span>
-                          {f.churnCount > 0 && (
-                            <Badge tone="warn">返工</Badge>
-                          )}
-                        </div>
-                        <div className="share-bar-track">
-                          <div
-                            className="share-bar-fill"
-                            style={{
-                              width: `${Math.max(4, f.barPct)}%`,
-                              background:
-                                f.churnCount > 0
-                                  ? "#f59e0b"
-                                  : "var(--accent-orch)",
-                            }}
-                          />
-                        </div>
-                        <div className="ranked-row-val tcer-num">
-                          <span>{f.ops} 次</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+                {onOpenModels && (
+                  <button
+                    type="button"
+                    className="obs-inline-link"
+                    onClick={onOpenModels}
+                  >
+                    <span>模型对比</span>
+                    <ChevronRight size={12} strokeWidth={1.6} />
+                  </button>
                 )}
               </div>
-
-              <div>
-                <div
-                  style={{
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    marginBottom: 8,
-                    color: "var(--fg-secondary)",
-                  }}
-                >
-                  工具调用分布
-                </div>
-                {toolRows.length === 0 ? (
-                  <div style={{ fontSize: 12, color: "var(--fg-muted)" }}>
-                    无工具调用记录
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {modelList.map((m) => (
+                  <div
+                    key={m.id}
+                    className="ranked-row tcer-num"
+                    title={`${m.id} — ${compactTelemetryNum(m.tok)} tok`}
+                  >
+                    <div className="ranked-row-label">
+                      <VendorIcon model={m.id} size={13} />
+                      <span style={{ fontSize: 12 }}>{m.name}</span>
+                    </div>
+                    <div className="share-bar-track" style={{ height: 3 }}>
+                      <div
+                        className="share-bar-fill"
+                        style={{
+                          width: `${Math.max(3, Math.min(100, m.tokShare))}%`,
+                          background: "rgba(244, 244, 245, 0.65)",
+                        }}
+                      />
+                    </div>
+                    <div className="ranked-row-val">
+                      <span>{m.tokShare.toFixed(0)}%</span>
+                      <small>{compactTelemetryNum(m.tok)}</small>
+                    </div>
                   </div>
-                ) : (
-                  <div className="ranked-list">
-                    {toolRows.map((t) => (
-                      <div key={t.name} className="ranked-row">
-                        <div className="ranked-row-label">
-                          <span className="tcer-mono" style={{ fontSize: 11.5 }}>
-                            {t.name}
-                          </span>
-                          {t.errors > 0 && (
-                            <span className="tool-err-dot tcer-num">
-                              {t.errors}
-                            </span>
-                          )}
-                        </div>
-                        <div className="share-bar-track">
-                          <div
-                            className="share-bar-fill"
-                            style={{
-                              width: `${Math.max(3, t.barPct)}%`,
-                              background:
-                                t.errors > 0
-                                  ? "#ef4444"
-                                  : "rgba(148, 163, 184, 0.55)",
-                            }}
-                          />
-                        </div>
-                        <div className="ranked-row-val tcer-num">
-                          <span>{t.count}</span>
-                          <small>{t.pct.toFixed(0)}%</small>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
+                ))}
               </div>
             </div>
           )}
+
+          {/* Compact Edited Files Snapshot (top 5, full list lives in 「工具」tab) */}
+          {sessionFileRows.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ fontSize: 13, fontWeight: 600, color: "var(--fg-primary)" }}>
+                    主要编辑文件
+                  </span>
+                  <Badge tone="neutral">{rep.files_touched}</Badge>
+                </div>
+                {onOpenInsights && (
+                  <button
+                    type="button"
+                    className="obs-inline-link"
+                    onClick={onOpenInsights}
+                  >
+                    <span>查看全部工具与文件</span>
+                    <ChevronRight size={12} strokeWidth={1.6} />
+                  </button>
+                )}
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {sessionFileRows.map((f) => (
+                  <div
+                    key={f.path}
+                    className="ranked-row tcer-num"
+                    title={`${f.path}\n编辑 ${f.ops} 次${f.churnCount > 0 ? `，自返工 ${f.churnCount} 次` : ""}`}
+                  >
+                    <div className="ranked-row-label">
+                      <span className="tcer-mono" style={{ fontSize: 12 }}>
+                        {shortFileName(f.path)}
+                      </span>
+                      {f.churnCount > 0 && <Badge tone="warn">返工</Badge>}
+                    </div>
+                    <div className="share-bar-track" style={{ height: 3 }}>
+                      <div
+                        className="share-bar-fill"
+                        style={{
+                          width: `${Math.max(4, f.barPct)}%`,
+                          background:
+                            f.churnCount > 0
+                              ? "#eab308"
+                              : "rgba(244, 244, 245, 0.55)",
+                        }}
+                      />
+                    </div>
+                    <div className="ranked-row-val">
+                      <span>{f.ops} 次</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Quiet Direct Navigation Links to Specialized Single-Session Tabs */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+              paddingTop: 6,
+            }}
+          >
+            {onOpenTimeline && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onOpenTimeline}
+                style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+              >
+                <Activity size={13} />
+                <span>查看逐轮趋势</span>
+                <ChevronRight size={12} strokeWidth={1.6} />
+              </button>
+            )}
+            {activeSessionOrigIdx !== null &&
+              activeSessionOrigIdx !== undefined && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => onOpenTranscript(activeSessionOrigIdx)}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                >
+                  <MessageSquare size={13} />
+                  <span>阅读完整对话</span>
+                  <ChevronRight size={12} strokeWidth={1.6} />
+                </button>
+              )}
+            {onOpenInsights && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onOpenInsights}
+                style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+              >
+                <Wrench size={13} />
+                <span>查看工具明细</span>
+                <ChevronRight size={12} strokeWidth={1.6} />
+              </button>
+            )}
           </div>
-        </>
+        </div>
       )}
 
       {/* On-Demand SSOT 89-Metric Drawer (also reachable directly when Right Inspector is collapsed) */}
@@ -5201,7 +3986,7 @@ export function ObservatoryOverview({
       {dockedInspectorSlot ? (
         dockedInspectorSlot
       ) : showTelemetryInspector ? (
-        <aside className="t3-right-inspector">
+        <aside className="t3-right-inspector" aria-label="右侧遥测检视面板">
           <div className="t3-inspector-card">
             {/* Section 1: Session / Project Context */}
             <div className="t3-inspector-section">
@@ -5232,13 +4017,33 @@ export function ObservatoryOverview({
                         : undefined
                     }
                   >
-                    {isAggregate && (project.active_sources?.length ?? 0) > 1
-                      ? `多源聚合 (${project.active_sources!.length})`
-                      : formatProviderLabel(
-                          isAggregate
-                            ? project.source
-                            : String(activeEnvelope.report.meta.source),
-                        )}
+                    {isAggregate && (project.active_sources?.length ?? 0) > 1 ? (
+                      <span
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "flex-end",
+                          gap: 6,
+                        }}
+                      >
+                        <span>多源聚合</span>
+                        <span
+                          style={{
+                            color: "var(--fg-muted)",
+                            fontSize: "var(--text-2xs)",
+                            fontWeight: 500,
+                          }}
+                        >
+                          {project.active_sources!.length} 个来源
+                        </span>
+                      </span>
+                    ) : (
+                      formatProviderLabel(
+                        isAggregate
+                          ? project.source
+                          : String(activeEnvelope.report.meta.source),
+                      )
+                    )}
                   </span>
                 </div>
                 {dv.duration && dv.duration !== "-" && dv.duration !== "不适用" && (
@@ -5399,7 +4204,12 @@ export function ObservatoryOverview({
                             key={m.id}
                             type="button"
                             className={`cohort-model-row ${isSel ? "active" : ""}`}
-                            style={{ padding: "4px 6px" }}
+                            style={{
+                              padding: "5px 6px",
+                              margin: "0 -6px",
+                              width: "calc(100% + 12px)",
+                              borderRadius: 6,
+                            }}
                             title={`点击按模型「${m.id}」筛选会话`}
                             onClick={() =>
                               setModelFilter((prev) =>
@@ -5494,6 +4304,1418 @@ export function ObservatoryOverview({
           </div>
         </aside>
       ) : null}
+    </div>
+  );
+}
+
+export interface SessionTimelineDeepDiveProps {
+  project?: AnalyzedProjectDto;
+  activeEnvelope: ReportEnvelopeDto;
+  activeSessionOrigIdx?: number | null;
+  contextAnatomy?: ContextBloatAnatomyDto | null;
+  onJumpTurn?: (turnIndex: number) => void;
+  onJumpUserTurn?: (oneBasedTurn: number) => void;
+  inspectedTarget?: { sessionOrigIdx: number; turnZeroIdx: number } | null;
+  onInspectTarget?: (
+    target: { sessionOrigIdx: number; turnZeroIdx: number } | null,
+  ) => void;
+  dockedInspectorSlot?: React.ReactNode;
+}
+
+/**
+ * Single-Session Timeline & Forensic Deep-Dive (dedicated to the 「趋势」tab):
+ * - Pulse outlier strip (`PulseOutlierStrip`)
+ * - Per-turn stacked Token composition (`TurnTimelineChart`)
+ * - Single-session trajectory explorer (`MultiSeriesLineChart`) with drag-brush attribution
+ * - Factual Context Composition & Top Payload Drivers (no repetitive hardcoded advice)
+ * - Turn-by-turn call waterfall table (`逐轮调用`) linked to pulse brushing & docked inspector
+ */
+export function SessionTimelineDeepDive({
+  project,
+  activeEnvelope,
+  activeSessionOrigIdx,
+  contextAnatomy,
+  onJumpTurn,
+  onJumpUserTurn,
+  inspectedTarget,
+  onInspectTarget,
+  dockedInspectorSlot,
+}: SessionTimelineDeepDiveProps) {
+  const [sessMeasure, setSessMeasure] = useState<SessionMeasure>("turn_cost");
+  const [sessPulseMode, setSessPulseMode] = useState<SessionPulseMode>("cost");
+  const [sessPulseRange, setSessPulseRange] = useState<[number, number] | null>(
+    null,
+  );
+  const [linkedTurnIdx, setLinkedTurnIdx] = useState<number | null>(null);
+  const [showAllRows, setShowAllRows] = useState(false);
+  const waterfallScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const rep = activeEnvelope.report;
+  const u = rep.usage;
+
+  const resolvedSessionOrigIdx = useMemo(() => {
+    if (activeSessionOrigIdx !== null && activeSessionOrigIdx !== undefined) {
+      return activeSessionOrigIdx;
+    }
+    if (!project?.sessions?.length) return null;
+    const hit = project.sessions.findIndex((s) => s === activeEnvelope);
+    if (hit >= 0) return hit;
+    const sid = rep.meta.session_id;
+    if (sid) {
+      const byId = project.sessions.findIndex(
+        (s) => s.report.meta.session_id === sid,
+      );
+      if (byId >= 0) return byId;
+    }
+    return null;
+  }, [activeSessionOrigIdx, project?.sessions, activeEnvelope, rep.meta.session_id]);
+
+  useEffect(() => {
+    setSessPulseRange(null);
+    setLinkedTurnIdx(null);
+    setShowAllRows(false);
+  }, [rep.meta.session_id, resolvedSessionOrigIdx]);
+
+  const turnCosts = useMemo(
+    () => computeSessionTurnCosts(activeEnvelope),
+    [activeEnvelope],
+  );
+
+  const sessionPulseBuckets: PulseBucketItem[] = useMemo(() => {
+    const compSet = new Set(u.compaction_turns || []);
+    return u.turn_stats.map((t, i) => {
+      const tok =
+        t.input_tokens + t.cache_write + t.cache_read + t.output_tokens;
+      const c = turnCosts[i] ?? 0;
+      const durS = t.duration_ms ? t.duration_ms / 1000 : 0;
+      const anom = (t.errors || 0) * 2 + (compSet.has(t.turn) ? 1 : 0);
+      const val =
+        sessPulseMode === "cost"
+          ? c
+          : sessPulseMode === "tokens"
+            ? tok
+            : sessPulseMode === "anomaly"
+              ? anom
+              : durS;
+      return {
+        label: `#${t.turn + 1}`,
+        value: val,
+        count: 1,
+        hasAnomaly: t.errors > 0,
+        detail: t.model ? shortenModelId(t.model) : undefined,
+      };
+    });
+  }, [u.turn_stats, u.compaction_turns, turnCosts, sessPulseMode]);
+
+  const visibleTurnIndices = useMemo(() => {
+    return u.turn_stats
+      .map((_, i) => i)
+      .filter(
+        (i) =>
+          !sessPulseRange ||
+          (i >= sessPulseRange[0] && i <= sessPulseRange[1]),
+      );
+  }, [u.turn_stats, sessPulseRange]);
+
+  const turnBrushAttribution = useMemo(() => {
+    if (
+      !sessPulseRange ||
+      visibleTurnIndices.length === 0 ||
+      visibleTurnIndices.length >= u.turn_stats.length
+    ) {
+      return null;
+    }
+    const selSet = new Set(visibleTurnIndices);
+    const restIndices = u.turn_stats
+      .map((_, i) => i)
+      .filter((i) => !selSet.has(i));
+    if (restIndices.length === 0) return null;
+
+    const sumTurns = (idxs: number[]) => {
+      let cost = 0;
+      let ctx = 0;
+      let cr = 0;
+      let errs = 0;
+      let peakIdx = idxs[0];
+      let peakCost = -1;
+      for (const i of idxs) {
+        const t = u.turn_stats[i];
+        const c = turnCosts[i] ?? 0;
+        cost += c;
+        if (c > peakCost) {
+          peakCost = c;
+          peakIdx = i;
+        }
+        ctx += t.input_tokens + t.cache_write + t.cache_read;
+        cr += t.cache_read;
+        errs += t.errors || 0;
+      }
+      const peakApiTurnZero = u.turn_stats[peakIdx]?.turn ?? peakIdx;
+      return {
+        n: idxs.length,
+        totalCost: cost,
+        meanCost: cost / idxs.length,
+        meanCtx: ctx / idxs.length,
+        chr: ctx > 0 ? (cr / ctx) * 100 : null,
+        errs,
+        peakTurnZero: peakApiTurnZero,
+        peakUserTurnZero: apiTurnToUserTurnZero(u, peakApiTurnZero),
+      };
+    };
+
+    const sub = sumTurns(visibleTurnIndices);
+    const base = sumTurns(restIndices);
+    const costMult = base.meanCost > 1e-6 ? sub.meanCost / base.meanCost : null;
+    const ctxMult = base.meanCtx > 1 ? sub.meanCtx / base.meanCtx : null;
+    const chrDiff =
+      sub.chr !== null && base.chr !== null ? sub.chr - base.chr : null;
+
+    return {
+      sub,
+      base,
+      costMult,
+      ctxMult,
+      chrDiff,
+      rangeLabel: `#${sessPulseRange[0] + 1} ~ #${sessPulseRange[1] + 1}`,
+    };
+  }, [sessPulseRange, visibleTurnIndices, u, turnCosts]);
+
+  const trajectoryChart = useMemo(() => {
+    const compSet = new Set(u.compaction_turns || []);
+    const locByTurn = new Map<number, [number, number]>();
+    for (const [tIdx, add, del] of u.turn_net_locs || []) {
+      const prev = locByTurn.get(tIdx) ?? [0, 0];
+      locByTurn.set(tIdx, [prev[0] + add, prev[1] + del]);
+    }
+
+    const activeTurnLink =
+      linkedTurnIdx ??
+      (inspectedTarget &&
+      (resolvedSessionOrigIdx === null ||
+        inspectedTarget.sessionOrigIdx === resolvedSessionOrigIdx)
+        ? (() => {
+            const hitI = u.turn_stats.findIndex(
+              (st) =>
+                (st.user_turn !== null &&
+                st.user_turn !== undefined &&
+                st.user_turn > 0
+                  ? st.user_turn - 1
+                  : st.turn) === inspectedTarget.turnZeroIdx,
+            );
+            return hitI >= 0 ? hitI : inspectedTarget.turnZeroIdx;
+          })()
+        : null);
+
+    const extTurnPos =
+      activeTurnLink !== null ? visibleTurnIndices.indexOf(activeTurnLink) : -1;
+
+    const handlePick = (pos: number) => {
+      const origI = visibleTurnIndices[pos];
+      const t = origI !== undefined ? u.turn_stats[origI] : undefined;
+      if (!t) return;
+      const userTurnZero = apiTurnToUserTurnZero(u, t.turn);
+      if (onInspectTarget && resolvedSessionOrigIdx !== null) {
+        onInspectTarget({
+          sessionOrigIdx: resolvedSessionOrigIdx,
+          turnZeroIdx: userTurnZero,
+        });
+      } else if (onJumpTurn) {
+        onJumpTurn(t.turn);
+      }
+    };
+
+    const handleBrush = (indices: number[]) => {
+      const mapped = indices
+        .map((pos) => visibleTurnIndices[pos])
+        .filter((v): v is number => v !== undefined);
+      if (mapped.length > 0) {
+        setSessPulseRange([
+          mapped.reduce((lo, v) => Math.min(lo, v)),
+          mapped.reduce((hi, v) => Math.max(hi, v)),
+        ]);
+      }
+    };
+
+    if (sessMeasure === "turn_cost") {
+      const pts: LineSeriesPoint[] = visibleTurnIndices.map((i) => {
+        const t = u.turn_stats[i];
+        const c = turnCosts[i] ?? 0;
+        const share = rep.cost > 1e-9 ? (c / rep.cost) * 100 : 0;
+        return {
+          xLabel: `#${t.turn + 1}`,
+          title: `回合 #${t.turn + 1}`,
+          subtitle: t.model ? shortenModelId(t.model) : undefined,
+          y1: c,
+          marker: compSet.has(t.turn)
+            ? "compaction"
+            : t.errors > 0
+              ? "error"
+              : null,
+          extraLines: [
+            `占全会话 ${share.toFixed(1)}%${t.tool_calls > 0 ? `  工具 ${t.tool_calls}` : ""}${t.errors > 0 ? `  报错 ${t.errors}` : ""}`,
+          ],
+        };
+      });
+      return {
+        points: pts,
+        primary: { label: "单轮成本", color: "#f59e0b", format: fmtUsd },
+        secondary: undefined,
+        dualAxis: false,
+        percentiles: calcQuantiles(pts.map((p) => p.y1)),
+        externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
+        onHoverIdx: (pos: number | null) =>
+          setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
+        onPick: handlePick,
+        onBrush: handleBrush,
+      };
+    }
+
+    if (sessMeasure === "converge") {
+      let cumCost = 0;
+      let cumLoc = 0;
+      const pts: LineSeriesPoint[] = visibleTurnIndices.map((i) => {
+        const t = u.turn_stats[i];
+        cumCost += turnCosts[i] ?? 0;
+        const ld = locByTurn.get(t.turn);
+        cumLoc += ld ? ld[0] - ld[1] : 0;
+        return {
+          xLabel: `#${t.turn + 1}`,
+          title: `回合 #${t.turn + 1}`,
+          subtitle: t.model ? shortenModelId(t.model) : undefined,
+          y1: cumCost,
+          y2: cumLoc,
+          marker: compSet.has(t.turn)
+            ? "compaction"
+            : t.errors > 0
+              ? "error"
+              : null,
+        };
+      });
+      return {
+        points: pts,
+        primary: { label: "累计成本", color: "#f59e0b", format: fmtUsd },
+        secondary: {
+          label: "累计净增行",
+          color: "#3b82f6",
+          unit: "行",
+          format: (v: number) => compactTelemetryNum(Math.round(v)),
+        },
+        dualAxis: true,
+        percentiles: null,
+        externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
+        onHoverIdx: (pos: number | null) =>
+          setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
+        onPick: handlePick,
+        onBrush: handleBrush,
+      };
+    }
+
+    if (sessMeasure === "dur") {
+      const pts: LineSeriesPoint[] = visibleTurnIndices.map((i) => {
+        const t = u.turn_stats[i];
+        return {
+          xLabel: `#${t.turn + 1}`,
+          title: `回合 #${t.turn + 1}`,
+          subtitle: t.model ? shortenModelId(t.model) : undefined,
+          y1: t.duration_ms ? Number((t.duration_ms / 1000).toFixed(1)) : 0,
+          marker: t.errors > 0 ? "error" : null,
+        };
+      });
+      return {
+        points: pts,
+        primary: {
+          label: "响应耗时",
+          color: "#38bdf8",
+          format: (v: number) => `${v.toFixed(1)}s`,
+        },
+        secondary: undefined,
+        dualAxis: false,
+        percentiles: calcQuantiles(pts.map((p) => p.y1)),
+        externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
+        onHoverIdx: (pos: number | null) =>
+          setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
+        onPick: handlePick,
+        onBrush: handleBrush,
+      };
+    }
+
+    const pts: LineSeriesPoint[] = visibleTurnIndices.map((i) => {
+      const t = u.turn_stats[i];
+      const totalIn = t.input_tokens + t.cache_write + t.cache_read;
+      return {
+        xLabel: `#${t.turn + 1}`,
+        title: `回合 #${t.turn + 1}`,
+        subtitle: t.model ? shortenModelId(t.model) : undefined,
+        y1: totalIn,
+        y2: t.output_tokens,
+        marker: compSet.has(t.turn)
+          ? "compaction"
+          : t.errors > 0
+            ? "error"
+            : null,
+        extraLines: [
+          `单轮 ${fmtUsd(turnCosts[i] ?? 0)}${compSet.has(t.turn) ? "  上下文压缩" : ""}`,
+        ],
+      };
+    });
+    return {
+      points: pts,
+      primary: {
+        label: "输入上下文",
+        color: "#3b82f6",
+        format: compactTelemetryNum,
+      },
+      secondary: {
+        label: "输出 Token",
+        color: "#22d3ee",
+        format: compactTelemetryNum,
+      },
+      dualAxis: true,
+      percentiles: null,
+      externalHoverIdx: extTurnPos >= 0 ? extTurnPos : null,
+      onHoverIdx: (pos: number | null) =>
+        setLinkedTurnIdx(pos !== null ? visibleTurnIndices[pos] ?? null : null),
+      onPick: handlePick,
+      onBrush: handleBrush,
+    };
+  }, [
+    sessMeasure,
+    visibleTurnIndices,
+    u,
+    turnCosts,
+    rep.cost,
+    linkedTurnIdx,
+    inspectedTarget,
+    resolvedSessionOrigIdx,
+    onInspectTarget,
+    onJumpTurn,
+  ]);
+
+  const turnWaterfallRows = useMemo(() => {
+    const compSet = new Set(u.compaction_turns || []);
+    const locMap = new Map<number, [number, number]>();
+    for (const [tIdx, add, del] of u.turn_net_locs || []) {
+      const prev = locMap.get(tIdx) ?? [0, 0];
+      locMap.set(tIdx, [prev[0] + add, prev[1] + del]);
+    }
+    const maxTurnTok = u.turn_stats.reduce(
+      (max, t) =>
+        Math.max(
+          max,
+          t.input_tokens + t.cache_write + t.cache_read + t.output_tokens,
+        ),
+      1,
+    );
+    const durQs = calcQuantiles(
+      u.turn_stats
+        .map((t) => (t.duration_ms ? t.duration_ms / 1000 : 0))
+        .filter((v) => v > 0),
+    );
+
+    return visibleTurnIndices.map((idx) => {
+      const t = u.turn_stats[idx];
+      const tot =
+        t.input_tokens + t.cache_write + t.cache_read + t.output_tokens;
+      const c = turnCosts[idx] ?? 0;
+      const costShare = rep.cost > 1e-9 ? (c / rep.cost) * 100 : 0;
+      const ld = locMap.get(t.turn);
+      const durS = t.duration_ms ? t.duration_ms / 1000 : null;
+      return {
+        idx,
+        turn: t,
+        tot,
+        barScalePct: (tot / maxTurnTok) * 100,
+        crPct: tot > 0 ? (t.cache_read / tot) * 100 : 0,
+        cwPct: tot > 0 ? (t.cache_write / tot) * 100 : 0,
+        inPct: tot > 0 ? (t.input_tokens / tot) * 100 : 0,
+        outPct: tot > 0 ? (t.output_tokens / tot) * 100 : 0,
+        cost: c,
+        costShare,
+        locAdd: ld ? ld[0] : 0,
+        locDel: ld ? ld[1] : 0,
+        isCompaction: compSet.has(t.turn),
+        isSpike:
+          rep.turn_cost_spike_turn !== null &&
+          rep.turn_cost_spike_turn === t.turn,
+        durS,
+        isSlowTail: durS !== null && durQs !== null && durS >= durQs.p90,
+      };
+    });
+  }, [
+    visibleTurnIndices,
+    u.turn_stats,
+    u.compaction_turns,
+    u.turn_net_locs,
+    turnCosts,
+    rep.cost,
+    rep.turn_cost_spike_turn,
+  ]);
+
+  const displayedWaterfallRows = useMemo(
+    () => (showAllRows ? turnWaterfallRows : turnWaterfallRows.slice(0, 14)),
+    [showAllRows, turnWaterfallRows],
+  );
+  const useWaterfallVirtual = showAllRows && displayedWaterfallRows.length > 50;
+  const waterfallVirtualizer = useVirtualizer({
+    count: useWaterfallVirtual ? displayedWaterfallRows.length : 0,
+    getScrollElement: () => waterfallScrollRef.current,
+    estimateSize: () => 40,
+    overscan: 14,
+  });
+
+  const showContextAnatomyBlock = useMemo(() => {
+    if (!contextAnatomy) return false;
+    if (contextAnatomy.culprits.length > 0) return true;
+    return contextAnatomy.categories.filter((c) => c.share_pct > 0.5).length >= 2;
+  }, [contextAnatomy]);
+
+  const visibleTurnStats = useMemo(
+    () => visibleTurnIndices.map((i) => u.turn_stats[i]),
+    [visibleTurnIndices, u.turn_stats],
+  );
+
+  return (
+    <div className="overview-master-detail">
+      <div className="overview-master-col">
+        <div className="obs-overview-stack">
+          {/* 1. Pulse Square-Root Outlier Strip */}
+          {sessionPulseBuckets.length >= 6 && (
+            <PulseOutlierStrip
+              buckets={sessionPulseBuckets}
+              modes={[
+                { id: "cost", label: "单轮成本" },
+                { id: "tokens", label: "上下文" },
+                { id: "anomaly", label: "异常" },
+                { id: "dur", label: "耗时" },
+              ]}
+              activeMode={sessPulseMode}
+              onModeChange={(id) => setSessPulseMode(id as SessionPulseMode)}
+              selectedRange={sessPulseRange}
+              onSelectRange={setSessPulseRange}
+              highlightedIndex={
+                linkedTurnIdx ??
+                (inspectedTarget &&
+                (resolvedSessionOrigIdx === null ||
+                  inspectedTarget.sessionOrigIdx === resolvedSessionOrigIdx)
+                  ? (() => {
+                      const hitI = u.turn_stats.findIndex(
+                        (st) =>
+                          (st.user_turn !== null &&
+                          st.user_turn !== undefined &&
+                          st.user_turn > 0
+                            ? st.user_turn - 1
+                            : st.turn) === inspectedTarget.turnZeroIdx,
+                      );
+                      return hitI >= 0 ? hitI : inspectedTarget.turnZeroIdx;
+                    })()
+                  : null)
+              }
+              onHoverIndex={setLinkedTurnIdx}
+              formatValue={
+                sessPulseMode === "cost"
+                  ? fmtUsd
+                  : sessPulseMode === "dur"
+                    ? (v) => `${v.toFixed(1)}s`
+                    : compactTelemetryNum
+              }
+            />
+          )}
+
+          {/* Turn Brush Attribution */}
+          {turnBrushAttribution && (
+            <div
+              className="brush-diff-strip tcer-num"
+              data-testid="turn-brush-diff-attribution"
+            >
+              <div className="brush-diff-head">
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <Badge tone="native">
+                    框选回合 {turnBrushAttribution.rangeLabel}
+                  </Badge>
+                  <span style={{ fontSize: 12, color: "var(--fg-muted)" }}>
+                    {turnBrushAttribution.sub.n} 轮对比其余{" "}
+                    {turnBrushAttribution.base.n} 轮
+                  </span>
+                  <span style={{ fontSize: 12 }}>
+                    单轮均摊{" "}
+                    <strong style={{ color: "var(--metric-cost)" }}>
+                      {fmtUsd(turnBrushAttribution.sub.meanCost)}
+                    </strong>{" "}
+                    对比其余 {fmtUsd(turnBrushAttribution.base.meanCost)}
+                    {turnBrushAttribution.costMult !== null && (
+                      <strong
+                        style={{
+                          marginLeft: 6,
+                          color:
+                            turnBrushAttribution.costMult > 1.25
+                              ? "#fcd34d"
+                              : "#6ee7b7",
+                        }}
+                      >
+                        {turnBrushAttribution.costMult.toFixed(2)}×
+                      </strong>
+                    )}
+                  </span>
+                  {turnBrushAttribution.ctxMult !== null && (
+                    <span className="brush-driver-chip">
+                      <span>上下文水位</span>
+                      <strong>{turnBrushAttribution.ctxMult.toFixed(2)}×</strong>
+                    </span>
+                  )}
+                  {turnBrushAttribution.chrDiff !== null && (
+                    <span className="brush-driver-chip">
+                      <span>缓存命中差</span>
+                      <strong
+                        style={{
+                          color:
+                            turnBrushAttribution.chrDiff < -2
+                              ? "#fcd34d"
+                              : "#6ee7b7",
+                        }}
+                      >
+                        {turnBrushAttribution.chrDiff >= 0 ? "+" : ""}
+                        {turnBrushAttribution.chrDiff.toFixed(1)}pt
+                      </strong>
+                    </span>
+                  )}
+                  {turnBrushAttribution.sub.errs > 0 && (
+                    <span
+                      className="brush-driver-chip"
+                      style={{ color: "#fca5a5" }}
+                    >
+                      工具报错 {turnBrushAttribution.sub.errs} 次
+                    </span>
+                  )}
+                </div>
+
+                <div
+                  style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                >
+                  {onInspectTarget && resolvedSessionOrigIdx !== null && (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-subtle-accent"
+                      onClick={() =>
+                        onInspectTarget({
+                          sessionOrigIdx: resolvedSessionOrigIdx,
+                          turnZeroIdx: turnBrushAttribution.sub.peakUserTurnZero,
+                        })
+                      }
+                    >
+                      <PanelRightOpen size={11} />
+                      <span>
+                        同屏检视峰值轮 #
+                        {turnBrushAttribution.sub.peakTurnZero + 1}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    onClick={() => setSessPulseRange(null)}
+                  >
+                    清除框选
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 2. Per-Turn Stacked Token Composition Chart */}
+          <TurnTimelineChart
+            turns={visibleTurnStats}
+            compactionTurns={u.compaction_turns}
+            onSelectTurn={(t) => {
+              if (onInspectTarget && resolvedSessionOrigIdx !== null) {
+                onInspectTarget({
+                  sessionOrigIdx: resolvedSessionOrigIdx,
+                  turnZeroIdx: apiTurnToUserTurnZero(u, t),
+                });
+              } else {
+                onJumpTurn?.(t);
+              }
+            }}
+          />
+
+          {/* 3. Single-Session Trajectory Explorer */}
+          {trajectoryChart.points.length >= 3 && (
+            <div className="obs-chart-flush">
+              <MultiSeriesLineChart
+                title="单会话轨迹演进"
+                headerRight={
+                  <div className="pill-strip">
+                    {(
+                      [
+                        ["turn_cost", "单轮成本"],
+                        ["context", "上下文"],
+                        ["converge", "累计收敛"],
+                        ["dur", "耗时"],
+                      ] as [SessionMeasure, string][]
+                    ).map(([id, lbl]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`pill-btn ${sessMeasure === id ? "active" : ""}`}
+                        onClick={() => setSessMeasure(id)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                }
+                points={trajectoryChart.points}
+                primary={trajectoryChart.primary}
+                secondary={trajectoryChart.secondary}
+                dualAxis={trajectoryChart.dualAxis}
+                percentiles={trajectoryChart.percentiles}
+                externalHoverIdx={trajectoryChart.externalHoverIdx}
+                onHoverIndexChange={trajectoryChart.onHoverIdx}
+                height={210}
+                onSelectIndex={trajectoryChart.onPick}
+                onBrushIndices={trajectoryChart.onBrush}
+              />
+            </div>
+          )}
+
+          {/* 4. Clean Factual Context Composition & Top Payload Items (zero repetitive hardcoded advice) */}
+          {showContextAnatomyBlock && contextAnatomy && (
+            <div className="bloat-anatomy-shell">
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div
+                  style={{ display: "inline-flex", alignItems: "center", gap: 7 }}
+                >
+                  <Layers size={13} style={{ color: "var(--fg-secondary)" }} />
+                  <strong style={{ fontSize: 13, fontWeight: 550 }}>
+                    上下文构成
+                  </strong>
+                </div>
+                <div
+                  className="tcer-num"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 14,
+                    fontSize: 11.5,
+                    color: "var(--fg-muted)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span>
+                    峰值{" "}
+                    <strong style={{ color: "var(--fg-primary)" }}>
+                      {compactTelemetryNum(contextAnatomy.peak_context_tokens)}{" "}
+                      tok
+                    </strong>{" "}
+                    U{contextAnatomy.peak_turn}
+                  </span>
+                  <span>
+                    新增输入{" "}
+                    <strong style={{ color: "var(--fg-primary)" }}>
+                      {compactTelemetryNum(
+                        contextAnatomy.total_fresh_input_tokens,
+                      )}{" "}
+                      tok
+                    </strong>
+                  </span>
+                  {contextAnatomy.compaction_count > 0 && (
+                    <span style={{ color: "#eab308" }}>
+                      压缩 {contextAnatomy.compaction_count} 次{" "}
+                      {fmtUsd(contextAnatomy.compaction_rebuild_cost_usd)}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <div className="bloat-cat-strip">
+                  {contextAnatomy.categories
+                    .filter((cat) => cat.share_pct > 0.2)
+                    .map((cat) => (
+                      <div
+                        key={cat.key}
+                        title={`${cat.label}：${cat.share_pct.toFixed(1)}%，约 ${compactTelemetryNum(cat.est_tokens)} tok`}
+                        style={{
+                          width: `${cat.share_pct}%`,
+                          background: cat.color,
+                        }}
+                      />
+                    ))}
+                </div>
+                <div
+                  className="tcer-num"
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: "6px 16px",
+                    marginTop: 7,
+                    fontSize: 11.5,
+                    color: "var(--fg-secondary)",
+                  }}
+                >
+                  {contextAnatomy.categories
+                    .filter((cat) => cat.share_pct > 0.1)
+                    .map((cat) => (
+                      <span
+                        key={cat.key}
+                        style={{
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 5,
+                        }}
+                      >
+                        <i
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 2,
+                            background: cat.color,
+                            display: "inline-block",
+                          }}
+                        />
+                        <span>{cat.label}</span>
+                        <strong style={{ color: "var(--fg-primary)" }}>
+                          {cat.share_pct.toFixed(0)}%
+                        </strong>
+                        <span style={{ color: "var(--fg-muted)" }}>
+                          {compactTelemetryNum(cat.est_tokens)}
+                        </span>
+                      </span>
+                    ))}
+                </div>
+              </div>
+
+              {contextAnatomy.culprits.length > 0 && (
+                <div className="bloat-culprit-list">
+                  {contextAnatomy.culprits.slice(0, 6).map((c, idx) => (
+                    <div
+                      key={`${c.turn_index}-${c.step_id ?? idx}`}
+                      className="bloat-culprit-row"
+                      title={`${c.category} — ${c.title}\n载荷体积：${(c.payload_chars / 1024).toFixed(1)} KB${c.line_count > 0 ? ` / ${c.line_count} 行` : ""}`}
+                    >
+                      <span
+                        className="tcer-mono tcer-num"
+                        style={{
+                          fontSize: 11,
+                          padding: "2px 6px",
+                          borderRadius: 5,
+                          background: "rgba(56, 189, 248, 0.12)",
+                          color: "#7dd3fc",
+                          textAlign: "center",
+                        }}
+                      >
+                        U{c.turn_index}
+                      </span>
+
+                      <div style={{ minWidth: 0, overflow: "hidden" }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            minWidth: 0,
+                          }}
+                        >
+                          <Badge
+                            tone={
+                              c.category.includes("压缩")
+                                ? "warn"
+                                : c.category.includes("命令") ||
+                                    c.category.includes("搜索")
+                                  ? "orch"
+                                  : "neutral"
+                            }
+                          >
+                            {c.category}
+                          </Badge>
+                          <span
+                            className="tcer-mono"
+                            style={{
+                              fontWeight: 550,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                              color: "var(--fg-primary)",
+                            }}
+                          >
+                            {c.title}
+                          </span>
+                          <span
+                            className="tcer-num"
+                            style={{
+                              fontSize: 11,
+                              color: "var(--fg-muted)",
+                              whiteSpace: "nowrap",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {(c.payload_chars / 1024).toFixed(1)} KB
+                            {c.line_count > 0 ? ` / ${c.line_count} 行` : ""}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="bloat-culprit-bar-col">
+                        <div className="share-bar-track">
+                          <div
+                            className="share-bar-fill"
+                            style={{
+                              width: `${Math.max(5, Math.min(100, c.share_pct * 1.6))}%`,
+                              background: c.category.includes("压缩")
+                                ? "#ef4444"
+                                : c.category.includes("命令")
+                                  ? "#f59e0b"
+                                  : "#3b82f6",
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      <div
+                        className="tcer-num"
+                        style={{ textAlign: "right", whiteSpace: "nowrap" }}
+                      >
+                        <strong style={{ color: "var(--fg-white)" }}>
+                          +{compactTelemetryNum(c.impact_tokens)}
+                        </strong>
+                        <span
+                          style={{
+                            marginLeft: 4,
+                            fontSize: 10.5,
+                            color: "var(--fg-muted)",
+                          }}
+                        >
+                          {c.share_pct.toFixed(0)}%
+                        </span>
+                      </div>
+
+                      <div
+                        style={{
+                          textAlign: "right",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "flex-end",
+                          gap: 4,
+                        }}
+                      >
+                        {onInspectTarget && resolvedSessionOrigIdx !== null && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            title="在右侧同屏检视窗查看该轮完整提示词与工具输出"
+                            style={{
+                              height: 22,
+                              padding: "0 7px",
+                              fontSize: 11,
+                              gap: 3,
+                            }}
+                            onClick={() =>
+                              onInspectTarget({
+                                sessionOrigIdx: resolvedSessionOrigIdx,
+                                turnZeroIdx: Math.max(0, c.turn_index - 1),
+                              })
+                            }
+                          >
+                            <PanelRightOpen size={11} />
+                            <span>同屏</span>
+                          </button>
+                        )}
+                        {onJumpUserTurn && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            style={{
+                              height: 22,
+                              padding: "0 7px",
+                              fontSize: 11,
+                              gap: 3,
+                            }}
+                            onClick={() => onJumpUserTurn(c.turn_index)}
+                          >
+                            <span>定位</span>
+                            <ChevronRight size={11} strokeWidth={1.6} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 5. Turn-by-Turn Call Waterfall Table (linked to pulse brushing) */}
+          <div className="obs-quiet-table-shell obs-quiet-table">
+            <div className="obs-quiet-table-head">
+              <div
+                style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
+              >
+                <span
+                  style={{
+                    fontSize: 13.5,
+                    fontWeight: 600,
+                    color: "var(--fg-white)",
+                  }}
+                >
+                  逐轮调用
+                </span>
+                <Badge tone="neutral">{turnWaterfallRows.length}</Badge>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                {rep.cost > 0 && (
+                  <span
+                    className="tcer-num"
+                    style={{ fontSize: 11.5, color: "var(--fg-muted)" }}
+                    title="主线程逐轮成本与折叠子代理、1h 缓存分档合计对齐会话总计费"
+                  >
+                    {sessPulseRange
+                      ? `区间小计 ${fmtUsd(
+                          turnWaterfallRows.reduce((a, r) => a + r.cost, 0),
+                        )}`
+                      : `会话总计 ${fmtUsd(rep.cost)}`}
+                  </span>
+                )}
+                {turnWaterfallRows.length > 14 && (
+                  <button
+                    type="button"
+                    className="btn-link tcer-num"
+                    onClick={() => setShowAllRows((v) => !v)}
+                  >
+                    {showAllRows
+                      ? "收起"
+                      : `展开全部 ${turnWaterfallRows.length} 轮`}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div
+              ref={waterfallScrollRef}
+              style={{
+                overflowX: "auto",
+                maxHeight: useWaterfallVirtual ? 540 : undefined,
+                overflowY: useWaterfallVirtual ? "auto" : undefined,
+              }}
+            >
+              <table className="data-table linked-telemetry-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 96 }}>回合</th>
+                    <th style={{ width: 146 }}>模型</th>
+                    <th title="条长代表该轮上下文总规模；绿=缓存读，橙=缓存写，蓝=非缓存输入，青=输出">
+                      上下文增长瀑布
+                    </th>
+                    <th className="num" style={{ width: 92 }}>
+                      代码变更
+                    </th>
+                    <th className="num" style={{ width: 76 }}>
+                      工具
+                    </th>
+                    <th className="num" style={{ width: 82 }}>
+                      耗时
+                    </th>
+                    <th className="num" style={{ width: 132 }}>
+                      单轮成本 / 占比
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(() => {
+                    const wfVItems = useWaterfallVirtual
+                      ? waterfallVirtualizer.getVirtualItems()
+                      : null;
+                    const wfPadTop =
+                      wfVItems && wfVItems.length > 0 ? wfVItems[0].start : 0;
+                    const wfPadBottom =
+                      wfVItems && wfVItems.length > 0
+                        ? Math.max(
+                            0,
+                            waterfallVirtualizer.getTotalSize() -
+                              wfVItems[wfVItems.length - 1].end,
+                          )
+                        : 0;
+                    const wfToRender = wfVItems
+                      ? wfVItems.map((vi) => displayedWaterfallRows[vi.index])
+                      : displayedWaterfallRows;
+                    return (
+                      <>
+                        {wfPadTop > 0 && (
+                          <tr aria-hidden="true">
+                            <td
+                              colSpan={7}
+                              style={{
+                                height: wfPadTop,
+                                padding: 0,
+                                border: "none",
+                              }}
+                            />
+                          </tr>
+                        )}
+                        {wfToRender.map((row) => {
+                          if (!row) return null;
+                          const t = row.turn;
+                          const userTurnZero = apiTurnToUserTurnZero(u, t.turn);
+                          const isLinked = linkedTurnIdx === row.idx;
+                          const isInspectedTurn = Boolean(
+                            inspectedTarget &&
+                              (resolvedSessionOrigIdx === null ||
+                                inspectedTarget.sessionOrigIdx ===
+                                  resolvedSessionOrigIdx) &&
+                              inspectedTarget.turnZeroIdx === userTurnZero,
+                          );
+                          return (
+                            <tr
+                              key={`${t.turn}-${row.idx}`}
+                              className={[
+                                isLinked ? "is-linked-hover" : "",
+                                isInspectedTurn ? "is-inspected-row" : "",
+                              ]
+                                .filter(Boolean)
+                                .join(" ")}
+                              style={{
+                                cursor:
+                                  onInspectTarget || onJumpTurn
+                                    ? "pointer"
+                                    : "default",
+                              }}
+                              title="点击在右侧同屏检视该回合取证细节（J/K 步进，全屏可切对话标签）"
+                              onMouseEnter={() => setLinkedTurnIdx(row.idx)}
+                              onMouseLeave={() => setLinkedTurnIdx(null)}
+                              onClick={() => {
+                                if (
+                                  onInspectTarget &&
+                                  resolvedSessionOrigIdx !== null
+                                ) {
+                                  onInspectTarget({
+                                    sessionOrigIdx: resolvedSessionOrigIdx,
+                                    turnZeroIdx: userTurnZero,
+                                  });
+                                } else {
+                                  onJumpTurn?.(t.turn);
+                                }
+                              }}
+                            >
+                              <td className="tcer-num">
+                                <span style={{ fontWeight: 600 }}>
+                                  #{t.turn + 1}
+                                </span>
+                                {t.user_turn !== null && (
+                                  <span
+                                    style={{
+                                      marginLeft: 5,
+                                      fontSize: 10.5,
+                                      color: "var(--fg-muted)",
+                                    }}
+                                  >
+                                    U{t.user_turn}
+                                  </span>
+                                )}
+                                {row.isCompaction && (
+                                  <span
+                                    className="p90-tail-tag"
+                                    style={{
+                                      marginLeft: 5,
+                                      color: "#67e8f9",
+                                      background: "rgba(6,182,212,0.16)",
+                                    }}
+                                  >
+                                    压缩
+                                  </span>
+                                )}
+                                {turnWaterfallRows.length >= 2 && row.isSpike && (
+                                  <span
+                                    className="p90-tail-tag"
+                                    style={{ marginLeft: 5 }}
+                                  >
+                                    峰值
+                                  </span>
+                                )}
+                              </td>
+
+                              <td>
+                                <div
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 6,
+                                  }}
+                                >
+                                  {t.model && (
+                                    <VendorIcon model={t.model} size={13} />
+                                  )}
+                                  <span style={{ fontSize: 12 }}>
+                                    {shortenModelId(t.model) || "-"}
+                                  </span>
+                                </div>
+                              </td>
+
+                              <td>
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 8,
+                                  }}
+                                  title={`总计 ${row.tot.toLocaleString()}，缓存读 ${compactTelemetryNum(t.cache_read)} / 缓存写 ${compactTelemetryNum(t.cache_write)} / 输入 ${compactTelemetryNum(t.input_tokens)} / 输出 ${compactTelemetryNum(t.output_tokens)}`}
+                                >
+                                  <div
+                                    className="mini-waterfall-bar"
+                                    style={{
+                                      width: `${Math.max(8, row.barScalePct * 0.78)}%`,
+                                      minWidth: 16,
+                                      maxWidth: 220,
+                                    }}
+                                  >
+                                    {row.crPct > 0 && (
+                                      <i
+                                        style={{
+                                          width: `${row.crPct}%`,
+                                          background: "#10b981",
+                                        }}
+                                      />
+                                    )}
+                                    {row.cwPct > 0 && (
+                                      <i
+                                        style={{
+                                          width: `${row.cwPct}%`,
+                                          background: "#f59e0b",
+                                        }}
+                                      />
+                                    )}
+                                    {row.inPct > 0 && (
+                                      <i
+                                        style={{
+                                          width: `${row.inPct}%`,
+                                          background: "#3b82f6",
+                                        }}
+                                      />
+                                    )}
+                                    {row.outPct > 0 && (
+                                      <i
+                                        style={{
+                                          width: `${row.outPct}%`,
+                                          background: "#38bdf8",
+                                        }}
+                                      />
+                                    )}
+                                  </div>
+                                  <span
+                                    className="tcer-num"
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--fg-secondary)",
+                                    }}
+                                  >
+                                    {compactTelemetryNum(row.tot)}
+                                  </span>
+                                </div>
+                              </td>
+
+                              <td className="num">
+                                {row.locAdd > 0 || row.locDel > 0 ? (
+                                  <span>
+                                    <span style={{ color: "#86efac" }}>
+                                      +{row.locAdd}
+                                    </span>
+                                    {row.locDel > 0 && (
+                                      <span style={{ color: "#fca5a5" }}>
+                                        {" "}
+                                        -{row.locDel}
+                                      </span>
+                                    )}
+                                  </span>
+                                ) : (
+                                  <span style={{ color: "var(--fg-muted)" }}>
+                                    -
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="num">
+                                {t.tool_calls > 0 ? (
+                                  <span>
+                                    {t.tool_calls}
+                                    {t.errors > 0 && (
+                                      <span
+                                        className="tool-err-dot"
+                                        style={{ marginLeft: 5 }}
+                                      >
+                                        错 {t.errors}
+                                      </span>
+                                    )}
+                                  </span>
+                                ) : (
+                                  <span style={{ color: "var(--fg-muted)" }}>
+                                    -
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="num">
+                                {row.durS !== null ? (
+                                  <span
+                                    style={{
+                                      color: row.isSlowTail
+                                        ? "#fcd34d"
+                                        : "var(--fg-secondary)",
+                                    }}
+                                  >
+                                    {row.durS.toFixed(1)}s
+                                  </span>
+                                ) : (
+                                  <span style={{ color: "var(--fg-muted)" }}>
+                                    -
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="num">
+                                <span
+                                  className="metric-val-cost"
+                                  style={{ fontWeight: 600 }}
+                                >
+                                  {fmtUsd(row.cost)}
+                                </span>
+                                <span
+                                  style={{
+                                    marginLeft: 6,
+                                    fontSize: 11,
+                                    color: "var(--fg-muted)",
+                                  }}
+                                >
+                                  {row.costShare.toFixed(0)}%
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                        {wfPadBottom > 0 && (
+                          <tr aria-hidden="true">
+                            <td
+                              colSpan={7}
+                              style={{
+                                height: wfPadBottom,
+                                padding: 0,
+                                border: "none",
+                              }}
+                            />
+                          </tr>
+                        )}
+                      </>
+                    );
+                  })()}
+
+                  {/* Accounting Reconciliation Row: Folded Subagents / 1h Cache TTL Premium */}
+                  {(() => {
+                    if (sessPulseRange) return null;
+                    const sumTurnCost = turnCosts.reduce((a, b) => a + b, 0);
+                    const residual = rep.cost - sumTurnCost;
+                    if (residual <= 0.001) return null;
+                    const resShare =
+                      rep.cost > 1e-9 ? (residual / rep.cost) * 100 : 0;
+                    const subBd = activeEnvelope.subagent_breakdown;
+                    const hasSub =
+                      rep.subagent_count > 0 ||
+                      (subBd?.subagent_tokens ?? 0) > 0;
+                    const has1h = (u.cache_write_1h_tokens ?? 0) > 0;
+                    const label =
+                      hasSub && has1h
+                        ? `子代理并入 ${rep.subagent_count} 个与 1h 缓存溢价`
+                        : hasSub
+                          ? `子代理折叠消耗 ${rep.subagent_count} 个`
+                          : has1h
+                            ? "1h 长期缓存写分档溢价"
+                            : "会话级附加计费差额";
+                    return (
+                      <tr
+                        className="waterfall-reconcile-row"
+                        title="子代理独立轨迹与 1 小时 TTL 缓存写溢价计入会话真实总成本，在此单列以确保逐轮账本 100% 守恒"
+                      >
+                        <td
+                          className="tcer-num"
+                          style={{ color: "var(--accent-orch-bright)" }}
+                        >
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                            }}
+                          >
+                            <GitFork size={12} />
+                            <span>并入</span>
+                          </span>
+                        </td>
+                        <td
+                          colSpan={2}
+                          style={{ color: "var(--fg-secondary)", fontSize: 12 }}
+                        >
+                          <span>{label}</span>
+                          {subBd && subBd.subagent_tokens > 0 && (
+                            <span
+                              className="tcer-num"
+                              style={{
+                                marginLeft: 8,
+                                fontSize: 11,
+                                color: "var(--fg-muted)",
+                              }}
+                            >
+                              {compactTelemetryNum(subBd.subagent_tokens)} tok
+                            </span>
+                          )}
+                        </td>
+                        <td className="num" style={{ color: "var(--fg-muted)" }}>
+                          -
+                        </td>
+                        <td className="num" style={{ color: "var(--fg-muted)" }}>
+                          -
+                        </td>
+                        <td className="num" style={{ color: "var(--fg-muted)" }}>
+                          -
+                        </td>
+                        <td className="num">
+                          <span
+                            className="metric-val-cost"
+                            style={{ fontWeight: 600 }}
+                          >
+                            {fmtUsd(residual)}
+                          </span>
+                          <span
+                            style={{
+                              marginLeft: 6,
+                              fontSize: 11,
+                              color: "var(--fg-muted)",
+                            }}
+                          >
+                            {resShare.toFixed(0)}%
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })()}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {dockedInspectorSlot || null}
     </div>
   );
 }

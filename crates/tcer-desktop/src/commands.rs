@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -62,11 +62,59 @@ use tcer_core::updater::{self, ReleaseInfo};
 use tcer_core::upload_client;
 use tcer_core::weekly::{self, WeeklyAggregate};
 
+pub const WORKSPACE_CACHE_CAPACITY: usize = 32;
+
+#[derive(Default)]
+pub struct WorkspaceLruCache {
+    next_seq: u64,
+    entries: HashMap<String, (u64, ProjectAnalysis)>,
+}
+
+impl WorkspaceLruCache {
+    pub fn insert(&mut self, key: String, analysis: ProjectAnalysis) {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        if let Some(slot) = self.entries.get_mut(&key) {
+            *slot = (seq, analysis);
+            return;
+        }
+        while self.entries.len() >= WORKSPACE_CACHE_CAPACITY {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (s, _))| *s)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, (seq, analysis));
+    }
+
+    pub fn get_and_touch(&mut self, key: &str) -> Option<ProjectAnalysis> {
+        let slot = self.entries.get_mut(key)?;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        slot.0 = self.next_seq;
+        Some(slot.1.clone())
+    }
+
+    #[cfg(test)]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 pub struct DesktopState {
     pub analysis_cancel: Mutex<Arc<AtomicBool>>,
     pub transcript_cancel: Mutex<Arc<AtomicBool>>,
     pub last_analysis: Mutex<Option<ProjectAnalysis>>,
-    pub workspace_cache: Mutex<HashMap<String, ProjectAnalysis>>,
+    pub workspace_cache: Mutex<WorkspaceLruCache>,
     pub loaded_transcript: Mutex<Option<Arc<Transcript>>>,
     pub cached_release: Mutex<Option<ReleaseInfo>>,
     pub cached_weekly: Mutex<Option<WeeklyAggregate>>,
@@ -80,7 +128,7 @@ impl Default for DesktopState {
             analysis_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             transcript_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             last_analysis: Mutex::new(None),
-            workspace_cache: Mutex::new(HashMap::new()),
+            workspace_cache: Mutex::new(WorkspaceLruCache::default()),
             loaded_transcript: Mutex::new(None),
             cached_release: Mutex::new(None),
             cached_weekly: Mutex::new(None),
@@ -2417,12 +2465,6 @@ fn store_workspace_cache(state: &DesktopState, key: String, analysis: ProjectAna
         .workspace_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 32
-        && !cache.contains_key(&key)
-        && let Some(evict_key) = cache.keys().next().cloned()
-    {
-        cache.remove(&evict_key);
-    }
     cache.insert(key, analysis);
 }
 
@@ -2980,11 +3022,11 @@ pub fn activate_cached_workspace_inner(
     let cache_key = workspace_cache_key(&project_refs, since_clean, until_clean);
 
     let cached = {
-        let cache = state
+        let mut cache = state
             .workspace_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        cache.get(&cache_key).cloned()
+        cache.get_and_touch(&cache_key)
     };
 
     let Some(analysis) = cached else {
@@ -7036,7 +7078,15 @@ pub async fn apply_update_cmd(state: State<'_, Arc<DesktopState>>) -> Result<Str
     .map_err(|e| e.to_string())?
 }
 
+static UI_PREFS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static EXPORT_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub fn save_ui_prefs_inner(patch: Map<String, Value>) -> Map<String, Value> {
+    let _guard = UI_PREFS_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut cur = prefs::ui::load();
     let existing_tok = cur
         .get("upload")
@@ -7073,7 +7123,22 @@ pub async fn save_ui_prefs_cmd(patch: Map<String, Value>) -> Result<Map<String, 
         .map_err(|e| e.to_string())
 }
 
-fn save_exported_file_inner(filename: &str, content: &str) -> Result<String, String> {
+fn split_export_stem_ext(safe_name: &str) -> (String, String) {
+    let p = Path::new(safe_name);
+    match (
+        p.file_stem().and_then(|s| s.to_str()),
+        p.extension().and_then(|s| s.to_str()),
+    ) {
+        (Some(stem), Some(ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (safe_name.to_string(), String::new()),
+    }
+}
+
+fn save_exported_file_to_dir(
+    export_dir: &Path,
+    filename: &str,
+    content: &str,
+) -> Result<PathBuf, String> {
     let raw_base = Path::new(filename)
         .file_name()
         .and_then(|s| s.to_str())
@@ -7092,6 +7157,48 @@ fn save_exported_file_inner(filename: &str, content: &str) -> Result<String, Str
         sanitized
     };
 
+    fs::create_dir_all(export_dir)
+        .map_err(|e| format!("无法创建导出目录 {}: {e}", export_dir.display()))?;
+
+    let _guard = EXPORT_FILE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let (stem, ext_suffix) = split_export_stem_ext(&safe_name);
+    let mut dest = export_dir.join(&safe_name);
+    if dest.exists() {
+        let mut found = None;
+        for idx in 1..=9999usize {
+            let candidate = export_dir.join(format!("{stem} ({idx}){ext_suffix}"));
+            if !candidate.exists() {
+                found = Some(candidate);
+                break;
+            }
+        }
+        dest = found.ok_or_else(|| {
+            format!("导出目录中同名文件过多，无法生成新文件名 ({safe_name})")
+        })?;
+    }
+
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = export_dir.join(format!(
+        ".tcer-export.{}.{}.tmp",
+        std::process::id(),
+        seq
+    ));
+    if let Err(e) = fs::write(&tmp_path, content.as_bytes()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("导出临时文件写入失败 ({}): {e}", tmp_path.display()));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("导出文件落盘失败 ({}): {e}", dest.display()));
+    }
+    Ok(dest)
+}
+
+fn save_exported_file_inner(filename: &str, content: &str) -> Result<String, String> {
     let home_downloads = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(|h| PathBuf::from(h).join("Downloads"))
@@ -7099,18 +7206,11 @@ fn save_exported_file_inner(filename: &str, content: &str) -> Result<String, Str
 
     let export_dir = match home_downloads {
         Some(d) => d,
-        None => {
-            let fallback = tcer_core::app_dirs::prefs_dir().join("exports");
-            fs::create_dir_all(&fallback)
-                .map_err(|e| format!("无法创建导出目录 {}: {e}", fallback.display()))?;
-            fallback
-        }
+        None => tcer_core::app_dirs::prefs_dir().join("exports"),
     };
 
-    let dest = export_dir.join(&safe_name);
-    fs::write(&dest, content.as_bytes())
-        .map_err(|e| format!("导出文件写入失败 ({}): {e}", dest.display()))?;
-    Ok(dest.to_string_lossy().into_owned())
+    save_exported_file_to_dir(&export_dir, filename, content)
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -8744,6 +8844,203 @@ mod tests {
         assert_eq!(pc.prev_since, "2026-12-12");
         assert_eq!(pc.prev_until, "2026-12-18");
         assert_eq!(pc.sessions_delta, 5);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_save_ui_prefs_inner_8_threads_concurrent_preserves_all_keys() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tcer_ui_prefs_conc_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp prefs dir");
+
+        struct PrefsEnvGuard {
+            prev: Option<std::ffi::OsString>,
+            tmp: PathBuf,
+        }
+        impl Drop for PrefsEnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(ref v) = self.prev {
+                        std::env::set_var("TCER_PREFS_DIR", v);
+                    } else {
+                        std::env::remove_var("TCER_PREFS_DIR");
+                    }
+                }
+                tcer_core::app_dirs::reset_cache();
+                let _ = fs::remove_dir_all(&self.tmp);
+            }
+        }
+
+        let prev = std::env::var_os("TCER_PREFS_DIR");
+        unsafe {
+            std::env::set_var("TCER_PREFS_DIR", &tmp_dir);
+        }
+        tcer_core::app_dirs::reset_cache();
+        let _env_guard = PrefsEnvGuard {
+            prev,
+            tmp: tmp_dir.clone(),
+        };
+
+        // Seed an existing key before concurrent writes
+        let mut seed = Map::new();
+        seed.insert("sidebar_width".into(), json!(284));
+        save_ui_prefs_inner(seed);
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for idx in 0..8usize {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for round in 0..4usize {
+                    let mut patch = Map::new();
+                    patch.insert(format!("worker_key_{idx}_{round}"), json!(idx * 100 + round));
+                    save_ui_prefs_inner(patch);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+
+        let final_prefs = prefs::ui::load();
+        assert_eq!(
+            final_prefs.get("sidebar_width").and_then(Value::as_i64),
+            Some(284)
+        );
+        for idx in 0..8usize {
+            for round in 0..4usize {
+                let k = format!("worker_key_{idx}_{round}");
+                assert_eq!(
+                    final_prefs.get(&k).and_then(Value::as_u64),
+                    Some((idx * 100 + round) as u64),
+                    "concurrent save_ui_prefs_inner lost key {k}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_workspace_cache_true_lru_evicts_oldest_accessed_and_keeps_activated() {
+        let state = DesktopState::default();
+        let make_ref = |idx: usize| ProjectRef {
+            source: "claude".into(),
+            key: format!("proj-{idx}"),
+            display_name: format!("proj-{idx}"),
+            path: None,
+            cwd: None,
+            config_root: None,
+            session_paths: Vec::new(),
+        };
+        let make_analysis = |idx: usize| ProjectAnalysis {
+            project_hash: format!("proj-{idx}"),
+            reports: Vec::new(),
+            aggregate: SessionReport::default(),
+            code_dir: None,
+            n_sessions: idx,
+            n_subagents: 0,
+            n_killed_subagents: 0,
+            source: "claude".into(),
+            plane: SourcePlane::NativeHarness,
+            project_ref: Some(make_ref(idx)),
+        };
+
+        // Fill cache to exact capacity (0..32)
+        for idx in 0..WORKSPACE_CACHE_CAPACITY {
+            let pref = make_ref(idx);
+            let key = workspace_cache_key(std::slice::from_ref(&pref), None, None);
+            store_workspace_cache(&state, key, make_analysis(idx));
+        }
+
+        // Touch proj-0 via activate_cached_workspace_inner so it becomes most recently used
+        assert!(activate_cached_workspace_inner(
+            &state,
+            vec![make_ref(0)],
+            None,
+            None
+        ));
+        assert_eq!(
+            state
+                .last_analysis
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|a| a.project_hash.as_str()),
+            Some("proj-0")
+        );
+
+        // Insert proj-32 -> must evict proj-1 (oldest untouched), NOT proj-0
+        let pref_32 = make_ref(32);
+        let key_32 = workspace_cache_key(std::slice::from_ref(&pref_32), None, None);
+        store_workspace_cache(&state, key_32, make_analysis(32));
+
+        let key_0 = workspace_cache_key(&[make_ref(0)], None, None);
+        let key_1 = workspace_cache_key(&[make_ref(1)], None, None);
+        let key_2 = workspace_cache_key(&[make_ref(2)], None, None);
+        {
+            let cache = state.workspace_cache.lock().unwrap();
+            assert_eq!(cache.len(), WORKSPACE_CACHE_CAPACITY);
+            assert!(cache.contains_key(&key_0), "recently activated proj-0 must be retained");
+            assert!(!cache.contains_key(&key_1), "least recently used proj-1 must be evicted");
+            assert!(cache.contains_key(&key_2), "proj-2 must still be cached");
+        }
+
+        // Insert proj-33 -> must evict proj-2 next while keeping proj-0
+        let pref_33 = make_ref(33);
+        let key_33 = workspace_cache_key(std::slice::from_ref(&pref_33), None, None);
+        store_workspace_cache(&state, key_33, make_analysis(33));
+        {
+            let cache = state.workspace_cache.lock().unwrap();
+            assert!(cache.contains_key(&key_0), "proj-0 must remain cached");
+            assert!(!cache.contains_key(&key_2), "proj-2 must be evicted second");
+        }
+    }
+
+    #[test]
+    fn test_save_exported_file_non_overwriting_numbered_copies() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tcer_export_non_overwrite_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp export dir");
+
+        let p0 = save_exported_file_to_dir(&tmp_dir, "report.html", "v0").expect("first export");
+        let p1 = save_exported_file_to_dir(&tmp_dir, "report.html", "v1").expect("second export");
+        let p2 = save_exported_file_to_dir(&tmp_dir, "report.html", "v2").expect("third export");
+
+        assert_eq!(p0.file_name().and_then(|n| n.to_str()), Some("report.html"));
+        assert_eq!(
+            p1.file_name().and_then(|n| n.to_str()),
+            Some("report (1).html")
+        );
+        assert_eq!(
+            p2.file_name().and_then(|n| n.to_str()),
+            Some("report (2).html")
+        );
+        assert_eq!(fs::read_to_string(&p0).unwrap(), "v0");
+        assert_eq!(fs::read_to_string(&p1).unwrap(), "v1");
+        assert_eq!(fs::read_to_string(&p2).unwrap(), "v2");
+
+        // Extensionless file should also append (1) cleanly
+        let e0 = save_exported_file_to_dir(&tmp_dir, "SUMMARY", "s0").expect("no-ext 0");
+        let e1 = save_exported_file_to_dir(&tmp_dir, "SUMMARY", "s1").expect("no-ext 1");
+        assert_eq!(e0.file_name().and_then(|n| n.to_str()), Some("SUMMARY"));
+        assert_eq!(e1.file_name().and_then(|n| n.to_str()), Some("SUMMARY (1)"));
+        assert_eq!(fs::read_to_string(&e0).unwrap(), "s0");
+        assert_eq!(fs::read_to_string(&e1).unwrap(), "s1");
+
+        // No stray temporary files should remain
+        let leftover_tmps: Vec<_> = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "atomic export must leave no .tmp files");
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -16,10 +16,13 @@
         "title": "TCER",
         "width": 1520,
         "height": 940,
-        "minWidth": 1080,
-        "minHeight": 720,
+        "minWidth": 920,
+        "minHeight": 640,
         "resizable": true,
-        "decorations": false
+        "decorations": false,
+        "shadow": true,
+        "backgroundColor": "#000000",
+        "visible": false
       }
     ],
     "security": {

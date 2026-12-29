@@ -273,7 +273,6 @@ export function WaddingtonPhasePortrait({
   onSelectTurn?: (turn: number) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const turnStripRef = useRef<HTMLDivElement | null>(null);
   const [mode, setMode] = useState<PortraitMode>("manifold");
   const [selectedIdx, setSelectedIdx] = useState<number>(0);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -923,20 +922,6 @@ export function WaddingtonPhasePortrait({
     Math.max(0, trajectory.length - 1),
   );
 
-  // Keep active turn pill visible inside compact horizontal turn strip
-  useEffect(() => {
-    const strip = turnStripRef.current;
-    if (!strip) return;
-    const btn = strip.querySelector<HTMLButtonElement>(
-      `[data-turn-idx="${selectedIdx}"]`,
-    );
-    if (btn) {
-      const targetLeft =
-        btn.offsetLeft - strip.clientWidth / 2 + btn.offsetWidth / 2;
-      strip.scrollTo({ left: Math.max(0, targetLeft), behavior: "smooth" });
-    }
-  }, [selectedIdx]);
-
   if (trajectory.length === 0) {
     return null;
   }
@@ -1086,6 +1071,12 @@ export function WaddingtonPhasePortrait({
         </div>
       )}
 
+      <div className="sr-only">
+        {`会话收敛相图，共 ${trajectory.length} 个里程碑节点${
+          verdictLabel ? `，结论 ${verdictLabel}` : ""
+        }${damping !== null ? `，阻尼比 ${damping.toFixed(2)}` : ""}，当前节点 T${active.turn}，目标收敛度 ${Math.round((1 - (active.ds ?? 0)) * 100)}%`}
+      </div>
+
       <canvas
         ref={canvasRef}
         className="tcer-num"
@@ -1147,13 +1138,15 @@ export function WaddingtonPhasePortrait({
         })}
       </div>
 
-      {/* Stepper [◀ 上一轮 | T_k / N | 下一轮 ▶] + Compact Horizontally-Scrollable Turn Strip */}
+      {/* Compact Milestone Stepper (canvas + spectrum ribbon already provide direct node picking) */}
       <div
         style={{
           marginTop: 9,
           display: "flex",
           alignItems: "center",
-          gap: 8,
+          justifyContent: "space-between",
+          gap: 10,
+          flexWrap: "wrap",
         }}
       >
         <div
@@ -1184,12 +1177,14 @@ export function WaddingtonPhasePortrait({
               fontSize: 11.5,
               fontWeight: 600,
               color: "var(--fg-white)",
-              padding: "0 6px",
+              padding: "0 8px",
               whiteSpace: "nowrap",
             }}
           >
-            T{trajectory[selectedIdx]?.turn ?? active.turn} ({selectedIdx + 1}/
-            {trajectory.length})
+            T{trajectory[selectedIdx]?.turn ?? active.turn}
+            <span style={{ color: "var(--fg-muted)", fontWeight: 500, marginLeft: 6 }}>
+              第 {selectedIdx + 1} / {trajectory.length} 步
+            </span>
           </span>
           <button
             type="button"
@@ -1207,51 +1202,9 @@ export function WaddingtonPhasePortrait({
           </button>
         </div>
 
-        <div
-          ref={turnStripRef}
-          className="pill-strip"
-          style={{
-            flex: 1,
-            minWidth: 0,
-            overflowX: "auto",
-            flexWrap: "nowrap",
-          }}
-        >
-          {trajectory.map((pt, idx) => {
-            const isAct = idx === focusIdx;
-            const rCn = formatRegimeLabel(pt.regime) ?? "状态演进";
-            const dotColor = REGIME_COLORS[rCn] ?? "#38bdf8";
-            const convPct = Math.round((1 - (pt.ds ?? 0.5)) * 100);
-            return (
-              <button
-                key={`${pt.turn}-${idx}`}
-                type="button"
-                data-turn-idx={idx}
-                className={`pill-btn tcer-num ${isAct ? "pill-btn-active" : ""}`}
-                style={{
-                  flexShrink: 0,
-                  padding: "3px 8px",
-                }}
-                onClick={() => setSelectedIdx(idx)}
-              >
-                <span
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: "50%",
-                    background: dotColor,
-                    flexShrink: 0,
-                  }}
-                />
-                <span>
-                  T{pt.turn}
-                  {pt.user_turn ? ` (U${pt.user_turn})` : ""}
-                </span>
-                <span className="pill-count">{convPct}%</span>
-              </button>
-            );
-          })}
-        </div>
+        <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+          点击相图节点或色带可切换里程碑，双击当前节点定位对话
+        </span>
       </div>
 
       {active && (

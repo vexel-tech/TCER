@@ -1,6 +1,78 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReportEnvelopeDto, TurnStat } from "./types";
 import { meteredText, netLinesText } from "./summaryValues";
+
+function ClampedChartHud({
+  containerRef,
+  anchorXRatio,
+  anchorYRatio = 0.16,
+  children,
+}: {
+  containerRef: React.RefObject<HTMLDivElement | null>;
+  anchorXRatio: number;
+  anchorYRatio?: number;
+  children: React.ReactNode;
+}) {
+  const hudRef = useRef<HTMLDivElement | null>(null);
+  const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    const hud = hudRef.current;
+    if (!container || !hud) return;
+    const cw = container.clientWidth;
+    const ch = container.clientHeight;
+    const hw = hud.offsetWidth;
+    const hh = hud.offsetHeight;
+    if (cw <= 0 || ch <= 0) return;
+
+    const pad = 8;
+    const gap = 12;
+    const ax = Math.max(0, Math.min(1, anchorXRatio)) * cw;
+    const ay = Math.max(0, Math.min(1, anchorYRatio)) * ch;
+
+    let x = ax + gap;
+    if (x + hw > cw - pad) {
+      x = ax - gap - hw;
+    }
+    x = Math.max(pad, Math.min(Math.max(pad, cw - hw - pad), x));
+
+    let y = ay - 10;
+    if (y + hh > ch - pad) {
+      y = ay - hh - gap;
+    }
+    y = Math.max(pad, Math.min(Math.max(pad, ch - hh - pad), y));
+
+    setPos((prev) =>
+      prev && Math.abs(prev.x - x) < 0.5 && Math.abs(prev.y - y) < 0.5
+        ? prev
+        : { x, y },
+    );
+  }, [containerRef, anchorXRatio, anchorYRatio, children]);
+
+  return (
+    <div
+      ref={hudRef}
+      className="chart-floating-hud tcer-num"
+      style={
+        pos
+          ? {
+              left: `${pos.x}px`,
+              top: `${pos.y}px`,
+              right: "auto",
+              bottom: "auto",
+            }
+          : {
+              left: anchorXRatio > 0.55 ? undefined : `${Math.max(8, anchorXRatio * 100 + 2)}%`,
+              right: anchorXRatio > 0.55 ? `${Math.max(8, (1 - anchorXRatio) * 100 + 2)}%` : undefined,
+              visibility: "hidden",
+            }
+      }
+    >
+      {children}
+    </div>
+  );
+}
 
 // Spreading a long session into Math.min/max exceeds the engine's argument limit.
 const minimum = (values: number[], initial = Infinity) =>
@@ -168,6 +240,7 @@ export function MiniSparkline({
         strokeWidth={1.6}
         strokeLinecap="round"
         strokeLinejoin="round"
+        vectorEffect="non-scaling-stroke"
       />
       <circle cx={last.x} cy={last.y} r={2.2} fill={color} />
     </svg>
@@ -298,6 +371,13 @@ export function PulseOutlierStrip({
         role="region"
         aria-label={modeLabel || "异常脉冲条"}
       >
+        <span className="sr-only">
+          {`${modeLabel || "异常脉冲条"}，共 ${buckets.length} 个分桶，峰值 ${formatValue(maxV)}${
+            selectedRange
+              ? `，已筛选区间 ${buckets[selectedRange[0]]?.label ?? ""} 至 ${buckets[selectedRange[1]]?.label ?? ""}`
+              : ""
+          }`}
+        </span>
         {buckets.length > 128 ? (
           <svg
             viewBox={`0 0 ${buckets.length} 100`}
@@ -610,6 +690,7 @@ export function MultiSeriesLineChart({
   } | null>(null);
   const didBrushRef = useRef(false);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const plotContainerRef = useRef<HTMLDivElement | null>(null);
   const gradId = useMemo(
     () => `msl-${Math.random().toString(36).slice(2, 8)}`,
     [],
@@ -842,7 +923,13 @@ export function MultiSeriesLineChart({
       ? points[hoverIdx]
       : null;
   const hovX = hovPt && hoverIdx !== null ? xAt(hoverIdx) : 0;
-  const hovLeftPct = hovPt && hoverIdx !== null ? (hovX / W) * 100 : 50;
+  const hovY = hovPt && hoverIdx !== null ? y1At(hovPt.y1) : padT;
+  const hovXRatio = hovPt && hoverIdx !== null ? hovX / W : 0.5;
+  const hovYRatio = hovPt && hoverIdx !== null ? hovY / H : 0.16;
+
+  const srSummary = `${typeof title === "string" ? stripMiddleDots(title) : primary.label}，共 ${points.length} 个数据点，${primary.label}范围 ${fmt1(minimum(y1Vals))} 至 ${fmt1(maximum(y1Vals))}，末值 ${fmt1(y1Vals[y1Vals.length - 1] ?? 0)}${
+    percentiles ? `，P50 ${fmt1(percentiles.p50)}，P90 ${fmt1(percentiles.p90)}` : ""
+  }`;
 
   const isSingleSeriesSameAsTitle =
     !hasSecondary &&
@@ -969,7 +1056,8 @@ export function MultiSeriesLineChart({
         </div>
       </div>
 
-      <div style={{ position: "relative" }}>
+      <div ref={plotContainerRef} style={{ position: "relative" }}>
+        <div className="sr-only">{srSummary}</div>
         <svg
           ref={svgRef}
           viewBox={`0 0 ${W} ${H}`}
@@ -1177,6 +1265,7 @@ export function MultiSeriesLineChart({
               strokeWidth={1.95}
               strokeLinecap="round"
               strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
             />
           )}
 
@@ -1188,6 +1277,7 @@ export function MultiSeriesLineChart({
               strokeWidth={1.85}
               strokeLinecap="round"
               strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
             />
           )}
 
@@ -1297,20 +1387,12 @@ export function MultiSeriesLineChart({
           ))}
         </svg>
 
-        {/* Floating HUD Tooltip inside chart bounds */}
+        {/* 4-Way Container-Clamped Floating HUD Tooltip */}
         {hovPt && (
-          <div
-            className="chart-floating-hud tcer-num"
-            style={{
-              left:
-                hovLeftPct > 56
-                  ? undefined
-                  : `${Math.max(8, hovLeftPct + 2)}%`,
-              right:
-                hovLeftPct > 56
-                  ? `${Math.max(8, 100 - hovLeftPct + 2)}%`
-                  : undefined,
-            }}
+          <ClampedChartHud
+            containerRef={plotContainerRef}
+            anchorXRatio={hovXRatio}
+            anchorYRatio={hovYRatio}
           >
             <div className="chart-hud-title">{stripMiddleDots(hovPt.title)}</div>
             {(hovPt.subtitle || hovPt.segmentLabel) && (
@@ -1367,7 +1449,7 @@ export function MultiSeriesLineChart({
                 {stripMiddleDots(line)}
               </div>
             ))}
-          </div>
+          </ClampedChartHud>
         )}
       </div>
     </div>
@@ -1425,6 +1507,7 @@ export function TurnTimelineChart({
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [chrVisible, setChrVisible] = useState<boolean>(showChrOverlay);
+  const plotContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setChrVisible(showChrOverlay);
@@ -1536,8 +1619,19 @@ export function TurnTimelineChart({
   const hovered = hoverIdx !== null ? turns[hoverIdx] : null;
   const hoveredChr = hoverIdx !== null ? chrByTurn[hoverIdx] : null;
   const hoveredComp = hovered ? compSet.has(hovered.turn) : false;
-  const hovLeftPct =
-    hoverIdx !== null ? ((padL + hoverIdx * barStep) / W) * 100 : 50;
+  const hovXRatio =
+    hoverIdx !== null ? (padL + (hoverIdx + 0.5) * barStep) / W : 0.5;
+  const hovTotTok = hovered
+    ? hovered.cache_read +
+      hovered.cache_write +
+      hovered.input_tokens +
+      hovered.output_tokens
+    : 0;
+  const hovYRatio = hovered
+    ? (padT + plotH * (1 - Math.min(1, hovTotTok / Math.max(1, maxTok)))) / H
+    : 0.16;
+  const errorTurnCount = turns.filter((t) => t.errors > 0).length;
+  const turnSrSummary = `逐回合 Token 构成，共 ${turns.length} 个回合，单回合峰值 ${compactTelemetryNum(maxTok)} Token，上下文压缩 ${compSet.size} 次，含报错回合 ${errorTurnCount} 个`;
 
   return (
     <div className="card">
@@ -1630,7 +1724,8 @@ export function TurnTimelineChart({
         </div>
       </div>
 
-      <div style={{ position: "relative" }}>
+      <div ref={plotContainerRef} style={{ position: "relative" }}>
+        <div className="sr-only">{turnSrSummary}</div>
         <svg
           viewBox={`0 0 ${W} ${H}`}
           style={{ width: "100%", maxHeight: 246, display: "block" }}
@@ -1776,6 +1871,7 @@ export function TurnTimelineChart({
                 strokeWidth={3.4}
                 strokeLinecap="round"
                 strokeLinejoin="round"
+                vectorEffect="non-scaling-stroke"
               />
               <path
                 d={chrPath}
@@ -1785,6 +1881,7 @@ export function TurnTimelineChart({
                 strokeWidth={1.65}
                 strokeLinecap="round"
                 strokeLinejoin="round"
+                vectorEffect="non-scaling-stroke"
               />
               {turns.length <= 36 &&
                 chrPts.map((pt) => (
@@ -1878,18 +1975,10 @@ export function TurnTimelineChart({
         </svg>
 
         {hovered && (
-          <div
-            className="chart-floating-hud tcer-num"
-            style={{
-              left:
-                hovLeftPct > 56
-                  ? undefined
-                  : `${Math.max(8, hovLeftPct + 2)}%`,
-              right:
-                hovLeftPct > 56
-                  ? `${Math.max(8, 100 - hovLeftPct + 2)}%`
-                  : undefined,
-            }}
+          <ClampedChartHud
+            containerRef={plotContainerRef}
+            anchorXRatio={hovXRatio}
+            anchorYRatio={hovYRatio}
           >
             <div
               className="chart-hud-title"
@@ -1959,7 +2048,7 @@ export function TurnTimelineChart({
                   .join("  ")}
               </div>
             )}
-          </div>
+          </ClampedChartHud>
         )}
       </div>
     </div>
@@ -2394,6 +2483,7 @@ export function BubbleScatterChart({
   onSelectPoint?: (index: number) => void;
 }) {
   const [hover, setHover] = useState<number | null>(null);
+  const plotContainerRef = useRef<HTMLDivElement | null>(null);
 
   if (points.length === 0) {
     return (
@@ -2499,7 +2589,10 @@ export function BubbleScatterChart({
 
   const hovPt = hover !== null ? points[hover] : null;
   const hovPlaced = hover !== null ? placed[hover] : null;
-  const hovLeftPct = hovPlaced ? (hovPlaced.cx / W) * 100 : 50;
+  const hovXRatio = hovPlaced ? hovPlaced.cx / W : 0.5;
+  const hovYRatio = hovPlaced ? hovPlaced.cy / H : 0.2;
+  const anomalyCount = placed.filter((p) => p.isAnom).length;
+  const scatterSrSummary = `${stripMiddleDots(title)}，共 ${points.length} 个散点，横轴 ${xLabel} 范围 ${xFormat(rawMinX)} 至 ${xFormat(rawMaxX)}，纵轴 ${yLabel} 范围 ${yFormat(rawMinY)} 至 ${yFormat(rawMaxY)}${anomalyCount > 0 ? `，其中 ${anomalyCount} 个触发异常信号` : ""}`;
 
   return (
     <div className="card">
@@ -2531,7 +2624,8 @@ export function BubbleScatterChart({
         </div>
       </div>
 
-      <div style={{ position: "relative" }}>
+      <div ref={plotContainerRef} style={{ position: "relative" }}>
+        <div className="sr-only">{scatterSrSummary}</div>
         <svg
           viewBox={`0 0 ${W} ${H}`}
           style={{ width: "100%", maxHeight: 256, display: "block" }}
@@ -2729,18 +2823,10 @@ export function BubbleScatterChart({
         </svg>
 
         {hovPt && hovPlaced && (
-          <div
-            className="chart-floating-hud tcer-num"
-            style={{
-              left:
-                hovLeftPct > 56
-                  ? undefined
-                  : `${Math.max(8, hovLeftPct + 2)}%`,
-              right:
-                hovLeftPct > 56
-                  ? `${Math.max(8, 100 - hovLeftPct + 2)}%`
-                  : undefined,
-            }}
+          <ClampedChartHud
+            containerRef={plotContainerRef}
+            anchorXRatio={hovXRatio}
+            anchorYRatio={hovYRatio}
           >
             <div className="chart-hud-title">
               {stripMiddleDots(hovPt.label)}
@@ -2772,7 +2858,7 @@ export function BubbleScatterChart({
                   .join("  ")}
               </div>
             )}
-          </div>
+          </ClampedChartHud>
         )}
       </div>
     </div>

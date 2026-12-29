@@ -10,6 +10,7 @@ import {
   Badge,
   DiffViewer,
   EmptyState,
+  Skeleton,
   copyToClipboardToast,
   hasActiveOverlay,
   openContextMenu,
@@ -266,6 +267,7 @@ export function FileTreeDiffReview({
   useEffect(() => {
     if (!activeNode || activeNode.revisions.length <= 1) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (hasActiveOverlay()) return;
       const activeEl = document.activeElement as HTMLElement | null;
       const tag = activeEl?.tagName ?? "";
@@ -680,8 +682,8 @@ export function FileTreeDiffReview({
                         gap: 10,
                         padding: "7px 11px",
                         borderRadius: 7,
-                        background: "rgba(59, 130, 246, 0.08)",
-                        border: "1px solid rgba(59, 130, 246, 0.22)",
+                        background: "rgba(255, 255, 255, 0.03)",
+                        border: "1px solid var(--border-subtle)",
                         flexWrap: "wrap",
                       }}
                     >
@@ -748,12 +750,17 @@ export function FileTreeDiffReview({
                       <div
                         className="card"
                         style={{
-                          padding: "16px 14px",
-                          fontSize: 12,
-                          color: "var(--fg-muted)",
+                          padding: "14px",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
                         }}
+                        aria-busy="true"
+                        aria-label={`正在解析第 ${rev.revIndex + 1} 版补丁`}
                       >
-                        正在从本地会话原始记录解析第 {rev.revIndex + 1} 版补丁…
+                        <Skeleton width="38%" height={12} />
+                        <Skeleton width="92%" height={13} />
+                        <Skeleton width="76%" height={13} />
                       </div>
                     )}
                   </div>

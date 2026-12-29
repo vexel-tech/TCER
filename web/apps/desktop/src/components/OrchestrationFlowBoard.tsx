@@ -726,13 +726,12 @@ export function OrchestrationFlowBoard({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Orchestration Control-Plane Header Card */}
+      {/* Orchestration Control-Plane Header Card (calm obsidian surface) */}
       <div
         className="card"
         style={{
-          background:
-            "linear-gradient(135deg, rgba(6, 182, 212, 0.13) 0%, rgba(19, 23, 32, 0.96) 68%)",
-          borderColor: "rgba(6, 182, 212, 0.28)",
+          background: "var(--surface-raised)",
+          borderColor: "var(--border-default)",
         }}
       >
         <div
@@ -1815,7 +1814,7 @@ export function OrchestrationFlowBoard({
                             }  Token: ${totalNodeTok.toLocaleString()}`}
                             style={{
                               position: "relative",
-                              height: 8,
+                              height: 7,
                               borderRadius: 999,
                               background: "rgba(255, 255, 255, 0.055)",
                               overflow: "hidden",
@@ -1841,15 +1840,15 @@ export function OrchestrationFlowBoard({
                                     marginLeft: "auto",
                                     width: `${unattrPct}%`,
                                     height: "100%",
-                                    background:
-                                      "repeating-linear-gradient(-45deg, rgba(245, 158, 11, 0.92) 0 4px, rgba(15, 18, 24, 0.65) 4px 8px)",
+                                    background: "#d97706",
+                                    boxShadow: "inset 1.5px 0 0 rgba(0, 0, 0, 0.72)",
                                   }}
                                 />
                               )}
                             </div>
                           </div>
                         ) : (
-                          /* Token Composition Waterfall Bar with Striped Unattributed Segment */
+                          /* Clean Segmented Token Composition Bar with Distinct Unattributed Segment */
                           <div
                             title={`缓存读 ${fmtTok(u.cache_read_input_tokens)} / 缓存写 ${fmtTok(u.cache_creation_input_tokens)} / 输入 ${fmtTok(u.input_tokens)} / 输出 ${fmtTok(u.output_tokens)}${
                               unattrTok > 0
@@ -1857,7 +1856,7 @@ export function OrchestrationFlowBoard({
                                 : ""
                             }`}
                             style={{
-                              height: 8,
+                              height: 7,
                               borderRadius: 999,
                               background: "rgba(255, 255, 255, 0.055)",
                               overflow: "hidden",
@@ -1869,6 +1868,7 @@ export function OrchestrationFlowBoard({
                                 width: `${tokScalePct}%`,
                                 height: "100%",
                                 display: "flex",
+                                gap: 1,
                                 borderRadius: 999,
                                 overflow: "hidden",
                               }}
@@ -1909,8 +1909,7 @@ export function OrchestrationFlowBoard({
                                 <div
                                   style={{
                                     width: `${unattrPct}%`,
-                                    background:
-                                      "repeating-linear-gradient(-45deg, rgba(245, 158, 11, 0.85) 0 4px, rgba(245, 158, 11, 0.22) 4px 8px)",
+                                    background: "#d97706",
                                   }}
                                 />
                               )}

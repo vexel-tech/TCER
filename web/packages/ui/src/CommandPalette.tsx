@@ -1,5 +1,5 @@
 import { meteredText, netLinesText } from "./summaryValues";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowUpRight,
@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Search,
   Terminal,
+  X,
 } from "lucide-react";
 import {
   SourceIcon,
@@ -25,8 +26,11 @@ import {
 } from "./BrandIcons";
 import {
   Badge,
+  Keycap,
   copyToClipboardToast,
+  dismissAllFloatingLayers,
   prettifyHomePath,
+  useFocusTrap,
   useOverlayLayer,
 } from "./primitives";
 import type {
@@ -122,15 +126,20 @@ export function CommandPalette({
     null,
   );
 
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const reqSeqRef = useRef(0);
   const previewSeqRef = useRef(0);
+  const mouseDownOnBackdropRef = useRef(false);
+  const titleId = useId();
 
   useOverlayLayer(open, onClose);
+  useFocusTrap(open, panelRef, inputRef);
 
   useEffect(() => {
     if (open) {
+      dismissAllFloatingLayers();
       setQuery("");
       setActiveIdx(0);
       const timer = window.setTimeout(() => inputRef.current?.focus(), 10);
@@ -336,7 +345,7 @@ export function CommandPalette({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.nativeEvent.isComposing) return;
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       e.stopPropagation();
@@ -363,14 +372,45 @@ export function CommandPalette({
     !activePreview;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop tcer-dialog-backdrop"
+      onMouseDown={(e) => {
+        mouseDownOnBackdropRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (mouseDownOnBackdropRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        mouseDownOnBackdropRef.current = false;
+      }}
+    >
       <div
-        className="modal-panel cmdk-split-modal"
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        className="modal-panel cmdk-split-modal tcer-dialog-glass"
         tabIndex={-1}
         style={{ alignSelf: "flex-start", marginTop: "6.5vh", outline: "none" }}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
+        <span
+          id={titleId}
+          style={{
+            position: "absolute",
+            width: 1,
+            height: 1,
+            padding: 0,
+            margin: -1,
+            overflow: "hidden",
+            clip: "rect(0, 0, 0, 0)",
+            whiteSpace: "nowrap",
+            border: 0,
+          }}
+        >
+          跨源全局命令面板与实时检索
+        </span>
         {/* Top Spotlight Input Bar */}
         <div
           style={{
@@ -387,6 +427,7 @@ export function CommandPalette({
             ref={inputRef}
             type="text"
             className="input"
+            aria-label="跨全部工作区搜索项目、会话标题、用户提问、变更文件路径或快捷命令"
             style={{
               flex: 1,
               fontSize: 13.5,
@@ -406,6 +447,15 @@ export function CommandPalette({
           >
             {searching ? "…" : unified.length}
           </span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="关闭"
+            title="关闭"
+            onClick={onClose}
+          >
+            <X size={15} />
+          </button>
         </div>
 
         {/* Dual-Pane Raycast Split Stage */}
@@ -495,19 +545,7 @@ export function CommandPalette({
                           </span>
                         </div>
                         {entry.cmd.shortcut && (
-                          <span
-                            className="tcer-mono tcer-num"
-                            style={{
-                              fontSize: 10.5,
-                              padding: "1px 6px",
-                              borderRadius: 4,
-                              background: "rgba(255,255,255,0.08)",
-                              color: "var(--fg-secondary)",
-                              flexShrink: 0,
-                            }}
-                          >
-                            {entry.cmd.shortcut}
-                          </span>
+                          <Keycap>{entry.cmd.shortcut}</Keycap>
                         )}
                       </button>
                     )}
@@ -759,18 +797,7 @@ export function CommandPalette({
                   <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                     <Badge tone="native">{activeEntry.cmd.group}</Badge>
                     {activeEntry.cmd.shortcut && (
-                      <span
-                        className="tcer-mono tcer-num"
-                        style={{
-                          fontSize: 11,
-                          padding: "1px 7px",
-                          borderRadius: 4,
-                          background: "rgba(255,255,255,0.08)",
-                          color: "var(--fg-primary)",
-                        }}
-                      >
-                        {activeEntry.cmd.shortcut}
-                      </span>
+                      <Keycap>{activeEntry.cmd.shortcut}</Keycap>
                     )}
                   </div>
                   <div
@@ -862,8 +889,19 @@ export function CommandPalette({
                     </div>
                   )}
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <span style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-                      已归并工具数据源 ({activeEntry.ws.sources.length})
+                    <span
+                      style={{
+                        fontSize: 11,
+                        color: "var(--fg-muted)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <span>已归并工具数据源</span>
+                      <span className="ws-count-pill tcer-num">
+                        {activeEntry.ws.sources.length}
+                      </span>
                     </span>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       {activeEntry.ws.sources.map((src, idx) => {
@@ -975,8 +1013,8 @@ export function CommandPalette({
                       </div>
                       {activeEntry.kind === "file" && (
                         <Badge tone="native">
-                          第 {activeEntry.file.turn_index} 轮变更 (U
-                          {activeEntry.file.turn_index})
+                          第 {activeEntry.file.turn_index} 轮变更 U
+                          {activeEntry.file.turn_index}
                         </Badge>
                       )}
                     </div>
@@ -1226,9 +1264,10 @@ export function CommandPalette({
                       type="button"
                       className="btn btn-xs btn-subtle-accent"
                       onClick={() => runEntry(activeEntry, true)}
-                      title="直接进入对话取证视图 (Ctrl+Enter)"
+                      title="直接进入对话取证视图"
                     >
-                      <span>直达对话 (Ctrl+↵)</span>
+                      <span>直达对话</span>
+                      <Keycap>Ctrl+Enter</Keycap>
                     </button>
                   )}
                   <button
@@ -1238,9 +1277,10 @@ export function CommandPalette({
                   >
                     <span>
                       {activeEntry.kind === "file"
-                        ? `直达 U${activeEntry.file.turn_index} (↵)`
-                        : "打开概览 (↵)"}
+                        ? `直达 U${activeEntry.file.turn_index}`
+                        : "打开概览"}
                     </span>
+                    <Keycap>Enter</Keycap>
                     <ArrowUpRight size={12} />
                   </button>
                 </div>
@@ -1263,13 +1303,28 @@ export function CommandPalette({
             userSelect: "none",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-            <span>上下键 切换预览</span>
-            <span>Enter 打开</span>
-            <span>Ctrl+Enter 打开对话</span>
-            <span>Esc 关闭</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <Keycap>上下键</Keycap>
+              <span>切换预览</span>
+            </span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <Keycap>Enter</Keycap>
+              <span>打开</span>
+            </span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <Keycap>Ctrl+Enter</Keycap>
+              <span>打开对话</span>
+            </span>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+              <Keycap>Esc</Keycap>
+              <span>关闭</span>
+            </span>
           </div>
-          <span>Ctrl+K 跨源双栏瞬时检索</span>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+            <Keycap>Ctrl+K</Keycap>
+            <span>跨源双栏瞬时检索</span>
+          </span>
         </div>
       </div>
     </div>

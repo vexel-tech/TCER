@@ -149,6 +149,45 @@ export function InsightsPanel({
     [project.file_hotspots],
   );
 
+  // Active single-session edited files & self-rework counts
+  const sessionEditedFiles = useMemo(() => {
+    const ftd = activeEnvelope.report.files_touched_details || {};
+    const churn = activeEnvelope.report.high_churn_details || {};
+    return Object.entries(ftd)
+      .map(([path, ops]) => ({
+        path,
+        ops: Number(ops || 0),
+        churnCount: Number(churn[path] || 0),
+      }))
+      .sort((a, b) => b.ops - a.ops || a.path.localeCompare(b.path));
+  }, [
+    activeEnvelope.report.files_touched_details,
+    activeEnvelope.report.high_churn_details,
+  ]);
+
+  const maxSessionFileOps = useMemo(
+    () => Math.max(1, ...sessionEditedFiles.map((f) => f.ops || 0)),
+    [sessionEditedFiles],
+  );
+
+  const sessionChurnFileCount = useMemo(
+    () => sessionEditedFiles.filter((f) => f.churnCount > 0).length,
+    [sessionEditedFiles],
+  );
+
+  const editedFileTotalCount = isAggregate
+    ? (project.file_hotspots || []).length
+    : Math.max(
+        sessionEditedFiles.length,
+        activeEnvelope.report.files_touched || 0,
+      );
+  const editedHighChurnCount = isAggregate
+    ? highChurnFileCount
+    : Math.max(
+        sessionChurnFileCount,
+        activeEnvelope.report.high_churn_file_count || 0,
+      );
+
   const tp = project.tool_profile;
   const hasExtensions =
     (tp?.skills?.length ?? 0) > 0 ||
@@ -197,10 +236,11 @@ export function InsightsPanel({
             <span className="obs-kpi-label">编辑文件</span>
           </div>
           <div className="obs-kpi-val metric-basic tcer-num">
-            {(project.file_hotspots || []).length.toLocaleString()}
+            {editedFileTotalCount.toLocaleString()}
           </div>
           <div className="obs-kpi-foot">
-            <span className="tcer-num">高返工 {highChurnFileCount} 个</span>
+            <span className="tcer-num">高返工 {editedHighChurnCount} 个</span>
+            <span>{isAggregate ? "项目汇总" : "当前会话"}</span>
           </div>
         </div>
 
@@ -385,9 +425,22 @@ export function InsightsPanel({
                         color: row.errors > 0 ? "#fca5a5" : "var(--fg-muted)",
                       }}
                     >
-                      {row.errors > 0 && row.count > 0
-                        ? `${row.errors} (${Math.round((row.errors / row.count) * 100)}%)`
-                        : "0"}
+                      {row.errors > 0 && row.count > 0 ? (
+                        <span>
+                          <span>{row.errors}</span>
+                          <span
+                            style={{
+                              marginLeft: 6,
+                              fontSize: 11,
+                              color: "var(--fg-muted)",
+                            }}
+                          >
+                            {Math.round((row.errors / row.count) * 100)}%
+                          </span>
+                        </span>
+                      ) : (
+                        "0"
+                      )}
                     </td>
                   </tr>
                 );
@@ -397,27 +450,185 @@ export function InsightsPanel({
         )}
       </div>
 
-      {/* Top-15 Edited File Hotspots */}
+      {/* Edited Files (Single-Session Scoped) OR Project Top-15 File Hotspots */}
       <div className="obs-quiet-table-shell obs-quiet-table">
         <div className="obs-quiet-table-head">
-          <span
-            style={{
-              fontSize: 13.5,
-              fontWeight: 600,
-              color: "var(--fg-white)",
-            }}
-          >
-            热点编辑文件（前 15 项）
-          </span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span
+              style={{
+                fontSize: 13.5,
+                fontWeight: 600,
+                color: "var(--fg-white)",
+              }}
+            >
+              {isAggregate ? "热点编辑文件" : "本会话编辑文件"}
+            </span>
+            <Badge tone="neutral">{editedFileTotalCount}</Badge>
+          </div>
           <span
             className="tcer-num"
             style={{ fontSize: 11.5, color: "var(--fg-muted)" }}
           >
-            项目共 {(project.file_hotspots || []).length} 个文件
+            {isAggregate
+              ? `展示前 ${topHotspots.length} 项，项目共 ${(project.file_hotspots || []).length} 个文件`
+              : `共编辑 ${sessionEditedFiles.length} 个文件`}
           </span>
         </div>
 
-        {topHotspots.length === 0 ? (
+        {isAggregate ? (
+          topHotspots.length === 0 ? (
+            <div
+              style={{
+                padding: "18px 2px",
+                fontSize: 12.5,
+                color: "var(--fg-muted)",
+              }}
+            >
+              当前范围内暂无文件编辑记录。
+            </div>
+          ) : (
+            <table
+              className="data-table"
+              style={{ width: "100%", tableLayout: "fixed" }}
+            >
+              <thead>
+                <tr>
+                  <th style={{ whiteSpace: "nowrap" }}>文件路径</th>
+                  <th
+                    className="num"
+                    style={{ width: 80, whiteSpace: "nowrap" }}
+                  >
+                    会话数
+                  </th>
+                  <th
+                    className="num"
+                    style={{ width: 164, whiteSpace: "nowrap" }}
+                  >
+                    编辑次数
+                  </th>
+                  <th
+                    className="num"
+                    style={{ width: 84, whiteSpace: "nowrap" }}
+                    title="单会话内反复修改 ≥3 次的高返工会话数"
+                  >
+                    高返工
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {topHotspots.map((fh) => {
+                  const parts = splitFilePath(fh.path);
+                  const pct = Math.min(
+                    100,
+                    Math.max(3, (fh.ops / maxHotspotOps) * 100),
+                  );
+                  const hasChurn = fh.churn_sessions > 0;
+                  return (
+                    <tr key={fh.path} title={fh.path}>
+                      <td
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        <div
+                          className="tcer-mono"
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 550,
+                            color: "var(--fg-primary)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {parts.file}
+                        </div>
+                        {parts.dir && (
+                          <div
+                            className="tcer-mono"
+                            style={{
+                              fontSize: 10.5,
+                              color: "var(--fg-muted)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {parts.dir}
+                          </div>
+                        )}
+                      </td>
+                      <td
+                        className="num tcer-num"
+                        style={{
+                          whiteSpace: "nowrap",
+                          color: "var(--fg-secondary)",
+                        }}
+                      >
+                        {fh.sessions}
+                      </td>
+                      <td
+                        className="num tcer-num"
+                        style={{ whiteSpace: "nowrap" }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "flex-end",
+                            gap: 9,
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: 72,
+                              height: 4,
+                              borderRadius: 999,
+                              background: "rgba(255, 255, 255, 0.06)",
+                              overflow: "hidden",
+                              flexShrink: 0,
+                            }}
+                          >
+                            <div
+                              style={{
+                                width: `${pct}%`,
+                                height: "100%",
+                                borderRadius: 999,
+                                background: hasChurn
+                                  ? "#eab308"
+                                  : "rgba(244, 244, 245, 0.65)",
+                              }}
+                            />
+                          </div>
+                          <span
+                            style={{
+                              minWidth: 32,
+                              textAlign: "right",
+                              color: "var(--fg-primary)",
+                            }}
+                          >
+                            {fh.ops}
+                          </span>
+                        </div>
+                      </td>
+                      <td
+                        className="num tcer-num"
+                        style={{
+                          whiteSpace: "nowrap",
+                          color: hasChurn ? "#fca5a5" : "var(--fg-muted)",
+                        }}
+                      >
+                        {fh.churn_sessions}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )
+        ) : sessionEditedFiles.length === 0 ? (
           <div
             style={{
               padding: "18px 2px",
@@ -425,7 +636,7 @@ export function InsightsPanel({
               color: "var(--fg-muted)",
             }}
           >
-            当前范围内暂无文件编辑记录。
+            当前会话暂无文件编辑记录。
           </div>
         ) : (
           <table
@@ -437,35 +648,29 @@ export function InsightsPanel({
                 <th style={{ whiteSpace: "nowrap" }}>文件路径</th>
                 <th
                   className="num"
-                  style={{ width: 80, whiteSpace: "nowrap" }}
-                >
-                  会话数
-                </th>
-                <th
-                  className="num"
-                  style={{ width: 164, whiteSpace: "nowrap" }}
+                  style={{ width: 176, whiteSpace: "nowrap" }}
                 >
                   编辑次数
                 </th>
                 <th
                   className="num"
-                  style={{ width: 84, whiteSpace: "nowrap" }}
-                  title="单会话内反复修改 ≥3 次的高返工会话数"
+                  style={{ width: 100, whiteSpace: "nowrap" }}
+                  title="本会话内对该文件先写后又自我删改或重写的次数"
                 >
-                  高返工
+                  自返工
                 </th>
               </tr>
             </thead>
             <tbody>
-              {topHotspots.map((fh) => {
-                const parts = splitFilePath(fh.path);
+              {sessionEditedFiles.map((f) => {
+                const parts = splitFilePath(f.path);
                 const pct = Math.min(
                   100,
-                  Math.max(3, (fh.ops / maxHotspotOps) * 100),
+                  Math.max(3, (f.ops / maxSessionFileOps) * 100),
                 );
-                const hasChurn = fh.churn_sessions > 0;
+                const hasChurn = f.churnCount > 0;
                 return (
-                  <tr key={fh.path} title={fh.path}>
+                  <tr key={f.path} title={f.path}>
                     <td
                       style={{
                         overflow: "hidden",
@@ -503,15 +708,6 @@ export function InsightsPanel({
                     </td>
                     <td
                       className="num tcer-num"
-                      style={{
-                        whiteSpace: "nowrap",
-                        color: "var(--fg-secondary)",
-                      }}
-                    >
-                      {fh.sessions}
-                    </td>
-                    <td
-                      className="num tcer-num"
                       style={{ whiteSpace: "nowrap" }}
                     >
                       <div
@@ -524,7 +720,7 @@ export function InsightsPanel({
                       >
                         <div
                           style={{
-                            width: 72,
+                            width: 80,
                             height: 4,
                             borderRadius: 999,
                             background: "rgba(255, 255, 255, 0.06)",
@@ -550,7 +746,7 @@ export function InsightsPanel({
                             color: "var(--fg-primary)",
                           }}
                         >
-                          {fh.ops}
+                          {f.ops}
                         </span>
                       </div>
                     </td>
@@ -558,10 +754,10 @@ export function InsightsPanel({
                       className="num tcer-num"
                       style={{
                         whiteSpace: "nowrap",
-                        color: hasChurn ? "#fca5a5" : "var(--fg-muted)",
+                        color: hasChurn ? "#eab308" : "var(--fg-muted)",
                       }}
                     >
-                      {fh.churn_sessions}
+                      {hasChurn ? f.churnCount : "0"}
                     </td>
                   </tr>
                 );
@@ -1196,21 +1392,72 @@ export function SemanticsAndDynamicsPanel({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Action Header */}
+      {/* Flattened Single-Row Border-Bottom Action Toolbar + Quiet Jev Usage Strip */}
       <div
-        className="card"
         style={{
           display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          flexWrap: "wrap",
+          flexDirection: "column",
+          gap: 10,
+          paddingBottom: 14,
+          borderBottom: "1px solid var(--border-subtle)",
         }}
       >
-        <div>
-          <h3 className="card-title">语义与收敛分析</h3>
-          <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-            支持自配大模型接口与 TypeSafe Jev 引擎；每次请求前均展示明文数据供确认，不影响本地实测指标。
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div>
+            <h3 className="card-title">语义与收敛分析</h3>
+            <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
+              支持自配大模型接口与 TypeSafe Jev 引擎；每次请求前均展示明文数据供确认，不影响本地实测指标。
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setConfigOpen(true)}
+              style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+            >
+              <Sliders size={13} />
+              <span>接口设置</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setPendingTask("convergence")}
+            >
+              收敛诊断
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => setPendingTask("dynamics")}
+            >
+              收敛轨迹分析
+            </button>
+            <button
+              type="button"
+              className="btn btn-orch"
+              onClick={() => setPendingTask("jev_cascade")}
+              style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+            >
+              <Sparkles size={13} />
+              <span>Jev 双阶段复核</span>
+            </button>
           </div>
         </div>
 
@@ -1218,83 +1465,39 @@ export function SemanticsAndDynamicsPanel({
           style={{
             display: "flex",
             alignItems: "center",
-            gap: 8,
+            justifyContent: "space-between",
+            fontSize: 12,
+            color: "var(--fg-muted)",
             flexWrap: "wrap",
+            gap: 8,
           }}
         >
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setConfigOpen(true)}
-            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+          <div
+            className="tcer-num"
+            style={{ display: "flex", gap: 14, flexWrap: "wrap" }}
           >
-            <Sliders size={13} />
-            <span>接口设置</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => setPendingTask("convergence")}
-          >
-            收敛诊断
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => setPendingTask("dynamics")}
-          >
-            收敛轨迹分析
-          </button>
-          <button
-            type="button"
-            className="btn btn-orch"
-            onClick={() => setPendingTask("jev_cascade")}
-            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
-          >
-            <Sparkles size={13} />
-            <span>Jev 双阶段复核</span>
-          </button>
-        </div>
-      </div>
-
-      {/* TypeSafe Usage Meter */}
-      <div
-        className="card"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          fontSize: 12,
-          color: "var(--fg-secondary)",
-          flexWrap: "wrap",
-          gap: 8,
-        }}
-      >
-        <div
-          className="tcer-num"
-          style={{ display: "flex", gap: 14, flexWrap: "wrap" }}
-        >
-          <span>TypeSafe Jev 本地累计：{tsReq.toLocaleString()} 次请求</span>
-          <span>
-            输入 {tsIn.toLocaleString()} / 输出 {tsOut.toLocaleString()} Token
-          </span>
-          <span>
-            估算费用{" "}
-            <span style={{ color: "var(--metric-cost)" }}>
-              ${Number(tsCost || 0).toFixed(4)}
+            <span>TypeSafe Jev 本地累计：{tsReq.toLocaleString()} 次请求</span>
+            <span>
+              输入 {tsIn.toLocaleString()} / 输出 {tsOut.toLocaleString()} Token
             </span>
-          </span>
+            <span>
+              估算费用{" "}
+              <span style={{ color: "var(--metric-cost)" }}>
+                ${Number(tsCost || 0).toFixed(4)}
+              </span>
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-xs btn-ghost"
+            onClick={async () => {
+              await desktopApi.clearTypesafeCache();
+              setConnMsg("已清空本地 TypeSafe 缓存");
+            }}
+          >
+            清空本地 Jev 缓存
+          </button>
         </div>
-        <button
-          type="button"
-          className="btn btn-sm"
-          onClick={async () => {
-            await desktopApi.clearTypesafeCache();
-            setConnMsg("已清空本地 TypeSafe 缓存");
-          }}
-        >
-          清空本地 Jev 缓存
-        </button>
       </div>
 
       {/* Offline Deterministic Session Convergence Summary Strip (Zero Network) */}
@@ -1532,22 +1735,14 @@ export function SemanticsAndDynamicsPanel({
         />
       )}
 
-      {/* Saved Reports Archive with Active Session Auto-Highlight */}
+      {/* Saved Reports Archive with Active Session Highlight (no colored left border) */}
       {savedReports.length > 0 && (
-        <div className="data-table-wrap">
-          <div
-            style={{
-              padding: "10px 14px",
-              fontWeight: 600,
-              borderBottom: "1px solid var(--border-subtle)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-              flexWrap: "wrap",
-            }}
-          >
-            <span>本地历史报告 ({savedReports.length})</span>
+        <div className="obs-quiet-table-shell obs-quiet-table">
+          <div className="obs-quiet-table-head">
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <span style={{ fontWeight: 600 }}>本地历史报告</span>
+              <Badge tone="neutral">{savedReports.length}</Badge>
+            </div>
             {matchedCount > 0 && (
               <div className="pill-strip">
                 <button
@@ -1593,13 +1788,10 @@ export function SemanticsAndDynamicsPanel({
                     key={id}
                     style={{
                       background: isSelected
-                        ? "var(--bg-active)"
+                        ? "var(--sidebar-row-active)"
                         : isMatched
-                          ? "rgba(6, 182, 212, 0.07)"
+                          ? "var(--sidebar-row-hover)"
                           : undefined,
-                      boxShadow: isMatched
-                        ? "inset 3px 0 0 var(--accent-orch)"
-                        : undefined,
                     }}
                   >
                     <td className="tcer-num">{fmtSavedTime(r.created_at)}</td>

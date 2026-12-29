@@ -22,6 +22,38 @@ use crate::app_dirs::{atomic_write, prefs_dir};
 pub mod ui {
     use super::*;
 
+    /// Persisted desktop window geometry in physical pixels (multi-monitor safe).
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct WindowBounds {
+        pub x: i32,
+        pub y: i32,
+        pub width: u32,
+        pub height: u32,
+        #[serde(default)]
+        pub maximized: bool,
+    }
+
+    /// Typed view over optional Workbench appearance & shell preferences in `tcer_ui.json`.
+    /// All fields are optional with `#[serde(default)]` and unknown/legacy keys are preserved
+    /// via `#[serde(flatten)]` for 100% backward compatibility with existing `tcer_ui.json`.
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+    pub struct UiPrefs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub sidebar_width: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub contrast_pct: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub glass_opacity_pct: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub chat_width: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub show_sidebar_backdrop: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub window_bounds: Option<WindowBounds>,
+        #[serde(flatten)]
+        pub extra: Map<String, Value>,
+    }
+
     static GEOMETRY_RE: Lazy<Regex> =
         Lazy::new(|| Regex::new(r"^\d{3,5}x\d{3,5}[+-]-?\d+[+-]-?\d+$").expect("valid regex"));
 
@@ -37,6 +69,32 @@ pub mod ui {
             Ok(Value::Object(m)) => m,
             _ => Map::new(),
         }
+    }
+
+    pub fn load_typed() -> UiPrefs {
+        let map = load();
+        if let Ok(parsed) = serde_json::from_value::<UiPrefs>(Value::Object(map.clone())) {
+            return parsed;
+        }
+        // Resilient fallback if an individual legacy field has an unexpected JSON type.
+        let window_bounds = map
+            .get("window_bounds")
+            .and_then(|v| serde_json::from_value::<WindowBounds>(v.clone()).ok());
+        UiPrefs {
+            sidebar_width: map.get("sidebar_width").and_then(Value::as_f64),
+            contrast_pct: map.get("contrast_pct").and_then(Value::as_f64),
+            glass_opacity_pct: map.get("glass_opacity_pct").and_then(Value::as_f64),
+            chat_width: map.get("chat_width").cloned(),
+            show_sidebar_backdrop: map.get("show_sidebar_backdrop").and_then(Value::as_bool),
+            window_bounds,
+            extra: map,
+        }
+    }
+
+    pub fn load_window_bounds() -> Option<WindowBounds> {
+        load()
+            .get("window_bounds")
+            .and_then(|v| serde_json::from_value::<WindowBounds>(v.clone()).ok())
     }
 
     pub fn save(prefs: &Map<String, Value>) {
@@ -618,5 +676,37 @@ mod tests {
             llm::scopes_summary(&["metrics".into(), "dialog".into(), "tools".into()]),
             "full"
         );
+
+        let legacy_json = json!({
+            "geometry": "1600x900+100+50",
+            "sidebar_width": 280,
+            "contrast_pct": 110,
+            "glass_opacity_pct": 85,
+            "chat_width": "wide",
+            "show_sidebar_backdrop": false,
+            "window_bounds": { "x": 120, "y": 80, "width": 1440, "height": 900, "maximized": false },
+            "upload": { "url": "http://localhost:8890" }
+        });
+        let parsed: ui::UiPrefs = serde_json::from_value(legacy_json.clone()).expect("UiPrefs");
+        assert_eq!(parsed.sidebar_width, Some(280.0));
+        assert_eq!(parsed.contrast_pct, Some(110.0));
+        assert_eq!(parsed.glass_opacity_pct, Some(85.0));
+        assert_eq!(parsed.show_sidebar_backdrop, Some(false));
+        assert_eq!(
+            parsed.window_bounds,
+            Some(ui::WindowBounds {
+                x: 120,
+                y: 80,
+                width: 1440,
+                height: 900,
+                maximized: false,
+            })
+        );
+        assert_eq!(
+            parsed.extra.get("geometry").and_then(Value::as_str),
+            Some("1600x900+100+50")
+        );
+        let roundtrip = serde_json::to_value(&parsed).expect("roundtrip");
+        assert_eq!(roundtrip.get("upload"), legacy_json.get("upload"));
     }
 }

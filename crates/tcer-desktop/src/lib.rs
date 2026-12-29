@@ -2,9 +2,214 @@
 
 pub mod commands;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use commands::DesktopState;
+use tauri::{Manager, PhysicalPosition, PhysicalSize, WindowEvent};
+use tcer_core::prefs::ui::WindowBounds;
+
+const MIN_WINDOW_WIDTH: u32 = 920;
+const MIN_WINDOW_HEIGHT: u32 = 640;
+const MAX_WINDOW_DIM: u32 = 16_384;
+const MIN_VISIBLE_OVERLAP_X: i64 = 120;
+const MIN_VISIBLE_OVERLAP_Y: i64 = 60;
+const OFF_SCREEN_SENTINEL: i32 = -30_000;
+const BOUNDS_PERSIST_DEBOUNCE_MS: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkAreaRect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn validate_window_bounds(
+    bounds: &WindowBounds,
+    work_areas: &[WorkAreaRect],
+) -> Option<WindowBounds> {
+    if bounds.x <= OFF_SCREEN_SENTINEL || bounds.y <= OFF_SCREEN_SENTINEL {
+        return None;
+    }
+    if bounds.width < MIN_WINDOW_WIDTH
+        || bounds.height < MIN_WINDOW_HEIGHT
+        || bounds.width > MAX_WINDOW_DIM
+        || bounds.height > MAX_WINDOW_DIM
+    {
+        return None;
+    }
+    if work_areas.is_empty() {
+        return None;
+    }
+
+    let bx0 = i64::from(bounds.x);
+    let by0 = i64::from(bounds.y);
+    let bx1 = bx0 + i64::from(bounds.width);
+    let by1 = by0 + i64::from(bounds.height);
+
+    let mut best_area: i64 = 0;
+    let mut best_mon: Option<WorkAreaRect> = None;
+
+    for &mon in work_areas {
+        if mon.width == 0 || mon.height == 0 {
+            continue;
+        }
+        let mx0 = i64::from(mon.x);
+        let my0 = i64::from(mon.y);
+        let mx1 = mx0 + i64::from(mon.width);
+        let my1 = my0 + i64::from(mon.height);
+
+        let overlap_x = bx1.min(mx1) - bx0.max(mx0);
+        let overlap_y = by1.min(my1) - by0.max(my0);
+        if overlap_x >= MIN_VISIBLE_OVERLAP_X && overlap_y >= MIN_VISIBLE_OVERLAP_Y {
+            let area = overlap_x.saturating_mul(overlap_y);
+            if area > best_area {
+                best_area = area;
+                best_mon = Some(mon);
+            }
+        }
+    }
+
+    let mon = best_mon?;
+    let clamped_w = bounds
+        .width
+        .min(mon.width)
+        .max(MIN_WINDOW_WIDTH.min(mon.width));
+    let clamped_h = bounds
+        .height
+        .min(mon.height)
+        .max(MIN_WINDOW_HEIGHT.min(mon.height));
+
+    // Keep the top titlebar strip reachable inside the chosen monitor work area.
+    let min_y = i64::from(mon.y);
+    let max_y = (i64::from(mon.y) + i64::from(mon.height) - MIN_VISIBLE_OVERLAP_Y).max(min_y);
+    let clamped_y = by0.clamp(min_y, max_y) as i32;
+
+    let min_x = i64::from(mon.x) - i64::from(clamped_w) + MIN_VISIBLE_OVERLAP_X;
+    let max_x = i64::from(mon.x) + i64::from(mon.width) - MIN_VISIBLE_OVERLAP_X;
+    let clamped_x = if min_x <= max_x {
+        bx0.clamp(min_x, max_x) as i32
+    } else {
+        mon.x
+    };
+
+    Some(WindowBounds {
+        x: clamped_x,
+        y: clamped_y,
+        width: clamped_w,
+        height: clamped_h,
+        maximized: bounds.maximized,
+    })
+}
+
+fn persist_window_bounds(bounds: &WindowBounds) {
+    if let Ok(val) = serde_json::to_value(bounds) {
+        let mut patch = serde_json::Map::new();
+        patch.insert("window_bounds".to_string(), val);
+        let _ = commands::save_ui_prefs_inner(patch);
+    }
+}
+
+fn restore_window_bounds(win: &tauri::WebviewWindow) -> Option<WindowBounds> {
+    let saved = tcer_core::prefs::ui::load_typed().window_bounds?;
+    let monitors = win.available_monitors().ok()?;
+    let work_areas: Vec<WorkAreaRect> = monitors
+        .into_iter()
+        .map(|m| {
+            let wa = m.work_area();
+            WorkAreaRect {
+                x: wa.position.x,
+                y: wa.position.y,
+                width: wa.size.width,
+                height: wa.size.height,
+            }
+        })
+        .collect();
+    let valid = validate_window_bounds(&saved, &work_areas)?;
+    let _ = win.set_size(PhysicalSize::new(valid.width, valid.height));
+    let _ = win.set_position(PhysicalPosition::new(valid.x, valid.y));
+    if valid.maximized {
+        let _ = win.maximize();
+    }
+    Some(valid)
+}
+
+fn attach_window_bounds_listener(
+    win: &tauri::WebviewWindow,
+    initial_bounds: Option<WindowBounds>,
+) {
+    let (tx, rx) = mpsc::channel::<WindowBounds>();
+    let _ = std::thread::Builder::new()
+        .name("tcer-window-bounds".to_string())
+        .spawn(move || {
+            while let Ok(mut pending) = rx.recv() {
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(BOUNDS_PERSIST_DEBOUNCE_MS)) {
+                        Ok(newer) => pending = newer,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            persist_window_bounds(&pending);
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            persist_window_bounds(&pending);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+    let last_normal = Arc::new(Mutex::new(initial_bounds));
+    let win_handle = win.clone();
+    win.on_window_event(move |event| {
+        if !matches!(event, WindowEvent::Resized(_) | WindowEvent::Moved(_)) {
+            return;
+        }
+        if win_handle.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let is_maximized = win_handle.is_maximized().unwrap_or(false);
+        if is_maximized {
+            let candidate = {
+                let guard = last_normal.lock().unwrap_or_else(|e| e.into_inner());
+                guard.clone().map(|mut b| {
+                    b.maximized = true;
+                    b
+                })
+            };
+            if let Some(b) = candidate {
+                let _ = tx.send(b);
+            }
+            return;
+        }
+
+        let (Ok(pos), Ok(size)) = (win_handle.outer_position(), win_handle.inner_size()) else {
+            return;
+        };
+        if pos.x <= OFF_SCREEN_SENTINEL
+            || pos.y <= OFF_SCREEN_SENTINEL
+            || size.width < MIN_WINDOW_WIDTH
+            || size.height < MIN_WINDOW_HEIGHT
+            || size.width > MAX_WINDOW_DIM
+            || size.height > MAX_WINDOW_DIM
+        {
+            return;
+        }
+        let bounds = WindowBounds {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            maximized: false,
+        };
+        {
+            let mut guard = last_normal.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(bounds.clone());
+        }
+        let _ = tx.send(bounds);
+    });
+}
 
 // The default debug build supports --web-bridge. Cargo resolves dependencies
 // for both profiles, even though the normal release omits the bridge below.
@@ -261,6 +466,43 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(Arc::new(DesktopState::default()))
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = win.set_title_bar_style(tauri::TitleBarStyle::Overlay);
+                }
+
+                let restored = restore_window_bounds(&win);
+                let initial_normal = restored.or_else(|| {
+                    let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) else {
+                        return None;
+                    };
+                    if pos.x > OFF_SCREEN_SENTINEL
+                        && pos.y > OFF_SCREEN_SENTINEL
+                        && size.width >= MIN_WINDOW_WIDTH
+                        && size.height >= MIN_WINDOW_HEIGHT
+                        && size.width <= MAX_WINDOW_DIM
+                        && size.height <= MAX_WINDOW_DIM
+                    {
+                        Some(WindowBounds {
+                            x: pos.x,
+                            y: pos.y,
+                            width: size.width,
+                            height: size.height,
+                            maximized: false,
+                        })
+                    } else {
+                        None
+                    }
+                });
+                attach_window_bounds_listener(&win, initial_normal);
+
+                // Always unconditionally show the main window so startup errors can never leave it hidden.
+                let _ = win.show();
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap_bundle,
             commands::list_projects_cmd,
@@ -316,4 +558,93 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running TCER desktop workbench");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_window_bounds_multi_monitor_and_minimized_guards() {
+        let monitors = vec![
+            WorkAreaRect {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+            WorkAreaRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+        ];
+
+        // Normal bounds on primary monitor pass unchanged
+        let ok = WindowBounds {
+            x: 120,
+            y: 80,
+            width: 1400,
+            height: 860,
+            maximized: false,
+        };
+        assert_eq!(validate_window_bounds(&ok, &monitors), Some(ok.clone()));
+
+        // Valid negative coordinate on left secondary monitor passes
+        let left_ok = WindowBounds {
+            x: -1700,
+            y: 60,
+            width: 1400,
+            height: 860,
+            maximized: true,
+        };
+        assert_eq!(
+            validate_window_bounds(&left_ok, &monitors),
+            Some(left_ok.clone())
+        );
+
+        // Windows minimized sentinel (-32000, -32000) must be rejected
+        let minimized = WindowBounds {
+            x: -32_000,
+            y: -32_000,
+            width: 1400,
+            height: 860,
+            maximized: false,
+        };
+        assert_eq!(validate_window_bounds(&minimized, &monitors), None);
+
+        // Completely off-screen (e.g. disconnected right monitor) must be rejected
+        let offscreen = WindowBounds {
+            x: 2400,
+            y: 100,
+            width: 1400,
+            height: 860,
+            maximized: false,
+        };
+        assert_eq!(validate_window_bounds(&offscreen, &monitors), None);
+
+        // Smaller than minWidth / minHeight must be rejected
+        let too_small = WindowBounds {
+            x: 100,
+            y: 100,
+            width: 600,
+            height: 400,
+            maximized: false,
+        };
+        assert_eq!(validate_window_bounds(&too_small, &monitors), None);
+
+        // Window larger than current monitor work area gets clamped cleanly
+        let oversized = WindowBounds {
+            x: 50,
+            y: -20,
+            width: 2400,
+            height: 1400,
+            maximized: false,
+        };
+        let clamped = validate_window_bounds(&oversized, &monitors).expect("clamped");
+        assert_eq!(clamped.width, 1920);
+        assert_eq!(clamped.height, 1040);
+        assert_eq!(clamped.y, 0);
+    }
 }

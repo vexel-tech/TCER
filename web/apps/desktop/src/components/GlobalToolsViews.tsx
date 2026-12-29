@@ -23,6 +23,7 @@ import {
   MarkdownBlock,
   Modal,
   SegmentedTabs,
+  Skeleton,
   SourceBadge,
   SourceIcon,
   VendorIcon,
@@ -965,12 +966,16 @@ export function TermbaseView() {
                               <div className="card" style={{ padding: "11px 14px" }}>
                                 <div
                                   style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 6,
                                     fontWeight: 650,
                                     fontSize: 12.5,
                                     marginBottom: 8,
                                   }}
                                 >
-                                  跨职能角色译本 ({rendEntries.length})
+                                  <span>跨职能角色译本</span>
+                                  <Badge tone="neutral">{rendEntries.length}</Badge>
                                 </div>
                                 {rendEntries.length === 0 ? (
                                   <div
@@ -1023,12 +1028,16 @@ export function TermbaseView() {
                               <div className="card" style={{ padding: "11px 14px" }}>
                                 <div
                                   style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    gap: 6,
                                     fontWeight: 650,
                                     fontSize: 12.5,
                                     marginBottom: 8,
                                   }}
                                 >
-                                  常见误解与正本清源 ({miscList.length})
+                                  <span>常见误解与正本清源</span>
+                                  <Badge tone="neutral">{miscList.length}</Badge>
                                 </div>
                                 {miscList.length === 0 ? (
                                   <div
@@ -1403,8 +1412,17 @@ export function TermbaseView() {
                   gap: 8,
                 }}
               >
-                <span style={{ fontWeight: 650, fontSize: 13 }}>
-                  常见误解与正本清源 ({(editing.misconceptions || []).length})
+                <span
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontWeight: 650,
+                    fontSize: 13,
+                  }}
+                >
+                  <span>常见误解与正本清源</span>
+                  <Badge tone="neutral">{(editing.misconceptions || []).length}</Badge>
                 </span>
                 <button
                   type="button"
@@ -1790,13 +1808,24 @@ export function ArtifactsView({
     selName.toLowerCase().endsWith(".md");
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 14,
+        height: "calc(100vh - 148px)",
+        minHeight: 420,
+        overflow: "hidden",
+      }}
+    >
       <div
-        className="card"
         style={{
           display: "flex",
           flexDirection: "column",
           gap: 10,
+          paddingBottom: 12,
+          borderBottom: "1px solid var(--border-subtle)",
+          flexShrink: 0,
         }}
       >
         <div
@@ -1877,8 +1906,6 @@ export function ArtifactsView({
               alignItems: "center",
               gap: 8,
               flexWrap: "wrap",
-              paddingTop: 6,
-              borderTop: "1px solid var(--border-subtle)",
             }}
           >
             <div className="pill-strip">
@@ -1933,12 +1960,14 @@ export function ArtifactsView({
           display: "grid",
           gridTemplateColumns: "minmax(370px, 1.05fr) minmax(380px, 1.35fr)",
           gap: 14,
-          minHeight: 520,
+          flex: 1,
+          minHeight: 0,
+          overflow: "hidden",
         }}
       >
         <div
           className="data-table-wrap"
-          style={{ maxHeight: "74vh", overflowY: "auto" }}
+          style={{ height: "100%", minHeight: 0, overflowY: "auto" }}
         >
           {filtered.length === 0 ? (
             <div style={{ padding: 24 }}>
@@ -1999,10 +2028,22 @@ export function ArtifactsView({
                             overflow: "hidden",
                             textOverflow: "ellipsis",
                             whiteSpace: "nowrap",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
                           }}
                         >
-                          {fname}
-                          {a.count > 1 ? ` (${a.count} 项)` : ""}
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                            {fname}
+                          </span>
+                          {a.count > 1 && (
+                            <span
+                              className="tcer-num"
+                              style={{ fontSize: 11, color: "var(--fg-muted)", fontWeight: 500, flexShrink: 0 }}
+                            >
+                              {a.count} 项
+                            </span>
+                          )}
                         </div>
                         <div
                           style={{
@@ -2047,7 +2088,7 @@ export function ArtifactsView({
           )}
         </div>
 
-        <div className="card" style={{ maxHeight: "74vh", overflowY: "auto" }}>
+        <div className="card" style={{ height: "100%", minHeight: 0, overflowY: "auto" }}>
           {!selected ? (
             <EmptyState
               title="点击左侧产物条目即可实时预览内容"
@@ -2720,14 +2761,29 @@ export function WeeklyView({
       : bundle?.offline_markdown || "";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Top Mode Switcher + Contextual Controls Card */}
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        gap: 16,
+        ...(topMode === "archive"
+          ? {
+              height: "calc(100vh - 148px)",
+              minHeight: 420,
+              overflow: "hidden",
+            }
+          : {}),
+      }}
+    >
+      {/* Flattened Border-Bottom Top Mode Switcher + Contextual Controls */}
       <div
-        className="card"
         style={{
           display: "flex",
           flexDirection: "column",
-          gap: 12,
+          gap: 10,
+          paddingBottom: 12,
+          borderBottom: "1px solid var(--border-subtle)",
+          flexShrink: 0,
         }}
       >
         <div
@@ -3000,12 +3056,14 @@ export function WeeklyView({
             display: "grid",
             gridTemplateColumns: "minmax(340px, 0.92fr) minmax(420px, 1.48fr)",
             gap: 14,
-            minHeight: 560,
+            flex: 1,
+            minHeight: 0,
+            overflow: "hidden",
           }}
         >
           <div
             className="data-table-wrap"
-            style={{ maxHeight: "76vh", overflowY: "auto" }}
+            style={{ height: "100%", minHeight: 0, overflowY: "auto" }}
           >
             {filteredSavedReports.length === 0 ? (
               <div style={{ padding: 24 }}>
@@ -3092,7 +3150,7 @@ export function WeeklyView({
             )}
           </div>
 
-          <div className="card" style={{ maxHeight: "76vh", overflowY: "auto" }}>
+          <div className="card" style={{ height: "100%", minHeight: 0, overflowY: "auto" }}>
             {!activeSavedReport ? (
               <EmptyState title="点击左侧条目即可预览全文" />
             ) : (
@@ -3403,9 +3461,9 @@ export function WeeklyView({
                                 ? `${Math.max(14, d.heightPct)}%`
                                 : "4%",
                               background: isSel
-                                ? "#60a5fa"
+                                ? "var(--accent-native-bright)"
                                 : active
-                                  ? "linear-gradient(180deg, #3b82f6, #06b6d4)"
+                                  ? "rgba(59, 130, 246, 0.78)"
                                   : "rgba(255,255,255,0.06)",
                               borderRadius: 4,
                               transition: "height 0.2s ease",
@@ -4017,16 +4075,43 @@ export function DeleteModal({
   onCompleted: (hidden: HiddenEntry[]) => void;
 }) {
   const [preview, setPreview] = useState<DeletePreviewDto | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<DeleteOutcomeDto | null>(null);
+  const [executeError, setExecuteError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setPreview(null);
+      setPreviewLoading(false);
+      setPreviewError(null);
+      setOutcome(null);
+      setExecuteError(null);
+      return;
+    }
+    let cancelled = false;
+    setPreview(null);
+    setPreviewError(null);
     setOutcome(null);
+    setExecuteError(null);
+    setPreviewLoading(true);
     desktopApi
       .previewDelete(projectRef, identities, wholeProject)
-      .then((res) => setPreview(res))
-      .catch(() => {});
+      .then((res) => {
+        if (!cancelled) setPreview(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPreviewError(`预览清理方案失败：${String(err)}`);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPreviewLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open, projectRef, identities, wholeProject]);
 
   const executableCount = preview
@@ -4037,24 +4122,26 @@ export function DeleteModal({
     <Modal
       open={open}
       large
+      role="alertdialog"
       title={
         wholeProject
-          ? "清理项目全部会话（官方命令优先）"
-          : "清理 / 隐藏会话（官方命令优先）"
+          ? "清理项目全部会话，官方命令优先"
+          : "清理或隐藏会话，官方命令优先"
       }
       onClose={onClose}
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" onClick={onClose} disabled={running}>
             关闭
           </button>
-          {!outcome && executableCount > 0 && (
+          {!outcome && !previewLoading && executableCount > 0 && (
             <button
               type="button"
               className="btn btn-danger"
               disabled={running}
               onClick={async () => {
                 setRunning(true);
+                setExecuteError(null);
                 try {
                   const res = await desktopApi.executeDelete(
                     projectRef,
@@ -4063,18 +4150,53 @@ export function DeleteModal({
                   );
                   setOutcome(res);
                   onCompleted(res.hidden_entries);
+                } catch (err) {
+                  setExecuteError(`执行清理失败：${String(err)}`);
                 } finally {
                   setRunning(false);
                 }
               }}
             >
-              {running ? "正在执行清理…" : `确认执行 (${executableCount} 项)`}
+              {running ? "正在执行清理…" : `确认执行 ${executableCount} 项`}
             </button>
           )}
         </>
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        {previewLoading && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "6px 0" }}>
+            <Skeleton height={22} width="46%" />
+            <Skeleton height={18} width="100%" />
+            <Skeleton height={18} width="88%" />
+          </div>
+        )}
+
+        {previewError && (
+          <div
+            className="card"
+            style={{
+              borderColor: "rgba(239, 68, 68, 0.42)",
+              color: "#fca5a5",
+              fontSize: 12.5,
+            }}
+          >
+            {previewError}
+          </div>
+        )}
+
+        {executeError && (
+          <div
+            className="card"
+            style={{
+              borderColor: "rgba(239, 68, 68, 0.42)",
+              color: "#fca5a5",
+              fontSize: 12.5,
+            }}
+          >
+            {executeError}
+          </div>
+        )}
         {preview && (
           <>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -4196,9 +4318,13 @@ export function DeleteModal({
                 padding: "8px 12px",
                 fontWeight: 600,
                 borderBottom: "1px solid var(--border-subtle)",
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
               }}
             >
-              已隐藏的编排流记录 ({hiddenEntries.length})
+              <span>已隐藏的编排流记录</span>
+              <Badge tone="neutral">{hiddenEntries.length}</Badge>
             </div>
             <table className="data-table">
               <tbody>
@@ -4357,7 +4483,7 @@ export function UploadModal({
           style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}
         >
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>团队服务端地址（例如 http://127.0.0.1:8890）</span>
+            <span>团队服务端地址，例如 http://127.0.0.1:8890</span>
             <input
               className="input"
               value={url}
@@ -4365,10 +4491,11 @@ export function UploadModal({
             />
           </label>
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>长期上传令牌 (tcer_...，留空则匿名脱敏上传)</span>
+            <span>长期上传令牌，留空则匿名脱敏上传</span>
             <input
               type="password"
               className="input"
+              placeholder="tcer_..."
               value={token}
               onChange={(e) => setToken(e.target.value)}
             />
@@ -4415,9 +4542,9 @@ export function UploadModal({
 
         {preview && (
           <CodeBlock
-            title={`上传数据明文预览 (${preview.project_name}，${preview.user_label}，${preview.session_count} 会话，${(
+            title={`上传数据明文预览 — ${preview.project_name} / ${preview.user_label} / ${preview.session_count} 个会话 / ${(
               preview.payload_bytes / 1024
-            ).toFixed(1)} KB)`}
+            ).toFixed(1)} KB`}
             code={preview.payload_preview}
             maxHeight={260}
           />
@@ -4437,11 +4564,24 @@ export function ExportModal({
   onClose: () => void;
 }) {
   const [error, setError] = useState<string | null>(null);
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setError(null);
+      setExportingKey(null);
+    }
+  }, [open]);
+
+  const exporting = exportingKey !== null;
 
   const runExport = async (
     kind: "project" | "session",
     format: "html" | "csv" | "json" | "md",
   ) => {
+    if (exporting) return;
+    const key = `${kind}:${format}`;
+    setExportingKey(key);
     setError(null);
     try {
       const res = await desktopApi.exportReport({
@@ -4450,9 +4590,14 @@ export function ExportModal({
         sessionIndex,
       });
       triggerBrowserDownload(res.filename, res.mime_type, res.content);
+      notifyToast(`已导出 ${res.filename}`, "success");
       onClose();
     } catch (err) {
-      setError(String(err));
+      const msg = String(err);
+      setError(msg);
+      notifyToast(`导出失败：${msg}`, "danger");
+    } finally {
+      setExportingKey(null);
     }
   };
 
@@ -4460,7 +4605,7 @@ export function ExportModal({
     <Modal open={open} title="导出指标报告与原始数据" onClose={onClose}>
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         {error && (
-          <div className="card" style={{ color: "#fca5a5" }}>
+          <div className="card" style={{ borderColor: "rgba(239, 68, 68, 0.42)", color: "#fca5a5" }}>
             {error}
           </div>
         )}
@@ -4470,30 +4615,34 @@ export function ExportModal({
             <button
               type="button"
               className="btn btn-primary"
+              disabled={exporting}
               onClick={() => runExport("project", "html")}
             >
-              导出 HTML 报告
+              {exportingKey === "project:html" ? "正在导出 HTML…" : "导出 HTML 报告"}
             </button>
             <button
               type="button"
               className="btn"
+              disabled={exporting}
               onClick={() => runExport("project", "csv")}
             >
-              导出 CSV 表格
+              {exportingKey === "project:csv" ? "正在导出 CSV…" : "导出 CSV 表格"}
             </button>
             <button
               type="button"
               className="btn"
+              disabled={exporting}
               onClick={() => runExport("project", "json")}
             >
-              导出 JSON 数据
+              {exportingKey === "project:json" ? "正在导出 JSON…" : "导出 JSON 数据"}
             </button>
             <button
               type="button"
               className="btn"
+              disabled={exporting}
               onClick={() => runExport("project", "md")}
             >
-              导出 Markdown 摘要
+              {exportingKey === "project:md" ? "正在导出 Markdown…" : "导出 Markdown 摘要"}
             </button>
           </div>
         </div>
@@ -4501,22 +4650,24 @@ export function ExportModal({
         {sessionIndex !== null && (
           <div className="card">
             <div style={{ fontWeight: 600, marginBottom: 8 }}>
-              当前选中单会话 (#{sessionIndex + 1})
+              当前选中单会话 #{sessionIndex + 1}
             </div>
             <div style={{ display: "flex", gap: 8 }}>
               <button
                 type="button"
                 className="btn btn-primary"
+                disabled={exporting}
                 onClick={() => runExport("session", "html")}
               >
-                单会话 HTML 报告
+                {exportingKey === "session:html" ? "正在导出 HTML…" : "单会话 HTML 报告"}
               </button>
               <button
                 type="button"
                 className="btn"
+                disabled={exporting}
                 onClick={() => runExport("session", "json")}
               >
-                单会话 JSON
+                {exportingKey === "session:json" ? "正在导出 JSON…" : "单会话 JSON"}
               </button>
             </div>
           </div>
@@ -4534,21 +4685,66 @@ function extractUpdateBullets(renderedNotes: string, maxItems = 6): string[] {
     .slice(0, maxItems);
 }
 
+function renderInlineUpdateBullet(text: string): React.ReactNode {
+  const parts: React.ReactNode[] = [];
+  const regex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let keyIdx = 0;
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parts.push(text.slice(lastIdx, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith("**") && token.endsWith("**")) {
+      parts.push(
+        <strong
+          key={`b-${keyIdx++}`}
+          style={{ color: "var(--fg-white)", fontWeight: 600 }}
+        >
+          {token.slice(2, -2)}
+        </strong>,
+      );
+    } else if (token.startsWith("`") && token.endsWith("`")) {
+      parts.push(
+        <code
+          key={`c-${keyIdx++}`}
+          className="tcer-mono"
+          style={{ fontSize: "0.92em" }}
+        >
+          {token.slice(1, -1)}
+        </code>,
+      );
+    }
+    lastIdx = regex.lastIndex;
+  }
+  if (lastIdx < text.length) {
+    parts.push(text.slice(lastIdx));
+  }
+  return parts.length > 0 ? parts : text;
+}
+
 export function UpdateModal({
   open,
   cachedInfo,
   onChecked,
+  onStatusChange,
   onClose,
 }: {
   open: boolean;
   cachedInfo?: UpdateCheckDto | null;
   onChecked?: (info: UpdateCheckDto) => void;
+  onStatusChange?: (status: { checking: boolean; applying: boolean }) => void;
   onClose: () => void;
 }) {
   const [info, setInfo] = useState<UpdateCheckDto | null>(cachedInfo ?? null);
   const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    onStatusChange?.({ checking, applying });
+  }, [checking, applying, onStatusChange]);
 
   const runCheck = () => {
     setChecking(true);
@@ -4592,6 +4788,14 @@ export function UpdateModal({
     </button>
   ) : info?.has_update ? (
     <>
+      <button
+        type="button"
+        className="btn"
+        onClick={runCheck}
+        disabled={checking || applying}
+      >
+        重新检查
+      </button>
       <button type="button" className="btn" onClick={onClose} disabled={applying}>
         取消
       </button>
@@ -4678,12 +4882,12 @@ export function UpdateModal({
               {notesBullets.length > 0 ? (
                 <ul className="t3-update-hover-notes" style={{ marginTop: 2 }}>
                   {notesBullets.map((line, i) => (
-                    <li key={i}>{line}</li>
+                    <li key={i}>{renderInlineUpdateBullet(line)}</li>
                   ))}
                 </ul>
               ) : info.rendered_notes ? (
                 <div style={{ whiteSpace: "pre-wrap", fontSize: 12.5, color: "var(--fg-secondary)", lineHeight: 1.55 }}>
-                  {info.rendered_notes}
+                  {renderInlineUpdateBullet(info.rendered_notes)}
                 </div>
               ) : null}
             </div>

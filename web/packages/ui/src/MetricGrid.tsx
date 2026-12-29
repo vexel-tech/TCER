@@ -1286,6 +1286,8 @@ export function ModelComparisonGrid({
   activeSessionModels?: string[];
   onSelectModel?: (modelId: string) => void;
 }) {
+  const [shareMode, setShareMode] = useState<"cost" | "tokens">("cost");
+
   if (models.length === 0) {
     return (
       <div className="card" style={{ color: "var(--fg-secondary)" }}>
@@ -1301,15 +1303,23 @@ export function ModelComparisonGrid({
     [activeSessionModels],
   );
 
-  // Summary KPIs across models
+  // Summary KPIs & overall aggregate token/cache composition across models
   const summary = useMemo(() => {
     let totalCost = 0;
     let totalTok = 0;
+    let totalCr = 0;
+    let totalCw = 0;
+    let totalIn = 0;
+    let totalOut = 0;
     let totalSavings = 0;
     let hasSavings = false;
     for (const r of models) {
       const mc = r.comparison;
       totalCost += mc.cost;
+      totalCr += mc.cache_read_tokens;
+      totalCw += mc.cache_creation_tokens;
+      totalIn += mc.input_tokens;
+      totalOut += mc.output_tokens;
       totalTok +=
         mc.input_tokens +
         mc.output_tokens +
@@ -1323,6 +1333,14 @@ export function ModelComparisonGrid({
     return {
       totalCost,
       totalTok,
+      totalCr,
+      totalCw,
+      totalIn,
+      totalOut,
+      crPct: totalTok > 0 ? (totalCr / totalTok) * 100 : 0,
+      cwPct: totalTok > 0 ? (totalCw / totalTok) * 100 : 0,
+      inPct: totalTok > 0 ? (totalIn / totalTok) * 100 : 0,
+      outPct: totalTok > 0 ? (totalOut / totalTok) * 100 : 0,
       totalSavings,
       hasSavings,
       effPerMt: totalTok > 0 ? totalCost / (totalTok / 1_000_000) : null,
@@ -1331,7 +1349,7 @@ export function ModelComparisonGrid({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Top Bento Row: Helicone Share & Cache Anatomy + 2D Cost-Output Efficiency Frontier */}
+      {/* Top Bento Row: Decluttered Share & Overall Composition + 2D Cost-Output Efficiency Frontier */}
       <div
         className={multiModel ? "obs-bento-row obs-bento-primary" : undefined}
       >
@@ -1361,36 +1379,90 @@ export function ModelComparisonGrid({
               )}
             </div>
 
-            <div className="chart-legend-inline">
-              {multiModel && (
-                <>
-                  <span className="chart-legend-item">
-                    <span
-                      className="chart-legend-dot"
-                      style={{ background: "#f59e0b" }}
-                    />
-                    成本份额
-                  </span>
-                  <span className="chart-legend-item">
-                    <span
-                      className="chart-legend-dot"
-                      style={{ background: "#3b82f6" }}
-                    />
-                    Token 份额
-                  </span>
-                </>
-              )}
-              <span className="chart-legend-item" title="下方细条：绿=缓存读 / 橙=缓存写 / 蓝=非缓存输入 / 青=输出">
-                <span
-                  className="chart-legend-dot"
-                  style={{ background: "#10b981" }}
-                />
-                缓存读
-              </span>
-            </div>
+            {multiModel && (
+              <div className="pill-strip" role="tablist" aria-label="份额维度切换">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={shareMode === "cost"}
+                  className={`pill-btn ${shareMode === "cost" ? "active" : ""}`}
+                  onClick={() => setShareMode("cost")}
+                >
+                  按成本
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={shareMode === "tokens"}
+                  className={`pill-btn ${shareMode === "tokens" ? "active" : ""}`}
+                  onClick={() => setShareMode("tokens")}
+                >
+                  按 Token
+                </button>
+              </div>
+            )}
           </div>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 13 }}>
+          {/* Single overall composition bar replacing per-row stacked 3-bar noise */}
+          {summary.totalTok > 0 && (
+            <div
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+                marginBottom: 14,
+                paddingBottom: 12,
+                borderBottom: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div
+                className="token-comp-bar"
+                style={{ height: 4 }}
+                title={`总 Token 构成：缓存读 ${summary.crPct.toFixed(1)}% / 缓存写 ${summary.cwPct.toFixed(1)}% / 输入 ${summary.inPct.toFixed(1)}% / 输出 ${summary.outPct.toFixed(1)}%`}
+              >
+                {summary.crPct > 0 && (
+                  <div style={{ width: `${summary.crPct}%`, background: "#10b981" }} />
+                )}
+                {summary.cwPct > 0 && (
+                  <div style={{ width: `${summary.cwPct}%`, background: "#f59e0b" }} />
+                )}
+                {summary.inPct > 0 && (
+                  <div style={{ width: `${summary.inPct}%`, background: "#3b82f6" }} />
+                )}
+                {summary.outPct > 0 && (
+                  <div style={{ width: `${summary.outPct}%`, background: "#38bdf8" }} />
+                )}
+              </div>
+              <div
+                className="chart-legend-inline tcer-num"
+                style={{ fontSize: "var(--text-2xs)", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}
+              >
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <span className="chart-legend-item">
+                    <span className="chart-legend-dot" style={{ background: "#10b981" }} />
+                    缓存读 {summary.crPct.toFixed(0)}%
+                  </span>
+                  <span className="chart-legend-item">
+                    <span className="chart-legend-dot" style={{ background: "#f59e0b" }} />
+                    缓存写 {summary.cwPct.toFixed(0)}%
+                  </span>
+                  <span className="chart-legend-item">
+                    <span className="chart-legend-dot" style={{ background: "#3b82f6" }} />
+                    输入 {summary.inPct.toFixed(0)}%
+                  </span>
+                  <span className="chart-legend-item">
+                    <span className="chart-legend-dot" style={{ background: "#38bdf8" }} />
+                    输出 {summary.outPct.toFixed(0)}%
+                  </span>
+                </div>
+                <span style={{ color: "var(--fg-muted)" }}>
+                  总计 {fmtCompactCount(summary.totalTok)} tok
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {models.map((row) => {
               const mc = row.comparison;
               const costPct = Math.max(0, Math.min(100, mc.cost_share));
@@ -1400,14 +1472,12 @@ export function ModelComparisonGrid({
                 mc.output_tokens +
                 mc.cache_creation_tokens +
                 mc.cache_read_tokens;
-              const crPct = totTok > 0 ? (mc.cache_read_tokens / totTok) * 100 : 0;
-              const cwPct = totTok > 0 ? (mc.cache_creation_tokens / totTok) * 100 : 0;
-              const inPct = totTok > 0 ? (mc.input_tokens / totTok) * 100 : 0;
-              const outPct = totTok > 0 ? (mc.output_tokens / totTok) * 100 : 0;
               const effPerMt =
                 row.effective_cost_per_mt ??
                 (totTok > 0 ? mc.cost / (totTok / 1_000_000) : null);
               const isActiveSess = activeSet.has(mc.model_id);
+              const activeSharePct = shareMode === "cost" ? costPct : tokPct;
+              const activeShareColor = shareMode === "cost" ? "#f59e0b" : "#3b82f6";
 
               return (
                 <div
@@ -1497,74 +1567,72 @@ export function ModelComparisonGrid({
                       </div>
                       <div
                         className="tcer-num"
-                        style={{ fontSize: 11, color: "var(--fg-muted)" }}
+                        style={{
+                          fontSize: 11,
+                          color: "var(--fg-muted)",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          flexWrap: "wrap",
+                        }}
                       >
-                        {mc.session_count} 会话
-                        {mc.mixed_only
-                          ? " (混用)"
-                          : ` (独立 ${mc.solo_session_count})`}
-                        {effPerMt !== null ? `  $${effPerMt.toFixed(2)}/MT` : ""}
+                        <span>
+                          {mc.session_count} 会话
+                          {mc.mixed_only
+                            ? " / 混用"
+                            : ` / 独立 ${mc.solo_session_count}`}
+                        </span>
+                        {effPerMt !== null && <span>${effPerMt.toFixed(2)}/MT</span>}
                       </div>
                     </div>
                   </div>
 
-                  <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                    {multiModel && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                        <div
-                          className="share-bar-track"
-                          style={{ height: 6 }}
-                          title={`成本份额 ${costPct.toFixed(1)}% (${fmtModelUsd(mc.cost)})`}
-                        >
-                          <div
-                            className="share-bar-fill"
-                            style={{
-                              width: `${Math.max(costPct > 0 ? 1.5 : 0, costPct)}%`,
-                              background: "#f59e0b",
-                            }}
-                          />
-                        </div>
-                        <div
-                          className="share-bar-track"
-                          style={{ height: 5 }}
-                          title={`Token 份额 ${tokPct.toFixed(1)}% (${fmtCompactCount(totTok)})`}
-                        >
-                          <div
-                            className="share-bar-fill"
-                            style={{
-                              width: `${Math.max(tokPct > 0 ? 1.5 : 0, tokPct)}%`,
-                              background: "#3b82f6",
-                            }}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Helicone 4-Segment Token & Cache Anatomy Bar */}
+                  {/* Single clean 3px share bar */}
+                  <div
+                    className="share-bar-track"
+                    style={{ height: 3 }}
+                    title={
+                      multiModel
+                        ? shareMode === "cost"
+                          ? `成本份额 ${costPct.toFixed(1)}%（${fmtModelUsd(mc.cost)}）`
+                          : `Token 份额 ${tokPct.toFixed(1)}%（${fmtCompactCount(totTok)}）`
+                        : `总计 ${fmtCompactCount(totTok)} tok`
+                    }
+                  >
                     <div
-                      className="token-comp-bar"
-                      style={{ height: multiModel ? 4.5 : 8, opacity: 0.92 }}
-                      title={`缓存读 ${crPct.toFixed(0)}% / 缓存写 ${cwPct.toFixed(0)}% / 输入 ${inPct.toFixed(0)}% / 输出 ${outPct.toFixed(0)}%`}
-                    >
-                      {crPct > 0 && (
-                        <div style={{ width: `${crPct}%`, background: "#10b981" }} />
-                      )}
-                      {cwPct > 0 && (
-                        <div style={{ width: `${cwPct}%`, background: "#f59e0b" }} />
-                      )}
-                      {inPct > 0 && (
-                        <div style={{ width: `${inPct}%`, background: "#3b82f6" }} />
-                      )}
-                      {outPct > 0 && (
-                        <div style={{ width: `${outPct}%`, background: "#38bdf8" }} />
-                      )}
-                    </div>
+                      className="share-bar-fill"
+                      style={{
+                        width: `${
+                          multiModel
+                            ? Math.max(activeSharePct > 0 ? 2 : 0, activeSharePct)
+                            : 100
+                        }%`,
+                        background: multiModel ? activeShareColor : "#3b82f6",
+                      }}
+                    />
                   </div>
 
                   <div className="tcer-num" style={{ textAlign: "right", fontSize: 12 }}>
                     <div className="metric-val-cost" style={{ fontWeight: 650 }}>
-                      {fmtModelUsd(mc.cost)}
-                      {multiModel ? ` (${costPct.toFixed(1)}%)` : ""}
+                      {shareMode === "cost" || !multiModel ? (
+                        <>
+                          {fmtModelUsd(mc.cost)}
+                          {multiModel && (
+                            <span style={{ color: "var(--fg-muted)", fontWeight: 500, marginLeft: 5 }}>
+                              {costPct.toFixed(1)}%
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <span style={{ color: "var(--fg-primary)" }}>
+                            {fmtCompactCount(totTok)}
+                          </span>
+                          <span style={{ color: "var(--fg-muted)", fontWeight: 500, marginLeft: 5 }}>
+                            {tokPct.toFixed(1)}%
+                          </span>
+                        </>
+                      )}
                     </div>
                     <div
                       style={{
@@ -1575,7 +1643,11 @@ export function ModelComparisonGrid({
                         gap: 7,
                       }}
                     >
-                      <span>{fmtCompactCount(totTok)} tok</span>
+                      <span>
+                        {shareMode === "cost" || !multiModel
+                          ? `${fmtCompactCount(totTok)} tok`
+                          : fmtModelUsd(mc.cost)}
+                      </span>
                       {typeof row.cache_net_savings_usd === "number" &&
                       Math.abs(row.cache_net_savings_usd) >= 0.001 ? (
                         <span
@@ -1662,11 +1734,8 @@ export function ModelComparisonGrid({
             ? g.subgroups.flatMap((sg) => sg.metrics)
             : g.metrics;
 
-        // Precompute per-column best value (VALUE_BEST) and max magnitude for proportional bar
-        const colStats = new Map<
-          string,
-          { bestVal: number | null; maxAbs: number }
-        >();
+        // Precompute per-column best value (VALUE_BEST)
+        const colBest = new Map<string, number | null>();
         for (const m of cols) {
           const vals: number[] = [];
           for (const r of models) {
@@ -1682,7 +1751,6 @@ export function ModelComparisonGrid({
               vals.push(rv);
             }
           }
-          const maxAbs = vals.length > 0 ? Math.max(1e-9, ...vals.map(Math.abs)) : 0;
           let bestVal: number | null = null;
           if (multiModel && vals.length >= 2) {
             if (m.sentiment === "up") {
@@ -1691,7 +1759,7 @@ export function ModelComparisonGrid({
               bestVal = Math.min(...vals);
             }
           }
-          colStats.set(m.key, { bestVal, maxAbs });
+          colBest.set(m.key, bestVal);
         }
 
         return (
@@ -1708,7 +1776,7 @@ export function ModelComparisonGrid({
               }}
             >
               <span>{cleanMiddleDots(g.name)}</span>
-              {multiModel && cols.some((c) => colStats.get(c.key)?.bestVal !== null) && (
+              {multiModel && cols.some((c) => colBest.get(c.key) !== null) && (
                 <span
                   style={{
                     fontSize: 11,
@@ -1769,25 +1837,16 @@ export function ModelComparisonGrid({
                         raw,
                         m.fmt,
                       );
-                      const st = colStats.get(m.key);
+                      const bestVal = colBest.get(m.key);
                       const isBest =
                         !isNa &&
                         !isDash &&
-                        st?.bestVal !== null &&
-                        st?.bestVal !== undefined &&
+                        bestVal !== null &&
+                        bestVal !== undefined &&
                         raw !== null &&
                         raw !== undefined &&
-                        Math.abs(raw - st.bestVal) <=
-                          Math.max(1e-9, Math.abs(st.bestVal) * 1e-6);
-                      const barPct =
-                        !isNa &&
-                        !isDash &&
-                        raw !== null &&
-                        raw !== undefined &&
-                        st &&
-                        st.maxAbs > 0
-                          ? Math.max(0, Math.min(100, (Math.abs(raw) / st.maxAbs) * 100))
-                          : 0;
+                        Math.abs(raw - bestVal) <=
+                          Math.max(1e-9, Math.abs(bestVal) * 1e-6);
 
                       return (
                         <td
@@ -1814,27 +1873,11 @@ export function ModelComparisonGrid({
                           {isNa ? (
                             <span className="metric-val-na">不适用</span>
                           ) : (
-                            <div className="model-cell-inner">
-                              <div className="model-cell-val-row">
-                                {isBest && (
-                                  <span className="model-best-dot" aria-hidden="true" />
-                                )}
-                                <span>{compactVal}</span>
-                              </div>
-                              {multiModel && barPct > 0 && (
-                                <div className="model-cell-microbar">
-                                  <div
-                                    style={{
-                                      width: `${Math.max(3, barPct)}%`,
-                                      background: isBest
-                                        ? "#D0B344"
-                                        : m.fmt === "money"
-                                          ? "rgba(245, 158, 11, 0.55)"
-                                          : "rgba(96, 165, 250, 0.45)",
-                                    }}
-                                  />
-                                </div>
+                            <div className="model-cell-val-row">
+                              {isBest && (
+                                <span className="model-best-dot" aria-hidden="true" />
                               )}
+                              <span>{compactVal}</span>
                             </div>
                           )}
                         </td>
@@ -1938,9 +1981,8 @@ export function ConceptNotesPanel({ notes }: { notes: ConceptNote[] }) {
           >
             {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           </span>
-          <span style={{ fontWeight: 600, fontSize: 13 }}>
-            统计口径词典 ({notes.length})
-          </span>
+          <span style={{ fontWeight: 600, fontSize: 13 }}>统计口径词典</span>
+          <Badge tone="neutral">{notes.length}</Badge>
         </div>
       </button>
       {open && (

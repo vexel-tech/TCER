@@ -24,12 +24,14 @@ import {
 import {
   Badge,
   CodeBlock,
+  CommandBlock,
   CopyButton,
   DiffViewer,
   Drawer,
   EmptyState,
   MarkdownBlock,
   SegmentedTabs,
+  Skeleton,
   VendorIcon,
   copyToClipboardToast,
   openContextMenu,
@@ -75,6 +77,89 @@ interface SearchMatchItem {
 
 type SliceViewMode = "all" | "conversation" | "changes";
 type OutlineFilter = "all" | "changes" | "hotspot" | "error" | "compaction";
+
+interface SavedReadingPosition {
+  scrollTop: number;
+  turnIdx: number;
+  rowKey: string | null;
+  rowOffset: number;
+}
+
+const READING_POSITION_LRU_CAP = 50;
+const readingPositionLru = new Map<string, SavedReadingPosition>();
+
+function saveReadingPosition(
+  sessionKey: string,
+  pos: SavedReadingPosition,
+): void {
+  readingPositionLru.delete(sessionKey);
+  readingPositionLru.set(sessionKey, pos);
+  if (readingPositionLru.size > READING_POSITION_LRU_CAP) {
+    const oldest = readingPositionLru.keys().next().value;
+    if (oldest !== undefined) {
+      readingPositionLru.delete(oldest);
+    }
+  }
+}
+
+function getReadingPosition(sessionKey: string): SavedReadingPosition | null {
+  const hit = readingPositionLru.get(sessionKey);
+  if (!hit) return null;
+  readingPositionLru.delete(sessionKey);
+  readingPositionLru.set(sessionKey, hit);
+  return hit;
+}
+
+function TranscriptStreamSkeleton() {
+  return (
+    <div
+      style={{
+        flex: 1,
+        overflowY: "auto",
+        padding: "18px 20px 28px",
+      }}
+      aria-busy="true"
+      aria-label="正在加载对话与逐轮用量"
+    >
+      <div
+        className="tcer-chat-stream"
+        style={{ display: "flex", flexDirection: "column", gap: 16 }}
+      >
+        <div
+          className="tcer-user-bubble"
+          style={{ display: "flex", flexDirection: "column", gap: 8 }}
+        >
+          <Skeleton width="28%" height={12} />
+          <Skeleton width="92%" height={14} />
+          <Skeleton width="74%" height={14} />
+        </div>
+        <div className="tcer-worklog-group">
+          <Skeleton width="34%" height={14} />
+          <div className="tcer-worklog-rail" style={{ gap: 6, marginTop: 4 }}>
+            <Skeleton width="66%" height={13} />
+            <Skeleton width="52%" height={13} />
+          </div>
+        </div>
+        <div
+          className="tcer-assistant-turn"
+          style={{ display: "flex", flexDirection: "column", gap: 8 }}
+        >
+          <Skeleton width="22%" height={12} />
+          <Skeleton width="96%" height={14} />
+          <Skeleton width="88%" height={14} />
+          <Skeleton width="64%" height={14} />
+        </div>
+        <div
+          className="tcer-user-bubble"
+          style={{ display: "flex", flexDirection: "column", gap: 8 }}
+        >
+          <Skeleton width="24%" height={12} />
+          <Skeleton width="80%" height={14} />
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function fmtTs(ts: number | null | undefined): string {
   if (!ts) return "";
@@ -393,6 +478,8 @@ export function TranscriptReader({
   const [lazyTexts, setLazyTexts] = useState<Record<string, string>>({});
   const [lazyDiffs, setLazyDiffs] = useState<Record<string, ToolDiffDto>>({});
   const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
+  const [showResumeCmd, setShowResumeCmd] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [inspectedTurnIdx, setInspectedTurnIdx] = useState<number | null>(null);
   const [activeFileChip, setActiveFileChip] = useState<string | null>(null);
   const fileCycleMapRef = useRef<Record<string, number>>({});
@@ -405,6 +492,9 @@ export function TranscriptReader({
   const pendingFileChipRef = useRef<string | null>(null);
   const pendingParentJumpRef = useRef<{ index: number; byQuestion: boolean } | null>(null);
   const pendingSliceTurn = useRef<number | null>(null);
+  const pendingRestorePosRef = useRef<SavedReadingPosition | null>(null);
+  const loadedSessionKeyRef = useRef<string | null>(null);
+  const cancelSettledScrollRef = useRef<(() => void) | null>(null);
 
   // Discover folded child subagents whenever the parent session changes
   useEffect(() => {
@@ -437,12 +527,25 @@ export function TranscriptReader({
   const targetSource = activeSubagent ? activeSubagent.source : source;
   const targetPath = activeSubagent ? activeSubagent.path : path;
   const targetSessionId = activeSubagent ? activeSubagent.session_id : sessionId;
+  const sessionReadingKey = `${targetSource}\0${targetPath}\0${targetSessionId ?? ""}`;
 
-  // Load transcript whenever parent or selected subagent changes
+  // Clean up any active settled-scroll loop on unmount
+  useEffect(() => {
+    return () => {
+      cancelSettledScrollRef.current?.();
+      cancelSettledScrollRef.current = null;
+    };
+  }, []);
+
+  // Load transcript whenever parent, selected subagent, or manual retry changes
   useEffect(() => {
     let cancelled = false;
     const loadId = ++latestLoadReqRef.current;
+    cancelSettledScrollRef.current?.();
+    cancelSettledScrollRef.current = null;
     pendingSliceTurn.current = null;
+    pendingRestorePosRef.current = null;
+    loadedSessionKeyRef.current = null;
     // Invalidate any in-flight `refreshSlice` from the previous parent/subagent
     latestSliceReqRef.current += 1;
     setLoading(true);
@@ -452,6 +555,7 @@ export function TranscriptReader({
     setLazyTexts({});
     setLazyDiffs({});
     setInspectedTurnIdx(null);
+    setShowResumeCmd(false);
     setActiveFileChip(pendingFileChipRef.current);
     setOutlineFilter("all");
     requestedDiffsRef.current.clear();
@@ -468,6 +572,7 @@ export function TranscriptReader({
       })
       .then((res) => {
         if (cancelled || loadId !== latestLoadReqRef.current) return;
+        loadedSessionKeyRef.current = sessionReadingKey;
         setBundle(res);
         if (!activeSubagent) {
           setParentBundleCache(res);
@@ -485,8 +590,18 @@ export function TranscriptReader({
         setMatchCount(null);
         setSearchMatches([]);
         setActiveMatchIdx(0);
-        if (parentRef.current) {
-          parentRef.current.scrollTop = 0;
+
+        const savedPos =
+          pendingParentJumpRef.current === null
+            ? getReadingPosition(sessionReadingKey)
+            : null;
+        if (savedPos && (savedPos.scrollTop > 2 || savedPos.turnIdx > 0)) {
+          pendingRestorePosRef.current = savedPos;
+        } else {
+          pendingRestorePosRef.current = null;
+          if (parentRef.current) {
+            parentRef.current.scrollTop = 0;
+          }
         }
       })
       .catch((err) => {
@@ -502,7 +617,14 @@ export function TranscriptReader({
     return () => {
       cancelled = true;
     };
-  }, [targetSource, targetPath, targetSessionId, activeSubagent]);
+  }, [
+    targetSource,
+    targetPath,
+    targetSessionId,
+    activeSubagent,
+    sessionReadingKey,
+    reloadNonce,
+  ]);
 
   // Fast row re-flattening in Rust when filters/overrides/search change
   const refreshSlice = useCallback(
@@ -617,44 +739,16 @@ export function TranscriptReader({
     [stepOverrides, view],
   );
 
-  // Composite item key incorporating sliceMode (`view`), `index`, `row.key`, expansion state, and loaded diff/text state
-  // so React and @tanstack/react-virtual NEVER reuse stale row DOM/heights across mode switches or expansions!
+  // Stable row identity (`${view}:${r.key}`) so expanding steps, loading diffs/texts,
+  // or inspecting turn breakdowns NEVER destroys DOM nodes, focus, or text selection;
+  // `@tanstack/react-virtual`'s `measureElement` ResizeObserver tracks height deltas cleanly.
   const getRowMeasurementKey = useCallback(
     (idx: number) => {
       const r = rows[idx];
       if (!r) return `${view}:${idx}:empty`;
-      let exp = "s0";
-      if (r.kind === "step") {
-        exp = isStepExpandedEffective(r) ? "e1" : "e0";
-      } else if (r.kind === "timeline") {
-        exp = r.expanded ? "e1" : "e0";
-      } else if (r.kind === "question" || r.kind === "final") {
-        exp = r.force_expanded ? "f1" : "f0";
-      }
-      const diffFlag =
-        r.kind === "step" &&
-        r.step.kind === "tool" &&
-        lazyDiffs[`diff:${r.step.id}`]
-          ? "d1"
-          : "d0";
-      const textFlag =
-        r.kind === "step"
-          ? `${lazyTexts[`in:${r.step.id}`] ? "i1" : "i0"}${
-              lazyTexts[`out:${r.step.id}`] ? "o1" : "o0"
-            }${lazyTexts[`think:${r.step.id}`] ? "t1" : "t0"}`
-          : r.kind === "question" && inspectedTurnIdx === r.turn
-            ? "q1"
-            : "q0";
-      return `${view}:${idx}:${r.key}:${exp}:${diffFlag}:${textFlag}`;
+      return `${view}:${r.key}`;
     },
-    [
-      rows,
-      view,
-      isStepExpandedEffective,
-      lazyDiffs,
-      lazyTexts,
-      inspectedTurnIdx,
-    ],
+    [rows, view],
   );
 
   const virtualizer = useVirtualizer({
@@ -740,6 +834,84 @@ export function TranscriptReader({
   // getVirtualItems includes ten overscan rows above the actual viewport.
   const visibleTurnIdx = rows[virtualizer.range?.startIndex ?? 0]?.turn ?? 0;
 
+  // 2-frame settled alignment loop (<=1px delta for 2 consecutive frames, max 20 frames),
+  // immediately cancelled on user wheel / pointerdown / touchstart or subsequent scroll requests.
+  const scrollToRowSettled = useCallback(
+    (
+      targetRow: number,
+      align: "start" | "center" = "start",
+      subRowOffset = 0,
+    ) => {
+      cancelSettledScrollRef.current?.();
+      cancelSettledScrollRef.current = null;
+      const el = parentRef.current;
+      if (!el || targetRow < 0 || targetRow >= rows.length) return;
+
+      let cancelled = false;
+      let rafId: number | null = null;
+      let frame = 0;
+      let stableFrames = 0;
+
+      const cleanup = () => {
+        if (cancelled) return;
+        cancelled = true;
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        el.removeEventListener("wheel", onUserInteract);
+        el.removeEventListener("pointerdown", onUserInteract);
+        el.removeEventListener("touchstart", onUserInteract);
+        if (cancelSettledScrollRef.current === cleanup) {
+          cancelSettledScrollRef.current = null;
+        }
+      };
+
+      const onUserInteract = () => {
+        cleanup();
+      };
+
+      el.addEventListener("wheel", onUserInteract, { passive: true });
+      el.addEventListener("pointerdown", onUserInteract, { passive: true });
+      el.addEventListener("touchstart", onUserInteract, { passive: true });
+      cancelSettledScrollRef.current = cleanup;
+
+      virtualizer.scrollToIndex(targetRow, { align });
+      let prevTop = el.scrollTop;
+
+      const step = () => {
+        if (cancelled) return;
+        frame += 1;
+        const before = el.scrollTop;
+        virtualizer.scrollToIndex(targetRow, { align });
+        const after = el.scrollTop;
+        const delta = Math.abs(after - before);
+        const drift = Math.abs(after - prevTop);
+        prevTop = after;
+
+        if (delta <= 1 && drift <= 1) {
+          stableFrames += 1;
+        } else {
+          stableFrames = 0;
+        }
+
+        if (stableFrames >= 2 || frame >= 20) {
+          if (subRowOffset > 0 && align === "start" && stableFrames >= 2) {
+            const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+            el.scrollTop = Math.min(maxTop, after + subRowOffset);
+          }
+          cleanup();
+          return;
+        }
+
+        rafId = window.requestAnimationFrame(step);
+      };
+
+      rafId = window.requestAnimationFrame(step);
+    },
+    [rows.length, virtualizer],
+  );
+
   const scrollToTurn = useCallback(
     (turnIdx: number) => {
       let targetRow = rows.findIndex(
@@ -758,21 +930,76 @@ export function TranscriptReader({
         targetRow = 0;
       }
       if (targetRow >= 0) {
-        virtualizer.scrollToIndex(targetRow, { align: "start" });
-        window.requestAnimationFrame(() => {
-          virtualizer.scrollToIndex(targetRow, { align: "start" });
-        });
+        scrollToRowSettled(targetRow, "start");
       }
     },
-    [rows, virtualizer],
+    [rows, scrollToRowSettled],
   );
 
+  // Persist current reading position into the 50-entry session LRU map as the user scrolls
+  const handleStreamScroll = useCallback(() => {
+    const el = parentRef.current;
+    if (
+      !el ||
+      loading ||
+      !bundle ||
+      loadedSessionKeyRef.current !== sessionReadingKey ||
+      view !== "all" ||
+      rows.length === 0
+    ) {
+      return;
+    }
+    const rangeStart = virtualizer.range?.startIndex ?? 0;
+    const clampedIdx = Math.max(0, Math.min(rows.length - 1, rangeStart));
+    const anchorRow = rows[clampedIdx];
+    const matchingVirtual = virtualizer
+      .getVirtualItems()
+      .find((vi) => vi.index === clampedIdx);
+    const rowOffset =
+      matchingVirtual !== undefined
+        ? Math.max(0, el.scrollTop - matchingVirtual.start)
+        : 0;
+    saveReadingPosition(sessionReadingKey, {
+      scrollTop: el.scrollTop,
+      turnIdx: anchorRow?.turn ?? 0,
+      rowKey: anchorRow?.key ?? null,
+      rowOffset,
+    });
+  }, [loading, bundle, sessionReadingKey, view, rows, virtualizer]);
+
   useEffect(() => {
-    if (pendingSliceTurn.current === null) return;
-    const turn = pendingSliceTurn.current;
-    pendingSliceTurn.current = null;
-    scrollToTurn(turn);
-  }, [rows, scrollToTurn]);
+    if (pendingSliceTurn.current !== null) {
+      const turn = pendingSliceTurn.current;
+      pendingSliceTurn.current = null;
+      pendingRestorePosRef.current = null;
+      scrollToTurn(turn);
+      return;
+    }
+    if (
+      pendingRestorePosRef.current !== null &&
+      pendingParentJumpRef.current === null &&
+      !loading &&
+      rows.length > 0 &&
+      loadedSessionKeyRef.current === sessionReadingKey
+    ) {
+      const saved = pendingRestorePosRef.current;
+      pendingRestorePosRef.current = null;
+      let targetRow = -1;
+      if (saved.rowKey) {
+        targetRow = rows.findIndex((r) => r.key === saved.rowKey);
+      }
+      if (targetRow < 0) {
+        targetRow = rows.findIndex(
+          (r) => r.turn === saved.turnIdx && r.kind !== "turn_divider",
+        );
+      }
+      if (targetRow <= 0 && saved.scrollTop > 0 && parentRef.current) {
+        parentRef.current.scrollTop = saved.scrollTop;
+      } else if (targetRow >= 0) {
+        scrollToRowSettled(targetRow, "start", saved.rowOffset);
+      }
+    }
+  }, [rows, loading, sessionReadingKey, scrollToTurn, scrollToRowSettled]);
 
   const revealTurn = (turnZero: number) => {
     if (view === "changes" && (changesLayout === "filetree" || !rows.some((r) => r.turn === turnZero))) {
@@ -826,10 +1053,10 @@ export function TranscriptReader({
       setActiveMatchIdx(wrapped);
       const rowIdx = findRowIndexForMatch(searchMatches[wrapped], rows);
       if (rowIdx >= 0) {
-        virtualizer.scrollToIndex(rowIdx, { align: "center" });
+        scrollToRowSettled(rowIdx, "center");
       }
     },
-    [searchMatches, rows, virtualizer],
+    [searchMatches, rows, scrollToRowSettled],
   );
 
   // Auto-scroll to first search match when a new search query returns matches
@@ -837,10 +1064,10 @@ export function TranscriptReader({
     if (searchMatches.length > 0 && activeQuery.trim()) {
       const rowIdx = findRowIndexForMatch(searchMatches[0], rows);
       if (rowIdx >= 0) {
-        virtualizer.scrollToIndex(rowIdx, { align: "center" });
+        scrollToRowSettled(rowIdx, "center");
       }
     }
-  }, [searchMatches, activeQuery]);
+  }, [searchMatches, activeQuery, rows, scrollToRowSettled]);
 
   const handleExportMd = async (turnIdx?: number | null) => {
     try {
@@ -932,14 +1159,48 @@ export function TranscriptReader({
 
   if (loading && !bundle && !parentBundleCache) {
     return (
-      <div className="card" style={{ padding: 28, textAlign: "center" }}>
-          正在加载对话与逐轮用量…
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          height: "calc(100vh - 82px)",
+          minHeight: 520,
+          background: "var(--surface-canvas)",
+          overflow: "hidden",
+        }}
+      >
+        <TranscriptStreamSkeleton />
       </div>
     );
   }
 
   if (error && !bundle) {
-    return <EmptyState title="会话转录加载失败" description={error} />;
+    return (
+      <div style={{ padding: 24 }}>
+        <EmptyState
+          title="会话转录加载失败"
+          description={error}
+          action={
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={() => setReloadNonce((n) => n + 1)}
+              >
+                重试
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void copyToClipboardToast(error, "已复制错误信息")}
+              >
+                复制错误信息
+              </button>
+            </div>
+          }
+        />
+      </div>
+    );
   }
 
   if (!bundle) {
@@ -1036,11 +1297,14 @@ export function TranscriptReader({
               gap: 6,
               padding: "1px 8px",
               borderRadius: 999,
-              border: "1px solid var(--border-subtle)",
+              border:
+                inspectedTurnIdx === turnIdx
+                  ? "1px solid var(--border-strong)"
+                  : "1px solid var(--border-subtle)",
               background:
                 inspectedTurnIdx === turnIdx
-                  ? "rgba(59, 130, 246, 0.18)"
-                  : "rgba(15, 18, 24, 0.65)",
+                  ? "rgba(255, 255, 255, 0.1)"
+                  : "rgba(255, 255, 255, 0.035)",
               color: "var(--fg-secondary)",
               fontSize: 11,
               cursor: "pointer",
@@ -1118,7 +1382,7 @@ export function TranscriptReader({
           marginTop: 8,
           padding: "7px 10px",
           borderRadius: 6,
-          background: "rgba(10, 12, 16, 0.62)",
+          background: "var(--surface-raised)",
           border: "1px solid var(--border-subtle)",
           fontSize: 11,
           display: "flex",
@@ -1200,10 +1464,21 @@ export function TranscriptReader({
     );
   };
 
-  const renderStepHeader = (
+  const renderStepRow = (
     step: TranscriptStep,
     isExpanded: boolean,
+    onToggle: () => void,
+    isActiveSearchRow: boolean,
   ): React.ReactNode => {
+    const isErr =
+      step.kind === "tool" &&
+      (step.status === "error" || step.result?.status === "error");
+    const isPending = step.kind === "tool" && step.status === "pending";
+
+    let leftContent: React.ReactNode;
+    let rightMeta: React.ReactNode = null;
+    let subagentAction: React.ReactNode = null;
+
     if (step.kind === "tool") {
       const c = step.call;
       const badgeName = c
@@ -1216,80 +1491,127 @@ export function TranscriptReader({
       const diffRem = c?.diff?.removed ?? 0;
       const durStr = fmtStepDur(step.result?.duration_ms);
       const exitCode = step.result?.exit_code ?? null;
-      const isErr = step.status === "error" || step.result?.status === "error";
-      const isPending = step.status === "pending";
 
-      return (
-        <>
-          <div
+      leftContent = (
+        <span
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 7,
+            minWidth: 0,
+            flex: 1,
+            overflow: "hidden",
+          }}
+        >
+          <span
             style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 7,
-              minWidth: 0,
-              flex: 1,
-              overflow: "hidden",
+              display: "inline-flex",
+              color: "var(--fg-muted)",
+              flexShrink: 0,
             }}
           >
+            {isExpanded ? (
+              <ChevronDown size={13} />
+            ) : (
+              <ChevronRight size={13} />
+            )}
+          </span>
+
+          <Badge
+            tone={
+              isErr
+                ? "danger"
+                : c?.kind === "edit" || c?.kind === "write"
+                  ? "native"
+                  : "neutral"
+            }
+          >
+            {badgeName}
+          </Badge>
+
+          {primaryArg && (
             <span
+              className="tcer-mono"
+              title={primaryArg}
               style={{
-                display: "inline-flex",
-                color: "var(--fg-muted)",
-                flexShrink: 0,
+                fontSize: 12,
+                color: isErr ? "#fca5a5" : "var(--fg-primary)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
               }}
             >
-              {isExpanded ? (
-                <ChevronDown size={13} />
-              ) : (
-                <ChevronRight size={13} />
-              )}
+              {primaryArg}
             </span>
+          )}
 
-            <Badge
-              tone={
-                isErr
-                  ? "danger"
-                  : c?.kind === "edit" || c?.kind === "write"
-                    ? "native"
-                    : "neutral"
-              }
+          {(diffAdd > 0 || diffRem > 0) && (
+            <span
+              className="tcer-num"
+              style={{
+                fontSize: 11,
+                flexShrink: 0,
+                display: "inline-flex",
+                gap: 4,
+              }}
             >
-              {badgeName}
-            </Badge>
+              <span style={{ color: "#86efac" }}>+{diffAdd}</span>
+              <span style={{ color: "#fca5a5" }}>-{diffRem}</span>
+            </span>
+          )}
+        </span>
+      );
 
-            {primaryArg && (
-              <span
-                className="tcer-mono"
-                title={primaryArg}
-                style={{
-                  fontSize: 12,
-                  color: "var(--fg-primary)",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {primaryArg}
-              </span>
-            )}
+      if (
+        !activeSubagent &&
+        subagents.length > 0 &&
+        c &&
+        (c.kind === "agent" ||
+          c.raw_name === "Agent" ||
+          c.raw_name === "Task" ||
+          c.raw_name === "invoke_subagent" ||
+          c.raw_name === "delegate_task")
+      ) {
+        const hay = `${c.title} ${c.detail || ""} ${c.input_preview || ""}`.toLowerCase();
+        const matched =
+          subagents.find(
+            (s) =>
+              (s.id && hay.includes(s.id.toLowerCase())) ||
+              (s.label && hay.includes(s.label.slice(0, 14).toLowerCase())) ||
+              (s.agent_type && hay.includes(s.agent_type.toLowerCase())),
+          ) ?? subagents[0];
+        subagentAction = (
+          <button
+            type="button"
+            className="btn btn-sm"
+            title={`切入子代理「${matched.label}」的独立对话与代码变更轨迹`}
+            onClick={() => setSelectedSubagentId(matched.id)}
+            style={{
+              height: 21,
+              padding: "0 7px",
+              fontSize: 10.5,
+              gap: 3,
+              flexShrink: 0,
+              borderColor: "rgba(56, 189, 248, 0.38)",
+              background: "rgba(56, 189, 248, 0.11)",
+              color: "#7dd3fc",
+            }}
+          >
+            <GitFork size={10} />
+            <span>子代理轨迹</span>
+            <ArrowUpRight size={10} />
+          </button>
+        );
+      }
 
-            {(diffAdd > 0 || diffRem > 0) && (
-              <span
-                className="tcer-num"
-                style={{
-                  fontSize: 11,
-                  flexShrink: 0,
-                  display: "inline-flex",
-                  gap: 4,
-                }}
-              >
-                <span style={{ color: "#86efac" }}>+{diffAdd}</span>
-                <span style={{ color: "#fca5a5" }}>-{diffRem}</span>
-              </span>
-            )}
-          </div>
-
-          <div
+      if (
+        (exitCode !== null && exitCode !== 0) ||
+        durStr ||
+        isErr ||
+        isPending
+      ) {
+        rightMeta = (
+          <span
             className="tcer-num"
             style={{
               display: "inline-flex",
@@ -1299,48 +1621,6 @@ export function TranscriptReader({
               marginLeft: 8,
             }}
           >
-            {!activeSubagent &&
-              subagents.length > 0 &&
-              c &&
-              (c.kind === "agent" ||
-                c.raw_name === "Agent" ||
-                c.raw_name === "Task" ||
-                c.raw_name === "invoke_subagent" ||
-                c.raw_name === "delegate_task") &&
-              (() => {
-                const hay = `${c.title} ${c.detail || ""} ${c.input_preview || ""}`.toLowerCase();
-                const matched =
-                  subagents.find(
-                    (s) =>
-                      (s.id && hay.includes(s.id.toLowerCase())) ||
-                      (s.label && hay.includes(s.label.slice(0, 14).toLowerCase())) ||
-                      (s.agent_type && hay.includes(s.agent_type.toLowerCase())),
-                  ) ?? subagents[0];
-                return (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    title={`切入子代理「${matched.label}」的独立对话与代码变更轨迹`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedSubagentId(matched.id);
-                    }}
-                    style={{
-                      height: 21,
-                      padding: "0 7px",
-                      fontSize: 10.5,
-                      gap: 3,
-                      borderColor: "rgba(56, 189, 248, 0.38)",
-                      background: "rgba(56, 189, 248, 0.11)",
-                      color: "#7dd3fc",
-                    }}
-                  >
-                    <GitFork size={10} />
-                    <span>子代理轨迹</span>
-                    <ArrowUpRight size={10} />
-                  </button>
-                );
-              })()}
             {exitCode !== null && exitCode !== 0 && (
               <span style={{ fontSize: 11, color: "#fca5a5" }}>
                 退出码 {exitCode}
@@ -1351,40 +1631,78 @@ export function TranscriptReader({
                 {durStr}
               </span>
             )}
-            <Badge
-              tone={isErr ? "danger" : isPending ? "warn" : "neutral"}
-            >
-              {isErr ? "失败" : isPending ? "执行中" : "完成"}
-            </Badge>
-          </div>
-        </>
+            {(isErr || isPending) && (
+              <Badge tone={isErr ? "danger" : "warn"}>
+                {isErr ? "失败" : "执行中"}
+              </Badge>
+            )}
+          </span>
+        );
+      }
+    } else {
+      let label = "";
+      if (step.kind === "thinking") {
+        const dur = step.block?.duration_ms ?? step.duration_ms ?? null;
+        label = `推理思考${dur ? ` (${fmtStepDur(dur)})` : ""}`;
+      } else if (step.kind === "merged") {
+        label = `聚合探索 (${(step.children || []).length} 步)`;
+      } else if (step.kind === "note") {
+        label = `中间说明：${(step.text || "").slice(0, 72)}`;
+      } else if (step.kind === "event") {
+        const evKind = step.block?.kind || "";
+        label =
+          evKind === "compaction"
+            ? "上下文压缩事件"
+            : `系统事件${evKind ? ` (${evKind})` : ""}`;
+      } else {
+        label = `图像 (${step.image?.media_type || step.media_type || "image"})`;
+      }
+
+      leftContent = (
+        <span style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+          <span style={{ display: "inline-flex", color: "var(--fg-muted)", flexShrink: 0 }}>
+            {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          </span>
+          <span style={{ fontWeight: 500, fontSize: 12.5 }}>{label}</span>
+        </span>
       );
     }
 
-    let label = "";
-    if (step.kind === "thinking") {
-      const dur = step.block?.duration_ms ?? step.duration_ms ?? null;
-      label = `推理思考${dur ? ` (${fmtStepDur(dur)})` : ""}`;
-    } else if (step.kind === "merged") {
-      label = `聚合探索 (${(step.children || []).length} 步)`;
-    } else if (step.kind === "note") {
-      label = `中间说明：${(step.text || "").slice(0, 72)}`;
-    } else if (step.kind === "event") {
-      const evKind = step.block?.kind || "";
-      label =
-        evKind === "compaction"
-          ? "上下文压缩事件"
-          : `系统事件${evKind ? ` (${evKind})` : ""}`;
-    } else {
-      label = `图像 (${step.image?.media_type || step.media_type || "image"})`;
-    }
-
     return (
-      <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-        <span style={{ display: "inline-flex", color: "var(--fg-muted)" }}>
-          {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        </span>
-        <span style={{ fontWeight: 500, fontSize: 12.5 }}>{label}</span>
+      <div
+        className={`tcer-worklog-row${isErr ? " is-error" : ""}`}
+        style={
+          isActiveSearchRow
+            ? { boxShadow: "0 0 0 1.5px rgba(245, 158, 11, 0.85)" }
+            : undefined
+        }
+      >
+        <button
+          type="button"
+          aria-expanded={isExpanded}
+          onClick={onToggle}
+          style={{
+            appearance: "none",
+            border: "none",
+            background: "transparent",
+            color: "inherit",
+            font: "inherit",
+            padding: 0,
+            margin: 0,
+            flex: 1,
+            minWidth: 0,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            cursor: "pointer",
+            textAlign: "left",
+          }}
+        >
+          {leftContent}
+          {rightMeta}
+        </button>
+        {subagentAction}
       </div>
     );
   };
@@ -1590,9 +1908,10 @@ export function TranscriptReader({
             marginTop: 6,
             padding: "8px 11px",
             borderRadius: 6,
-            background: "rgba(6, 182, 212, 0.07)",
-            border: "1px solid rgba(6, 182, 212, 0.24)",
+            background: "rgba(255, 255, 255, 0.03)",
+            border: "1px solid var(--border-subtle)",
             fontSize: 12,
+            color: "var(--fg-secondary)",
             whiteSpace: "pre-wrap",
           }}
         >
@@ -1614,57 +1933,42 @@ export function TranscriptReader({
 
     if (step.kind === "merged") {
       return (
-        <div
-          style={{
-            marginTop: 6,
-            display: "flex",
-            flexDirection: "column",
-            gap: 4,
-          }}
-        >
-          {(step.children || []).map((ch) => (
-            <div
-              key={ch.id}
-              style={{
-                padding: "5px 9px",
-                borderRadius: 5,
-                background: "rgba(255,255,255,0.03)",
-                fontSize: 12,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-              }}
-            >
-              <span
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 7,
-                  minWidth: 0,
-                  overflow: "hidden",
-                }}
+        <div className="tcer-worklog-rail" style={{ marginTop: 4 }}>
+          {(step.children || []).map((ch) => {
+            const chErr = ch.status === "error";
+            return (
+              <div
+                key={ch.id}
+                className={`tcer-worklog-row${chErr ? " is-error" : ""}`}
               >
-                <Badge tone="neutral">
-                  {ch.call?.title || ch.call?.raw_name || "工具调用"}
-                </Badge>
                 <span
-                  className="tcer-mono"
                   style={{
-                    color: "var(--fg-secondary)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 7,
+                    minWidth: 0,
                     overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
                   }}
                 >
-                  {ch.call?.detail || ""}
+                  <Badge tone={chErr ? "danger" : "neutral"}>
+                    {ch.call?.title || ch.call?.raw_name || "工具调用"}
+                  </Badge>
+                  <span
+                    className="tcer-mono"
+                    style={{
+                      color: chErr ? "#fca5a5" : "var(--fg-secondary)",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {ch.call?.detail || ""}
+                  </span>
                 </span>
-              </span>
-              <Badge tone={ch.status === "error" ? "danger" : "neutral"}>
-                {ch.status === "error" ? "失败" : "完成"}
-              </Badge>
-            </div>
-          ))}
+                {chErr && <Badge tone="danger">失败</Badge>}
+              </div>
+            );
+          })}
         </div>
       );
     }
@@ -1806,6 +2110,7 @@ export function TranscriptReader({
               />
               <input
                 ref={searchInputRef}
+                id="tcer-transcript-search"
                 type="text"
                 className="input"
                 placeholder="搜索对话或代码…"
@@ -1813,7 +2118,7 @@ export function TranscriptReader({
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing) return;
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
                     if (searchInput !== activeQuery) {
@@ -1957,10 +2262,14 @@ export function TranscriptReader({
             文件 ({bundle.file_changes.length})
           </button>
           {bundle.resume_cli && (
-            <CopyButton
-              text={bundle.cd_resume_bash || bundle.resume_cli}
-              label="续聊命令"
-            />
+            <button
+              type="button"
+              className={`btn btn-sm ${showResumeCmd ? "btn-subtle-accent" : ""}`}
+              title="查看并复制本地终端续聊命令"
+              onClick={() => setShowResumeCmd((v) => !v)}
+            >
+              续聊命令
+            </button>
           )}
           <button
             type="button"
@@ -1972,6 +2281,25 @@ export function TranscriptReader({
         </div>
       </div>
 
+      {showResumeCmd && bundle.resume_cli && (
+        <div
+          style={{
+            padding: "8px 14px",
+            borderBottom: "1px solid var(--border-subtle)",
+            background: "var(--surface-canvas)",
+            flexShrink: 0,
+          }}
+        >
+          <div className="tcer-chat-stream">
+            <CommandBlock
+              command={bundle.cd_resume_bash || bundle.resume_cli}
+              label="续聊命令"
+              toastMessage="已复制续聊命令"
+            />
+          </div>
+        </div>
+      )}
+
       {/* Top Involved Files Churn Strip in `仅代码变更` (`changes`) Stream Mode */}
       {view === "changes" &&
         changesLayout === "stream" &&
@@ -1979,7 +2307,7 @@ export function TranscriptReader({
           <div
             style={{
               padding: "8px 14px",
-              background: "rgba(15, 18, 24, 0.92)",
+              background: "var(--surface-raised)",
               borderBottom: "1px solid var(--border-subtle)",
               display: "flex",
               alignItems: "center",
@@ -2044,13 +2372,13 @@ export function TranscriptReader({
                     borderRadius: 6,
                     border: `1px solid ${
                       isActive
-                        ? "var(--accent-native-bright)"
+                        ? "var(--border-strong)"
                         : isHighChurn
                           ? "rgba(245, 158, 11, 0.38)"
                           : "var(--border-subtle)"
                     }`,
                     background: isActive
-                      ? "rgba(59, 130, 246, 0.16)"
+                      ? "rgba(255, 255, 255, 0.1)"
                       : isHighChurn
                         ? "rgba(245, 158, 11, 0.08)"
                         : "var(--bg-2)",
@@ -2088,32 +2416,47 @@ export function TranscriptReader({
 
       {/* Paradigm 3: Cursor Composer / GitHub PR File-Tree Diff Review & Revision Scrubber */}
       {loading ? (
-        <div
-          className="card"
-          style={{
-            margin: 16,
-            padding: 28,
-            textAlign: "center",
-            color: "var(--fg-secondary)",
-          }}
-        >
-          正在切换会话并加载逐轮用量…
-        </div>
+        <TranscriptStreamSkeleton />
       ) : error ? (
-        <div style={{ padding: 20 }}>
+        <div style={{ padding: 24 }}>
           <EmptyState
             title="当前执行体转录加载失败"
             description={error}
             action={
-              selectedSubagentId !== null ? (
+              <div
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  flexWrap: "wrap",
+                }}
+              >
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  onClick={() => setSelectedSubagentId(null)}
+                  onClick={() => setReloadNonce((n) => n + 1)}
                 >
-                  返回父会话主干
+                  重试
                 </button>
-              ) : undefined
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    void copyToClipboardToast(error, "已复制错误信息")
+                  }
+                >
+                  复制错误信息
+                </button>
+                {selectedSubagentId !== null && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setSelectedSubagentId(null)}
+                  >
+                    返回父会话主干
+                  </button>
+                )}
+              </div>
             }
           />
         </div>
@@ -2138,7 +2481,7 @@ export function TranscriptReader({
             display: "flex",
             flexDirection: "column",
             minHeight: 0,
-            background: "rgba(11, 13, 18, 0.48)",
+            background: "var(--surface-sidebar)",
           }}
         >
           <div
@@ -2432,24 +2775,28 @@ export function TranscriptReader({
         {/* Virtualized Main Transcript Stream */}
         <div
           ref={parentRef}
+          onScroll={handleStreamScroll}
           style={{
             flex: 1,
             overflowY: "auto",
-            padding: "12px 18px 24px",
+            padding: "16px 20px 32px",
             position: "relative",
           }}
         >
           {rows.length === 0 ? (
-            <EmptyState
-              title={
-                view === "changes"
-                  ? "本会话没有记录到代码编辑或写入步骤"
-                  : activeQuery
-                    ? "未找到匹配的对话或命令内容"
-                    : "暂无可展示的转录记录"
-              }
-            />
+            <div className="tcer-chat-stream">
+              <EmptyState
+                title={
+                  view === "changes"
+                    ? "本会话没有记录到代码编辑或写入步骤"
+                    : activeQuery
+                      ? "未找到匹配的对话或命令内容"
+                      : "暂无可展示的转录记录"
+                }
+              />
+            </div>
           ) : (
+            <div className="tcer-chat-stream">
             <div
               style={{
                 height: `${virtualizer.getTotalSize()}px`,
@@ -2483,29 +2830,31 @@ export function TranscriptReader({
                     style={{
                       width: "100%",
                       boxSizing: "border-box",
-                      paddingBottom: 8,
+                      paddingBottom:
+                        row.kind === "step" || row.kind === "timeline" ? 3 : 10,
                     }}
                   >
                     {row.kind === "turn_divider" && (
                       <div
                         style={{
                           height: 1,
-                          background: "var(--border-subtle)",
-                          margin: "6px 0",
+                          background: "rgba(255, 255, 255, 0.06)",
+                          margin: "8px 0",
                         }}
                       />
                     )}
 
                     {row.kind === "question" && turnObj?.question && (
                       <div
-                        style={{
-                          background: "rgba(59, 130, 246, 0.105)",
-                          border: isActiveSearchRow
-                            ? "1.5px solid rgba(245, 158, 11, 0.85)"
-                            : "1px solid rgba(59, 130, 246, 0.28)",
-                          borderRadius: 9,
-                          padding: "11px 14px",
-                        }}
+                        className="tcer-user-bubble"
+                        style={
+                          isActiveSearchRow
+                            ? {
+                                boxShadow:
+                                  "0 0 0 1.5px rgba(245, 158, 11, 0.85)",
+                              }
+                            : undefined
+                        }
                       >
                         <div
                           style={{
@@ -2516,7 +2865,7 @@ export function TranscriptReader({
                             flexWrap: "wrap",
                             marginBottom: 6,
                             fontSize: 11.5,
-                            color: "#93c5fd",
+                            color: "var(--fg-secondary)",
                           }}
                         >
                           <div
@@ -2527,7 +2876,10 @@ export function TranscriptReader({
                               flexWrap: "wrap",
                             }}
                           >
-                            <strong className="tcer-num">
+                            <strong
+                              className="tcer-num"
+                              style={{ color: "var(--fg-primary)" }}
+                            >
                               用户提问 U{row.turn + 1}
                             </strong>
                             {turnObj.question.ts && (
@@ -2547,7 +2899,14 @@ export function TranscriptReader({
                             )}
                           </div>
 
-                          <div style={{ display: "flex", gap: 6 }}>
+                          <div
+                            className="tcer-user-bubble-actions"
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                            }}
+                          >
                             <CopyButton
                               text={turnObj.question.text}
                               label="复制提问"
@@ -2563,7 +2922,13 @@ export function TranscriptReader({
                           </div>
                         </div>
 
-                        <div style={{ whiteSpace: "pre-wrap", fontSize: 13 }}>
+                        <div
+                          style={{
+                            whiteSpace: "pre-wrap",
+                            lineHeight: 1.6,
+                            color: "var(--fg-primary)",
+                          }}
+                        >
                           {turnObj.question.text}
                         </div>
 
@@ -2572,32 +2937,18 @@ export function TranscriptReader({
                     )}
 
                     {row.kind === "timeline" && turnObj && (
-                      <button
-                        type="button"
-                        className="btn"
-                        style={{
-                          width: "100%",
-                          justifyContent: "space-between",
-                          background: "var(--bg-2)",
-                          padding: "7px 12px",
-                          gap: 10,
-                          flexWrap: "wrap",
-                        }}
-                        onClick={() => {
-                          const nextTo = {
-                            ...turnOverrides,
-                            [turnObj.key]: !row.expanded,
-                          };
-                          setTurnOverrides(nextTo);
-                          void refreshSlice({ turnOverrides: nextTo });
-                        }}
-                      >
-                        <span
-                          style={{
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 8,
-                            flexWrap: "wrap",
+                      <div className="tcer-worklog-group">
+                        <button
+                          type="button"
+                          className="tcer-worklog-toggle"
+                          aria-expanded={row.expanded}
+                          onClick={() => {
+                            const nextTo = {
+                              ...turnOverrides,
+                              [turnObj.key]: !row.expanded,
+                            };
+                            setTurnOverrides(nextTo);
+                            void refreshSlice({ turnOverrides: nextTo });
                           }}
                         >
                           <span
@@ -2614,7 +2965,7 @@ export function TranscriptReader({
                           </span>
                           <Terminal
                             size={12}
-                            style={{ color: "var(--fg-secondary)" }}
+                            style={{ color: "var(--fg-muted)" }}
                           />
                           <span>
                             {(
@@ -2631,7 +2982,7 @@ export function TranscriptReader({
                             row.summary.removed_lines > 0) && (
                             <span
                               className="tcer-num"
-                              style={{ fontSize: 11.5 }}
+                              style={{ fontSize: 11 }}
                             >
                               <span style={{ color: "#86efac" }}>
                                 +{row.summary.added_lines}
@@ -2646,99 +2997,101 @@ export function TranscriptReader({
                               压缩 {tm?.compaction_count} 次
                             </Badge>
                           )}
-                        </span>
-
-                        <span
-                          className="tcer-num"
-                          style={{
-                            fontSize: 11.5,
-                            color: "var(--fg-secondary)",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 8,
-                          }}
-                        >
                           {row.summary.duration_ms !== null &&
                             row.summary.duration_ms > 0 && (
-                              <span style={{ color: "var(--fg-muted)" }}>
+                              <span
+                                className="tcer-num"
+                                style={{
+                                  fontSize: 11,
+                                  color: "var(--fg-muted)",
+                                }}
+                              >
                                 {fmtStepDur(row.summary.duration_ms)}
                               </span>
                             )}
                           {row.summary.cost_usd !== null &&
                             row.summary.cost_usd > 0 && (
-                              <span style={{ color: "var(--metric-cost)" }}>
+                              <span
+                                className="tcer-num"
+                                style={{
+                                  fontSize: 11,
+                                  color: "var(--metric-cost)",
+                                }}
+                              >
                                 {fmtTurnUsd(row.summary.cost_usd)}
                               </span>
                             )}
-                        </span>
-                      </button>
-                    )}
-
-                    {row.kind === "step" && (
-                      <div
-                        style={{
-                          marginLeft: row.depth * 16 + (view === "changes" ? 0 : 10),
-                          padding: "7px 12px",
-                          borderRadius: 7,
-                          background: "rgba(21, 25, 35, 0.76)",
-                          border: isActiveSearchRow
-                            ? "1.5px solid rgba(245, 158, 11, 0.85)"
-                            : `1px solid ${
-                                row.step.kind === "tool" &&
-                                row.step.status === "error"
-                                  ? "rgba(239, 68, 68, 0.4)"
-                                  : "var(--border-subtle)"
-                              }`,
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            cursor: "pointer",
-                            userSelect: "none",
-                          }}
-                          onClick={() => {
-                            const willExpand = !stepExpanded;
-                            const nextSo = {
-                              ...stepOverrides,
-                              [row.step.id]: willExpand,
-                            };
-                            setStepOverrides(nextSo);
-                            void refreshSlice({ stepOverrides: nextSo });
-                            if (
-                              willExpand &&
-                              row.step.kind === "tool" &&
-                              row.step.call &&
-                              (row.step.call.diff ||
-                                row.step.call.kind === "edit" ||
-                                row.step.call.kind === "write") &&
-                              !lazyDiffs[`diff:${row.step.id}`]
-                            ) {
-                              void handleLoadToolDiff(
-                                `diff:${row.step.id}`,
-                                row.step.call,
-                              );
-                            }
-                          }}
-                        >
-                          {renderStepHeader(row.step, stepExpanded)}
-                        </div>
-                        {stepExpanded && renderStepDetail(row.step)}
+                        </button>
                       </div>
                     )}
 
+                    {row.kind === "step" && (() => {
+                      const toggleStep = () => {
+                        const willExpand = !stepExpanded;
+                        const nextSo = {
+                          ...stepOverrides,
+                          [row.step.id]: willExpand,
+                        };
+                        setStepOverrides(nextSo);
+                        void refreshSlice({ stepOverrides: nextSo });
+                        if (
+                          willExpand &&
+                          row.step.kind === "tool" &&
+                          row.step.call &&
+                          (row.step.call.diff ||
+                            row.step.call.kind === "edit" ||
+                            row.step.call.kind === "write") &&
+                          !lazyDiffs[`diff:${row.step.id}`]
+                        ) {
+                          void handleLoadToolDiff(
+                            `diff:${row.step.id}`,
+                            row.step.call,
+                          );
+                        }
+                      };
+
+                      return (
+                        <div
+                          className={
+                            view === "changes"
+                              ? "tcer-worklog-group"
+                              : "tcer-worklog-rail"
+                          }
+                          style={{
+                            marginLeft:
+                              view === "changes"
+                                ? row.depth * 14
+                                : 7 + row.depth * 14,
+                          }}
+                        >
+                          {renderStepRow(
+                            row.step,
+                            stepExpanded,
+                            toggleStep,
+                            isActiveSearchRow,
+                          )}
+                          {stepExpanded && (
+                            <div style={{ padding: "2px 4px 8px 20px" }}>
+                              {renderStepDetail(row.step)}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     {row.kind === "final" && turnObj?.final_reply && (
                       <div
-                        style={{
-                          background: "var(--bg-2)",
-                          border: isActiveSearchRow
-                            ? "1.5px solid rgba(245, 158, 11, 0.85)"
-                            : "1px solid var(--border-default)",
-                          borderRadius: 9,
-                          padding: "12px 15px",
-                        }}
+                        className="tcer-assistant-turn"
+                        style={
+                          isActiveSearchRow
+                            ? {
+                                boxShadow:
+                                  "0 0 0 1.5px rgba(245, 158, 11, 0.85)",
+                                borderRadius: 8,
+                                padding: "8px 10px",
+                              }
+                            : undefined
+                        }
                       >
                         <div
                           style={{
@@ -2771,16 +3124,17 @@ export function TranscriptReader({
                             >
                               <Sparkles
                                 size={12}
-                                style={{ color: "var(--accent-native-bright)" }}
+                                style={{ color: "var(--fg-secondary)" }}
                               />
                               <span>助手回复</span>
                             </span>
 
-                            {renderTurnTelemetryPills(
-                              row.turn,
-                              turnObj.final_reply.model,
-                              true,
-                            )}
+                            {!turnObj.question &&
+                              renderTurnTelemetryPills(
+                                row.turn,
+                                turnObj.final_reply.model,
+                                true,
+                              )}
 
                             {turnObj.final_reply.ts && (
                               <span
@@ -2799,6 +3153,8 @@ export function TranscriptReader({
                           />
                         </div>
                         <MarkdownBlock text={turnObj.final_reply.text} />
+                        {!turnObj.question &&
+                          renderInspectedTurnBreakdown(row.turn)}
                       </div>
                     )}
 
@@ -2807,18 +3163,18 @@ export function TranscriptReader({
                         style={{
                           padding: "6px 12px",
                           borderRadius: 6,
-                          background: "rgba(6, 182, 212, 0.08)",
+                          background: "rgba(255, 255, 255, 0.03)",
                           border: isActiveSearchRow
                             ? "1.5px solid rgba(245, 158, 11, 0.85)"
-                            : "1px solid rgba(6, 182, 212, 0.25)",
+                            : "1px solid var(--border-subtle)",
                           fontSize: 11.5,
-                          color: "#a5f3fc",
+                          color: "var(--fg-secondary)",
                           display: "flex",
                           alignItems: "center",
                           gap: 8,
                         }}
                       >
-                        <Minimize2 size={12} />
+                        <Minimize2 size={12} style={{ color: "var(--fg-muted)" }} />
                         <span>
                           {(
                             row.body ||
@@ -2847,6 +3203,7 @@ export function TranscriptReader({
                 );
               })}
               </div>
+            </div>
             </div>
           )}
         </div>

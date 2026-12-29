@@ -49,7 +49,7 @@
 }
 
 .srv-hero-tile {
-  background: var(--bg-2);
+  background: var(--surface-raised, var(--bg-2));
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   padding: 12px 14px;
@@ -63,7 +63,7 @@
 
 .srv-hero-tile:hover {
   border-color: var(--border-default);
-  background: rgba(24, 29, 40, 0.92);
+  background: var(--bg-3);
 }
 
 .srv-hero-top {
@@ -71,7 +71,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: var(--text-xs, 0.8125rem);
   color: var(--fg-secondary);
 }
 
@@ -83,7 +83,7 @@
 }
 
 .srv-hero-val {
-  font-size: 20.5px;
+  font-size: 1.4643rem;
   font-weight: 650;
   line-height: 1.15;
   letter-spacing: -0.015em;
@@ -96,7 +96,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11px;
+  font-size: var(--text-2xs, 0.75rem);
   color: var(--fg-muted);
   padding-top: 4px;
   border-top: 1px solid rgba(255, 255, 255, 0.035);
@@ -109,7 +109,7 @@
   align-items: center;
   padding: 1px 6px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: var(--text-2xs, 0.75rem);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
@@ -136,56 +136,45 @@
   color: var(--fg-secondary);
 }
 
-/* Quiet Chrome Left State Rail Cards */
+/* Quiet Chrome Semantic Cards (uniform hairline borders, zero colored left rails) */
 .srv-rail-card {
   position: relative;
-  padding: 11px 13px 11px 15px;
-  border-radius: 8px;
-  background: var(--bg-1);
+  padding: 12px 14px;
+  border-radius: var(--control-radius, 8px);
+  background: var(--surface-raised, var(--bg-1));
   border: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.srv-rail-card::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 6px;
-  bottom: 6px;
-  width: 3px;
-  border-radius: 0 2px 2px 0;
-  background: var(--border-strong);
+.srv-rail-danger {
+  border-color: rgba(239, 68, 68, 0.24);
 }
 
-.srv-rail-danger::before {
-  background: #ef4444;
+.srv-rail-warn {
+  border-color: rgba(245, 158, 11, 0.24);
 }
 
-.srv-rail-warn::before {
-  background: #f59e0b;
+.srv-rail-info {
+  border-color: var(--border-default);
 }
 
-.srv-rail-info::before {
-  background: #3b82f6;
+.srv-rail-ok {
+  border-color: rgba(34, 197, 94, 0.24);
 }
 
-.srv-rail-ok::before {
-  background: #22c55e;
-}
-
-.srv-rail-orch::before {
-  background: #06b6d4;
+.srv-rail-orch {
+  border-color: rgba(6, 182, 212, 0.26);
 }
 
 .srv-action-box {
   margin-top: 4px;
-  padding: 6px 9px;
+  padding: 7px 10px;
   border-radius: 6px;
   background: rgba(255, 255, 255, 0.03);
-  border-left: 2px solid rgba(96, 165, 250, 0.45);
-  font-size: 11.5px;
+  border: 1px solid var(--border-subtle);
+  font-size: var(--text-xs, 0.8125rem);
   color: var(--fg-secondary);
   line-height: 1.45;
 }
@@ -197,7 +186,7 @@
   gap: 4px;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: var(--text-2xs, 0.75rem);
   color: var(--fg-secondary);
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--border-subtle);
@@ -241,7 +230,7 @@
   align-items: center;
   gap: 6px;
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: var(--text-sm, 0.875rem);
   font-weight: 500;
   color: var(--fg-primary);
   white-space: nowrap;
@@ -254,7 +243,7 @@
   margin: 0;
   color: var(--fg-primary);
   font-family: var(--font-sans);
-  font-size: 12.5px;
+  font-size: var(--text-sm, 0.875rem);
   font-weight: 600;
   cursor: pointer;
   display: inline-flex;
@@ -318,7 +307,7 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  border: 1.5px solid #0f1218;
+  border: 1.5px solid var(--surface-canvas, #000000);
   z-index: 3;
 }
 
@@ -327,7 +316,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 10.5px;
+  font-size: var(--text-2xs, 0.75rem);
   color: var(--fg-secondary);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1;
@@ -396,7 +385,7 @@
   grid-template-columns: 76px minmax(0, 1fr) 74px;
   align-items: center;
   gap: 10px;
-  font-size: 11.5px;
+  font-size: var(--text-xs, 0.8125rem);
 }
 
 /* Table Toolbar & Interactive Header */
@@ -411,7 +400,7 @@
 }
 
 .srv-table-title {
-  font-size: 13px;
+  font-size: 0.9286rem;
   font-weight: 600;
   color: var(--fg-primary);
   display: inline-flex;
@@ -440,14 +429,14 @@
 /* Forensic Transcript Blocks in Session Drawer */
 .srv-turn-card {
   padding: 10px 13px;
-  border-radius: 8px;
-  background: var(--bg-2);
+  border-radius: var(--control-radius, 8px);
+  background: var(--surface-raised, var(--bg-2));
   border: 1px solid var(--border-subtle);
 }
 
 .srv-turn-user {
-  background: rgba(59, 130, 246, 0.075);
-  border-color: rgba(59, 130, 246, 0.28);
+  background: rgba(255, 255, 255, 0.055);
+  border-color: var(--border-default);
 }
 
 .srv-turn-tool {

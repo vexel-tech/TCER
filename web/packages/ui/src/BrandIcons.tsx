@@ -117,7 +117,7 @@ export function normalizeSourceId(
 
 export function sourceDisplayName(source: string, iconKey?: string): string {
   const { sourceKey, resolvedIconKey } = normalizeSourceId(source, iconKey);
-  if (resolvedIconKey === "ccswitch") return "Claude Code (自定义配置根)";
+  if (resolvedIconKey === "ccswitch") return "Claude Code 自定义配置根";
   switch (sourceKey) {
     case "all":
     case "native":
@@ -157,7 +157,7 @@ export function formatProviderLabel(
   if (base !== raw && base !== "未知来源") {
     const zMatch = /\((\.[^)]+)\)/.exec(raw);
     if (zMatch && resolvedIconKey === "ccswitch") {
-      return `Claude Code (${zMatch[1]})`;
+      return `Claude Code ${zMatch[1]}`;
     }
     return base;
   }

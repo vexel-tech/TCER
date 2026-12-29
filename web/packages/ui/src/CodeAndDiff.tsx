@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from "react";
-import { FileCode2 } from "lucide-react";
+import { useMemo, useState } from "react";
+import { FileCode2, Terminal, WrapText } from "lucide-react";
 import { CopyButton } from "./primitives";
 import type { DiffLine } from "./types";
 
@@ -148,6 +148,7 @@ export function DiffViewer({
   newCode?: string;
 }) {
   const [expandedGaps, setExpandedGaps] = useState<Record<number, boolean>>({});
+  const [wrap, setWrap] = useState(false);
 
   const { parsed, showOldCol, showNewCol } = useMemo(() => {
     const raw =
@@ -358,6 +359,16 @@ export function DiffViewer({
           )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          <button
+            type="button"
+            className={`btn btn-xs ${wrap ? "active" : ""}`.trim()}
+            aria-pressed={wrap}
+            title={wrap ? "关闭自动折行" : "开启自动折行"}
+            onClick={() => setWrap((v) => !v)}
+          >
+            <WrapText size={12} />
+            <span>自动折行</span>
+          </button>
           {extractedNew && (
             <CopyButton text={extractedNew} label="复制新代码" className="btn btn-sm" />
           )}
@@ -366,7 +377,7 @@ export function DiffViewer({
           )}
         </div>
       </div>
-      <div className="diff-scroll">
+      <div className={`diff-scroll ${wrap ? "diff-wrap" : ""}`.trim()}>
         {renderItems.map((item) => {
           if (item.kind === "fold") {
             return (
@@ -427,7 +438,11 @@ export function DiffViewer({
           const intra = intraMap.get(idx);
 
           return (
-            <div key={idx} className={rowClass}>
+            <div
+              key={idx}
+              className={rowClass}
+              style={wrap ? { minWidth: 0, width: "100%" } : undefined}
+            >
               {showOldCol && (
                 <span className="tcer-gutter tcer-gutter-num tcer-num">
                   {oldNo}
@@ -441,7 +456,19 @@ export function DiffViewer({
               <span className="tcer-gutter tcer-gutter-sign">
                 {k === "hunk" || k === "meta" ? "" : prefix}
               </span>
-              <span className="diff-code">
+              <span
+                className="diff-code"
+                style={
+                  wrap
+                    ? {
+                        whiteSpace: "pre-wrap",
+                        overflowWrap: "anywhere",
+                        wordBreak: "break-word",
+                        minWidth: 0,
+                      }
+                    : undefined
+                }
+              >
                 {intra ? (
                   <>
                     {intra.prefix}
@@ -481,6 +508,7 @@ export function CodeBlock({
   );
   const shouldFold = lines.length > 100;
   const [expanded, setExpanded] = useState(!shouldFold);
+  const [wrap, setWrap] = useState(false);
   const visible = expanded ? lines : lines.slice(0, 60);
 
   return (
@@ -488,25 +516,56 @@ export function CodeBlock({
       <div className="diff-toolbar">
         <span className="tcer-num">{title || `${lines.length} 行`}</span>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <button
+            type="button"
+            className={`btn btn-xs ${wrap ? "active" : ""}`.trim()}
+            aria-pressed={wrap}
+            title={wrap ? "关闭自动折行" : "开启自动折行"}
+            onClick={() => setWrap((v) => !v)}
+          >
+            <WrapText size={12} />
+            <span>自动折行</span>
+          </button>
           {shouldFold && (
             <button
               type="button"
               className="btn btn-xs"
               onClick={() => setExpanded((v) => !v)}
             >
-              {expanded ? "收起预览" : `展开全部 (${lines.length} 行)`}
+              {expanded ? "收起预览" : `展开全部 ${lines.length} 行`}
             </button>
           )}
           <CopyButton text={code || ""} label="复制全文" className="btn btn-sm" />
         </div>
       </div>
-      <div className="diff-scroll" style={{ maxHeight, padding: "6px 0" }}>
+      <div
+        className={`diff-scroll ${wrap ? "diff-wrap" : ""}`.trim()}
+        style={{ maxHeight, padding: "6px 0" }}
+      >
         {visible.map((ln, idx) => (
-          <div key={idx} className="diff-row">
+          <div
+            key={idx}
+            className="diff-row"
+            style={wrap ? { minWidth: 0, width: "100%" } : undefined}
+          >
             <span className="tcer-gutter tcer-gutter-num tcer-num">
               {idx + 1}
             </span>
-            <span className="diff-code">{ln}</span>
+            <span
+              className="diff-code"
+              style={
+                wrap
+                  ? {
+                      whiteSpace: "pre-wrap",
+                      overflowWrap: "anywhere",
+                      wordBreak: "break-word",
+                      minWidth: 0,
+                    }
+                  : undefined
+              }
+            >
+              {ln}
+            </span>
           </div>
         ))}
         {!expanded && shouldFold && (
@@ -526,6 +585,64 @@ export function CodeBlock({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+export interface CommandBlockProps {
+  command: string;
+  label?: string;
+  copiedLabel?: string;
+  toastMessage?: string;
+  className?: string;
+}
+
+export function CommandBlock({
+  command,
+  label,
+  copiedLabel = "已复制",
+  toastMessage = "已复制终端命令",
+  className = "",
+}: CommandBlockProps) {
+  return (
+    <div className={`tcer-command-block ${className}`.trim()}>
+      {label && (
+        <span
+          style={{
+            fontSize: 11,
+            color: "var(--fg-muted)",
+            flexShrink: 0,
+            userSelect: "none",
+          }}
+        >
+          {label}
+        </span>
+      )}
+      <Terminal
+        size={13}
+        style={{ color: "var(--fg-muted)", flexShrink: 0 }}
+        aria-hidden="true"
+      />
+      <code
+        className="tcer-mono"
+        title={command}
+        style={{
+          flex: 1,
+          minWidth: 0,
+          overflowX: "auto",
+          whiteSpace: "nowrap",
+          fontSize: 12,
+        }}
+      >
+        {command}
+      </code>
+      <CopyButton
+        text={command}
+        label="复制"
+        copiedLabel={copiedLabel}
+        toastMessage={toastMessage}
+        className="btn btn-xs"
+      />
     </div>
   );
 }

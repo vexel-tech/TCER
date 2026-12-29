@@ -727,12 +727,12 @@ export function RealProjectsView({
 
           <div
             style={{
-              height: 10,
+              height: 7,
               borderRadius: 999,
               overflow: "hidden",
               background: "var(--bg-0)",
-              border: "1px solid var(--border-subtle)",
               display: "flex",
+              gap: 1.5,
             }}
           >
             {nativeBarPct > 0 && (
@@ -759,8 +759,7 @@ export function RealProjectsView({
               <div
                 style={{
                   width: `${dedupeBarPct}%`,
-                  background:
-                    "repeating-linear-gradient(135deg, rgba(245, 158, 11, 0.42), rgba(245, 158, 11, 0.42) 4px, rgba(6, 182, 212, 0.2) 4px, rgba(6, 182, 212, 0.2) 8px)",
+                  background: "rgba(245, 158, 11, 0.72)",
                   transition: "width 0.25s ease",
                 }}
                 title={`已扣除跨源重叠：-$${portfolio.dedupeCost.toFixed(2)} / -${fmtTok(portfolio.dedupeTok)} / -${portfolio.dedupeLoc} 行`}
@@ -928,8 +927,8 @@ export function RealProjectsView({
 
                     <div
                       style={{
-                        height: 12,
-                        borderRadius: 6,
+                        height: 7,
+                        borderRadius: 999,
                         background: "var(--bg-0)",
                         overflow: "hidden",
                         position: "relative",
@@ -940,7 +939,8 @@ export function RealProjectsView({
                           width: `${Math.max(2, barWidthPct)}%`,
                           height: "100%",
                           display: "flex",
-                          borderRadius: 6,
+                          gap: 1,
+                          borderRadius: 999,
                           overflow: "hidden",
                         }}
                       >
@@ -957,10 +957,6 @@ export function RealProjectsView({
                               style={{
                                 width: `${seg.pctWithinBar}%`,
                                 background: seg.info.color,
-                                borderRight:
-                                  si < segments.length - 1
-                                    ? "1px solid rgba(10, 12, 16, 0.7)"
-                                    : undefined,
                               }}
                               title={`${seg.info.badgeLabel}：${segFormatted}（占该项目 ${seg.pctWithinBar.toFixed(1)}%）`}
                             />
@@ -1060,50 +1056,14 @@ export function RealProjectsView({
           }
         />
       ) : (
-        <div className="data-table-wrap">
-          <div
-            style={{
-              padding: "9px 14px",
-              borderBottom: "1px solid var(--border-subtle)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-              flexWrap: "wrap",
-            }}
-          >
-            <span style={{ fontWeight: 600, fontSize: 12.5 }}>
-              跨源工作区明细表（点击列标题或右侧快捷按钮排序）
+        <div className="obs-quiet-table-shell obs-quiet-table">
+          <div className="obs-quiet-table-head">
+            <span style={{ fontWeight: 600, fontSize: 13, color: "var(--fg-primary)" }}>
+              跨源工作区明细表
             </span>
-            <div className="pill-strip">
-              {(
-                [
-                  ["cost", "成本"],
-                  ["tokens", "Token"],
-                  ["net", "净增"],
-                  ["tcer", "TCER"],
-                  ["sessions", "会话数"],
-                ] as [SortField, string][]
-              ).map(([field, label]) => {
-                const active = sortBy === field;
-                return (
-                  <button
-                    key={field}
-                    type="button"
-                    className={`pill-btn ${active ? "pill-btn-active" : ""}`}
-                    onClick={() => toggleSort(field)}
-                  >
-                    <span>{label}</span>
-                    {active &&
-                      (sortDir === "desc" ? (
-                        <ArrowDown size={11} />
-                      ) : (
-                        <ArrowUp size={11} />
-                      ))}
-                  </button>
-                );
-              })}
-            </div>
+            <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
+              点击列标题排序，点击任意项目行展开双平面对账
+            </span>
           </div>
 
           <table className="data-table">
