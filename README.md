@@ -1,7 +1,5 @@
-![Fable 5 Verified](img/Fable-5_Verified.png)
-
 <p align="center">
-  <img src="img/tcer_logo.png" width="200" alt="TCER">
+  <img src="img/tcer_hero_banner.png" width="100%" alt="TCER — Token-to-Code Efficiency Ratio">
 </p>
 
 # TCER v3.1.0
