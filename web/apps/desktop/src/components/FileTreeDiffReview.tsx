@@ -5,10 +5,12 @@ import {
   ArrowUpRight,
   FileCode2,
   Folder,
+  ListTree,
 } from "lucide-react";
 import {
   Badge,
   DiffViewer,
+  Drawer,
   EmptyState,
   Skeleton,
   copyToClipboardToast,
@@ -86,6 +88,7 @@ export function FileTreeDiffReview({
   onSelectFile?: (path: string) => void;
   onJumpToConversationTurn: (zeroBasedTurn: number) => void;
 }) {
+  const [treeOpen, setTreeOpen] = useState(false);
   const [treeSort, setTreeSort] = useState<"churn" | "dir">("churn");
   const [selectedPath, setSelectedPath] = useState<string | null>(
     activeFileHint,
@@ -330,215 +333,222 @@ export function FileTreeDiffReview({
       : [activeNode.revisions[selectedRev]].filter(Boolean)
     : [];
 
-  return (
-    <div className="filetree-review-split" data-testid="filetree-diff-review">
-      {/* Left Column: Hierarchical / Churn-Sorted File Tree */}
-      <aside className="filetree-sidebar">
-        <div
-          style={{
-            padding: "4px 6px 7px",
-            borderBottom: "1px solid var(--border-subtle)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 6,
-          }}
+  const fileTree = (
+    <aside className="filetree-sidebar">
+      <div
+        style={{
+          padding: "4px 6px 7px",
+          borderBottom: "1px solid var(--border-subtle)",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+        }}
+      >
+        <span
+          className="tcer-num"
+          style={{ fontSize: "var(--text-sm)", fontWeight: 550 }}
         >
-          <span
-            className="tcer-num"
-            style={{ fontSize: 11, fontWeight: 650, color: "var(--fg-secondary)" }}
+          变更文件树 ({fileNodes.length})
+        </span>
+        <div className="pill-strip">
+          <button
+            type="button"
+            className={`pill-btn ${treeSort === "churn" ? "active" : ""}`}
+            style={{ fontSize: "var(--text-xs)", padding: "3px 6px" }}
+            onClick={() => setTreeSort("churn")}
+            title="优先排列多次修改与返工热点文件"
           >
-            变更文件树 ({fileNodes.length})
-          </span>
-          <div className="pill-strip">
-            <button
-              type="button"
-              className={`pill-btn ${treeSort === "churn" ? "active" : ""}`}
-              style={{ fontSize: 10.5, padding: "1.5px 6px" }}
-              onClick={() => setTreeSort("churn")}
-              title="优先排列多次修改与返工热点文件"
-            >
-              按返工
-            </button>
-            <button
-              type="button"
-              className={`pill-btn ${treeSort === "dir" ? "active" : ""}`}
-              style={{ fontSize: 10.5, padding: "1.5px 6px" }}
-              onClick={() => setTreeSort("dir")}
-              title="按目录层级结构分组审阅"
-            >
-              按目录
-            </button>
-          </div>
+            按返工
+          </button>
+          <button
+            type="button"
+            className={`pill-btn ${treeSort === "dir" ? "active" : ""}`}
+            style={{ fontSize: "var(--text-xs)", padding: "3px 6px" }}
+            onClick={() => setTreeSort("dir")}
+            title="按目录层级结构分组审阅"
+          >
+            按目录
+          </button>
         </div>
+      </div>
 
-        {groupedByDir.map((grp) => (
-          <React.Fragment key={grp.dir}>
-            <div className="filetree-dir-header" title={grp.dir}>
-              {treeSort === "dir" && (
-                <Folder
-                  size={10.5}
+      {groupedByDir.map((grp) => (
+        <React.Fragment key={grp.dir}>
+          <div className="filetree-dir-header" title={grp.dir}>
+            {treeSort === "dir" && (
+              <Folder
+                size={10.5}
+                style={{
+                  display: "inline",
+                  verticalAlign: "middle",
+                  marginRight: 4,
+                }}
+              />
+            )}
+            {grp.dir === "." ? "工作区根目录" : grp.dir}
+          </div>
+
+          {grp.items.map((node) => {
+            const isAct = activeNode?.fullPath === node.fullPath;
+            return (
+              <button
+                key={node.fullPath}
+                type="button"
+                className={`filetree-node ${isAct ? "active" : ""}`}
+                title={`${node.displayPath}\n共 ${node.revisions.length} 次编辑 (+${node.totalAdded} / -${node.totalRemoved})\n右键查看更多操作`}
+                onClick={() => {
+                  setTreeOpen(false);
+                  setSelectedPath(node.fullPath);
+                  onSelectFile?.(node.fullPath);
+                  setSelectedRev(node.revisions.length >= 2 ? 0 : "all");
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const firstTurn = node.revisions[0]?.turnIdx ?? 0;
+                  const lastTurn =
+                    node.revisions[node.revisions.length - 1]?.turnIdx ?? 0;
+                  openContextMenu(
+                    e.clientX,
+                    e.clientY,
+                    [
+                      {
+                        id: "jump-first",
+                        label: `跳转首次修改对话 (U${firstTurn + 1})`,
+                        tone: "accent",
+                        onSelect: () => onJumpToConversationTurn(firstTurn),
+                      },
+                      ...(node.revisions.length > 1
+                        ? [
+                            {
+                              id: "jump-last",
+                              label: `跳转末次修改对话 (U${lastTurn + 1})`,
+                              onSelect: () =>
+                                onJumpToConversationTurn(lastTurn),
+                            },
+                          ]
+                        : []),
+                      { kind: "divider", id: "div-ft-1" },
+                      {
+                        id: "copy-rel",
+                        label: "复制相对文件路径",
+                        onSelect: () =>
+                          copyToClipboardToast(
+                            node.displayPath,
+                            "已复制文件路径",
+                          ),
+                      },
+                      {
+                        id: "copy-abs",
+                        label: "复制完整路径",
+                        onSelect: () =>
+                          copyToClipboardToast(
+                            node.fullPath,
+                            "已复制完整路径",
+                          ),
+                      },
+                    ],
+                    node.baseName,
+                  );
+                }}
+              >
+                <div
                   style={{
-                    display: "inline",
-                    verticalAlign: "middle",
-                    marginRight: 4,
-                  }}
-                />
-              )}
-              {grp.dir === "." ? "工作区根目录" : grp.dir}
-            </div>
-
-            {grp.items.map((node) => {
-              const isAct = activeNode?.fullPath === node.fullPath;
-              return (
-                <button
-                  key={node.fullPath}
-                  type="button"
-                  className={`filetree-node ${isAct ? "active" : ""}`}
-                  title={`${node.displayPath}\n共 ${node.revisions.length} 次编辑 (+${node.totalAdded} / -${node.totalRemoved})\n右键查看更多操作`}
-                  onClick={() => {
-                    setSelectedPath(node.fullPath);
-                    onSelectFile?.(node.fullPath);
-                    setSelectedRev(node.revisions.length >= 2 ? 0 : "all");
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const firstTurn = node.revisions[0]?.turnIdx ?? 0;
-                    const lastTurn =
-                      node.revisions[node.revisions.length - 1]?.turnIdx ?? 0;
-                    openContextMenu(
-                      e.clientX,
-                      e.clientY,
-                      [
-                        {
-                          id: "jump-first",
-                          label: `跳转首次修改对话 (U${firstTurn + 1})`,
-                          tone: "accent",
-                          onSelect: () => onJumpToConversationTurn(firstTurn),
-                        },
-                        ...(node.revisions.length > 1
-                          ? [
-                              {
-                                id: "jump-last",
-                                label: `跳转末次修改对话 (U${lastTurn + 1})`,
-                                onSelect: () =>
-                                  onJumpToConversationTurn(lastTurn),
-                              },
-                            ]
-                          : []),
-                        { kind: "divider", id: "div-ft-1" },
-                        {
-                          id: "copy-rel",
-                          label: "复制相对文件路径",
-                          onSelect: () =>
-                            copyToClipboardToast(
-                              node.displayPath,
-                              "已复制文件路径",
-                            ),
-                        },
-                        {
-                          id: "copy-abs",
-                          label: "复制完整路径",
-                          onSelect: () =>
-                            copyToClipboardToast(
-                              node.fullPath,
-                              "已复制完整路径",
-                            ),
-                        },
-                      ],
-                      node.baseName,
-                    );
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    minWidth: 0,
+                    overflow: "hidden",
                   }}
                 >
-                  <div
+                  <FileCode2
+                    size={13}
                     style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      minWidth: 0,
-                      overflow: "hidden",
+                      color: node.isReworked ? "#f59e0b" : "#38bdf8",
+                      flexShrink: 0,
                     }}
-                  >
-                    <FileCode2
-                      size={13}
+                  />
+                  <div style={{ minWidth: 0, overflow: "hidden" }}>
+                    <div
+                      className="tcer-mono"
                       style={{
-                        color: node.isReworked ? "#f59e0b" : "#38bdf8",
-                        flexShrink: 0,
+                        fontSize: 11.5,
+                        fontWeight: isAct ? 650 : 500,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
                       }}
-                    />
-                    <div style={{ minWidth: 0, overflow: "hidden" }}>
+                    >
+                      {node.baseName}
+                    </div>
+                    {treeSort === "churn" && node.dirGroup !== "." && (
                       <div
                         className="tcer-mono"
                         style={{
-                          fontSize: 11.5,
-                          fontWeight: isAct ? 650 : 500,
+                          fontSize: 10,
+                          color: "var(--fg-muted)",
                           overflow: "hidden",
                           textOverflow: "ellipsis",
                           whiteSpace: "nowrap",
                         }}
                       >
-                        {node.baseName}
+                        {node.dirGroup}
                       </div>
-                      {treeSort === "churn" && node.dirGroup !== "." && (
-                        <div
-                          className="tcer-mono"
-                          style={{
-                            fontSize: 10,
-                            color: "var(--fg-muted)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {node.dirGroup}
-                        </div>
-                      )}
-                    </div>
+                    )}
                   </div>
+                </div>
 
-                  <div
-                    className="tcer-num"
+                <div
+                  className="tcer-num"
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    flexShrink: 0,
+                    fontSize: 10.5,
+                  }}
+                >
+                  <span style={{ color: "#86efac" }}>+{node.totalAdded}</span>
+                  {node.totalRemoved > 0 && (
+                    <span style={{ color: "#fca5a5" }}>
+                      -{node.totalRemoved}
+                    </span>
+                  )}
+                  <span
                     style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
-                      flexShrink: 0,
-                      fontSize: 10.5,
+                      padding: "0 5px",
+                      borderRadius: 999,
+                      fontWeight: 650,
+                      fontSize: 10,
+                      background: node.isReworked
+                        ? "rgba(245, 158, 11, 0.22)"
+                        : "rgba(255, 255, 255, 0.08)",
+                      color: node.isReworked
+                        ? "#fcd34d"
+                        : "var(--fg-secondary)",
                     }}
                   >
-                    <span style={{ color: "#86efac" }}>+{node.totalAdded}</span>
-                    {node.totalRemoved > 0 && (
-                      <span style={{ color: "#fca5a5" }}>
-                        -{node.totalRemoved}
-                      </span>
-                    )}
-                    <span
-                      style={{
-                        padding: "0 5px",
-                        borderRadius: 999,
-                        fontWeight: 650,
-                        fontSize: 10,
-                        background: node.isReworked
-                          ? "rgba(245, 158, 11, 0.22)"
-                          : "rgba(255, 255, 255, 0.08)",
-                        color: node.isReworked
-                          ? "#fcd34d"
-                          : "var(--fg-secondary)",
-                      }}
-                    >
-                      {node.isReworked
-                        ? `返工 ${node.revisions.length}`
-                        : `${node.revisions.length}改`}
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
-          </React.Fragment>
-        ))}
-      </aside>
+                    {node.isReworked
+                      ? `返工 ${node.revisions.length}`
+                      : `${node.revisions.length}改`}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </React.Fragment>
+      ))}
+    </aside>
+  );
 
+  return (
+    <div className="filetree-review-split" data-testid="filetree-diff-review">
+      {treeOpen ? (
+        <Drawer open title="选择变更文件" className="filetree-drawer" onClose={() => setTreeOpen(false)}>
+          {fileTree}
+        </Drawer>
+      ) : fileTree}
       {/* Right Column: Revision Scrubber + Chronological Patch Inspector */}
       <div className="filetree-stage">
         {activeNode && (
@@ -553,14 +563,18 @@ export function FileTreeDiffReview({
                   flexWrap: "wrap",
                 }}
               >
-                <span
-                  className="tcer-mono"
-                  style={{
-                    fontSize: 12.5,
-                    fontWeight: 650,
-                    color: "var(--fg-white)",
-                  }}
+                <button
+                  type="button"
+                  className="icon-btn filetree-toggle"
+                  title="变更文件树"
+                  aria-label="变更文件树"
+                  aria-haspopup="dialog"
+                  aria-expanded={treeOpen}
+                  onClick={() => setTreeOpen(true)}
                 >
+                  <ListTree size={16} />
+                </button>
+                <span className="tcer-mono filetree-path" title={activeNode.displayPath}>
                   {activeNode.displayPath}
                 </span>
                 <span className="tcer-num" style={{ fontSize: 11.5 }}>

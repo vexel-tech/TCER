@@ -61,7 +61,8 @@ JSONL 格式，每行一个 JSON 对象。实测（cc 2.1.x）顶层 `type` 全�
 | `api_error` | `error.status`(429=限流), `retryAttempt` | ✅ 429 → 限流命中 |
 | `compact_boundary` | `compactMetadata.{trigger,preTokens}` | ✅ 压缩次数 |
 | cost-state 行 | `totalCostUSD`（自报会话累计成本，含子代理；取会话内最大值，勿取末条、勿求和；`hasUnknownModelCost=true` 或 0 时留空） | ✅ → `reported_cost_usd` / `cost_vs_reported` |
-| `stop_hook_summary` / `model_refusal_fallback` / `away_summary` / `local_command` / `informational` | hook 耗时/模型降级/… | ❌ 未解析 |
+| `system.local_command` | 仅主会话的斜杠命令输入，按非空 UUID 去重。命令名可作备用标题，参数、输出和注入信息不作标题 | ✅ 计入斜杠命令，不计入提问或模型请求 |
+| `model_refusal_fallback` / `away_summary` / `informational` | 模型降级、离开摘要等 | ❌ 未解析 |
 
 ### 工具结果行的 `toolUseResult`（user 行的顶层兄弟字段）
 
@@ -378,7 +379,8 @@ T3 Code 是元编排器（驱动 `acpRegistry_devin`/`antigravity`/`claudeAgent`
 ### 原 #17 深度信号解析
 
 - Claude `type:"system"` 子类型：`turn_duration.durationMs`（**整轮墙钟**耗时→回填 `turn_stats`；含该轮多次 API 补全 + 工具执行 + 用户等待，`messageCount` 可达 400+，**非单次生成耗时**，故不用于 `output_tps` 输出吞吐——Claude 该指标显示「不适用」）、`api_error`（429→限流命中）、`compact_boundary`（压缩）；`usage.server_tool_use`（网页搜索/抓取）；行级 `version/gitBranch/effort/permissionMode` → SessionMeta。
-  - **cost-state 行（2.1.3xx）**：`totalCostUSD` 是 Claude 自报的会话**累计**成本（含子代理开销）——取会话内最大值（实测有非单调样本，勿取末条、勿求和），只读主会话文件，最后一条 `hasUnknownModelCost=true` 或值为 0 时留 None → `reported_cost_usd` → `cost_vs_reported`（本机实测价表÷自报中位 1.00）。新顶层 type（`api-request*`/`atis-latch`/`last-prompt`/`permission-mode`/`ai-title`/`agent-name`/`file-history-*`/`fork-context-ref`）与 system 子类型（`away_summary`/`scheduled_task_fire`/`local_command`/`informational`/`model_refusal_fallback`）当前忽略。改支持范围后同步 `metric_defs._SOURCE_SUPPORT`。
+  - **纯本地命令会话**：没有助手时间戳、助手请求和用户提问时，使用主会话中斜杠命令的首末时间。用户消息与 `system.local_command` 共用非空 UUID 去重，重复记录不延长会话，备用标题只保留命令名。如果 `cost-state` 的 `startTime` 与 `totalDuration`（毫秒）覆盖这些命令，按该完整会话区间参与日期筛选，跨午夜时两天都可查到。文件修改时间不参与会话计量。原有模型会话的时间口径保持不变。
+  - **cost-state 行（2.1.3xx）**：`totalCostUSD` 是 Claude 自报的会话**累计**成本（含子代理开销）——取会话内最大值（实测有非单调样本，勿取末条、勿求和），只读主会话文件，最后一条 `hasUnknownModelCost=true` 或值为 0 时留 None → `reported_cost_usd` → `cost_vs_reported`（本机实测价表÷自报中位 1.00）。新顶层 type（`api-request*`/`atis-latch`/`last-prompt`/`permission-mode`/`ai-title`/`agent-name`/`file-history-*`/`fork-context-ref`）与 system 子类型（`away_summary`/`scheduled_task_fire`/`informational`/`model_refusal_fallback`）当前忽略。改支持范围后同步 `metric_defs._SOURCE_SUPPORT`。
 
 <a id="turn-stats"></a>
 ### 原 #18 逐回合时间线

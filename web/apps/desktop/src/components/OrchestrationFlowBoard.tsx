@@ -725,15 +725,8 @@ export function OrchestrationFlowBoard({
   }, [ledger]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Orchestration Control-Plane Header Card (calm obsidian surface) */}
-      <div
-        className="card"
-        style={{
-          background: "var(--surface-raised)",
-          borderColor: "var(--border-default)",
-        }}
-      >
+    <div className="report-page flow-page">
+      <div className="page-controls">
         <div
           style={{
             display: "flex",
@@ -767,9 +760,10 @@ export function OrchestrationFlowBoard({
                     fontSize: 12,
                     color: "var(--fg-secondary)",
                     marginLeft: 2,
+                    flexWrap: "wrap",
                   }}
                 >
-                  <span>执行器链路：</span>
+                  <span>执行器</span>
                   {normalizedChain.map((drv, idx) => (
                     <React.Fragment key={`${drv.sourceKey}-${idx}`}>
                       {idx > 0 && (
@@ -788,7 +782,7 @@ export function OrchestrationFlowBoard({
                           background: "rgba(255, 255, 255, 0.06)",
                           color: "var(--fg-primary)",
                           fontWeight: 550,
-                          fontSize: 11.5,
+                          fontSize: "var(--text-xs)",
                         }}
                       >
                         <SourceIcon
@@ -836,7 +830,7 @@ export function OrchestrationFlowBoard({
             {unattributedTokens > 0 && (
               <Badge
                 tone="warn"
-                title="未标明具体模型的 Token 单独统计，绝不套用默认单价"
+                title="缺少模型信息的 Token 单独统计，不计入模型费用"
               >
                 未归因 Token {fmtTok(unattributedTokens)}
               </Badge>
@@ -860,10 +854,10 @@ export function OrchestrationFlowBoard({
           sub={`输入 ${fmtTok(rep.usage.unattributed_input_tokens)} / 输出 ${fmtTok(
             rep.usage.unattributed_output_tokens,
           )}`}
-          tip="T3 未指明具体模型的 otherUsage 单独建账，绝不编入模型单价"
+          tip="T3 未注明模型的用量单独统计，不计入模型费用"
         />
         <KpiCard
-          label="双端吻合重叠"
+          label="已确认重叠 Token"
           value={ledger ? fmtTok(ledger.duplicate_t3) : "0"}
           sub={
             recons.length > 0
@@ -874,7 +868,7 @@ export function OrchestrationFlowBoard({
         <KpiCard
           label="分歧保留 Token"
           value={ledger ? fmtTok(ledger.conflict) : "0"}
-          sub="数值不一致时保留双方原始记录，绝不盲扣"
+          sub="数值不一致时保留双方记录"
         />
       </div>
 
@@ -894,17 +888,17 @@ export function OrchestrationFlowBoard({
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Layers size={14} style={{ color: "#22d3ee" }} />
               <h3 className="card-title" style={{ margin: 0 }}>
-                跨平面 Token 对账账本
+                跨源 Token 对账
               </h3>
               <span
-                style={{ fontSize: 11.5, color: "var(--fg-muted)" }}
+                style={{ fontSize: "var(--text-xs)", color: "var(--fg-muted)" }}
               >
                 编排平面与本地原生执行器四分位核对分布
               </span>
             </div>
             <span
               className="tcer-num"
-              style={{ fontSize: 11.5, color: "var(--fg-secondary)" }}
+              style={{ fontSize: "var(--text-xs)", color: "var(--fg-secondary)" }}
             >
               对账总量 {fmtTok(ledgerSegments.total)} tok
             </span>
@@ -955,7 +949,7 @@ export function OrchestrationFlowBoard({
                   padding: "6px 10px",
                   borderRadius: 6,
                   background: "rgba(255, 255, 255, 0.025)",
-                  fontSize: 11.5,
+                  fontSize: "var(--text-xs)",
                 }}
               >
                 <span
@@ -981,7 +975,7 @@ export function OrchestrationFlowBoard({
                   <strong style={{ color: "var(--fg-primary)" }}>
                     {fmtTok(seg.tokens)}
                   </strong>{" "}
-                  <span style={{ color: "var(--fg-muted)", fontSize: 10.5 }}>
+                  <span style={{ color: "var(--fg-muted)", fontSize: "var(--text-xs)" }}>
                     ({seg.pct.toFixed(0)}%)
                   </span>
                 </span>
@@ -1005,13 +999,13 @@ export function OrchestrationFlowBoard({
               marginBottom: 10,
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <div className="page-actions">
               <GitBranch size={15} style={{ color: "#22d3ee" }} />
               <h3 className="card-title" style={{ margin: 0 }}>
-                项目编排工作流矩阵 ({project.sessions.length})
+                编排工作流 ({project.sessions.length})
               </h3>
-              <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
-                点击任意根工作流即刻展开多执行器调用树与时序瀑布
+              <span style={{ fontSize: "var(--text-xs)", color: "var(--fg-muted)" }}>
+                选择工作流查看执行树和时间线
               </span>
             </div>
 
@@ -1042,7 +1036,7 @@ export function OrchestrationFlowBoard({
               description="请确认当前时间筛选范围或切换其他编排项目。"
             />
           ) : (
-            <div className="data-table-wrap">
+            <div className="data-table-wrap flow-matrix">
               <table className="data-table">
                 <thead>
                   <tr>
@@ -1090,7 +1084,7 @@ export function OrchestrationFlowBoard({
                               display: "flex",
                               alignItems: "center",
                               gap: 8,
-                              fontSize: 11,
+                              fontSize: "var(--text-xs)",
                               color: "var(--fg-muted)",
                               marginTop: 2,
                             }}
@@ -1134,14 +1128,11 @@ export function OrchestrationFlowBoard({
                               gap: 3,
                             }}
                           >
-                            <MeteringBadge
-                              badge={row.env.metering_badge}
-                              compact
-                            />
+                            <MeteringBadge badge={row.env.metering_badge} />
                             {row.unattrTok > 0 && (
                               <span
                                 className="tcer-num"
-                                style={{ fontSize: 10.5, color: "#fcd34d" }}
+                                style={{ fontSize: "var(--text-xs)", color: "#fcd34d" }}
                               >
                                 未归因 {fmtTok(row.unattrTok)}
                               </span>
@@ -1178,7 +1169,7 @@ export function OrchestrationFlowBoard({
                                     padding: "2px 6px",
                                     borderRadius: 5,
                                     background: "rgba(255, 255, 255, 0.045)",
-                                    fontSize: 11,
+                                    fontSize: "var(--text-xs)",
                                   }}
                                 >
                                   <SourceIcon
@@ -1194,14 +1185,14 @@ export function OrchestrationFlowBoard({
                           </div>
                         </td>
 
-                        <td className="num tcer-num">
+                        <td data-label="委派规模" className="num tcer-num">
                           <span style={{ fontWeight: 600 }}>
                             {row.unitCount} 单元
                           </span>
                           {row.maxDepth > 0 && (
                             <div
                               style={{
-                                fontSize: 10.5,
+                                fontSize: "var(--text-xs)",
                                 color: "var(--fg-muted)",
                               }}
                             >
@@ -1210,7 +1201,7 @@ export function OrchestrationFlowBoard({
                           )}
                         </td>
 
-                        <td className="num tcer-num" style={{ minWidth: 132 }}>
+                        <td data-label="成本与用量" className="num tcer-num" style={{ minWidth: 132 }}>
                           <div
                             style={{
                               color:
@@ -1224,7 +1215,7 @@ export function OrchestrationFlowBoard({
                           </div>
                           <div
                             style={{
-                              fontSize: 11,
+                              fontSize: "var(--text-xs)",
                               color: "var(--fg-secondary)",
                             }}
                           >
@@ -1252,7 +1243,7 @@ export function OrchestrationFlowBoard({
                           )}
                         </td>
 
-                        <td className="num tcer-num">
+                        <td data-label="代码净增" className="num tcer-num">
                           <div
                             style={{
                               fontWeight: 600,
@@ -1265,7 +1256,7 @@ export function OrchestrationFlowBoard({
                             {netLinesText(row.env)}
                           </div>
                           {(row.added > 0 || row.deleted > 0) && (
-                            <div style={{ fontSize: 10.5 }}>
+                            <div style={{ fontSize: "var(--text-xs)" }}>
                               <span style={{ color: "#86efac" }}>
                                 +{row.added}
                               </span>{" "}
@@ -1337,13 +1328,13 @@ export function OrchestrationFlowBoard({
                 </button>
               )}
               <h3 className="card-title" style={{ margin: 0 }}>
-                多智能体执行拓扑与时序瀑布
+                执行树与时间线
               </h3>
               {waterfallStats.wallSpanMs > 0 && (
                 <Badge tone="neutral">
                   <Clock size={11} />
                   <span className="tcer-num">
-                    总墙钟 {fmtHumanDuration(waterfallStats.wallSpanMs)}
+                    总耗时 {fmtHumanDuration(waterfallStats.wallSpanMs)}
                   </span>
                 </Badge>
               )}
@@ -1370,7 +1361,7 @@ export function OrchestrationFlowBoard({
               {resolveNote && (
                 <span
                   style={{
-                    fontSize: 11.5,
+                    fontSize: "var(--text-xs)",
                     color: "#fcd34d",
                     display: "inline-flex",
                     alignItems: "center",
@@ -1559,6 +1550,7 @@ export function OrchestrationFlowBoard({
 
                     {/* Node Card */}
                     <div
+                      className="flow-node"
                       style={{
                         flex: 1,
                         minWidth: 0,
@@ -1575,7 +1567,6 @@ export function OrchestrationFlowBoard({
                             ? "1px solid rgba(239, 68, 68, 0.28)"
                             : "1px solid var(--border-subtle)",
                         display: "grid",
-                        gridTemplateColumns: "minmax(260px, 1.45fr) minmax(220px, 1fr)",
                         alignItems: "center",
                         gap: 14,
                       }}
@@ -1609,7 +1600,7 @@ export function OrchestrationFlowBoard({
                               padding: "2px 7px",
                               borderRadius: 5,
                               background: "rgba(255, 255, 255, 0.05)",
-                              fontSize: 11.5,
+                              fontSize: "var(--text-xs)",
                               fontWeight: 550,
                             }}
                             title={`执行驱动: ${normDrv.label} (${u.driver || u.provider_key || "t3"})`}
@@ -1645,7 +1636,7 @@ export function OrchestrationFlowBoard({
                                 padding: "1px 7px",
                                 borderRadius: 999,
                                 background: "rgba(255, 255, 255, 0.045)",
-                                fontSize: 11,
+                                fontSize: "var(--text-xs)",
                                 color: "var(--fg-secondary)",
                               }}
                               title={u.model}
@@ -1661,7 +1652,7 @@ export function OrchestrationFlowBoard({
                         <div
                           className="tcer-num"
                           style={{
-                            fontSize: 11.5,
+                            fontSize: "var(--text-xs)",
                             color: "var(--fg-muted)",
                             display: "flex",
                             alignItems: "center",
@@ -1709,7 +1700,7 @@ export function OrchestrationFlowBoard({
                               style={{
                                 padding: "1px 8px",
                                 height: 21,
-                                fontSize: 11,
+                                fontSize: "var(--text-xs)",
                                 gap: 4,
                                 borderColor: "rgba(59, 130, 246, 0.38)",
                                 background: "rgba(59, 130, 246, 0.12)",
@@ -1765,7 +1756,7 @@ export function OrchestrationFlowBoard({
                         >
                           <span
                             style={{
-                              fontSize: 11,
+                              fontSize: "var(--text-xs)",
                               color: "var(--fg-muted)",
                             }}
                           >
@@ -1980,7 +1971,7 @@ export function OrchestrationFlowBoard({
                         label={normSrc.label}
                       />
                     </td>
-                    <td className="tcer-mono" style={{ fontSize: 11.5 }}>
+                    <td className="tcer-mono" style={{ fontSize: "var(--text-xs)" }}>
                       {r.native_id}
                     </td>
                     <td>
@@ -2082,7 +2073,7 @@ export function OrchestrationFlowBoard({
                 <div
                   className="tcer-mono"
                   style={{
-                    fontSize: 11.5,
+                    fontSize: "var(--text-xs)",
                     color: "var(--fg-secondary)",
                     wordBreak: "break-all",
                   }}

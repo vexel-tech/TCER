@@ -201,7 +201,7 @@ export function CommandPalette({
     for (const c of cmdSlice) {
       list.push({
         kind: "cmd",
-        section: "快捷命令与视图导航",
+        section: "快捷命令",
         id: `cmd:${c.id}`,
         cmd: c,
       });
@@ -211,7 +211,7 @@ export function CommandPalette({
       for (const ws of globalRes.workspaces) {
         list.push({
           kind: "ws",
-          section: hasQuery ? "跨源工作区命中" : "最近活跃工作区",
+          section: hasQuery ? "工作区" : "最近活跃工作区",
           id: `ws:${ws.plane}:${ws.workspace_key}`,
           ws,
         });
@@ -219,7 +219,7 @@ export function CommandPalette({
       for (const s of globalRes.sessions) {
         list.push({
           kind: "sess",
-          section: hasQuery ? "跨工作区会话与提问命中" : "最近跨源会话",
+          section: hasQuery ? "会话与提问" : "最近跨源会话",
           id: `sess:${s.source}:${s.path}:${s.session_id ?? s.title}`,
           sess: s,
         });
@@ -227,7 +227,7 @@ export function CommandPalette({
       for (const f of globalRes.files) {
         list.push({
           kind: "file",
-          section: "代码变更与触达文件直达",
+          section: "变更文件",
           id: `file:${f.source}:${f.session_path}:${f.session_id ?? ""}:${f.file_path}:${f.turn_index}`,
           file: f,
         });
@@ -409,32 +409,16 @@ export function CommandPalette({
             border: 0,
           }}
         >
-          跨源全局命令面板与实时检索
+          全局搜索与命令
         </span>
         {/* Top Spotlight Input Bar */}
-        <div
-          style={{
-            padding: "11px 15px",
-            borderBottom: "1px solid var(--border-subtle)",
-            background: "var(--bg-3)",
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-          }}
-        >
-          <Search size={15} style={{ color: "var(--fg-muted)", flexShrink: 0 }} />
+        <div className="cmdk-search">
+          <Search size={17} aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
-            className="input"
-            aria-label="跨全部工作区搜索项目、会话标题、用户提问、变更文件路径或快捷命令"
-            style={{
-              flex: 1,
-              fontSize: 13.5,
-              padding: "6px 10px",
-              background: "var(--bg-1)",
-            }}
-            placeholder="跨全部工作区搜索项目、会话标题、用户提问、变更文件路径或快捷命令…"
+            aria-label="搜索项目、会话、提问、变更文件或命令"
+            placeholder="搜索项目、会话、提问、变更文件或命令…"
             value={query}
             onChange={(e) => {
               setGlobalRes(null);
@@ -472,7 +456,7 @@ export function CommandPalette({
                 }}
               >
                 {searching
-                  ? "正在跨源检索本地遥测索引…"
+                  ? "正在搜索本地记录…"
                   : "无匹配命令、工作区、会话或变更文件"}
               </div>
             ) : (
@@ -1323,7 +1307,7 @@ export function CommandPalette({
           </div>
           <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
             <Keycap>Ctrl+K</Keycap>
-            <span>跨源双栏瞬时检索</span>
+            <span>全局搜索</span>
           </span>
         </div>
       </div>

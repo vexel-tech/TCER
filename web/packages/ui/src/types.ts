@@ -616,6 +616,7 @@ export interface ReportEnvelopeDto {
   insights: Insight[];
   metering_badge: MeteringBadgeDto;
   economics?: EconomicsSummaryDto;
+  tool_profile?: ToolProfile;
   forensics?: SessionForensicsDto | null;
   subagent_breakdown?: SubagentBreakdownDto | null;
   t3_origin?: T3OriginLinkDto | null;

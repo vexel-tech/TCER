@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -17,7 +17,6 @@ import {
   Modal,
   WaddingtonPhasePortrait,
   type AnalyzedProjectDto,
-  type MetricSchemaBundle,
   type ReportEnvelopeDto,
 } from "@tcer/ui";
 import {
@@ -27,25 +26,6 @@ import {
   type PreparedOutboundRequestDto,
   type TypesafeUsageStats,
 } from "../ipc";
-
-function reportKindLabel(k: string): string {
-  switch (k) {
-    case "dynamics":
-      return "收敛轨迹分析";
-    case "convergence":
-      return "会话收敛诊断";
-    case "jev_cascade":
-      return "Jev 双阶段复核";
-    case "weekly":
-      return "周报润色";
-    case "ambiguity":
-      return "术语歧义检测";
-    case "lookup":
-      return "反向查词";
-    default:
-      return /[\u4e00-\u9fff]/.test(k) ? k : "语义收敛报告";
-  }
-}
 
 function singularityKindLabel(raw: string): string {
   switch ((raw || "").toLowerCase()) {
@@ -76,21 +56,6 @@ function singularityKindLabel(raw: string): string {
   }
 }
 
-function fmtSavedTime(raw: unknown): string {
-  if (!raw) return "-";
-  if (typeof raw === "string") {
-    const parsed = Date.parse(raw);
-    if (!Number.isNaN(parsed)) {
-      return new Date(parsed).toLocaleString("zh-CN");
-    }
-    return raw;
-  }
-  const n = Number(raw);
-  if (Number.isNaN(n) || n <= 0) return "-";
-  const ms = n > 1e11 ? n : n * 1000;
-  return new Date(ms).toLocaleString("zh-CN");
-}
-
 function splitFilePath(fullPath: string): { file: string; dir: string | null } {
   const norm = (fullPath || "").replace(/\\/g, "/");
   const idx = norm.lastIndexOf("/");
@@ -101,7 +66,7 @@ function splitFilePath(fullPath: string): { file: string; dir: string | null } {
   };
 }
 
-export function InsightsPanel({
+export function ToolActivitySection({
   project,
   activeEnvelope,
   isAggregate,
@@ -109,9 +74,6 @@ export function InsightsPanel({
   project: AnalyzedProjectDto;
   activeEnvelope: ReportEnvelopeDto;
   isAggregate: boolean;
-  schema?: MetricSchemaBundle;
-  onSelectSession?: (sessionIdx: number, openTranscript?: boolean) => void;
-  onDrillDownSessions?: (sessionIndices: number[], label: string) => void;
 }) {
   const toolRows = useMemo(() => {
     const calls = activeEnvelope.report.usage.tool_calls || {};
@@ -188,7 +150,7 @@ export function InsightsPanel({
         activeEnvelope.report.high_churn_file_count || 0,
       );
 
-  const tp = project.tool_profile;
+  const tp = isAggregate ? project.tool_profile : activeEnvelope.tool_profile;
   const hasExtensions =
     (tp?.skills?.length ?? 0) > 0 ||
     (tp?.agents?.length ?? 0) > 0 ||
@@ -200,7 +162,8 @@ export function InsightsPanel({
       : "-";
 
   return (
-    <div className="t3-tools-stage">
+    <section className="t3-tools-stage" aria-label="工具与文件">
+      <h3 className="card-title">工具与文件</h3>
       {/* Quiet Borderless Empirical KPI Strip */}
       <div className="obs-kpi-strip">
         <div className="obs-kpi-tile">
@@ -212,7 +175,6 @@ export function InsightsPanel({
           </div>
           <div className="obs-kpi-foot">
             <span className="tcer-num">{toolRows.length} 种工具</span>
-            <span>{isAggregate ? "项目汇总" : "当前会话"}</span>
           </div>
         </div>
 
@@ -240,13 +202,12 @@ export function InsightsPanel({
           </div>
           <div className="obs-kpi-foot">
             <span className="tcer-num">高返工 {editedHighChurnCount} 个</span>
-            <span>{isAggregate ? "项目汇总" : "当前会话"}</span>
           </div>
         </div>
 
         <div className="obs-kpi-tile">
           <div className="obs-kpi-head">
-            <span className="obs-kpi-label">扩展调用</span>
+            <span className="obs-kpi-label">扩展种类</span>
           </div>
           <div className="obs-kpi-val metric-basic tcer-num">
             {(
@@ -768,7 +729,7 @@ export function InsightsPanel({
       </div>
 
       {/* Skills / Subagents / MCP Extension Usage */}
-      {hasExtensions && (
+      {hasExtensions && tp && (
         <div className="obs-quiet-table-shell">
           <div className="obs-quiet-table-head">
             <span
@@ -840,7 +801,7 @@ export function InsightsPanel({
           </div>
         </div>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -871,7 +832,8 @@ export function OutboundConfirmModal({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setPrepared(null);
     if (!open || !task) return;
     let cancelled = false;
     setLoadingPrep(true);
@@ -905,12 +867,13 @@ export function OutboundConfirmModal({
   };
 
   const handleConfirmSend = async () => {
+    if (sending || loadingPrep || !prepared?.payload_sha256 || prepared.warnings.length) return;
     setSending(true);
     setError(null);
     try {
       const res = await desktopApi.executeConfirmedLlm({
         confirmed: true,
-        expectedSha256: prepared?.payload_sha256 ?? null,
+        expectedSha256: prepared.payload_sha256,
         task,
         sessionIndex,
         scopesOverride: scopes,
@@ -930,12 +893,13 @@ export function OutboundConfirmModal({
     <Modal
       open={open}
       large
-      title="外发网络请求审查与确认（离线隐私门禁）"
+      title="确认外发内容"
+      className="outbound-review"
       onClose={onClose}
       footer={
         <>
           <button type="button" className="btn" onClick={onClose}>
-            取消（保持零联网）
+            取消
           </button>
           <button
             type="button"
@@ -943,28 +907,21 @@ export function OutboundConfirmModal({
             disabled={
               sending ||
               loadingPrep ||
-              !prepared ||
+              !prepared?.payload_sha256 ||
               prepared.warnings.length > 0
             }
             onClick={handleConfirmSend}
           >
             {sending
               ? "正在请求远端模型…"
-              : "我已核验外发载荷，确认发送"}
+              : "我已核对内容，确认发送"}
           </button>
         </>
       }
     >
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div
-          className="card"
-          style={{
-            background: "rgba(59, 130, 246, 0.08)",
-            borderColor: "rgba(59, 130, 246, 0.3)",
-            fontSize: 12,
-          }}
-        >
-          TCER 默认纯离线运行。本次操作将向您自行配置的外部模型接口发送以下明文数据，请逐项核对目标地址、出境字段范围与完整载荷后再确认。
+        <div className="outbound-note">
+          确认后，TCER 会将下方明文发送到你配置的模型接口。请核对目标地址、发送范围和完整内容。
         </div>
 
         {(task === "convergence" ||
@@ -979,9 +936,9 @@ export function OutboundConfirmModal({
               flexWrap: "wrap",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-              <span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-                允许出境范围：
+            <div className="page-actions">
+              <span className="page-caption">
+                发送范围
               </span>
               {[
                 ["metrics", "指标与时序摘要"],
@@ -994,12 +951,13 @@ export function OutboundConfirmModal({
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 5,
-                    fontSize: 12.5,
+                    fontSize: "var(--text-sm)",
                     cursor: "pointer",
                   }}
                 >
                   <input
                     type="checkbox"
+                    disabled={sending}
                     checked={scopes.includes(k)}
                     onChange={() => toggleScope(k)}
                   />
@@ -1010,6 +968,8 @@ export function OutboundConfirmModal({
 
             <select
               className="select"
+              disabled={sending}
+              aria-label="采样密度"
               value={detail}
               onChange={(e) => setDetail(e.target.value)}
             >
@@ -1083,8 +1043,12 @@ export function OutboundConfirmModal({
                       </td>
                     </tr>
                     <tr>
-                      <th>出境范围摘要</th>
-                      <td>{prepared.scope_summary}</td>
+                      <th>发送内容</th>
+                      <td>{prepared.scope_summary === "full"
+                        ? "指标、对话和工具调用"
+                        : prepared.scope_summary === "dialog"
+                          ? "指标和对话"
+                          : prepared.scope_summary === "metrics" ? "指标" : prepared.scope_summary}</td>
                       <th>预估输入规模</th>
                       <td className="tcer-num">
                         ≈ {prepared.estimated_tokens.toLocaleString()} Token
@@ -1095,12 +1059,14 @@ export function OutboundConfirmModal({
               </div>
 
               <CodeBlock
+                defaultWrap
                 title="系统指令明文"
                 code={prepared.system_prompt}
                 maxHeight={150}
               />
               <CodeBlock
-                title="实际外发载荷明文"
+                defaultWrap
+                title="发送内容明文"
                 code={prepared.user_payload}
                 maxHeight={260}
               />
@@ -1225,17 +1191,11 @@ export function SemanticsAndDynamicsPanel({
   initialLlmPrefs,
   initialTypesafeUsage,
   initialTypesafeCost,
-  onSelectTurn,
-  project,
-  activeEnvelope,
 }: {
   sessionIndex: number | null;
   initialLlmPrefs: LlmPrefs;
   initialTypesafeUsage: TypesafeUsageStats;
   initialTypesafeCost: number;
-  onSelectTurn?: (turn: number) => void;
-  project?: AnalyzedProjectDto;
-  activeEnvelope?: ReportEnvelopeDto;
 }) {
   const [cfg, setCfg] = useState<LlmPrefs>(initialLlmPrefs);
   const [configOpen, setConfigOpen] = useState(false);
@@ -1245,14 +1205,6 @@ export function SemanticsAndDynamicsPanel({
   const [pendingTask, setPendingTask] = useState<string | null>(null);
   const [latestResult, setLatestResult] =
     useState<ExecutedOutboundResultDto | null>(null);
-  const [savedReports, setSavedReports] = useState<Record<string, unknown>[]>(
-    [],
-  );
-  const [activeSaved, setActiveSaved] = useState<Record<
-    string,
-    unknown
-  > | null>(null);
-  const [onlySessionMatched, setOnlySessionMatched] = useState(false);
   const [offlineSummary, setOfflineSummary] =
     useState<OfflineConvergenceSummary | null>(null);
   const [tsUsage, setTsUsage] =
@@ -1279,78 +1231,7 @@ export function SemanticsAndDynamicsPanel({
     return () => {
       cancelled = true;
     };
-  }, [sessionIndex, activeEnvelope?.report.meta.session_id]);
-
-  const activeSessionId = activeEnvelope?.report.meta.session_id || null;
-  const activeSessionTitle = (
-    activeEnvelope?.report.meta.title ||
-    offlineSummary?.initialPrompt ||
-    ""
-  ).trim();
-  const activeProjectName = (
-    project?.project_ref?.display_name ||
-    project?.project_hash ||
-    ""
-  ).trim();
-
-  const isReportMatchingSession = (r: Record<string, unknown>): boolean => {
-    const rSid = String(r.session_id ?? "").trim();
-    if (activeSessionId && rSid && rSid === activeSessionId) {
-      return true;
-    }
-    const rTitle = String(r.session_title ?? r.title ?? "").trim();
-    if (
-      sessionIndex !== null &&
-      activeSessionTitle &&
-      rTitle &&
-      (rTitle === activeSessionTitle ||
-        activeSessionTitle.startsWith(rTitle.slice(0, 24)) ||
-        rTitle.startsWith(activeSessionTitle.slice(0, 24)))
-    ) {
-      return true;
-    }
-    if (sessionIndex === null && activeProjectName) {
-      const rProj = String(r.project ?? "").trim();
-      if (rProj && rProj === activeProjectName) return true;
-    }
-    return false;
-  };
-
-  const refreshSaved = (autoSelectFirst = false) => {
-    desktopApi
-      .listSavedLlmReports()
-      .then((list) => {
-        setSavedReports(list);
-        if (autoSelectFirst && list.length > 0) {
-          const matched = list.find((r) => isReportMatchingSession(r));
-          setActiveSaved((prev) => prev ?? matched ?? list[0]);
-        }
-      })
-      .catch(() => {});
-  };
-
-  useEffect(() => {
-    refreshSaved(true);
-  }, []);
-
-  // Auto-link saved report when user switches active session in sidebar
-  useEffect(() => {
-    if (savedReports.length === 0) return;
-    const matched = savedReports.find((r) => isReportMatchingSession(r));
-    if (matched) {
-      setActiveSaved(matched);
-    }
-  }, [sessionIndex, activeSessionId]);
-
-  const matchedCount = useMemo(
-    () => savedReports.filter((r) => isReportMatchingSession(r)).length,
-    [savedReports, activeSessionId, activeSessionTitle, activeProjectName, sessionIndex],
-  );
-
-  const visibleSavedReports = useMemo(() => {
-    if (!onlySessionMatched || matchedCount === 0) return savedReports;
-    return savedReports.filter((r) => isReportMatchingSession(r));
-  }, [savedReports, onlySessionMatched, matchedCount, activeSessionId, activeSessionTitle]);
+  }, [sessionIndex]);
 
   const handleSaveCfg = async () => {
     try {
@@ -1379,29 +1260,16 @@ export function SemanticsAndDynamicsPanel({
     }
   };
 
-  const activeMarkdown = activeSaved
-    ? String(activeSaved.markdown ?? "")
-    : latestResult?.markdown ?? "";
-  const activeDynamics = activeSaved
-    ? (activeSaved.dynamics as Record<string, unknown> | null)
-    : latestResult?.structured ?? null;
+  const activeMarkdown = latestResult?.markdown ?? "";
+  const activeDynamics = latestResult?.structured ?? null;
 
   const tsReq = Number(tsUsage?.requests ?? 0);
   const tsIn = Number(tsUsage?.input_tokens ?? 0);
   const tsOut = Number(tsUsage?.output_tokens ?? 0);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Flattened Single-Row Border-Bottom Action Toolbar + Quiet Jev Usage Strip */}
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: 10,
-          paddingBottom: 14,
-          borderBottom: "1px solid var(--border-subtle)",
-        }}
-      >
+    <div className="report-page convergence-page">
+      <div className="page-controls">
         <div
           style={{
             display: "flex",
@@ -1414,7 +1282,7 @@ export function SemanticsAndDynamicsPanel({
           <div>
             <h3 className="card-title">语义与收敛分析</h3>
             <div style={{ fontSize: 12, color: "var(--fg-secondary)", marginTop: 3 }}>
-              支持自配大模型接口与 TypeSafe Jev 引擎；每次请求前均展示明文数据供确认，不影响本地实测指标。
+              外发前会展示待发送的内容，确认后才会发送。分析结果不影响实测指标。
             </div>
           </div>
 
@@ -1444,7 +1312,7 @@ export function SemanticsAndDynamicsPanel({
             </button>
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn"
               onClick={() => setPendingTask("dynamics")}
             >
               收敛轨迹分析
@@ -1474,9 +1342,9 @@ export function SemanticsAndDynamicsPanel({
         >
           <div
             className="tcer-num"
-            style={{ display: "flex", gap: 14, flexWrap: "wrap" }}
+            style={{ display: "flex", gap: 10, flexWrap: "wrap" }}
           >
-            <span>TypeSafe Jev 本地累计：{tsReq.toLocaleString()} 次请求</span>
+            <span>Jev 累计：{tsReq.toLocaleString()} 次请求</span>
             <span>
               输入 {tsIn.toLocaleString()} / 输出 {tsOut.toLocaleString()} Token
             </span>
@@ -1502,15 +1370,7 @@ export function SemanticsAndDynamicsPanel({
 
       {/* Offline Deterministic Session Convergence Summary Strip (Zero Network) */}
       {offlineSummary && (
-        <div
-          className="card"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-            padding: "13px 16px",
-          }}
-        >
+        <div className="report-section">
           <div
             style={{
               display: "flex",
@@ -1523,7 +1383,7 @@ export function SemanticsAndDynamicsPanel({
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Activity size={14} style={{ color: "var(--accent-orch-bright)" }} />
               <span style={{ fontWeight: 650, fontSize: 13 }}>
-                离线确定性收敛基线（零联网本地推演）
+                本地收敛分析
               </span>
               <Badge tone={offlineSummary.verdictTone}>
                 {offlineSummary.verdictLabel}
@@ -1531,27 +1391,14 @@ export function SemanticsAndDynamicsPanel({
             </div>
             <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
               {sessionIndex === null
-                ? "当前视角：项目全量聚合"
-                : `当前视角：会话 #${sessionIndex + 1}`}
+                ? "项目汇总"
+                : `会话 #${sessionIndex + 1}`}
             </span>
           </div>
 
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
-              gap: 8,
-            }}
-          >
-            <div
-              style={{
-                padding: "8px 10px",
-                borderRadius: 7,
-                background: "var(--bg-1)",
-                border: "1px solid var(--border-subtle)",
-              }}
-            >
-              <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
+          <div className="convergence-stats">
+            <div>
+              <div>
                 交互轮次与提问
               </div>
               <div
@@ -1563,16 +1410,9 @@ export function SemanticsAndDynamicsPanel({
               </div>
             </div>
 
-            <div
-              style={{
-                padding: "8px 10px",
-                borderRadius: 7,
-                background: "var(--bg-1)",
-                border: "1px solid var(--border-subtle)",
-              }}
-            >
-              <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-                终态交付与验证闭环
+            <div>
+              <div>
+                交付与验证
               </div>
               <div
                 className="tcer-num"
@@ -1593,7 +1433,7 @@ export function SemanticsAndDynamicsPanel({
                 />
                 <span>
                   {offlineSummary.verificationPerformed
-                    ? "已验证收口"
+                    ? "已执行验证"
                     : "未检出末尾测试"}{" "}
                   ({offlineSummary.finalNetLoc >= 0 ? "+" : ""}
                   {offlineSummary.finalNetLoc.toLocaleString()} 行)
@@ -1601,16 +1441,9 @@ export function SemanticsAndDynamicsPanel({
               </div>
             </div>
 
-            <div
-              style={{
-                padding: "8px 10px",
-                borderRadius: 7,
-                background: "var(--bg-1)",
-                border: "1px solid var(--border-subtle)",
-              }}
-            >
-              <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-                热力学返工与报错耗散
+            <div>
+              <div>
+                返工与报错
               </div>
               <div
                 className="tcer-num"
@@ -1621,16 +1454,9 @@ export function SemanticsAndDynamicsPanel({
               </div>
             </div>
 
-            <div
-              style={{
-                padding: "8px 10px",
-                borderRadius: 7,
-                background: "var(--bg-1)",
-                border: "1px solid var(--border-subtle)",
-              }}
-            >
-              <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-                相空间转折奇点
+            <div>
+              <div>
+                关键转折
               </div>
               <div
                 className="tcer-num"
@@ -1663,17 +1489,14 @@ export function SemanticsAndDynamicsPanel({
                 关键转折回合：
               </span>
               {offlineSummary.singularities.slice(0, 10).map((s, idx) => (
-                <button
+                <span
                   key={`${s.turn}-${idx}`}
-                  type="button"
-                  className="btn btn-sm"
-                  style={{ padding: "2px 8px", fontSize: 11 }}
+                  className="convergence-turn"
                   title={`回合 T${s.turn}：工具调用 ${s.toolCalls} 次，报错 ${s.toolErrors} 次，代码 +${s.locAdded}/-${s.locDeleted}`}
-                  onClick={() => onSelectTurn?.(s.turn)}
                 >
                   <span className="tcer-num">T{s.turn}</span>{" "}
                   <span>{singularityKindLabel(s.kind)}</span>
-                </button>
+                </span>
               ))}
             </div>
           )}
@@ -1682,181 +1505,40 @@ export function SemanticsAndDynamicsPanel({
 
       {/* Waddington Phase Portrait + Report Reader */}
       {activeDynamics && (
-        <WaddingtonPhasePortrait
-          dynamics={activeDynamics}
-          onSelectTurn={onSelectTurn}
-        />
+        <WaddingtonPhasePortrait dynamics={activeDynamics} />
       )}
 
       {activeMarkdown ? (
         <div className="card">
           <div className="card-header">
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <h3 className="card-title">分析报告</h3>
-              {activeSaved && (
-                <Badge tone="orch">
-                  {reportKindLabel(String(activeSaved.kind ?? ""))}
-                </Badge>
-              )}
-              {activeSaved && isReportMatchingSession(activeSaved) && (
-                <Badge tone="success">匹配当前会话</Badge>
-              )}
-            </div>
+            <h3 className="card-title">分析报告</h3>
             <CopyButton text={activeMarkdown} label="复制报告全文" />
           </div>
-          {latestResult &&
-            !activeSaved &&
-            latestResult.audit_warnings.length > 0 && (
-              <div
-                style={{
-                  marginBottom: 10,
-                  padding: "8px 12px",
-                  borderRadius: 6,
-                  background: "rgba(245, 158, 11, 0.12)",
-                  color: "#fde68a",
-                  fontSize: 12,
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 7,
-                }}
-              >
-                <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-                <span>
-                  质量自检提示：{latestResult.audit_warnings.join("；")}
-                </span>
-              </div>
-            )}
+          {latestResult && latestResult.audit_warnings.length > 0 && (
+            <div
+              style={{
+                marginBottom: 10,
+                padding: "8px 12px",
+                borderRadius: 6,
+                background: "rgba(245, 158, 11, 0.12)",
+                color: "#fde68a",
+                fontSize: 12,
+                display: "flex",
+                alignItems: "center",
+                gap: 7,
+              }}
+            >
+              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+              <span>
+                质量自检提示：{latestResult.audit_warnings.join("；")}
+              </span>
+            </div>
+          )}
           <MarkdownBlock text={activeMarkdown} />
         </div>
-      ) : (
-        <EmptyState
-          title="尚未运行远端语义或收敛分析"
-          description="上方已就绪纯离线确定性收敛基线；如需生成 Waddington 相图与深度自然语言复盘，可点击上方按钮发起分析（发送前将先展示明文确认框），或在下方加载历史报告。"
-        />
-      )}
-
-      {/* Saved Reports Archive with Active Session Highlight (no colored left border) */}
-      {savedReports.length > 0 && (
-        <div className="obs-quiet-table-shell obs-quiet-table">
-          <div className="obs-quiet-table-head">
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <span style={{ fontWeight: 600 }}>本地历史报告</span>
-              <Badge tone="neutral">{savedReports.length}</Badge>
-            </div>
-            {matchedCount > 0 && (
-              <div className="pill-strip">
-                <button
-                  type="button"
-                  className={`pill-btn ${!onlySessionMatched ? "pill-btn-active" : ""}`}
-                  onClick={() => setOnlySessionMatched(false)}
-                >
-                  <span>全部报告</span>
-                  <span className="pill-count tcer-num">
-                    {savedReports.length}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className={`pill-btn ${onlySessionMatched ? "pill-btn-active" : ""}`}
-                  onClick={() => setOnlySessionMatched(true)}
-                >
-                  <span>当前匹配</span>
-                  <span className="pill-count tcer-num">{matchedCount}</span>
-                </button>
-              </div>
-            )}
-          </div>
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>生成时间</th>
-                <th>分析类型</th>
-                <th>项目 / 会话</th>
-                <th>推理模型</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {visibleSavedReports.map((r) => {
-                const id = String(r.id ?? "");
-                const isSelected = Boolean(
-                  activeSaved && activeSaved.id === id,
-                );
-                const isMatched = isReportMatchingSession(r);
-                return (
-                  <tr
-                    key={id}
-                    style={{
-                      background: isSelected
-                        ? "var(--sidebar-row-active)"
-                        : isMatched
-                          ? "var(--sidebar-row-hover)"
-                          : undefined,
-                    }}
-                  >
-                    <td className="tcer-num">{fmtSavedTime(r.created_at)}</td>
-                    <td>
-                      <div
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 6,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <Badge
-                          tone={
-                            r.engine === "typesafe" || r.kind === "dynamics"
-                              ? "orch"
-                              : "native"
-                          }
-                        >
-                          {reportKindLabel(String(r.kind ?? "report"))}
-                        </Badge>
-                        {isMatched && <Badge tone="success">当前会话</Badge>}
-                      </div>
-                    </td>
-                    <td>
-                      <span style={{ fontWeight: isMatched ? 600 : undefined }}>
-                        {String(r.project ?? "")}
-                        {r.session_title || r.title
-                          ? ` / ${String(r.session_title ?? r.title)}`
-                          : ""}
-                      </span>
-                    </td>
-                    <td className="tcer-mono">{String(r.model ?? "-")}</td>
-                    <td>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <button
-                          type="button"
-                          className={`btn btn-sm ${isSelected ? "btn-subtle-accent" : ""}`}
-                          onClick={() => setActiveSaved(r)}
-                        >
-                          {isSelected ? "当前展示中" : "加载报告"}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          onClick={async () => {
-                            const next =
-                              await desktopApi.deleteSavedLlmReport(id);
-                            setSavedReports(next);
-                            if (activeSaved && activeSaved.id === id) {
-                              setActiveSaved(next[0] ?? null);
-                            }
-                          }}
-                        >
-                          删除
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
+      ) : !offlineSummary ? (
+        <EmptyState title="暂无可用的收敛分析" description="选择上方的分析方式，确认待发送的内容后开始分析。" />
+      ) : null}
 
       {/* Outbound Confirmation Gate Modal */}
       <OutboundConfirmModal
@@ -1865,11 +1547,9 @@ export function SemanticsAndDynamicsPanel({
         sessionIndex={sessionIndex}
         onClose={() => setPendingTask(null)}
         onCompleted={(res) => {
-          setActiveSaved(null);
           setLatestResult(res);
           setTsUsage(res.typesafe_usage);
           setTsCost(res.typesafe_cost_usd);
-          refreshSaved(false);
         }}
       />
 

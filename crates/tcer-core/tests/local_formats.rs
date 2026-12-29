@@ -238,3 +238,109 @@ fn t3_search_and_completed_compaction_reach_metrics_and_transcript() {
         .count();
     assert_eq!(n, 1);
 }
+
+#[test]
+fn claude_local_commands_survive_midnight_without_inventing_prompts_or_usage() {
+    use serde_json::json;
+    use tcer_core::analyze::{analyze_project, parse_date_to_ms, AnalyzeOptions};
+    use tcer_core::models::ProjectRef;
+    use tcer_core::readers::claude;
+
+    let root = std::env::temp_dir().join(format!("tcer_commands_{}", std::process::id()));
+    let dir = root.join("projects").join("commands");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("local.jsonl");
+    let project = ProjectRef {
+        source: "claude".into(),
+        key: "commands".into(),
+        display_name: "commands".into(),
+        cwd: None,
+        path: Some(dir.clone()),
+        session_paths: vec![],
+        config_root: Some(root.clone()),
+    };
+    let midnight = parse_date_to_ms("2026-12-30", false).unwrap();
+    let command = json!({
+        "type":"system","subtype":"local_command","sessionId":"local","uuid":"cmd",
+        "timestamp":midnight-5000,
+        "content":"<command-name>/context</command-name><command-args>private</command-args>",
+        "padding":" ".repeat(4300)
+    });
+    let output = json!({
+        "type":"system","subtype":"local_command","timestamp":midnight-4000,
+        "content":"<local-command-stdout>output</local-command-stdout>"
+    });
+    let injected = json!({
+        "type":"user","isMeta":true,"timestamp":midnight-4000,
+        "message":{"role":"user","content":"## Context Usage"}
+    });
+    let state = json!({
+        "type":"cost-state","startTime":midnight-6000,"totalDuration":8000,
+        "totalCostUSD":0,"padding":" ".repeat(4200)
+    });
+    fs::write(&path, format!("{command}\n{command}\n{output}\n{injected}\n{state}\n")).unwrap();
+    let analyze = |day| {
+        analyze_project("commands", &AnalyzeOptions {
+            project_ref: Some(&project),
+            since: Some(day),
+            until: Some(day),
+            ..Default::default()
+        }).unwrap()
+    };
+    assert_eq!(analyze("2026-12-29").n_sessions, 1);
+    let today = analyze("2026-12-30");
+    assert_eq!(today.n_sessions, 1);
+    assert_eq!(analyze("2026-12-31").n_sessions, 0);
+    let report = &today.reports[0];
+    assert_eq!(report.meta.title.as_deref(), Some("/context"));
+    assert_eq!(report.usage.slash_command_count, 1);
+    assert_eq!(report.usage.started_at, Some(midnight - 6000));
+    assert_eq!(report.usage.ended_at, Some(midnight + 2000));
+    assert_eq!(report.usage.total(), 0);
+    assert_eq!(report.cost, 0.0);
+    assert_eq!(report.usage.assistant_msgs, 0);
+    assert_eq!(report.usage.user_msgs, 0);
+    let uncached = claude::aggregate_usage(&path, true);
+    assert!(uncached.user_message_texts.is_empty());
+    assert_eq!(uncached.ended_at, report.usage.ended_at);
+
+    // An unrelated cost state or a file rewrite cannot extend the command.
+    let unrelated = json!({"type":"cost-state","startTime":midnight,"totalDuration":9999});
+    fs::write(&path, format!("{command}\n{unrelated}\n")).unwrap();
+    assert_eq!(analyze("2026-12-30").n_sessions, 0);
+    assert_eq!(claude::aggregate_usage(&path, false).ended_at, Some(midnight - 5000));
+    fs::write(&path, format!("{output}\n{state}\n")).unwrap();
+    assert!(claude::aggregate_usage(&path, false).started_at.is_none());
+
+    // The same command can be replayed in both user and system formats.
+    let legacy = json!({
+        "type":"user","uuid":"cmd","sessionId":"local","timestamp":midnight-5000,
+        "message":{"role":"user","content":[{"type":"text","text":command["content"]}]}
+    });
+    let mut replay = command.clone();
+    replay["timestamp"] = json!(midnight+5000);
+    fs::write(&path, format!("{legacy}\n{replay}\n")).unwrap();
+    let legacy_usage = claude::aggregate_usage(&path, true);
+    assert_eq!(legacy_usage.slash_command_count, 1);
+    assert_eq!(legacy_usage.user_msgs, 0);
+    assert_eq!(legacy_usage.ended_at, Some(midnight - 5000));
+    assert_eq!(analyze("2026-12-30").n_sessions, 0);
+    fs::write(&path, format!("{legacy}\n")).unwrap();
+    assert_eq!(analyze("2026-12-29").n_sessions, 1);
+    assert_eq!(claude::read_session_meta(&path).title.as_deref(), Some("/context"));
+
+    let prompt = json!({"type":"user","message":{"role":"user","content":"真实提问"}});
+    let response = json!({"type":"assistant","timestamp":midnight-1000,"message":{
+        "role":"assistant","model":"claude-sonnet-4-6","usage":{"output_tokens":5}
+    }});
+    fs::write(&path, format!("{command}\n{prompt}\n{response}\n{state}\n")).unwrap();
+    let usage = claude::aggregate_usage(&path, false);
+    assert_eq!(usage.ended_at, Some(midnight - 1000));
+    assert_eq!(usage.total(), 5);
+    assert_eq!(usage.user_msgs, 1);
+    assert_eq!(claude::read_session_meta(&path).title.as_deref(), Some("真实提问"));
+    fs::remove_file(path).unwrap();
+    fs::remove_dir(dir).unwrap();
+    fs::remove_dir(root.join("projects")).unwrap();
+    fs::remove_dir(root).unwrap();
+}

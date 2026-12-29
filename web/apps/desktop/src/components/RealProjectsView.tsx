@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useLayoutEffect, useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -15,6 +15,7 @@ import {
   KpiCard,
   PlaneBadge,
   SegmentedTabs,
+  Select,
   SourceBadge,
   SourceIcon,
   prettifyHomePath,
@@ -24,15 +25,17 @@ import {
 } from "@tcer/ui";
 import { desktopApi, triggerBrowserDownload } from "../ipc";
 
-type SortField =
-  | "cost"
-  | "tokens"
-  | "net"
-  | "tcer"
-  | "sessions"
-  | "native_cost"
-  | "dedupe"
-  | "cpe";
+const sortFields = [
+  { value: "sessions", label: "任务 / 会话" },
+  { value: "native_cost", label: "原生成本" },
+  { value: "dedupe", label: "重叠扣减" },
+  { value: "cost", label: "去重成本" },
+  { value: "tokens", label: "去重 Token" },
+  { value: "net", label: "净增行" },
+  { value: "tcer", label: "TCER" },
+  { value: "cpe", label: "千行成本" },
+] as const;
+type SortField = (typeof sortFields)[number]["value"];
 
 type ParetoMetric = "cost" | "net" | "tokens";
 
@@ -158,34 +161,30 @@ export function RealProjectsView({
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
   const [paretoMetric, setParetoMetric] = useState<ParetoMetric>("cost");
 
-  const runScan = (isCancelled?: () => boolean) => {
+  const [refresh, setRefresh] = useState(0);
+  useLayoutEffect(() => {
+    let cancelled = false;
+    setRows([]);
     setLoading(true);
     setError(null);
     desktopApi
       .scanRealProjects(since || undefined, until || undefined)
       .then((res) => {
-        if (!isCancelled?.()) {
+        if (!cancelled) {
           setRows(res);
           setError(null);
         }
       })
       .catch((err) => {
         const msg = String(err);
-        if (isCancelled?.() || msg.includes("cancelled")) return;
+        if (cancelled || msg.includes("cancelled")) return;
         setError(msg);
       })
       .finally(() => {
-        if (!isCancelled?.()) setLoading(false);
+        if (!cancelled) setLoading(false);
       });
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    runScan(() => cancelled);
-    return () => {
-      cancelled = true;
-    };
-  }, [since, until]);
+    return () => { cancelled = true; };
+  }, [since, until, refresh]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -470,18 +469,8 @@ export function RealProjectsView({
   );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Header Toolbar + Visible Date Filter Pill */}
-      <div
-        className="card"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          flexWrap: "wrap",
-        }}
-      >
+    <div className="report-page rollup-page">
+      <div className="page-toolbar page-controls">
         <div
           style={{
             display: "flex",
@@ -491,25 +480,8 @@ export function RealProjectsView({
           }}
           title="按真实工作区目录合并各工具会话数据，自动扣除编排流与原生执行器的跨源重叠，全部比率严格按 Σ分子 ÷ Σ分母 重算"
         >
-          <h2 style={{ margin: 0, fontSize: 15 }}>项目聚合总览</h2>
-          <span className="wb-pane-count tcer-num">{filtered.length}</span>
-
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "3px 10px",
-              borderRadius: 999,
-              fontSize: 11.5,
-              background: hasDateFilter
-                ? "rgba(245, 158, 11, 0.14)"
-                : "rgba(255, 255, 255, 0.045)",
-              border: hasDateFilter
-                ? "1px solid rgba(245, 158, 11, 0.38)"
-                : "1px solid var(--border-subtle)",
-              color: hasDateFilter ? "#fde68a" : "var(--fg-secondary)",
-            }}
+          <span className="page-caption tcer-num">{filtered.length} 个工作区</span>
+          <span className="rollup-range"
             title={
               hasDateFilter
                 ? "当前项目聚合结果已按所选日期区间过滤"
@@ -519,7 +491,7 @@ export function RealProjectsView({
             <Calendar size={12} />
             <span className="tcer-num">
               {hasDateFilter
-                ? `筛选区间：${since || "最早"} ~ ${until || "至今"}`
+                ? `${since || "最早"} ${until ? `至 ${until}` : "至今"}`
                 : "全量历史区间"}
             </span>
             {hasDateFilter && onClearDateFilter && (
@@ -529,7 +501,7 @@ export function RealProjectsView({
                 style={{
                   background: "none",
                   border: "none",
-                  color: "#fde68a",
+                  color: "inherit",
                   cursor: "pointer",
                   padding: 0,
                   display: "inline-flex",
@@ -554,7 +526,8 @@ export function RealProjectsView({
           <input
             type="search"
             className="input"
-            placeholder="搜索工作区或工具…"
+            aria-label="搜索工作区或工具"
+            placeholder="搜索工作区"
             style={{ width: 190, padding: "4.5px 9px" }}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -563,7 +536,7 @@ export function RealProjectsView({
             type="button"
             className="btn btn-sm"
             disabled={loading}
-            onClick={() => runScan()}
+            onClick={() => setRefresh((value) => value + 1)}
             style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
           >
             <RefreshCw size={12} />
@@ -594,12 +567,7 @@ export function RealProjectsView({
       )}
 
       {/* Simpson-Safe Portfolio KPI Deck */}
-      <div
-        className="kpi-grid"
-        style={{
-          gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))",
-        }}
-      >
+      <div className="kpi-grid rollup-stats">
         <KpiCard
           label="活跃工作区"
           value={String(filtered.length)}
@@ -648,13 +616,7 @@ export function RealProjectsView({
       {/* Two-Plane Native vs Orchestration Dedupe Conservation Bar */}
       {filtered.length > 0 && (
         <div
-          className="card"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-            padding: "12px 16px",
-          }}
+          className="report-section"
         >
           <div
             style={{
@@ -668,14 +630,14 @@ export function RealProjectsView({
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <Layers size={14} style={{ color: "var(--accent-orch-bright)" }} />
               <span style={{ fontWeight: 650, fontSize: 13 }}>
-                双平面跨源对账守恒账本
+                跨源对账
               </span>
               {portfolio.conflictTok > 0 && (
                 <Badge
                   tone="warn"
-                  title="数值分歧项严格遵守 AGENTS.md #46 不盲目扣减原则"
+                  title="两端记录的数值不一致，保留双方记录"
                 >
-                  分歧保护未盲扣 {fmtTok(portfolio.conflictTok)}
+                  分歧未扣减 {fmtTok(portfolio.conflictTok)}
                 </Badge>
               )}
             </div>
@@ -826,13 +788,7 @@ export function RealProjectsView({
       {/* Linear Insights Multi-Project Pareto Spend & Output Visual Card */}
       {filtered.length > 0 && paretoData.grandTotal > 0 && (
         <div
-          className="card"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 12,
-            padding: "14px 16px",
-          }}
+          className="report-section"
         >
           <div
             style={{
@@ -845,10 +801,10 @@ export function RealProjectsView({
           >
             <div>
               <div style={{ fontWeight: 650, fontSize: 13.5 }}>
-                多项目帕累托分布与工具构成
+                项目占比与工具分布
               </div>
               <div style={{ fontSize: 11.5, color: "var(--fg-muted)", marginTop: 2 }}>
-                按工作区横向堆叠各编程工具贡献占比，点击任意项目行可展开双平面对账明细
+                选择项目可在下方查看对账明细
               </div>
             </div>
 
@@ -876,12 +832,15 @@ export function RealProjectsView({
                       : `${val.toLocaleString()} 行`;
 
                 return (
-                  <div
+                  <button
+                    type="button"
+                    className="rollup-share"
+                    aria-expanded={isExp}
                     key={`pareto-${row.key}`}
                     onClick={() => setExpandedKey(isExp ? null : row.key)}
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "minmax(150px, 210px) 1fr minmax(150px, 195px)",
+                      gridTemplateColumns: "minmax(0, 1.25fr) minmax(52px, 4fr) minmax(140px, 1.15fr)",
                       alignItems: "center",
                       gap: 12,
                       padding: "6px 10px",
@@ -1019,7 +978,7 @@ export function RealProjectsView({
                         </span>
                       </div>
                     </div>
-                  </div>
+                  </button>
                 );
               },
             )}
@@ -1056,14 +1015,29 @@ export function RealProjectsView({
           }
         />
       ) : (
-        <div className="obs-quiet-table-shell obs-quiet-table">
+        <div className="obs-quiet-table-shell obs-quiet-table rollup-details">
           <div className="obs-quiet-table-head">
             <span style={{ fontWeight: 600, fontSize: 13, color: "var(--fg-primary)" }}>
-              跨源工作区明细表
+              工作区明细
             </span>
-            <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
-              点击列标题排序，点击任意项目行展开双平面对账
-            </span>
+            <span className="rollup-hint page-caption">点击列标题排序，展开项目查看对账</span>
+            <div className="rollup-sort">
+              <Select
+                ariaLabel="工作区排序依据"
+                value={sortBy}
+                options={sortFields}
+                onChange={toggleSort}
+              />
+              <button
+                type="button"
+                className="icon-btn"
+                title={sortDir === "desc" ? "切换为升序" : "切换为降序"}
+                aria-label={sortDir === "desc" ? "切换为升序" : "切换为降序"}
+                onClick={() => toggleSort(sortBy)}
+              >
+                {sortDir === "desc" ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
+              </button>
+            </div>
           </div>
 
           <table className="data-table">
@@ -1071,67 +1045,17 @@ export function RealProjectsView({
               <tr>
                 <th>项目目录</th>
                 <th>涉及工具</th>
-                <th
-                  className="num"
-                  style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
-                  onClick={() => toggleSort("sessions")}
-                >
-                  任务 / 会话{sortArrow("sessions")}
-                </th>
-                <th
-                  className="num"
-                  style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
-                  onClick={() => toggleSort("native_cost")}
-                >
-                  原生源成本{sortArrow("native_cost")}
-                </th>
-                <th
-                  className="num"
-                  style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
-                  onClick={() => toggleSort("dedupe")}
-                >
-                  重叠扣减{sortArrow("dedupe")}
-                </th>
-                <th
-                  className="num"
-                  style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
-                  onClick={() => toggleSort("cost")}
-                >
-                  去重总成本{sortArrow("cost")}
-                </th>
-                <th
-                  className="num"
-                  style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
-                  onClick={() => toggleSort("tokens")}
-                >
-                  去重总 Token{sortArrow("tokens")}
-                </th>
-                <th
-                  className="num"
-                  style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
-                  onClick={() => toggleSort("net")}
-                >
-                  去重净增行{sortArrow("net")}
-                </th>
-                <th
-                  className="num"
-                  style={{
-                    cursor: "pointer",
-                    userSelect: "none",
-                    whiteSpace: "nowrap",
-                    color: "var(--metric-compound)",
-                  }}
-                  onClick={() => toggleSort("tcer")}
-                >
-                  TCER{sortArrow("tcer")}
-                </th>
-                <th
-                  className="num"
-                  style={{ cursor: "pointer", userSelect: "none", whiteSpace: "nowrap" }}
-                  onClick={() => toggleSort("cpe")}
-                >
-                  千行成本{sortArrow("cpe")}
-                </th>
+                {sortFields.map(({ value, label }) => (
+                  <th
+                    key={value}
+                    className={value === "tcer" ? "num metric-val-compound" : "num"}
+                    aria-sort={sortBy === value ? (sortDir === "desc" ? "descending" : "ascending") : undefined}
+                  >
+                    <button type="button" className="rollup-sort-button" onClick={() => toggleSort(value)}>
+                      {label}{sortArrow(value)}
+                    </button>
+                  </th>
+                ))}
               </tr>
             </thead>
             <tbody>
@@ -1143,6 +1067,7 @@ export function RealProjectsView({
                 return (
                   <React.Fragment key={row.key}>
                     <tr
+                      className="rollup-row"
                       style={{
                         cursor: "pointer",
                         background: isExp ? "var(--bg-active)" : undefined,
@@ -1151,14 +1076,7 @@ export function RealProjectsView({
                       onClick={() => setExpandedKey(isExp ? null : row.key)}
                     >
                       <td>
-                        <div
-                          style={{
-                            fontWeight: 650,
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 5,
-                          }}
-                        >
+                        <button type="button" className="table-disclosure" aria-expanded={isExp}>
                           <span
                             style={{
                               display: "inline-flex",
@@ -1172,7 +1090,7 @@ export function RealProjectsView({
                             )}
                           </span>
                           <span>{ws.title}</span>
-                        </div>
+                        </button>
                         {ws.subtitle && (
                           <div
                             className="tcer-mono"
@@ -1198,13 +1116,13 @@ export function RealProjectsView({
                           })}
                         </div>
                       </td>
-                      <td className="num tcer-num">
+                      <td data-label={sortFields[0].label} className="num tcer-num">
                         {row.totals.tasks} / {row.totals.executions}
                       </td>
-                      <td className="num tcer-num">
+                      <td data-label={sortFields[1].label} className="num tcer-num">
                         ${row.native_totals.cost.toFixed(2)}
                       </td>
-                      <td className="num tcer-num">
+                      <td data-label={sortFields[2].label} className="num tcer-num">
                         {row.orchestration.dedupe_tokens > 0 ||
                         row.orchestration.dedupe_cost > 0 ? (
                           <span style={{ color: "#67e8f9" }}>
@@ -1216,16 +1134,20 @@ export function RealProjectsView({
                         )}
                       </td>
                       <td
+                        data-label={sortFields[3].label}
                         className="num tcer-num"
                         style={{ fontWeight: 650, color: "var(--metric-cost)" }}
                       >
                         ${row.totals.cost.toFixed(2)}
                       </td>
-                      <td className="num tcer-num">{fmtTok(row.totals.tokens)}</td>
-                      <td className="num tcer-num">
+                      <td data-label={sortFields[4].label} className="num tcer-num">
+                        {fmtTok(row.totals.tokens)}
+                      </td>
+                      <td data-label={sortFields[5].label} className="num tcer-num">
                         {row.totals.net.toLocaleString()}
                       </td>
                       <td
+                        data-label={sortFields[6].label}
                         className={`num tcer-num ${
                           row.totals.tcer !== null ? "metric-val-compound" : ""
                         }`}
@@ -1235,7 +1157,7 @@ export function RealProjectsView({
                           ? row.totals.tcer.toFixed(2)
                           : "-"}
                       </td>
-                      <td className="num tcer-num">
+                      <td data-label={sortFields[7].label} className="num tcer-num">
                         {row.totals.cpe !== null
                           ? `$${row.totals.cpe.toFixed(2)}`
                           : "-"}
@@ -1313,10 +1235,11 @@ export function RealProjectsView({
                             </div>
                           </div>
 
-                          <table className="data-table" style={{ fontSize: 12 }}>
+                          <div className="rollup-sources">
+                          <table className="data-table" style={{ fontSize: "var(--text-sm)" }}>
                             <thead>
                               <tr>
-                                <th>子来源卡片</th>
+                                <th>来源</th>
                                 <th>所属平面</th>
                                 <th className="num">会话 / 工作流</th>
                                 <th className="num">提问数</th>
@@ -1426,6 +1349,7 @@ export function RealProjectsView({
                               })}
                             </tbody>
                           </table>
+                          </div>
                         </td>
                       </tr>
                     )}

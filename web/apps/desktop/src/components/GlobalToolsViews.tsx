@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -18,6 +18,7 @@ import {
   Badge,
   CodeBlock,
   CopyButton,
+  Drawer,
   EmptyState,
   KpiCard,
   MarkdownBlock,
@@ -449,40 +450,15 @@ export function TermbaseView() {
   }, [allTerms, termQuery, statusFilter, layerFilter]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Header */}
-      <div
-        className="card"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          flexWrap: "wrap",
-        }}
-      >
-        <div>
-          <h2 style={{ margin: 0, fontSize: 16 }}>术语库与概念对齐工作台</h2>
-          <div
-            style={{
-              fontSize: 12,
-              color: "var(--fg-secondary)",
-              marginTop: 3,
-              display: "flex",
-              gap: 14,
-              flexWrap: "wrap",
-            }}
-          >
-            <span title={bundle?.path || undefined}>
-              本地存储：
-              <span className="tcer-mono">
-                {bundle?.path ? prettifyHomePath(bundle.path) : "-"}
-              </span>
-            </span>
-            <span className="tcer-num">共 {allTerms.length} 个标准词条</span>
-          </div>
+    <div className="report-page term-page">
+      <div className="page-toolbar page-controls">
+        <div className="term-storage">
+          <span className="page-caption tcer-num">{allTerms.length} 个词条</span>
+          {bundle?.path && (
+            <span className="tcer-mono" title={bundle.path}>{prettifyHomePath(bundle.path)}</span>
+          )}
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div className="page-actions">
           <button
             type="button"
             className="btn"
@@ -492,7 +468,7 @@ export function TermbaseView() {
               notifyToast("已导出术语库 Markdown", "success");
             }}
           >
-            导出 Markdown 术语表
+            导出 Markdown
           </button>
           <button
             type="button"
@@ -501,7 +477,7 @@ export function TermbaseView() {
             style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
           >
             <Plus size={14} />
-            <span>新建术语词条</span>
+            <span>新建词条</span>
           </button>
         </div>
       </div>
@@ -529,15 +505,16 @@ export function TermbaseView() {
       )}
 
       {/* Offline Term Scanner & Inline Highlighted Text Preview */}
-      <div className="card">
+      <div className="term-scanner">
         <div className="card-header">
-          <h3 className="card-title">文本术语检测与反向查词</h3>
-          <Badge tone="neutral">最长跨度去重匹配</Badge>
+          <h3 className="card-title">术语检测</h3>
+          <span className="page-caption">重叠时优先匹配最长术语</span>
         </div>
         <textarea
           className="textarea"
           style={{ width: "100%", marginBottom: 8 }}
-          placeholder="粘贴需求描述、提问内容或文档片段，检测标准术语、别名替换建议或按语义反向查词…"
+          aria-label="待检测文本"
+          placeholder="粘贴文本，查找术语和别名…"
           value={scanInput}
           onChange={(e) => {
             setScanInput(e.target.value);
@@ -551,7 +528,7 @@ export function TermbaseView() {
             disabled={!scanInput.trim()}
             onClick={handleOfflineScan}
           >
-            本地术语扫描
+            本地扫描
           </button>
           <button
             type="button"
@@ -559,7 +536,7 @@ export function TermbaseView() {
             disabled={!scanInput.trim()}
             onClick={() => setOutboundTask("ambiguity")}
           >
-            Jev 术语歧义扫描（需确认外发）
+            Jev 歧义检测
           </button>
           <button
             type="button"
@@ -567,8 +544,9 @@ export function TermbaseView() {
             disabled={!scanInput.trim()}
             onClick={() => setOutboundTask("lookup")}
           >
-            Jev 反向概念查词（需确认外发）
+            Jev 反向查词
           </button>
+          <span className="page-caption" style={{ alignSelf: "center" }}>使用 Jev 前需确认外发内容</span>
         </div>
 
         {scanDone && (
@@ -680,10 +658,10 @@ export function TermbaseView() {
       </div>
 
       {/* Filter Bar & Term Directory Table */}
-      <div className="data-table-wrap">
+      <div className="term-catalog">
         <div
           style={{
-            padding: "10px 14px",
+            paddingBottom: 10,
             borderBottom: "1px solid var(--border-subtle)",
             display: "flex",
             alignItems: "center",
@@ -714,7 +692,8 @@ export function TermbaseView() {
                   <button
                     key={`st-${k}`}
                     type="button"
-                    className={`pill-btn ${statusFilter === k ? "pill-btn-active" : ""}`}
+                    className="pill-btn"
+                    aria-pressed={statusFilter === k}
                     onClick={() => setStatusFilter(k)}
                   >
                     <span>{lbl}</span>
@@ -737,7 +716,8 @@ export function TermbaseView() {
                   <button
                     key={`ly-${k}`}
                     type="button"
-                    className={`pill-btn ${layerFilter === k ? "pill-btn-active" : ""}`}
+                    className="pill-btn"
+                    aria-pressed={layerFilter === k}
                     onClick={() => setLayerFilter(k)}
                   >
                     <span>{lbl}</span>
@@ -751,7 +731,8 @@ export function TermbaseView() {
             <input
               type="search"
               className="input"
-              placeholder="搜术语、别名、角色译本或误解…"
+              aria-label="搜索术语、别名、译本或误解"
+              placeholder="搜索术语"
               style={{ width: 240, padding: "4.5px 10px" }}
               value={termQuery}
               onChange={(e) => setTermQuery(e.target.value)}
@@ -763,7 +744,7 @@ export function TermbaseView() {
           <div style={{ padding: 28 }}>
             <EmptyState
               title="术语库暂无词条"
-              description="建立统一的标准中文术语、跨职能角色译本与常见误解正本清源，可有效消除人与 AI 协作中的概念漂移。"
+              description="新建词条，记录定义、别名和不同岗位的常用说法。"
             />
           </div>
         ) : filteredTerms.length === 0 ? (
@@ -771,7 +752,7 @@ export function TermbaseView() {
             <EmptyState title="未找到匹配筛选条件的术语词条" />
           </div>
         ) : (
-          <table className="data-table">
+          <table className="data-table term-table">
             <thead>
               <tr>
                 <th>标准术语</th>
@@ -798,6 +779,7 @@ export function TermbaseView() {
                 return (
                   <React.Fragment key={t.slug}>
                     <tr
+                      className="term-row"
                       style={{
                         cursor: "pointer",
                         background: isExp ? "var(--bg-active)" : undefined,
@@ -808,21 +790,14 @@ export function TermbaseView() {
                       }
                     >
                       <td>
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 5,
-                            fontWeight: 650,
-                          }}
-                        >
+                        <button type="button" className="table-disclosure" aria-expanded={isExp}>
                           {isExp ? (
                             <ChevronDown size={13} />
                           ) : (
                             <ChevronRight size={13} />
                           )}
                           <span>{t.pref_label}</span>
-                        </div>
+                        </button>
                         {(t.term_en || t.owner) && (
                           <div
                             style={{
@@ -837,7 +812,7 @@ export function TermbaseView() {
                           </div>
                         )}
                       </td>
-                      <td>{(t.alt_labels || []).join("、") || "-"}</td>
+                      <td data-label="别名">{(t.alt_labels || []).join("、") || "-"}</td>
                       <td>
                         <Badge tone="neutral">
                           {mdaLayerLabel(t.mda_layer)}
@@ -856,7 +831,7 @@ export function TermbaseView() {
                           {termStatusLabel(t.status)}
                         </Badge>
                       </td>
-                      <td style={{ maxWidth: 340 }}>{t.definition || "-"}</td>
+                      <td className="term-definition">{t.definition || "-"}</td>
                       <td>
                         <div
                           style={{
@@ -882,7 +857,7 @@ export function TermbaseView() {
                                 color: "var(--fg-muted)",
                               }}
                             >
-                              点击补充
+                              暂无补充
                             </span>
                           )}
                         </div>
@@ -1119,6 +1094,7 @@ export function TermbaseView() {
       {/* Term Editor Modal (Full Renderings & Misconceptions Editor) */}
       <Modal
         open={editing !== null}
+        className="term-editor"
         large
         title={
           origSlug && editing
@@ -1150,7 +1126,7 @@ export function TermbaseView() {
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "1.2fr 1fr 1fr",
+                gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
                 gap: 10,
               }}
             >
@@ -1192,7 +1168,7 @@ export function TermbaseView() {
             <div
               style={{
                 display: "grid",
-                gridTemplateColumns: "1fr 1fr 1fr",
+                gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
                 gap: 10,
               }}
             >
@@ -1454,7 +1430,7 @@ export function TermbaseView() {
                       key={idx}
                       style={{
                         display: "grid",
-                        gridTemplateColumns: "130px 1fr 1fr auto",
+                        gridTemplateColumns: "9rem repeat(2, minmax(0, 1fr)) auto",
                         gap: 8,
                         alignItems: "start",
                       }}
@@ -1696,9 +1672,78 @@ function prettifyArtifactProject(rawProject: string): {
 
 type ArtifactSortField = "mtime" | "size";
 
+function DocumentBrowser<T>({
+  compact,
+  title,
+  items,
+  selected,
+  itemKey,
+  renderRow,
+  onSelect,
+  empty,
+  children,
+}: {
+  compact: boolean;
+  title: string;
+  items: T[];
+  selected: T | null;
+  itemKey: (item: T) => string;
+  renderRow: (item: T) => React.ReactNode;
+  onSelect: (item: T) => void;
+  empty: string;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!compact || !selected) setOpen(false);
+  }, [compact, selected]);
+
+  if (!selected) return <EmptyState title={empty} />;
+  const activeKey = itemKey(selected);
+  return (
+    <div className="document-browser" data-compact={compact}>
+      <div className="document-list" aria-label={title} role="group">
+        {items.map((item) => (
+          <button
+            type="button"
+            key={itemKey(item)}
+            className="document-row"
+            aria-current={!compact && itemKey(item) === activeKey ? "true" : undefined}
+            aria-haspopup={compact ? "dialog" : undefined}
+            onClick={() => {
+              onSelect(item);
+              if (compact) setOpen(true);
+            }}
+          >
+            {renderRow(item)}
+            {compact && <ChevronRight size={15} aria-hidden="true" />}
+          </button>
+        ))}
+      </div>
+      {compact ? (
+        <Drawer
+          key={activeKey}
+          open={open}
+          title={title}
+          className="document-drawer"
+          onClose={() => setOpen(false)}
+        >
+          <div className="document-preview">{children}</div>
+        </Drawer>
+      ) : (
+        <section className="document-preview" aria-label={title} key={activeKey}>
+          {children}
+        </section>
+      )}
+    </div>
+  );
+}
+
 export function ArtifactsView({
+  compact = false,
   onJumpToSession,
 }: {
+  compact?: boolean;
   onJumpToSession?: (
     source: string,
     projectHint: string,
@@ -1712,36 +1757,15 @@ export function ArtifactsView({
   const [kindFilter, setKindFilter] = useState<string>("all");
   const [sortBy, setSortBy] = useState<ArtifactSortField>("mtime");
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
-  const [selected, setSelected] = useState<Artifact | null>(null);
-  const [preview, setPreview] = useState<string>("");
-
-  const handleSelect = async (a: Artifact) => {
-    setSelected(a);
-    if (a.count > 1) {
-      setPreview(
-        `# 系统运行归档目录\n\n- **目录路径**：\`${prettifyHomePath(a.path)}\`\n- **聚合文件数**：${a.count} 个文件\n- **合计大小**：${fmtBytes(a.size)}\n- **最近更新**：${fmtMtimeNs(a.mtime_ns)}\n\n该条目为自动折叠的运行时归档子目录，避免海量分块日志淹没核心设计文档。`,
-      );
-      return;
-    }
-    setPreview("正在读取产物内容…");
-    try {
-      const txt = await desktopApi.readArtifactPreview(a.path);
-      setPreview(txt);
-    } catch (err) {
-      setPreview(`读取失败：${String(err)}`);
-    }
-  };
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [content, setContent] = useState<{ item: Artifact; text: string } | null>(null);
 
   const load = () => {
     setLoading(true);
     desktopApi
       .collectArtifacts()
-      .then((extItems) => {
-        setItems(extItems);
-        if (extItems.length > 0 && !selected) {
-          void handleSelect(extItems[0]);
-        }
-      })
+      .then(setItems)
+      .catch((err) => notifyToast(`读取产物列表失败：${String(err)}`, "warn"))
       .finally(() => setLoading(false));
   };
 
@@ -1802,63 +1826,44 @@ export function ArtifactsView({
     }
   };
 
+  const selected = filtered.find((a) => a.path === selectedPath) ?? filtered[0] ?? null;
+  useEffect(() => {
+    if (!selected || selected.count > 1) return;
+    let stale = false;
+    desktopApi.readArtifactPreview(selected.path).then(
+      (text) => { if (!stale) setContent({ item: selected, text }); },
+      (err) => { if (!stale) setContent({ item: selected, text: `读取失败：${String(err)}` }); },
+    );
+    return () => { stale = true; };
+  }, [selected]);
+
+  const preview = selected && selected.count > 1
+    ? `# 运行归档目录\n\n- 目录路径：\`${prettifyHomePath(selected.path)}\`\n- 文件数：${selected.count}\n- 合计大小：${fmtBytes(selected.size)}\n- 最近更新：${fmtMtimeNs(selected.mtime_ns)}`
+    : content && content.item === selected ? content.text : "正在读取产物内容…";
   const selName = selected ? artifactFileName(selected.path) : "";
   const isMarkdownPreview =
     Boolean(selected && selected.count > 1) ||
     selName.toLowerCase().endsWith(".md");
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: 14,
-        height: "calc(100vh - 148px)",
-        minHeight: 420,
-        overflow: "hidden",
-      }}
-    >
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: 10,
-          paddingBottom: 12,
-          borderBottom: "1px solid var(--border-subtle)",
-          flexShrink: 0,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 12,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            <span style={{ fontWeight: 650, fontSize: 15, color: "var(--fg-white)" }}>
-              会话产物
-            </span>
-            <Badge tone="neutral">{items.length}</Badge>
-            <span style={{ fontSize: 12.5, color: "var(--fg-muted)" }}>
-              Antigravity brain、Claude 计划与协作工作流产出的本地文档
-            </span>
-          </div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+    <div className="library-page">
+      <div className="page-controls">
+        <div className="page-toolbar">
+          <span className="page-caption tcer-num">{filtered.length} 项产物</span>
+          <div className="document-tools">
             <input
               type="search"
               className="input"
-              placeholder="搜索文件名、项目或类型…"
-              style={{ width: 220 }}
+              aria-label="搜索文件名、项目或类型"
+              placeholder="搜索产物"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
             <div className="pill-strip">
               <button
                 type="button"
-                className={`pill-btn ${sortBy === "mtime" ? "pill-btn-active" : ""}`}
+                className="pill-btn"
+                aria-pressed={sortBy === "mtime"}
                 onClick={() => toggleSort("mtime")}
               >
                 <Clock size={12} />
@@ -1872,7 +1877,8 @@ export function ArtifactsView({
               </button>
               <button
                 type="button"
-                className={`pill-btn ${sortBy === "size" ? "pill-btn-active" : ""}`}
+                className="pill-btn"
+                aria-pressed={sortBy === "size"}
                 onClick={() => toggleSort("size")}
               >
                 <FileText size={12} />
@@ -1911,8 +1917,9 @@ export function ArtifactsView({
             <div className="pill-strip">
               <button
                 type="button"
-                className={`pill-btn ${sourceFilter === "all" ? "pill-btn-active" : ""}`}
-                onClick={() => setSourceFilter("all")}
+                className="pill-btn"
+                aria-pressed={sourceFilter === "all"}
+                onClick={() => { setSourceFilter("all"); setKindFilter("all"); }}
               >
                 <span>全部来源</span>
                 <span className="pill-count tcer-num">{items.length}</span>
@@ -1921,8 +1928,9 @@ export function ArtifactsView({
                 <button
                   key={`src-${src}`}
                   type="button"
-                  className={`pill-btn ${sourceFilter === src ? "pill-btn-active" : ""}`}
-                  onClick={() => setSourceFilter(src)}
+                  className="pill-btn"
+                  aria-pressed={sourceFilter === src}
+                  onClick={() => { setSourceFilter(src); setKindFilter("all"); }}
                 >
                   <SourceIcon source={src} size={13} />
                   <span>{sourceDisplayName(src)}</span>
@@ -1934,7 +1942,8 @@ export function ArtifactsView({
             <div className="pill-strip">
               <button
                 type="button"
-                className={`pill-btn ${kindFilter === "all" ? "pill-btn-active" : ""}`}
+                className="pill-btn"
+                aria-pressed={kindFilter === "all"}
                 onClick={() => setKindFilter("all")}
               >
                 <span>全部类型</span>
@@ -1943,7 +1952,8 @@ export function ArtifactsView({
                 <button
                   key={`kind-${k}`}
                   type="button"
-                  className={`pill-btn ${kindFilter === k ? "pill-btn-active" : ""}`}
+                  className="pill-btn"
+                  aria-pressed={kindFilter === k}
                   onClick={() => setKindFilter(k)}
                 >
                   <span>{artifactKindLabel(k)}</span>
@@ -1955,240 +1965,105 @@ export function ArtifactsView({
         )}
       </div>
 
-      <div
-        style={{
-          display: "grid",
-          gridTemplateColumns: "minmax(370px, 1.05fr) minmax(380px, 1.35fr)",
-          gap: 14,
-          flex: 1,
-          minHeight: 0,
-          overflow: "hidden",
-        }}
+      <DocumentBrowser
+        compact={compact}
+        title="产物预览"
+        items={filtered}
+        selected={selected}
+        empty={loading ? "正在读取产物…" : items.length ? "没有匹配的产物" : "暂无会话产物"}
+        itemKey={(item) => item.path}
+        onSelect={(item) => setSelectedPath(item.path)}
+        renderRow={(item) => (
+          <>
+            <SourceIcon source={item.source} size={16} />
+            <span className="document-label" title={prettifyHomePath(item.path)}>
+              <strong>{artifactFileName(item.path)}{item.count > 1 && `（${item.count} 项）`}</strong>
+              <span>{[prettifyArtifactProject(item.project).display, item.session_title || item.session_id].filter(Boolean).join(" / ")}</span>
+            </span>
+            <span className="document-meta tcer-num">
+              <span>{fmtMtimeNs(item.mtime_ns)}</span>
+              <span>{artifactKindLabel(effectiveArtifactKind(item))} · {fmtBytes(item.size)}</span>
+            </span>
+          </>
+        )}
       >
-        <div
-          className="data-table-wrap"
-          style={{ height: "100%", minHeight: 0, overflowY: "auto" }}
-        >
-          {filtered.length === 0 ? (
-            <div style={{ padding: 24 }}>
-              <EmptyState title="未发现匹配的本地会话产物文件" />
-            </div>
-          ) : (
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th style={{ width: 42 }}>来源</th>
-                  <th>产物文件与所属项目</th>
-                  <th style={{ whiteSpace: "nowrap" }}>类型</th>
-                  <th className="num" style={{ whiteSpace: "nowrap" }}>
-                    更新时间
-                  </th>
-                  <th className="num" style={{ whiteSpace: "nowrap" }}>
-                    大小
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((a) => {
-                  const fname = artifactFileName(a.path);
-                  const effKind = effectiveArtifactKind(a);
-                  const projInfo = prettifyArtifactProject(a.project);
-                  const subLabel =
-                    projInfo.display ||
-                    a.session_title ||
-                    (a.session_id ? a.session_id.slice(0, 12) : "-");
-                  const hoverTip = [
-                    projInfo.fullPathHint
-                      ? `项目路径：${prettifyHomePath(projInfo.fullPathHint)}`
-                      : "",
-                    a.session_title ? `会话：${a.session_title}` : "",
-                    `文件：${prettifyHomePath(a.path)}`,
-                  ]
-                    .filter(Boolean)
-                    .join("\n");
-                  const isSel = selected?.path === a.path;
-
-                  return (
-                    <tr
-                      key={a.path}
-                      style={{
-                        cursor: "pointer",
-                        background: isSel ? "var(--bg-active)" : undefined,
-                      }}
-                      title={hoverTip}
-                      onClick={() => handleSelect(a)}
+        {selected && (
+          <>
+            <header className="document-heading">
+              <div>
+                <div className="document-title">
+                  <SourceIcon source={selected.source} size={15} />
+                  <span style={{ fontWeight: 650, fontSize: 14 }}>
+                    {selName}
+                  </span>
+                  <Badge
+                    tone={artifactKindTone(effectiveArtifactKind(selected))}
+                  >
+                    {artifactKindLabel(effectiveArtifactKind(selected))}
+                  </Badge>
+                  {selected.project && (
+                    <Badge
+                      tone="neutral"
+                      title={prettifyHomePath(
+                        prettifyArtifactProject(selected.project).fullPathHint,
+                      )}
                     >
-                      <td>
-                        <SourceBadge source={a.source} iconOnly />
-                      </td>
-                      <td style={{ maxWidth: 230 }}>
-                        <div
-                          style={{
-                            fontWeight: 600,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 6,
-                          }}
-                        >
-                          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                            {fname}
-                          </span>
-                          {a.count > 1 && (
-                            <span
-                              className="tcer-num"
-                              style={{ fontSize: 11, color: "var(--fg-muted)", fontWeight: 500, flexShrink: 0 }}
-                            >
-                              {a.count} 项
-                            </span>
-                          )}
-                        </div>
-                        <div
-                          style={{
-                            fontSize: 11,
-                            color: "var(--fg-muted)",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          {projInfo.display && a.session_title
-                            ? `${projInfo.display} / ${a.session_title}`
-                            : subLabel}
-                        </div>
-                      </td>
-                      <td style={{ whiteSpace: "nowrap" }}>
-                        <Badge tone={artifactKindTone(effKind)}>
-                          {artifactKindLabel(effKind)}
-                        </Badge>
-                      </td>
-                      <td
-                        className="num tcer-num"
-                        style={{
-                          whiteSpace: "nowrap",
-                          fontSize: 11.5,
-                          color: "var(--fg-secondary)",
-                        }}
-                      >
-                        {fmtMtimeNs(a.mtime_ns)}
-                      </td>
-                      <td
-                        className="num tcer-num"
-                        style={{ whiteSpace: "nowrap" }}
-                      >
-                        {fmtBytes(a.size)}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
-        </div>
-
-        <div className="card" style={{ height: "100%", minHeight: 0, overflowY: "auto" }}>
-          {!selected ? (
-            <EmptyState
-              title="点击左侧产物条目即可实时预览内容"
-              description="支持 Markdown 富排版渲染与代码全文一键复制。"
-            />
-          ) : (
-            <div>
+                      项目：{prettifyArtifactProject(selected.project).display}
+                    </Badge>
+                  )}
+                </div>
+                <div
+                  className="tcer-mono"
+                  title={selected.path}
+                  style={{
+                    fontSize: 11,
+                    color: "var(--fg-muted)",
+                    wordBreak: "break-all",
+                    marginTop: 4,
+                  }}
+                >
+                  {prettifyHomePath(selected.path)}
+                </div>
+              </div>
               <div
                 style={{
                   display: "flex",
                   alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
-                  marginBottom: 12,
-                  paddingBottom: 10,
-                  borderBottom: "1px solid var(--border-subtle)",
+                  gap: 6,
+                  flexShrink: 0,
                 }}
               >
-                <div style={{ minWidth: 0 }}>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 8,
-                      flexWrap: "wrap",
-                    }}
-                  >
-                    <SourceIcon source={selected.source} size={15} />
-                    <span style={{ fontWeight: 650, fontSize: 14 }}>
-                      {selName}
-                    </span>
-                    <Badge
-                      tone={artifactKindTone(effectiveArtifactKind(selected))}
+                {onJumpToSession &&
+                  (selected.session_id || selected.project) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-subtle-accent"
+                      title="跳转至产生该产物的会话转录或所属工作区"
+                      onClick={() =>
+                        onJumpToSession(
+                          selected.source,
+                          prettifyArtifactProject(selected.project).display ||
+                            selected.project ||
+                            "",
+                          selected.session_id || "",
+                        )
+                      }
                     >
-                      {artifactKindLabel(effectiveArtifactKind(selected))}
-                    </Badge>
-                    {selected.project && (
-                      <Badge
-                        tone="neutral"
-                        title={prettifyHomePath(
-                          prettifyArtifactProject(selected.project).fullPathHint,
-                        )}
-                      >
-                        项目：{prettifyArtifactProject(selected.project).display}
-                      </Badge>
-                    )}
-                  </div>
-                  <div
-                    className="tcer-mono"
-                    title={selected.path}
-                    style={{
-                      fontSize: 11,
-                      color: "var(--fg-muted)",
-                      wordBreak: "break-all",
-                      marginTop: 4,
-                    }}
-                  >
-                    {prettifyHomePath(selected.path)}
-                  </div>
-                </div>
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 6,
-                    flexShrink: 0,
-                  }}
-                >
-                  {onJumpToSession &&
-                    (selected.session_id || selected.project) && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-subtle-accent"
-                        title="跳转至产生该产物的会话转录或所属工作区"
-                        onClick={() =>
-                          onJumpToSession(
-                            selected.source,
-                            prettifyArtifactProject(selected.project).display ||
-                              selected.project ||
-                              "",
-                            selected.session_id || "",
-                          )
-                        }
-                      >
-                        <span>跳转会话</span>
-                        <ArrowUpRight size={12} />
-                      </button>
-                    )}
-                  <CopyButton text={preview} label="复制全文" />
-                </div>
+                      <span>跳转会话</span>
+                      <ArrowUpRight size={12} />
+                    </button>
+                  )}
+                <CopyButton text={preview} label="复制全文" />
               </div>
-              {isMarkdownPreview ? (
-                <MarkdownBlock text={preview} />
-              ) : (
-                <CodeBlock title={selName} code={preview} maxHeight={540} />
-              )}
-            </div>
-          )}
-        </div>
-      </div>
+            </header>
+            {isMarkdownPreview ? (
+              <MarkdownBlock text={preview} />
+            ) : (
+              <CodeBlock title={selName} code={preview} maxHeight={540} />
+            )}
+          </>
+        )}
+      </DocumentBrowser>
     </div>
   );
 }
@@ -2377,9 +2252,15 @@ function projSessionCount(p: WeeklyProjectSummaryDto): number {
   return p.sessions?.length ?? p.session_count ?? 0;
 }
 
+// Rust keeps one weekly snapshot for the outbound preview. Serialize writes
+// across navigation, and skip obsolete filters before they reach the bridge.
+let weeklyQueue = Promise.resolve();
+
 export function WeeklyView({
+  compact = false,
   onOpenProject,
 }: {
+  compact?: boolean;
   onOpenProject?: (source: string, projectName: string) => void;
 } = {}) {
   const [topMode, setTopMode] = useState<WeeklyTopMode>("live");
@@ -2408,14 +2289,18 @@ export function WeeklyView({
   const [autoFallbackNotice, setAutoFallbackNotice] = useState<string | null>(
     null,
   );
+  const weeklyRequest = useRef(0);
   const initialAutoCheckedRef = useRef(false);
   const skipNextPresetEffectRef = useRef(false);
 
+  const archiveRequest = useRef(0);
   const loadSavedReports = () => {
+    const request = ++archiveRequest.current;
     setArchiveLoading(true);
     desktopApi
       .listSavedLlmReports()
       .then((rawReps) => {
+        if (request !== archiveRequest.current) return;
         const normalized = rawReps
           .map((r, i) => normalizeSavedReport(r, i))
           .sort((a, b) => b.created_at - a.created_at);
@@ -2426,8 +2311,12 @@ export function WeeklyView({
             : (normalized[0]?.id ?? null),
         );
       })
-      .catch(() => {})
-      .finally(() => setArchiveLoading(false));
+      .catch((err) => {
+        if (request === archiveRequest.current) notifyToast(`读取文档库失败：${err}`, "warn");
+      })
+      .finally(() => {
+        if (request === archiveRequest.current) setArchiveLoading(false);
+      });
   };
 
   useEffect(() => {
@@ -2490,6 +2379,8 @@ export function WeeklyView({
   const handleDeleteSavedReport = async (rep: SavedReportItem) => {
     try {
       const nextRaw = await desktopApi.deleteSavedLlmReport(rep.id);
+      archiveRequest.current++;
+      setArchiveLoading(false);
       const next = nextRaw
         .map((r, i) => normalizeSavedReport(r, i))
         .sort((a, b) => b.created_at - a.created_at);
@@ -2503,16 +2394,22 @@ export function WeeklyView({
     }
   };
 
-  const generate = async () => {
-    if (preset === "custom" && (!customSince || !customUntil)) {
-      setError("请选择自定义区间的起始日期与结束日期");
+  const generate = () => {
+    const request = ++weeklyRequest.current;
+    const current = () => request === weeklyRequest.current;
+    if (preset === "custom" && (!customSince || !customUntil || customSince > customUntil)) {
+      setError("请选择有效的日期区间，结束日期不能早于起始日期");
       return;
     }
+    setBundle(null);
+    setConfirmOpen(false);
+    setAutoFallbackNotice(null);
     setLoading(true);
     setError(null);
     setPolishedMd(null);
     setActiveDateFilter(null);
-    try {
+    weeklyQueue = weeklyQueue.then(async () => {
+      if (!current()) return;
       let res = await desktopApi.collectWeekly({
         preset,
         workdayOnly,
@@ -2520,6 +2417,7 @@ export function WeeklyView({
         customUntil,
         source,
       });
+      if (!current()) return;
       // Defensive fallback if binary predates native `biweekly` preset arm
       if (preset === "biweekly") {
         const span = enumerateDateRange(
@@ -2535,6 +2433,7 @@ export function WeeklyView({
             customUntil: fb.until,
             source,
           });
+          if (!current()) return;
         }
       }
 
@@ -2554,6 +2453,7 @@ export function WeeklyView({
             customUntil: "",
             source,
           });
+          if (!current()) return;
           if (
             (lastRes.aggregate.total_sessions ?? 0) > 0 ||
             (lastRes.aggregate.project_summaries?.length ?? 0) > 0
@@ -2570,22 +2470,27 @@ export function WeeklyView({
       }
 
       setBundle(res);
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setLoading(false);
-    }
+    }).catch((err) => {
+      if (current()) setError(String(err));
+    }).finally(() => {
+      if (current()) setLoading(false);
+    });
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (skipNextPresetEffectRef.current) {
       skipNextPresetEffectRef.current = false;
-      return;
-    }
-    if (preset !== "custom") {
+      setLoading(false);
+    } else if (preset !== "custom") {
       generate();
+    } else {
+      setBundle(null);
+      setPolishedMd(null);
+      setError(null);
+      setLoading(false);
     }
-  }, [preset, workdayOnly, source]);
+    return () => { weeklyRequest.current++; };
+  }, [preset, workdayOnly, source, customSince, customUntil]);
 
   const dedupeCost =
     bundle?.dedupe_cost ?? bundle?.aggregate.dedupe_cost ?? 0;
@@ -2761,31 +2666,8 @@ export function WeeklyView({
       : bundle?.offline_markdown || "";
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        gap: 16,
-        ...(topMode === "archive"
-          ? {
-              height: "calc(100vh - 148px)",
-              minHeight: 420,
-              overflow: "hidden",
-            }
-          : {}),
-      }}
-    >
-      {/* Flattened Border-Bottom Top Mode Switcher + Contextual Controls */}
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: 10,
-          paddingBottom: 12,
-          borderBottom: "1px solid var(--border-subtle)",
-          flexShrink: 0,
-        }}
-      >
+    <div className={topMode === "archive" ? "library-page" : "report-page weekly-page"}>
+      <div className="page-controls">
         <div
           style={{
             display: "flex",
@@ -2861,26 +2743,20 @@ export function WeeklyView({
               </button>
             </div>
           ) : (
-            <div
-              style={{
-                display: "flex",
-                gap: 8,
-                alignItems: "center",
-                flexWrap: "wrap",
-              }}
-            >
+            <div className="document-tools">
               <input
                 type="search"
                 className="input"
-                placeholder="搜索标题、日期范围或正文…"
-                style={{ width: 230 }}
+                aria-label="搜索标题、范围或正文"
+                placeholder="搜索文档"
                 value={archiveSearch}
                 onChange={(e) => setArchiveSearch(e.target.value)}
               />
               <div className="pill-strip">
                 <button
                   type="button"
-                  className={`pill-btn ${archiveSortBy === "created_at" ? "pill-btn-active" : ""}`}
+                  className="pill-btn"
+                  aria-pressed={archiveSortBy === "created_at"}
                   onClick={() => toggleArchiveSort("created_at")}
                 >
                   <Clock size={12} />
@@ -2894,7 +2770,8 @@ export function WeeklyView({
                 </button>
                 <button
                   type="button"
-                  className={`pill-btn ${archiveSortBy === "length" ? "pill-btn-active" : ""}`}
+                  className="pill-btn"
+                  aria-pressed={archiveSortBy === "length"}
                   onClick={() => toggleArchiveSort("length")}
                 >
                   <FileText size={12} />
@@ -3025,7 +2902,8 @@ export function WeeklyView({
               <div className="pill-strip">
                 <button
                   type="button"
-                  className={`pill-btn ${archiveKindFilter === "all" ? "pill-btn-active" : ""}`}
+                  className="pill-btn"
+                  aria-pressed={archiveKindFilter === "all"}
                   onClick={() => setArchiveKindFilter("all")}
                 >
                   <span>全部文档</span>
@@ -3037,7 +2915,8 @@ export function WeeklyView({
                   <button
                     key={`wk-rk-${k}`}
                     type="button"
-                    className={`pill-btn ${archiveKindFilter === k ? "pill-btn-active" : ""}`}
+                    className="pill-btn"
+                    aria-pressed={archiveKindFilter === k}
                     onClick={() => setArchiveKindFilter(k)}
                   >
                     <span>{savedReportKindLabel(k)}</span>
@@ -3051,212 +2930,114 @@ export function WeeklyView({
       </div>
 
       {topMode === "archive" ? (
-        <div
-          style={{
-            display: "grid",
-            gridTemplateColumns: "minmax(340px, 0.92fr) minmax(420px, 1.48fr)",
-            gap: 14,
-            flex: 1,
-            minHeight: 0,
-            overflow: "hidden",
-          }}
+        <DocumentBrowser
+          compact={compact}
+          title="文档预览"
+          items={filteredSavedReports}
+          selected={activeSavedReport}
+          empty={archiveLoading ? "正在读取文档…" : savedReports.length ? "没有匹配的文档" : "暂无已保存的分析报告或周报"}
+          itemKey={(report) => report.id}
+          onSelect={(report) => setSelectedReportId(report.id)}
+          renderRow={(report) => (
+            <>
+              <FileText size={16} aria-hidden="true" />
+              <span className="document-label" title={report.title}>
+                <strong>{report.title}</strong>
+                <span>{[report.scope, report.cost_display].filter(Boolean).join(" · ")}</span>
+              </span>
+              <span className="document-meta tcer-num">
+                <span>{fmtSavedReportTime(report.created_at)}</span>
+                <span>{savedReportKindLabel(report.kind)}</span>
+              </span>
+            </>
+          )}
         >
-          <div
-            className="data-table-wrap"
-            style={{ height: "100%", minHeight: 0, overflowY: "auto" }}
-          >
-            {filteredSavedReports.length === 0 ? (
-              <div style={{ padding: 24 }}>
-                <EmptyState
-                  title="暂无匹配的已存文档"
-                  description="AI 润色周报、收敛分析、术语检测与交叉复核的结果会自动归档保存在本地。"
-                />
-              </div>
-            ) : (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>标题与统计范围</th>
-                    <th style={{ whiteSpace: "nowrap" }}>类型</th>
-                    <th className="num" style={{ whiteSpace: "nowrap" }}>
-                      生成时间
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredSavedReports.map((rep) => {
-                    const isSel = activeSavedReport?.id === rep.id;
-                    return (
-                      <tr
-                        key={rep.id}
-                        style={{
-                          cursor: "pointer",
-                          background: isSel ? "var(--bg-active)" : undefined,
-                        }}
-                        onClick={() => setSelectedReportId(rep.id)}
-                      >
-                        <td style={{ maxWidth: 260 }}>
-                          <div
-                            style={{
-                              fontWeight: 600,
-                              color: isSel
-                                ? "var(--fg-white)"
-                                : "var(--fg-primary)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
-                          >
-                            {rep.title}
-                          </div>
-                          {(rep.scope || rep.cost_display) && (
-                            <div
-                              className="tcer-num"
-                              style={{
-                                fontSize: 11.5,
-                                color: "var(--fg-muted)",
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                                marginTop: 2,
-                              }}
-                            >
-                              {[rep.scope, rep.cost_display]
-                                .filter(Boolean)
-                                .join("  ")}
-                            </div>
-                          )}
-                        </td>
-                        <td style={{ whiteSpace: "nowrap" }}>
-                          <Badge tone={savedReportKindTone(rep.kind)}>
-                            {savedReportKindLabel(rep.kind)}
-                          </Badge>
-                        </td>
-                        <td
-                          className="num tcer-num"
-                          style={{
-                            whiteSpace: "nowrap",
-                            fontSize: 12,
-                            color: "var(--fg-secondary)",
-                          }}
-                        >
-                          {fmtSavedReportTime(rep.created_at)}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            )}
-          </div>
-
-          <div className="card" style={{ height: "100%", minHeight: 0, overflowY: "auto" }}>
-            {!activeSavedReport ? (
-              <EmptyState title="点击左侧条目即可预览全文" />
-            ) : (
-              <div>
+          {activeSavedReport && (
+            <>
+              <header className="document-heading">
+                <div>
+                  <div className="document-title">
+                    <span
+                      style={{
+                        fontWeight: 650,
+                        fontSize: 15,
+                        color: "var(--fg-white)",
+                      }}
+                    >
+                      {activeSavedReport.title}
+                    </span>
+                    <Badge tone={savedReportKindTone(activeSavedReport.kind)}>
+                      {savedReportKindLabel(activeSavedReport.kind)}
+                    </Badge>
+                  </div>
+                  <div
+                    className="tcer-num"
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      fontSize: 12,
+                      color: "var(--fg-muted)",
+                      marginTop: 5,
+                    }}
+                  >
+                    <span>{fmtSavedReportTime(activeSavedReport.created_at)}</span>
+                    {activeSavedReport.scope && (
+                      <span>{activeSavedReport.scope}</span>
+                    )}
+                    {activeSavedReport.cost_display && (
+                      <span>{activeSavedReport.cost_display}</span>
+                    )}
+                    {activeSavedReport.model && (
+                      <span>{shortenModelId(activeSavedReport.model)}</span>
+                    )}
+                  </div>
+                </div>
                 <div
                   style={{
                     display: "flex",
                     alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    marginBottom: 14,
-                    paddingBottom: 12,
-                    borderBottom: "1px solid var(--border-subtle)",
-                    flexWrap: "wrap",
+                    gap: 6,
+                    flexShrink: 0,
                   }}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontWeight: 650,
-                          fontSize: 15,
-                          color: "var(--fg-white)",
-                        }}
-                      >
-                        {activeSavedReport.title}
-                      </span>
-                      <Badge tone={savedReportKindTone(activeSavedReport.kind)}>
-                        {savedReportKindLabel(activeSavedReport.kind)}
-                      </Badge>
-                    </div>
-                    <div
-                      className="tcer-num"
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 12,
-                        flexWrap: "wrap",
-                        fontSize: 12,
-                        color: "var(--fg-muted)",
-                        marginTop: 5,
-                      }}
-                    >
-                      <span>{fmtSavedReportTime(activeSavedReport.created_at)}</span>
-                      {activeSavedReport.scope && (
-                        <span>{activeSavedReport.scope}</span>
-                      )}
-                      {activeSavedReport.cost_display && (
-                        <span>{activeSavedReport.cost_display}</span>
-                      )}
-                      {activeSavedReport.model && (
-                        <span>{shortenModelId(activeSavedReport.model)}</span>
-                      )}
-                    </div>
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      flexShrink: 0,
+                  <CopyButton text={activeSavedReport.text} label="复制全文" />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      const safeName = activeSavedReport.title.replace(
+                        /[\\/:*?"<>|]/g,
+                        "_",
+                      );
+                      triggerBrowserDownload(
+                        `${safeName}.md`,
+                        "text/markdown;charset=utf-8",
+                        activeSavedReport.text,
+                      );
                     }}
                   >
-                    <CopyButton text={activeSavedReport.text} label="复制全文" />
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => {
-                        const safeName = activeSavedReport.title.replace(
-                          /[\\/:*?"<>|]/g,
-                          "_",
-                        );
-                        triggerBrowserDownload(
-                          `${safeName}.md`,
-                          "text/markdown;charset=utf-8",
-                          activeSavedReport.text,
-                        );
-                      }}
-                    >
-                      导出 Markdown
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      title="删除记录\n从本地文档库永久移除该条目"
-                      onClick={() =>
-                        void handleDeleteSavedReport(activeSavedReport)
-                      }
-                      style={{ color: "#fca5a5" }}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
+                    导出 Markdown
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    aria-label="删除文档"
+                    title="删除记录\n从本地文档库永久移除该条目"
+                    onClick={() =>
+                      void handleDeleteSavedReport(activeSavedReport)
+                    }
+                    style={{ color: "#fca5a5" }}
+                  >
+                    <Trash2 size={13} />
+                  </button>
                 </div>
-                <MarkdownBlock text={activeSavedReport.text} />
-              </div>
-            )}
-          </div>
-        </div>
+              </header>
+              <MarkdownBlock text={activeSavedReport.text} />
+            </>
+          )}
+        </DocumentBrowser>
       ) : (
         <>
 
@@ -3310,6 +3091,9 @@ export function WeeklyView({
         </div>
       )}
 
+      {!bundle && preset === "custom" && !loading && !error && (
+        <EmptyState title="选择日期区间后，点击「重新生成」查看周报" />
+      )}
       {bundle && (
         <>
           {/* KPI Grid */}
@@ -3347,13 +3131,7 @@ export function WeeklyView({
 
           {/* 7-Day / Daily Engineering Rhythm Strip + Source/Vendor Share Breakdown */}
           {bundle.aggregate.total_sessions > 0 && (
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "minmax(340px, 1.25fr) minmax(320px, 1fr)",
-                gap: 14,
-              }}
-            >
+            <div className="weekly-breakdown">
               {/* Daily Rhythm Bar Strip */}
               <div
                 className="card"
@@ -3376,7 +3154,7 @@ export function WeeklyView({
                   <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                     <Calendar size={14} style={{ color: "var(--accent-native-bright)" }} />
                     <span style={{ fontWeight: 650, fontSize: 13 }}>
-                      每日工程活跃节奏（点击单日柱条筛选下方项目）
+                      每日活跃度
                     </span>
                   </div>
                   {activeDateFilter && (
@@ -3393,7 +3171,8 @@ export function WeeklyView({
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: `repeat(${Math.max(1, rhythmDays.length)}, minmax(0, 1fr))`,
+                    gridTemplateColumns: `repeat(${Math.max(1, rhythmDays.length)}, minmax(2.5rem, 1fr))`,
+                    overflowX: "auto",
                     gap: rhythmDays.length > 14 ? 3 : 7,
                     alignItems: "end",
                     minHeight: 112,
@@ -3407,6 +3186,7 @@ export function WeeklyView({
                       <button
                         key={d.date}
                         type="button"
+                        aria-pressed={isSel}
                         onClick={() =>
                           setActiveDateFilter(isSel ? null : d.date)
                         }
@@ -3678,7 +3458,7 @@ export function WeeklyView({
               tabs={[
                 {
                   id: "board",
-                  label: "结构化项目看板",
+                  label: "项目看板",
                   badge: filteredProjects.length,
                 },
                 {
@@ -3692,14 +3472,16 @@ export function WeeklyView({
               <div className="pill-strip">
                 <button
                   type="button"
-                  className={`pill-btn ${!showRawMd ? "pill-btn-active" : ""}`}
+                  className="pill-btn"
+                  aria-pressed={!showRawMd}
                   onClick={() => setShowRawMd(false)}
                 >
                   智能润色稿
                 </button>
                 <button
                   type="button"
-                  className={`pill-btn ${showRawMd ? "pill-btn-active" : ""}`}
+                  className="pill-btn"
+                  aria-pressed={showRawMd}
                   onClick={() => setShowRawMd(true)}
                 >
                   离线原始稿
@@ -3735,7 +3517,7 @@ export function WeeklyView({
                   return (
                     <div
                       key={`${p.name}-${idx}`}
-                      className="card"
+                      className="weekly-project"
                       style={{
                         display: "flex",
                         flexDirection: "column",
@@ -4038,11 +3820,14 @@ export function WeeklyView({
       )}
 
       <OutboundConfirmModal
-        open={confirmOpen}
+        open={confirmOpen && Boolean(bundle)}
         task="weekly"
         sessionIndex={null}
         onClose={() => setConfirmOpen(false)}
         onCompleted={(res) => {
+          if (!res.saved_report_id) {
+            notifyToast(res.audit_warnings[0] ?? "周报未保存到文档库，请下载留存", "warn");
+          }
           setPolishedMd(res.markdown);
           setShowRawMd(false);
           setContentMode("markdown");
@@ -4385,7 +4170,8 @@ export function UploadModal({
 
   const [previewLoading, setPreviewLoading] = useState(false);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setPreview(null);
     if (!open) return;
     let cancelled = false;
     setStatus(null);
@@ -4440,8 +4226,9 @@ export function UploadModal({
           <button
             type="button"
             className="btn btn-primary"
-            disabled={uploading || previewLoading || !preview || !url.trim()}
+            disabled={uploading || previewLoading || !preview?.payload_sha256 || !url.trim()}
             onClick={async () => {
+              if (uploading || previewLoading || !preview?.payload_sha256) return;
               setUploading(true);
               setStatus(null);
               try {
@@ -4454,7 +4241,7 @@ export function UploadModal({
                 });
                 const inserted = await desktopApi.executeUpload({
                   confirmed: true,
-                  expectedSha256: preview?.payload_sha256 ?? null,
+                  expectedSha256: preview.payload_sha256,
                   serverUrl: url,
                   token,
                   detail,
@@ -4473,7 +4260,7 @@ export function UploadModal({
               ? "上传中…"
               : previewLoading
                 ? "正在刷新预览…"
-                : "我已核验外发预览，确认上传"}
+                : "我已核对内容，确认上传"}
           </button>
         </>
       }
@@ -4483,9 +4270,10 @@ export function UploadModal({
           style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}
         >
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>团队服务端地址，例如 http://127.0.0.1:8890</span>
+            <span>团队服务端地址</span>
             <input
               className="input"
+              placeholder="例如 http://127.0.0.1:8890"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
             />
@@ -4545,6 +4333,7 @@ export function UploadModal({
             title={`上传数据明文预览 — ${preview.project_name} / ${preview.user_label} / ${preview.session_count} 个会话 / ${(
               preview.payload_bytes / 1024
             ).toFixed(1)} KB`}
+            defaultWrap
             code={preview.payload_preview}
             maxHeight={260}
           />
@@ -4602,7 +4391,7 @@ export function ExportModal({
   };
 
   return (
-    <Modal open={open} title="导出指标报告与原始数据" onClose={onClose}>
+    <Modal open={open} className="report-export" title="导出报告" onClose={onClose}>
       <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         {error && (
           <div className="card" style={{ borderColor: "rgba(239, 68, 68, 0.42)", color: "#fca5a5" }}>
@@ -4610,7 +4399,7 @@ export function ExportModal({
           </div>
         )}
         <div className="card">
-          <div style={{ fontWeight: 600, marginBottom: 8 }}>项目级完整报告</div>
+          <div className="export-title">项目报告</div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
               type="button"
@@ -4618,7 +4407,7 @@ export function ExportModal({
               disabled={exporting}
               onClick={() => runExport("project", "html")}
             >
-              {exportingKey === "project:html" ? "正在导出 HTML…" : "导出 HTML 报告"}
+              {exportingKey === "project:html" ? "正在导出 HTML…" : "HTML 报告"}
             </button>
             <button
               type="button"
@@ -4626,7 +4415,7 @@ export function ExportModal({
               disabled={exporting}
               onClick={() => runExport("project", "csv")}
             >
-              {exportingKey === "project:csv" ? "正在导出 CSV…" : "导出 CSV 表格"}
+              {exportingKey === "project:csv" ? "正在导出 CSV…" : "CSV 表格"}
             </button>
             <button
               type="button"
@@ -4634,7 +4423,7 @@ export function ExportModal({
               disabled={exporting}
               onClick={() => runExport("project", "json")}
             >
-              {exportingKey === "project:json" ? "正在导出 JSON…" : "导出 JSON 数据"}
+              {exportingKey === "project:json" ? "正在导出 JSON…" : "JSON 数据"}
             </button>
             <button
               type="button"
@@ -4642,7 +4431,7 @@ export function ExportModal({
               disabled={exporting}
               onClick={() => runExport("project", "md")}
             >
-              {exportingKey === "project:md" ? "正在导出 Markdown…" : "导出 Markdown 摘要"}
+              {exportingKey === "project:md" ? "正在导出 Markdown…" : "Markdown 摘要"}
             </button>
           </div>
         </div>
@@ -4659,7 +4448,7 @@ export function ExportModal({
                 disabled={exporting}
                 onClick={() => runExport("session", "html")}
               >
-                {exportingKey === "session:html" ? "正在导出 HTML…" : "单会话 HTML 报告"}
+                {exportingKey === "session:html" ? "正在导出 HTML…" : "HTML 报告"}
               </button>
               <button
                 type="button"
@@ -4667,7 +4456,7 @@ export function ExportModal({
                 disabled={exporting}
                 onClick={() => runExport("session", "json")}
               >
-                {exportingKey === "session:json" ? "正在导出 JSON…" : "单会话 JSON"}
+                {exportingKey === "session:json" ? "正在导出 JSON…" : "JSON 数据"}
               </button>
             </div>
           </div>

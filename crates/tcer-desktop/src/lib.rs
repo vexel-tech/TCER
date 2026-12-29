@@ -508,6 +508,7 @@ pub fn run() {
             commands::list_projects_cmd,
             commands::analyze_project_cmd,
             commands::analyze_workspace_cmd,
+            commands::sidebar_sessions_cmd,
             commands::peek_workspace_cmd,
             commands::activate_cached_workspace_cmd,
             commands::poll_live_telemetry_cmd,

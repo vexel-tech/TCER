@@ -497,10 +497,12 @@ export function CodeBlock({
   title,
   code,
   maxHeight = 420,
+  defaultWrap = false,
 }: {
   title?: string;
   code: string;
   maxHeight?: number;
+  defaultWrap?: boolean;
 }) {
   const lines = useMemo(
     () => (code || "").replace(/\r\n/g, "\n").split("\n"),
@@ -508,7 +510,7 @@ export function CodeBlock({
   );
   const shouldFold = lines.length > 100;
   const [expanded, setExpanded] = useState(!shouldFold);
-  const [wrap, setWrap] = useState(false);
+  const [wrap, setWrap] = useState(defaultWrap);
   const visible = expanded ? lines : lines.slice(0, 60);
 
   return (

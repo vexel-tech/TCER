@@ -6,8 +6,20 @@ import {
   msUntilNextLocalMidnight,
   projectDirectorySignature,
   shiftLocalIsoDate,
+  sidebarSessionTime,
   sinceForQuickRange,
 } from "../src/timeRange.ts";
+
+test("sidebar times use local calendar days and preserve the exact minute across midnight", () => {
+  const ms = new Date(2026, 11, 30, 7, 5).getTime();
+  const full = "2026-12-30 07:05";
+  assert.deepEqual(sidebarSessionTime(ms, "2026-12-30"), { label: "07:05", full });
+  assert.deepEqual(sidebarSessionTime(ms, "2026-12-31"), { label: "12-30", full });
+  assert.deepEqual(sidebarSessionTime(ms, "2027-01-01"), { label: "2026-12-30", full });
+  for (const value of [null, undefined, 0, NaN, Infinity]) {
+    assert.equal(sidebarSessionTime(value, "2026-12-30"), null);
+  }
+});
 
 test("default quick range is today and inclusive windows roll across month/year boundaries", () => {
   assert.equal(DEFAULT_QUICK_RANGE, "today");

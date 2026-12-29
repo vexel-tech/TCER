@@ -12,7 +12,9 @@ use crate::pricing;
 use crate::readers::{
     extract_text, parse_json_line_lossy, parse_timestamp_ms, truncate_summary, TITLE_MAX_CHARS,
 };
-use crate::user_input::{classify_claude_record, clip, SLASH as UI_SLASH, USER_TEXT_MAX};
+use crate::user_input::{
+    classify_claude_record, classify_text_blocks, clip, SLASH as UI_SLASH, USER_TEXT_MAX,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -313,6 +315,12 @@ struct SlimClaudeScanLine {
     origin: Option<Value>,
     #[serde(default, rename = "apiBlockIndex")]
     api_block_index: Option<Value>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default, rename = "startTime")]
+    start_time: Option<Value>,
+    #[serde(default, rename = "totalDuration")]
+    total_duration: Option<i64>,
     #[serde(default, rename = "totalCostUSD")]
     total_cost_usd: Option<Value>,
     #[serde(default, rename = "hasUnknownModelCost")]
@@ -389,6 +397,15 @@ fn parse_slim_scan_line(buf: &[u8]) -> Option<Value> {
     }
     if let Some(v) = slim.api_block_index {
         map.insert("apiBlockIndex".into(), v);
+    }
+    if let Some(v) = slim.content {
+        map.insert("content".into(), Value::String(v));
+    }
+    if let Some(v) = slim.start_time {
+        map.insert("startTime".into(), v);
+    }
+    if let Some(v) = slim.total_duration {
+        map.insert("totalDuration".into(), v.into());
     }
     if let Some(v) = slim.total_cost_usd {
         map.insert("totalCostUSD".into(), v);
@@ -1057,6 +1074,41 @@ fn add_usage_delta(u: &mut TokenUsage, rec: &mut BookedResponse, usage: &Value) 
     u.peak_input_tokens = u.peak_input_tokens.max(rec.i + rec.cw + rec.cr);
 }
 
+// Only the command name belongs in a session title. Arguments and local
+// command output can contain private information and are never prompts.
+fn local_command_name(obj: &Value) -> Option<String> {
+    if obj.get("type")?.as_str()? != "system"
+        || obj.get("subtype")?.as_str()? != "local_command"
+        || obj.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || obj.get("isSidechain").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let content = obj.get("content")?.as_str()?.trim_start();
+    if !content.starts_with("<command-") {
+        return None;
+    }
+    let input = classify_text_blocks(&[content], 0, false);
+    if input.kind != UI_SLASH {
+        return None;
+    }
+    slash_title(&input.text)
+}
+
+fn slash_title(text: &str) -> Option<String> {
+    let name = text.split_whitespace().next()?.trim_start_matches('/');
+    (!name.is_empty()).then(|| format!("/{name}"))
+}
+
+fn cost_state_span(obj: &Value) -> Option<(i64, i64)> {
+    let start = obj.get("startTime")?.as_i64()?;
+    let duration = obj.get("totalDuration")?.as_i64()?;
+    if start < 1_000_000_000_000 || duration < 0 {
+        return None;
+    }
+    Some((start, start.checked_add(duration)?))
+}
+
 /// Single-pass Claude session scan returning `(TokenUsage, Option<SessionLoc>)`.
 pub fn scan_session(
     path: &Path,
@@ -1065,7 +1117,7 @@ pub fn scan_session(
     use_cache: bool,
     cancel_check: Option<&dyn Fn() -> bool>,
 ) -> (TokenUsage, Option<SessionLoc>) {
-    let extra = format!("claude_scan|{with_loc}|{include_user_texts}");
+    let extra = format!("claude_scan_v3|{with_loc}|{include_user_texts}");
     let res = if use_cache {
         cache::get_or_try_compute(path, &extra, || {
             scan_session_uncached(path, with_loc, include_user_texts, cancel_check)
@@ -1101,6 +1153,24 @@ fn scan_session_uncached(
     let mut current_turn = 0i64;
     let mut reported_max = 0.0f64;
     let mut reported_unknown = false;
+    let mut command_times: Option<(i64, i64)> = None;
+    let mut session_span = None;
+    let mut command_ids = HashSet::new();
+    // Older Claude versions put command input in a user message. Newer ones
+    // also use system.local_command. Deduplicate before extending the interval.
+    let mut record_command = |obj: &Value, usage: &mut TokenUsage| {
+        if let Some(id) = obj.get("uuid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if !command_ids.insert(id.to_owned()) {
+                return;
+            }
+        }
+        usage.slash_command_count += 1;
+        if let Some(t) = parse_timestamp_ms(obj.get("timestamp")) {
+            let (first, last) = command_times.get_or_insert((t, t));
+            *first = (*first).min(t);
+            *last = (*last).max(t);
+        }
+    };
     let mut chain: HashMap<String, ChainNode> = HashMap::new();
     let mut timings: HashMap<String, ResponseTiming> = HashMap::new();
     let mut cancelled = false;
@@ -1147,6 +1217,9 @@ fn scan_session_uncached(
         match otype {
             "cost-state" => {
                 if !is_sub {
+                    if let Some(span) = cost_state_span(&obj) {
+                        session_span = Some(span);
+                    }
                     if let Some(tc) = obj.get("totalCostUSD") {
                         if !tc.is_boolean() {
                             if let Some(f) = tc.as_f64() {
@@ -1189,6 +1262,9 @@ fn scan_session_uncached(
             }
             "system" => {
                 match obj.get("subtype").and_then(|v| v.as_str()) {
+                    Some("local_command") if !is_sub && local_command_name(&obj).is_some() => {
+                        record_command(&obj, &mut u);
+                    }
                     Some("stop_hook_summary") => {
                         u.hook_run_count += obj.get("hookCount").map(as_int).unwrap_or(0);
                         if let Some(errs) = obj.get("hookErrors") {
@@ -1341,7 +1417,7 @@ fn scan_session_uncached(
             if !is_sub {
                 if let Some(ui) = classify_claude_record(&obj) {
                     if ui.kind == UI_SLASH {
-                        u.slash_command_count += 1;
+                        record_command(&obj, &mut u);
                     } else if ui.is_question() {
                         let txt = &ui.text;
                         if is_slash_command(txt) {
@@ -1781,6 +1857,18 @@ fn scan_session_uncached(
         u.add_est_gen_sample(rec.o, Some(end - start));
     }
 
+    // A local-only session has no assistant timestamps. Only use the wall
+    // clock interval when it actually encloses the recorded commands.
+    if u.started_at.is_none() && u.assistant_msgs == 0 && u.user_msgs == 0 {
+        if let Some((first, last)) = command_times {
+            let (start, end) = session_span
+                .filter(|&(start, end)| start <= first && end >= last)
+                .unwrap_or((first, last));
+            u.started_at = Some(start);
+            u.ended_at = Some(end);
+        }
+    }
+
     if let (Some(s), Some(e)) = (u.started_at, u.ended_at) {
         if s != 0 && e != 0 {
             u.session_duration_ms = Some(e - s);
@@ -1905,7 +1993,7 @@ pub fn read_conversation(path: &Path) -> Vec<Value> {
 
 /// Extract Claude session metadata via head/tail sampling (`head_n = 60, tail_n = 30`).
 pub fn read_session_meta(path: &Path) -> SessionMeta {
-    cache::get_or_compute(path, "claude_meta", || read_session_meta_uncached(path))
+    cache::get_or_compute(path, "claude_meta_v4", || read_session_meta_uncached(path))
 }
 
 fn last_ai_title(lines: &[String]) -> Option<String> {
@@ -2007,6 +2095,7 @@ pub fn read_session_meta_uncached(path: &Path) -> SessionMeta {
     let tail_title = last_ai_title(&tail);
     let mut head_title: Option<String> = None;
     let mut fallback_title: Option<String> = None;
+    let mut command_title = None;
 
     for (i, line) in head.iter().enumerate() {
         if session_id.is_some()
@@ -2092,10 +2181,19 @@ pub fn read_session_meta_uncached(path: &Path) -> SessionMeta {
                 permission_mode = Some(v.to_string());
             }
         }
-        if fallback_title.is_none() && head_title.is_none() && otype == "user" {
+        if command_title.is_none() && otype == "system" {
+            command_title = local_command_name(&obj);
+        }
+        if fallback_title.is_none()
+            && head_title.is_none()
+            && otype == "user"
+            && map.get("isMeta").and_then(Value::as_bool) != Some(true)
+        {
             if let Some(ui) = classify_claude_record(&obj) {
                 if ui.is_question() {
                     fallback_title = Some(ui.text);
+                } else if ui.kind == UI_SLASH && command_title.is_none() {
+                    command_title = slash_title(&ui.text);
                 }
             }
         }
@@ -2104,6 +2202,7 @@ pub fn read_session_meta_uncached(path: &Path) -> SessionMeta {
     let title = tail_title
         .or(head_title)
         .or(fallback_title)
+        .or(command_title)
         .map(|t| truncate_summary(&t, TITLE_MAX_CHARS))
         .filter(|s| !s.is_empty());
 

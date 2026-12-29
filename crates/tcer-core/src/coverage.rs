@@ -355,7 +355,7 @@ fn claude_lookup(dim: &str, val: &str) -> (&'static str, &'static str) {
         ("type", "system") => (HANDLED, "按 subtype 分派"),
         ("type", "attachment") => (HANDLED, "按 attachment.type 分派"),
         ("type", "mode") => (HANDLED, "计划模式"),
-        ("type", "cost-state") => (HANDLED, "自报累计成本（取最大值）"),
+        ("type", "cost-state") => (HANDLED, "自报累计成本（取最大值）及本地命令会话时间范围"),
         ("type", "queue-operation") => (HANDLED, "运行中排队输入"),
         (
             "type",
@@ -382,10 +382,10 @@ fn claude_lookup(dim: &str, val: &str) -> (&'static str, &'static str) {
             "system.subtype",
             "stop_hook_summary" | "turn_duration" | "api_error" | "compact_boundary",
         ) => (HANDLED, "系统深度信号"),
+        ("system.subtype", "local_command") => (HANDLED, "本地斜杠命令计数、标题与时间"),
         (
             "system.subtype",
             "away_summary"
-            | "local_command"
             | "scheduled_task_fire"
             | "informational"
             | "model_refusal_fallback",

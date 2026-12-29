@@ -1,14 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  Activity,
   ChevronRight,
   GitCompareArrows,
   GitFork,
   Layers,
-  MessageSquare,
   PanelRightOpen,
-  Wrench,
 } from "lucide-react";
 import {
   SourceIcon,
@@ -18,7 +15,7 @@ import {
   shortenModelId,
 } from "./BrandIcons";
 import { MetricGrid, buildMetricLookup } from "./MetricGrid";
-import { meteredText, netLinesText } from "./summaryValues";
+import { isClaudeCommandOnly, meteredText, netLinesText, overviewModelIds } from "./summaryValues";
 import {
   MiniSparkline,
   MultiSeriesLineChart,
@@ -34,6 +31,8 @@ import {
   Badge,
   Drawer,
   Modal,
+  Popover,
+  useFocusTrap,
   copyToClipboardToast,
   openContextMenu,
 } from "./primitives";
@@ -43,7 +42,6 @@ import type {
   ContextBloatAnatomyDto,
   MetricSchemaBundle,
   ReportEnvelopeDto,
-  T3OriginLinkDto,
 } from "./types";
 
 /**
@@ -256,23 +254,66 @@ function fmtSmartDeltaPct(pct: number, pillMode = false): string {
   return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
 }
 
+type DetailsPopover = Pick<React.ComponentProps<typeof Popover>, "anchorRef" | "onOpenChange">;
+
+function SessionDetails({
+  popover,
+  children,
+}: {
+  popover?: DetailsPopover;
+  children: React.ReactNode;
+}) {
+  const panelRef = useRef<HTMLElement>(null);
+  useFocusTrap(Boolean(popover), panelRef, panelRef);
+  const panel = (
+    <aside className="t3-right-inspector" aria-label="会话详情" ref={panelRef} tabIndex={-1}>
+      {children}
+    </aside>
+  );
+  return popover ? (
+    <Popover {...popover} open align="end" sideOffset={10} role="dialog"
+      ariaLabel="会话详情" className="tcer-details-popover">
+      {panel}
+    </Popover>
+  ) : panel;
+}
+
+function OverviewModels({ ids, commandOnly }: { ids: string[]; commandOnly: boolean }) {
+  const [expanded, setExpanded] = useState(false);
+  const limit = 4;
+  return (
+    <div className="overview-models" role="group" aria-label="使用模型">
+      <span className="overview-models-label">使用模型</span>
+      {ids.length === 0 ? (
+        <span>{commandOnly ? "本地命令，未调用模型" : "未记录"}</span>
+      ) : (expanded ? ids : ids.slice(0, limit)).map((id) => (
+        <span className="overview-model" key={id} title={id}>
+          <VendorIcon model={id} size={15} showFallback />
+          <span>{shortenModelId(id) || id}</span>
+        </span>
+      ))}
+      {ids.length > limit && (
+        <button
+          type="button"
+          className="obs-inline-link tcer-num"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((prev) => !prev)}
+        >
+          {expanded ? "收起" : `另有 ${ids.length - limit} 个模型`}
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function ObservatoryOverview({
   project,
   activeEnvelope,
   schema,
   isAggregate,
-  activeSessionOrigIdx,
   showTelemetryInspector = true,
+  detailsPopover,
   onSelectSession,
-  onOpenTranscript,
-  onOpenModels,
-  onOpenInsights,
-  onOpenTimeline,
-  onJumpT3Origin,
-  drillDownFilter,
-  onClearDrillDown,
-  externalModelFilter,
-  onConsumeExternalModelFilter,
   inspectedTarget,
   onInspectTarget,
   dockedInspectorSlot,
@@ -281,21 +322,9 @@ export function ObservatoryOverview({
   activeEnvelope: ReportEnvelopeDto;
   schema: MetricSchemaBundle;
   isAggregate: boolean;
-  activeSessionOrigIdx?: number | null;
   showTelemetryInspector?: boolean;
+  detailsPopover?: DetailsPopover;
   onSelectSession: (idx: number) => void;
-  onOpenTranscript: (idx: number) => void;
-  onJumpTurn?: (turnIndex: number) => void;
-  onJumpUserTurn?: (oneBasedTurn: number) => void;
-  onOpenModels?: () => void;
-  onOpenInsights?: () => void;
-  onOpenTimeline?: () => void;
-  onJumpT3Origin?: (origin: T3OriginLinkDto) => void;
-  drillDownFilter?: { indices: number[]; label: string } | null;
-  onClearDrillDown?: () => void;
-  contextAnatomy?: ContextBloatAnatomyDto | null;
-  externalModelFilter?: string | null;
-  onConsumeExternalModelFilter?: () => void;
   inspectedTarget?: { sessionOrigIdx: number; turnZeroIdx: number } | null;
   onInspectTarget?: (
     target: { sessionOrigIdx: number; turnZeroIdx: number } | null,
@@ -351,14 +380,6 @@ export function ObservatoryOverview({
     setChartBrushedOrigIndices(null);
   }, [project.project_hash, project.n_sessions]);
 
-  useEffect(() => {
-    if (externalModelFilter) {
-      setModelFilter(externalModelFilter);
-      setCohortDim("model");
-      onConsumeExternalModelFilter?.();
-    }
-  }, [externalModelFilter, onConsumeExternalModelFilter]);
-
   const sourceCounts = useMemo(() => {
     const map = new Map<string, number>();
     for (const s of project.sessions) {
@@ -386,14 +407,6 @@ export function ObservatoryOverview({
     }
   }, [sourceFilter, sourceCounts]);
 
-  const drillDownSet = useMemo(
-    () =>
-      drillDownFilter && drillDownFilter.indices.length > 0
-        ? new Set(drillDownFilter.indices)
-        : null,
-    [drillDownFilter],
-  );
-
   const lookup = useMemo(
     () => buildMetricLookup(schema.groups),
     [schema.groups],
@@ -402,6 +415,9 @@ export function ObservatoryOverview({
   const rep = activeEnvelope.report;
   const u = rep.usage;
   const econ = activeEnvelope.economics;
+  const sessionKind = isClaudeCommandOnly(activeEnvelope)
+    ? "本地命令"
+    : TASK_META[econ?.inferred_task_category || ""]?.label || "开发会话";
   const analytics = project.analytics;
 
   // Chronological sessions (oldest -> newest, aligned with chart X-axis timestamps)
@@ -459,12 +475,9 @@ export function ObservatoryOverview({
     [chartBrushedOrigIndices],
   );
 
-  // Apply Unified Facet Filters + Pulse Brush + 2D Chart Marquee + Diagnostic Drill-Down to Chronological Sessions
+  // Apply Unified Facet Filters + Pulse Brush + 2D Chart Marquee to Chronological Sessions
   const filteredChronoSessions = useMemo(() => {
     return chronoSessions.filter((item, chronoIdx) => {
-      if (drillDownSet && !drillDownSet.has(item.origIdx)) {
-        return false;
-      }
       if (chartBrushSet && !chartBrushSet.has(item.origIdx)) {
         return false;
       }
@@ -497,7 +510,6 @@ export function ObservatoryOverview({
     });
   }, [
     chronoSessions,
-    drillDownSet,
     chartBrushSet,
     projPulseRange,
     sourceFilter,
@@ -510,8 +522,7 @@ export function ObservatoryOverview({
   ]);
 
   const hasActiveProjFilter = Boolean(
-    drillDownSet ||
-      chartBrushSet ||
+    chartBrushSet ||
       sourceFilter ||
       projPulseRange ||
       taskFilter ||
@@ -1487,6 +1498,10 @@ export function ObservatoryOverview({
 
   // Context numbers for Layer 1 Hero KPI Strip
   const filtered = isAggregate && hasActiveProjFilter;
+  const overviewModels = useMemo(() => {
+    if (!filtered) return overviewModelIds([activeEnvelope]);
+    return overviewModelIds(filteredChronoSessions.map(({ env }) => env));
+  }, [filtered, activeEnvelope, filteredChronoSessions]);
   const unmetered = filtered
     ? sliceSummary.meteredCount === 0
     : activeEnvelope.metering_badge.kind === "unmetered";
@@ -1648,7 +1663,6 @@ export function ObservatoryOverview({
     setHealthFilter(null);
     setModelFilter(null);
     setTailOnly(false);
-    onClearDrillDown?.();
   };
 
   return (
@@ -1692,15 +1706,6 @@ export function ObservatoryOverview({
         <div className="active-slice-bar">
           <div className="active-slice-chips">
             <span className="active-slice-label">切片筛选</span>
-            {drillDownFilter && drillDownSet && (
-              <button
-                type="button"
-                className="filter-chip"
-                onClick={() => onClearDrillDown?.()}
-              >
-                诊断证据：{drillDownFilter.label} ×
-              </button>
-            )}
             {chartBrushedOrigIndices && chartBrushedOrigIndices.length > 0 && (
               <button
                 type="button"
@@ -1789,7 +1794,13 @@ export function ObservatoryOverview({
         </div>
       )}
 
-      {/* Single-Session Forensic Anomalies Strip (only shown when real forensic events exist; T3 origin already lives in topbar & right inspector) */}
+      <OverviewModels
+        key={isAggregate ? project.project_hash : rep.meta.session_id || rep.meta.path}
+        ids={overviewModels}
+        commandOnly={!isAggregate && isClaudeCommandOnly(activeEnvelope)}
+      />
+
+      {/* Single-session forensic signals */}
       {!isAggregate &&
         Boolean(
           (activeEnvelope.subagent_breakdown &&
@@ -2008,13 +2019,15 @@ export function ObservatoryOverview({
             {isAggregate && costDist ? (
               <>
                 <span>P50 {fmtUsd(costDist.p50)}</span>
-                <span
+                <button
+                  type="button"
+                  aria-pressed={tailOnly}
                   className="obs-kpi-foot-link"
                   title="点击筛选前 10% 高成本长尾会话"
                   onClick={() => setTailOnly((v) => !v)}
                 >
                   P90 {fmtUsd(costDist.p90)}
-                </span>
+                </button>
               </>
             ) : (
               <>
@@ -2236,12 +2249,12 @@ export function ObservatoryOverview({
           className="obs-kpi-tile"
           title={
             isAggregate
-              ? "会话吞吐、累计活跃工作时长与异常损耗会话分诊"
-              : "响应轮次、工具调用与异常状态分诊"
+              ? "会话数量、活跃时长与异常情况"
+              : "响应轮次、工具调用与异常情况"
           }
         >
           <div className="obs-kpi-head">
-            <span>{isAggregate ? "吞吐与分诊" : "轮次与状态"}</span>
+            <span>{isAggregate ? "会话与状态" : "轮次与状态"}</span>
             {isAggregate && hasActiveProjFilter ? (
               sliceSummary.activeMinutes > 0 ? (
                 <span
@@ -2327,7 +2340,7 @@ export function ObservatoryOverview({
                   异常 {sliceSummary.anomalies}
                 </button>
               ) : (
-                <span className="obs-kpi-pill obs-kpi-pill-emerald">零异常</span>
+                <span className="obs-kpi-pill obs-kpi-pill-emerald">无异常</span>
               )
             ) : u.tool_errors > 0 || rep.retry_loop_count > 0 ? (
               <span className="triage-pill tcer-num">
@@ -2362,8 +2375,7 @@ export function ObservatoryOverview({
                   次
                 </span>
                 <span>
-                  {TASK_META[econ?.inferred_task_category || ""]?.label ||
-                    "开发会话"}
+                  {sessionKind}
                 </span>
               </>
             )}
@@ -2650,7 +2662,7 @@ export function ObservatoryOverview({
                 <button
                   type="button"
                   className="btn btn-sm"
-                  title="打开双会话并排 A/B 效能对照台（支持任意两条会话的 10 维指标与逐轮轨迹叠加对比）"
+                  title="对比两条会话的指标与逐轮趋势"
                   onClick={openSmartABCompare}
                   style={{
                     height: 25,
@@ -2747,30 +2759,20 @@ export function ObservatoryOverview({
               overflowY: useTableVirtual ? "auto" : undefined,
             }}
           >
-            <table className="data-table linked-telemetry-table">
+            <table className="data-table linked-telemetry-table session-ledger">
               <thead>
                 <tr>
                   <th>会话 / 形态</th>
-                  <th style={{ width: 84 }} title="缓存读(绿) / 缓存写(橙) / 输入(蓝) / 输出(青)">
+                  <th title="缓存读(绿) / 缓存写(橙) / 输入(蓝) / 输出(青)">
                     Token 构成
                   </th>
-                  <th className="num" style={{ width: 70 }}>
-                    代码变更
-                  </th>
-                  <th
-                    className="num"
-                    style={{ width: 84 }}
-                    title="会话总 Token 用量"
-                  >
+                  <th className="num">代码变更</th>
+                  <th className="num" title="会话总 Token 用量">
                     总 Token
                   </th>
-                  <th className="num" style={{ width: 54 }}>
-                    TCER
-                  </th>
-                  <th className="num" style={{ width: 108 }}>
-                    计费成本
-                  </th>
-                  <th style={{ width: 80 }} />
+                  <th className="num">TCER</th>
+                  <th className="num">计费成本</th>
+                  <th aria-label="操作" />
                 </tr>
               </thead>
               <tbody>
@@ -2808,7 +2810,7 @@ export function ObservatoryOverview({
                           />
                         </tr>
                       )}
-                      {rowsToRender.map(({ row }) => {
+                      {rowsToRender.map(({ row, vIndex }) => {
                         if (!row) return null;
                         const {
                           env,
@@ -2858,6 +2860,8 @@ export function ObservatoryOverview({
                         return (
                           <tr
                             key={`${r.meta.path}-${r.meta.session_id ?? origIdx}`}
+                            data-index={vIndex}
+                            ref={useTableVirtual ? tableVirtualizer.measureElement : undefined}
                             className={
                               isLinked || isInspectedRow ? "is-linked-hover" : ""
                             }
@@ -2901,13 +2905,8 @@ export function ObservatoryOverview({
                                     : []),
                                   {
                                     id: "open-single",
-                                    label: "进入单会话概览与瀑布流",
+                                    label: "查看会话概览",
                                     onSelect: () => onSelectSession(origIdx),
-                                  },
-                                  {
-                                    id: "open-tr",
-                                    label: "打开全屏对话与多轨泳道图",
-                                    onSelect: () => onOpenTranscript(origIdx),
                                   },
                                   { kind: "divider", id: "div-row-1" },
                                   ...(tableSessions.length >= 2
@@ -2958,14 +2957,8 @@ export function ObservatoryOverview({
                                 >
                                   {title}
                                 </span>
-                                <span
-                                  className="archetype-tag"
-                                  style={{
-                                    color: taskCat.color,
-                                    borderColor: `${taskCat.color}44`,
-                                  }}
-                                >
-                                  {taskCat.short}
+                                <span className="archetype-tag">
+                                  {isClaudeCommandOnly(env) ? "本地命令" : taskCat.short}
                                 </span>
                                 {anomFlags.length > 0 && (
                                   <span
@@ -3076,7 +3069,7 @@ export function ObservatoryOverview({
                                 )}
                                 <div
                                   className="share-bar-track"
-                                  style={{ width: 30, flexShrink: 0, height: 3.5 }}
+                                  style={{ width: 30, height: 3.5 }}
                                 >
                                   <div
                                     className="share-bar-fill"
@@ -3161,18 +3154,6 @@ export function ObservatoryOverview({
                                     <GitCompareArrows size={12} />
                                   </button>
                                 )}
-                                <button
-                                  type="button"
-                                  className="session-leader-jump"
-                                  style={{ opacity: 0.75 }}
-                                  title="打开全屏对话记录"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onOpenTranscript(origIdx);
-                                  }}
-                                >
-                                  <ChevronRight size={13} strokeWidth={1.6} />
-                                </button>
                               </div>
                             </td>
                           </tr>
@@ -3198,7 +3179,7 @@ export function ObservatoryOverview({
           </div>
         </div>
       ) : (
-        /* Single-Session View: Calm, Scannable Summary + Direct Links to Dedicated Deep-Dive Tabs */
+        /* Single-session summary */
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
           {/* Quiet Empirical Quality & Efficiency Highlights */}
           <div
@@ -3264,65 +3245,7 @@ export function ObservatoryOverview({
             </div>
           </div>
 
-          {/* Concise Multi-Model Share (only when session used >= 2 models) */}
-          {modelList.length >= 2 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                }}
-              >
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <span style={{ fontSize: 13, fontWeight: 600, color: "var(--fg-primary)" }}>
-                    本会话模型分布
-                  </span>
-                  <Badge tone="neutral">{modelList.length}</Badge>
-                </div>
-                {onOpenModels && (
-                  <button
-                    type="button"
-                    className="obs-inline-link"
-                    onClick={onOpenModels}
-                  >
-                    <span>模型对比</span>
-                    <ChevronRight size={12} strokeWidth={1.6} />
-                  </button>
-                )}
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {modelList.map((m) => (
-                  <div
-                    key={m.id}
-                    className="ranked-row tcer-num"
-                    title={`${m.id} — ${compactTelemetryNum(m.tok)} tok`}
-                  >
-                    <div className="ranked-row-label">
-                      <VendorIcon model={m.id} size={13} />
-                      <span style={{ fontSize: 12 }}>{m.name}</span>
-                    </div>
-                    <div className="share-bar-track" style={{ height: 3 }}>
-                      <div
-                        className="share-bar-fill"
-                        style={{
-                          width: `${Math.max(3, Math.min(100, m.tokShare))}%`,
-                          background: "rgba(244, 244, 245, 0.65)",
-                        }}
-                      />
-                    </div>
-                    <div className="ranked-row-val">
-                      <span>{m.tokShare.toFixed(0)}%</span>
-                      <small>{compactTelemetryNum(m.tok)}</small>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Compact Edited Files Snapshot (top 5, full list lives in 「工具」tab) */}
+          {/* Compact edited files snapshot */}
           {sessionFileRows.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div
@@ -3339,16 +3262,6 @@ export function ObservatoryOverview({
                   </span>
                   <Badge tone="neutral">{rep.files_touched}</Badge>
                 </div>
-                {onOpenInsights && (
-                  <button
-                    type="button"
-                    className="obs-inline-link"
-                    onClick={onOpenInsights}
-                  >
-                    <span>查看全部工具与文件</span>
-                    <ChevronRight size={12} strokeWidth={1.6} />
-                  </button>
-                )}
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {sessionFileRows.map((f) => (
@@ -3383,63 +3296,14 @@ export function ObservatoryOverview({
               </div>
             </div>
           )}
-
-          {/* Quiet Direct Navigation Links to Specialized Single-Session Tabs */}
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 10,
-              flexWrap: "wrap",
-              paddingTop: 6,
-            }}
-          >
-            {onOpenTimeline && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={onOpenTimeline}
-                style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-              >
-                <Activity size={13} />
-                <span>查看逐轮趋势</span>
-                <ChevronRight size={12} strokeWidth={1.6} />
-              </button>
-            )}
-            {activeSessionOrigIdx !== null &&
-              activeSessionOrigIdx !== undefined && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onOpenTranscript(activeSessionOrigIdx)}
-                  style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                >
-                  <MessageSquare size={13} />
-                  <span>阅读完整对话</span>
-                  <ChevronRight size={12} strokeWidth={1.6} />
-                </button>
-              )}
-            {onOpenInsights && (
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={onOpenInsights}
-                style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-              >
-                <Wrench size={13} />
-                <span>查看工具明细</span>
-                <ChevronRight size={12} strokeWidth={1.6} />
-              </button>
-            )}
-          </div>
         </div>
       )}
 
       {/* On-Demand SSOT 89-Metric Drawer (also reachable directly when Right Inspector is collapsed) */}
-      {!showTelemetryInspector && !dockedInspectorSlot && (
+      {(!showTelemetryInspector || detailsPopover) && !dockedInspectorSlot && (
         <div className="obs-quiet-note">
           <span style={{ color: "var(--fg-muted)" }}>
-            完整 SSOT 指标字典（已采集 {metricCollectionCounts.collected} /{" "}
+            完整指标字典（已采集 {metricCollectionCounts.collected} /{" "}
             {metricCollectionCounts.total} 项）
           </span>
           <button
@@ -3455,7 +3319,7 @@ export function ObservatoryOverview({
 
       <Drawer
         open={ledgerDrawerOpen}
-        title={`底层 ${metricCollectionCounts.total} 项完整计量字典 (SSOT)`}
+        title={`完整指标字典（${metricCollectionCounts.total} 项）`}
         onClose={() => setLedgerDrawerOpen(false)}
       >
         <MetricGrid
@@ -3625,7 +3489,7 @@ export function ObservatoryOverview({
             <Modal
               open={compareOpen}
               large
-              title="双会话并排 A/B 效能对照台"
+              title="会话对比"
               onClose={() => setCompareOpen(false)}
               footer={
                 <>
@@ -3699,18 +3563,6 @@ export function ObservatoryOverview({
                           />
                           <span>{slot.tag}</span>
                         </span>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          style={{ height: 22, padding: "0 8px", fontSize: 11 }}
-                          onClick={() => {
-                            setCompareOpen(false);
-                            onOpenTranscript(slot.idx);
-                          }}
-                        >
-                          <span>打开对话</span>
-                          <ChevronRight size={11} strokeWidth={1.6} />
-                        </button>
                       </div>
 
                       <select
@@ -3986,23 +3838,12 @@ export function ObservatoryOverview({
       {dockedInspectorSlot ? (
         dockedInspectorSlot
       ) : showTelemetryInspector ? (
-        <aside className="t3-right-inspector" aria-label="右侧遥测检视面板">
+        <SessionDetails popover={detailsPopover}>
           <div className="t3-inspector-card">
             {/* Section 1: Session / Project Context */}
             <div className="t3-inspector-section">
               <div className="t3-inspector-head">
                 <span>{isAggregate ? "工作区概况" : "会话概况"}</span>
-                {!isAggregate && activeEnvelope.t3_origin && onJumpT3Origin && (
-                  <button
-                    type="button"
-                    className="obs-inline-link"
-                    style={{ color: "#67e8f9", fontSize: 11, padding: "1px 4px" }}
-                    onClick={() => onJumpT3Origin(activeEnvelope.t3_origin!)}
-                  >
-                    <span>编排树</span>
-                    <ChevronRight size={12} strokeWidth={1.6} />
-                  </button>
-                )}
               </div>
               <div className="t3-kv-list tcer-num">
                 <div className="t3-kv-row">
@@ -4069,8 +3910,7 @@ export function ObservatoryOverview({
                   <div className="t3-kv-row">
                     <span className="t3-kv-label">形态</span>
                     <span className="t3-kv-val">
-                      {TASK_META[econ?.inferred_task_category || ""]?.label ||
-                        "开发会话"}
+                      {sessionKind}
                     </span>
                   </div>
                 )}
@@ -4132,6 +3972,7 @@ export function ObservatoryOverview({
             </div>
 
             {/* Section 3: Model Share (Single Session) OR Interactive Cohort Slice (Project) */}
+            {(isAggregate || modelList.length > 0) && (
             <div className="t3-inspector-section">
               {isAggregate ? (
                 <>
@@ -4156,19 +3997,6 @@ export function ObservatoryOverview({
                         </button>
                       ))}
                     </div>
-                    {cohortDim === "model" &&
-                      onOpenModels &&
-                      project.models.length > 0 && (
-                        <button
-                          type="button"
-                          className="obs-inline-link"
-                          style={{ fontSize: 11, padding: "1px 4px" }}
-                          onClick={onOpenModels}
-                        >
-                          <span>明细</span>
-                          <ChevronRight size={11} strokeWidth={1.6} />
-                        </button>
-                      )}
                   </div>
 
                   {cohortDim === "task" &&
@@ -4276,6 +4104,7 @@ export function ObservatoryOverview({
               )}
             </div>
 
+            )}
             {/* Section 4: On-Demand 89-Metric SSOT Ledger Drawer Trigger */}
             <div className="t3-inspector-section">
               <button
@@ -4302,7 +4131,7 @@ export function ObservatoryOverview({
               </button>
             </div>
           </div>
-        </aside>
+        </SessionDetails>
       ) : null}
     </div>
   );
@@ -4313,8 +4142,6 @@ export interface SessionTimelineDeepDiveProps {
   activeEnvelope: ReportEnvelopeDto;
   activeSessionOrigIdx?: number | null;
   contextAnatomy?: ContextBloatAnatomyDto | null;
-  onJumpTurn?: (turnIndex: number) => void;
-  onJumpUserTurn?: (oneBasedTurn: number) => void;
   inspectedTarget?: { sessionOrigIdx: number; turnZeroIdx: number } | null;
   onInspectTarget?: (
     target: { sessionOrigIdx: number; turnZeroIdx: number } | null,
@@ -4335,8 +4162,6 @@ export function SessionTimelineDeepDive({
   activeEnvelope,
   activeSessionOrigIdx,
   contextAnatomy,
-  onJumpTurn,
-  onJumpUserTurn,
   inspectedTarget,
   onInspectTarget,
   dockedInspectorSlot,
@@ -4519,8 +4344,7 @@ export function SessionTimelineDeepDive({
           sessionOrigIdx: resolvedSessionOrigIdx,
           turnZeroIdx: userTurnZero,
         });
-      } else if (onJumpTurn) {
-        onJumpTurn(t.turn);
+
       }
     };
 
@@ -4688,7 +4512,6 @@ export function SessionTimelineDeepDive({
     inspectedTarget,
     resolvedSessionOrigIdx,
     onInspectTarget,
-    onJumpTurn,
   ]);
 
   const turnWaterfallRows = useMemo(() => {
@@ -4938,8 +4761,7 @@ export function SessionTimelineDeepDive({
                   sessionOrigIdx: resolvedSessionOrigIdx,
                   turnZeroIdx: apiTurnToUserTurnZero(u, t),
                 });
-              } else {
-                onJumpTurn?.(t);
+
               }
             }}
           />
@@ -5234,22 +5056,6 @@ export function SessionTimelineDeepDive({
                             <span>同屏</span>
                           </button>
                         )}
-                        {onJumpUserTurn && (
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            style={{
-                              height: 22,
-                              padding: "0 7px",
-                              fontSize: 11,
-                              gap: 3,
-                            }}
-                            onClick={() => onJumpUserTurn(c.turn_index)}
-                          >
-                            <span>定位</span>
-                            <ChevronRight size={11} strokeWidth={1.6} />
-                          </button>
-                        )}
                       </div>
                     </div>
                   ))}
@@ -5389,11 +5195,9 @@ export function SessionTimelineDeepDive({
                                 .join(" ")}
                               style={{
                                 cursor:
-                                  onInspectTarget || onJumpTurn
-                                    ? "pointer"
-                                    : "default",
+                                  onInspectTarget ? "pointer" : "default",
                               }}
-                              title="点击在右侧同屏检视该回合取证细节（J/K 步进，全屏可切对话标签）"
+                              title="查看回合详情（J/K 切换回合）"
                               onMouseEnter={() => setLinkedTurnIdx(row.idx)}
                               onMouseLeave={() => setLinkedTurnIdx(null)}
                               onClick={() => {
@@ -5405,8 +5209,7 @@ export function SessionTimelineDeepDive({
                                     sessionOrigIdx: resolvedSessionOrigIdx,
                                     turnZeroIdx: userTurnZero,
                                   });
-                                } else {
-                                  onJumpTurn?.(t.turn);
+
                                 }
                               }}
                             >

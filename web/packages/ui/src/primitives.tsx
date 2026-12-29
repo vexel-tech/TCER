@@ -1864,8 +1864,8 @@ export function Modal({
     }
   }, [open]);
 
-  if (!open) return null;
-  return (
+  if (!open || typeof document === "undefined") return null;
+  return createPortal(
     <div
       className="modal-backdrop tcer-dialog-backdrop"
       onMouseDown={(e) => {
@@ -1889,14 +1889,13 @@ export function Modal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <div id={titleId} style={{ fontWeight: 650, fontSize: 14 }}>
+          <div id={titleId} className="modal-title">
             {title}
           </div>
           <button
             type="button"
             className="icon-btn"
             aria-label="关闭"
-            title="关闭"
             onClick={onClose}
           >
             <X size={15} />
@@ -1905,7 +1904,8 @@ export function Modal({
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-footer">{footer}</div>}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -1939,8 +1939,8 @@ export function Drawer({
     }
   }, [open]);
 
-  if (!open) return null;
-  return (
+  if (!open || typeof document === "undefined") return null;
+  return createPortal(
     <div
       className="drawer-backdrop tcer-dialog-backdrop"
       onMouseDown={(e) => {
@@ -1964,14 +1964,13 @@ export function Drawer({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <div id={titleId} style={{ fontWeight: 650, fontSize: 14 }}>
+          <div id={titleId} className="modal-title">
             {title}
           </div>
           <button
             type="button"
             className="icon-btn"
             aria-label="关闭"
-            title="关闭"
             onClick={onClose}
           >
             <X size={15} />
@@ -1979,7 +1978,8 @@ export function Drawer({
         </div>
         <div className="modal-body">{children}</div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

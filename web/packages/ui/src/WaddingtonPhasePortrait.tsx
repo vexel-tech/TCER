@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, ChevronLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Badge } from "./primitives";
 
 export interface PhaseTrajectoryPoint {
@@ -267,10 +267,8 @@ function drawRoundedRect(
 
 export function WaddingtonPhasePortrait({
   dynamics,
-  onSelectTurn,
 }: {
   dynamics: Record<string, unknown> | null | undefined;
-  onSelectTurn?: (turn: number) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [mode, setMode] = useState<PortraitMode>("manifold");
@@ -1093,14 +1091,7 @@ export function WaddingtonPhasePortrait({
         onMouseLeave={() => setHoverIdx(null)}
         onClick={(e) => {
           const hit = findNearestPoint(e);
-          if (hit !== null) {
-            if (hit === selectedIdx && onSelectTurn) {
-              const pt = trajectory[hit];
-              if (pt) onSelectTurn(pt.turn);
-            } else {
-              setSelectedIdx(hit);
-            }
-          }
+          if (hit !== null) setSelectedIdx(hit);
         }}
       />
 
@@ -1203,7 +1194,7 @@ export function WaddingtonPhasePortrait({
         </div>
 
         <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
-          点击相图节点或色带可切换里程碑，双击当前节点定位对话
+          点击相图节点或色带可切换里程碑
         </span>
       </div>
 
@@ -1286,17 +1277,6 @@ export function WaddingtonPhasePortrait({
               )}
             </div>
 
-            {onSelectTurn && (
-              <button
-                type="button"
-                className="btn btn-xs"
-                onClick={() => onSelectTurn(active.turn)}
-                title="跳转到对话视图对应回合"
-              >
-                <span>定位对话</span>
-                <ArrowUpRight size={12} />
-              </button>
-            )}
           </div>
 
           {(activeEventCn || activeNoteCn) && (

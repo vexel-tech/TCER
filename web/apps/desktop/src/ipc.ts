@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { SidebarSession } from "./sidebarSearch";
 import {
   notifyToast,
   type AnalyzedProjectDto,
@@ -270,7 +271,7 @@ export interface PreparedOutboundRequestDto {
   estimated_tokens: number;
   system_prompt: string;
   user_payload: string;
-  payload_sha256?: string;
+  payload_sha256: string;
   warnings: string[];
 }
 
@@ -294,7 +295,7 @@ export interface UploadPreviewDto {
   session_count: number;
   payload_bytes: number;
   payload_preview: string;
-  payload_sha256?: string;
+  payload_sha256: string;
 }
 
 export interface UpdateCheckDto {
@@ -385,6 +386,12 @@ export const desktopApi = {
   ) =>
     call<AnalyzedProjectDto>("analyze_workspace_cmd", {
       projectRefs,
+      since: since || null,
+      until: until || null,
+    }),
+  sidebarSessions: (projectRef: ProjectRef, since: string, until: string) =>
+    call<SidebarSession[]>("sidebar_sessions_cmd", {
+      projectRef,
       since: since || null,
       until: until || null,
     }),
@@ -644,7 +651,7 @@ export const desktopApi = {
     }),
   executeConfirmedLlm: (params: {
     confirmed: boolean;
-    expectedSha256?: string | null;
+    expectedSha256: string;
     task: string;
     sessionIndex?: number | null;
     scopesOverride?: string[] | null;
@@ -653,7 +660,7 @@ export const desktopApi = {
   }) =>
     call<ExecutedOutboundResultDto>("execute_confirmed_llm_cmd", {
       confirmed: params.confirmed,
-      expectedSha256: params.expectedSha256 ?? null,
+      expectedSha256: params.expectedSha256,
       task: params.task,
       sessionIndex: params.sessionIndex ?? null,
       scopesOverride: params.scopesOverride ?? null,
@@ -693,7 +700,7 @@ export const desktopApi = {
     }),
   executeUpload: (params: {
     confirmed: boolean;
-    expectedSha256?: string | null;
+    expectedSha256: string;
     serverUrl?: string;
     token?: string;
     detail?: boolean;
@@ -701,7 +708,7 @@ export const desktopApi = {
   }) =>
     call<number>("execute_upload_cmd", {
       confirmed: params.confirmed,
-      expectedSha256: params.expectedSha256 ?? null,
+      expectedSha256: params.expectedSha256,
       serverUrl: params.serverUrl ?? null,
       token: params.token ?? null,
       detail: params.detail ?? null,

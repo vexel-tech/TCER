@@ -80,8 +80,8 @@ export const MONO_FONT_OPTIONS: readonly FontOption[] = [
   },
 ] as const;
 
-export const UI_FONT_SIZES = [12, 13, 14, 15, 16] as const;
-export const MONO_FONT_SIZES = [11, 12, 13, 14, 15] as const;
+export const UI_FONT_SIZES = [11, 12, 13, 14, 15, 16, 17, 18] as const;
+export const MONO_FONT_SIZES = [10, 11, 12, 13, 14, 15, 16, 17, 18] as const;
 
 export const DEFAULT_UI_FONT_ID = "google-sans";
 export const DEFAULT_UI_FONT_SIZE = 14;

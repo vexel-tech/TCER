@@ -9,12 +9,15 @@ import React, {
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { matchesSession } from "./sessionNavigation";
+import { searchTerms, sidebarSession, workspaceMatcher } from "./sidebarSearch";
+import { useSidebarSearchIndex } from "./useSidebarSearchIndex";
 import { buildWorkspaceDisambigHints } from "./projectDisplay";
 import {
   DEFAULT_QUICK_RANGE,
   formatLocalIsoDate,
   msUntilNextLocalMidnight,
   projectDirectorySignature,
+  sidebarSessionTime,
   sinceForQuickRange,
   type QuickRange,
 } from "./timeRange";
@@ -38,6 +41,7 @@ import {
   FileText,
   Flag,
   Folder,
+  FolderOpen,
   GitBranch,
   GitFork,
   HelpCircle,
@@ -56,7 +60,11 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
+  Type,
+  Wrench,
   Square,
+  SquareMenu,
   Terminal,
   Trash2,
   X,
@@ -94,6 +102,7 @@ import {
   hasActiveOverlay,
   meteredText,
   netLinesText,
+  isClaudeCommandOnly,
   notifyToast,
   openContextMenu,
   shortenModelId,
@@ -123,6 +132,7 @@ import {
   DEFAULT_UI_FONT_ID,
   DEFAULT_UI_FONT_SIZE,
   MAX_SIDEBAR_WIDTH,
+  MAX_WORKSPACE_CACHE,
   MIN_SIDEBAR_WIDTH,
   MONO_FONT_OPTIONS,
   MONO_FONT_SIZES,
@@ -154,7 +164,7 @@ import {
 import { TranscriptReader } from "./components/TranscriptReader";
 import { DockedTurnInspector } from "./components/DockedTurnInspector";
 import {
-  InsightsPanel,
+  ToolActivitySection,
   SemanticsAndDynamicsPanel,
 } from "./components/InsightsAndSemantics";
 import {
@@ -204,7 +214,6 @@ type StageTab =
   | "models"
   | "timeline"
   | "transcript"
-  | "insights"
   | "semantics";
 
 interface T3OriginLinkLike {
@@ -553,16 +562,13 @@ export function App() {
   const workspaceAnalysesRef = useRef<Record<string, AnalyzedProjectDto>>({});
   workspaceAnalysesRef.current = workspaceAnalyses;
   const resultKeyRef = useRef<string>("");
-  const expandedWorkspacesRef = useRef<Record<string, boolean>>({});
-  expandedWorkspacesRef.current = expandedWorkspaces;
-  const filteredWorkspacesRef = useRef<SidebarWorkspaceItem[]>([]);
   const inFlightPeeksRef = useRef<Set<string>>(new Set());
-  const rerunPendingPeeksRef = useRef<Map<string, SidebarWorkspaceItem>>(new Map());
   const hoverPrefetchTimerRef = useRef<number | null>(null);
   const manuallyToggledWsRef = useRef<Set<string>>(new Set());
   const pendingSelectSessionRef = useRef<{
     wsKey: string;
-    origIdx: number;
+    meta: SessionMeta;
+    inspect?: boolean;
     openTranscript?: boolean;
   } | null>(null);
   const [filterPopoverOpen, setFilterPopoverOpen] = useState<boolean>(false);
@@ -588,8 +594,18 @@ export function App() {
   const [showSidebarBackdrop, setShowSidebarBackdrop] = useState<boolean>(
     DEFAULT_SHOW_SIDEBAR_BACKDROP,
   );
-  const [showTelemetryInspector, setShowTelemetryInspector] =
-    useState<boolean>(true);
+  const detailsButtonRef = useRef<HTMLButtonElement>(null);
+  const [compactStage, setCompactStage] = useState(true);
+  const [inlineDetailsOpen, setInlineDetailsOpen] = useState(true);
+  const [detailsPopoverOpen, setDetailsPopoverOpen] = useState(false);
+  const observeStage = useCallback((node: HTMLElement | null) => {
+    if (!node) return;
+    const observer = new ResizeObserver(([entry]) => {
+      setCompactStage(entry.contentRect.width <= 1060);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
   const [windowMaximized, setWindowMaximized] = useState<boolean>(false);
   const [windowFocused, setWindowFocused] = useState<boolean>(true);
   const [showAnalyzeSkeleton, setShowAnalyzeSkeleton] = useState<boolean>(false);
@@ -678,6 +694,7 @@ export function App() {
   }, [appWindow]);
 
   const [directory, setDirectory] = useState<{
+    revision: number;
     source: string;
     projects: ProjectEntryDto[];
   } | null>(null);
@@ -708,10 +725,6 @@ export function App() {
   const analyzeReqSeqRef = useRef<number>(0);
   const [contextAnatomy, setContextAnatomy] =
     useState<ContextBloatAnatomyDto | null>(null);
-  const [drillDownFilter, setDrillDownFilter] = useState<{
-    indices: number[];
-    label: string;
-  } | null>(null);
   const [inspectedTarget, setInspectedTarget] = useState<{
     sessionOrigIdx: number;
     turnZeroIdx: number;
@@ -772,9 +785,6 @@ export function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [pendingModelFilter, setPendingModelFilter] = useState<string | null>(
-    null,
-  );
   const [hiddenDrawerOpen, setHiddenDrawerOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{
     open: boolean;
@@ -790,7 +800,7 @@ export function App() {
     [directory, activeSource],
   );
   const showExplorer = route === "native" || route === "orchestration";
-  const isUnifiedAllNative = route === "native" && nativeSource === "native";
+  const isUnifiedAllNative = activeSource === "native";
 
   const pinnedWorkspaceSet = useMemo(
     () => new Set(pinnedWorkspaces),
@@ -1010,16 +1020,17 @@ export function App() {
     return sortList(out);
   }, [projects, isUnifiedAllNative, pinnedWorkspaceSet, workspaceSort]);
 
-  const workspaceKeyFor = useCallback(
-    (ws: SidebarWorkspaceItem) =>
-      JSON.stringify([
-        activeSource,
-        ws.id,
-        ws.memberRefs.map(projectRefUid),
-        since,
-        until,
-      ]),
+  // Reading a project survives a directory refresh. Its cached rows must
+  // still expire when files change, even if the project is currently collapsed.
+  const workspaceIdentity = useCallback(
+    (ws: SidebarWorkspaceItem) => JSON.stringify([activeSource, ws.id, since, until]),
     [activeSource, since, until],
+  );
+  const workspaceKeyFor = useCallback(
+    (ws: SidebarWorkspaceItem) => JSON.stringify([
+      workspaceIdentity(ws), directory?.revision, projectDirectorySignature(ws.memberEntries),
+    ]),
+    [workspaceIdentity, directory?.revision],
   );
 
   const activeWorkspace = useMemo(() => {
@@ -1048,48 +1059,28 @@ export function App() {
   }, []);
 
   const preloadWorkspace = useCallback(
-    (ws: SidebarWorkspaceItem, opts?: { force?: boolean }) => {
+    async (ws: SidebarWorkspaceItem) => {
       if (!ws.memberRefs.length) return;
       const wsKey = workspaceKeyFor(ws);
-      if (!opts?.force && workspaceAnalysesRef.current[wsKey]) return;
-      if (inFlightPeeksRef.current.has(wsKey)) {
-        if (opts?.force) {
-          rerunPendingPeeksRef.current.set(wsKey, ws);
-        }
-        return;
-      }
+      if (workspaceAnalysesRef.current[wsKey] || inFlightPeeksRef.current.has(wsKey)) return;
       inFlightPeeksRef.current.add(wsKey);
-      if (!workspaceAnalysesRef.current[wsKey]) {
-        setLoadingWorkspaceKeys((prev) =>
-          prev[wsKey] ? prev : { ...prev, [wsKey]: true },
-        );
-      }
-      desktopApi
-        .peekWorkspace(ws.memberRefs, since || undefined, until || undefined)
-        .then((res) => {
-          setWorkspaceAnalyses((prev) =>
-            upsertLruWorkspaceCache(prev, wsKey, res),
-          );
-        })
-        .catch(() => {
-          // Transient peek errors leave the project clickable for direct foreground load.
-        })
-        .finally(() => {
-          inFlightPeeksRef.current.delete(wsKey);
-          setLoadingWorkspaceKeys((prev) => {
-            if (!prev[wsKey]) return prev;
-            const next = { ...prev };
-            delete next[wsKey];
-            return next;
-          });
-          const pendingRerun = rerunPendingPeeksRef.current.get(wsKey);
-          if (pendingRerun) {
-            rerunPendingPeeksRef.current.delete(wsKey);
-            preloadWorkspace(pendingRerun, { force: true });
-          }
+      setLoadingWorkspaceKeys((prev) => ({ ...prev, [wsKey]: true }));
+      try {
+        const res = await desktopApi.peekWorkspace(ws.memberRefs, since || undefined, until || undefined);
+        if (directory?.revision !== projectsReqSeqRef.current) return;
+        setWorkspaceAnalyses((prev) => prev[wsKey] ? prev : upsertLruWorkspaceCache(prev, wsKey, res));
+      } catch {
+        // The project remains clickable for a foreground retry.
+      } finally {
+        inFlightPeeksRef.current.delete(wsKey);
+        setLoadingWorkspaceKeys((prev) => {
+          const next = { ...prev };
+          delete next[wsKey];
+          return next;
         });
+      }
     },
-    [workspaceKeyFor, since, until],
+    [workspaceKeyFor, directory?.revision, since, until],
   );
 
   const cancelHoverPrefetch = useCallback(() => {
@@ -1129,18 +1120,29 @@ export function App() {
     };
   }, [cancelHoverPrefetch]);
 
-  const activeWorkspaceKey = activeWorkspace
-    ? workspaceKeyFor(activeWorkspace)
-    : "";
+  const activeWorkspaceKey = activeWorkspace ? workspaceIdentity(activeWorkspace) : "";
+  const activeCacheKey = activeWorkspace ? workspaceKeyFor(activeWorkspace) : "";
   // Never pair the new workspace's title or actions with a previous result.
   const analysis =
     result?.key === activeWorkspaceKey
       ? result.data
       : activeWorkspaceKey
-        ? (workspaceAnalyses[activeWorkspaceKey] ?? null)
+        ? (workspaceAnalyses[activeCacheKey] ?? null)
         : null;
   resultKeyRef.current = result?.key ?? "";
   analysisRef.current = analysis;
+
+  // Inline visibility survives resizing. A compact popup opens only on request.
+  const detailsOpen = !inspectedTarget && (compactStage ? detailsPopoverOpen : inlineDetailsOpen);
+  const toggleDetails = useCallback(() => {
+    if (inspectedTarget) setInspectedTarget(null);
+    if (compactStage) setDetailsPopoverOpen(!detailsOpen);
+    else setInlineDetailsOpen(!detailsOpen);
+  }, [compactStage, detailsOpen, inspectedTarget]);
+
+  useEffect(() => {
+    setDetailsPopoverOpen(false);
+  }, [stageTab, route, activeWorkspaceKey, selectedSessionIdx, compactStage]);
 
   // 1. Bootstrap initial SSOT schema & local preferences (100% offline)
   const loadBootstrap = useCallback(() => {
@@ -1395,12 +1397,14 @@ export function App() {
 
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
     return () => {
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
       }
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
     };
   }, [resizingSidebar]);
 
@@ -1418,7 +1422,7 @@ export function App() {
             source: src,
             sig: projectDirectorySignature(list),
           };
-          setDirectory({ source: src, projects: list });
+          setDirectory({ revision: reqId, source: src, projects: list });
 
           // Check pending reverse T3 jump
           const pendingT3 = pendingT3JumpRef.current;
@@ -1538,7 +1542,7 @@ export function App() {
   const runAnalyzeRefs = useCallback(
     (
       refsToRun: ProjectRef[],
-      opts?: { silent?: boolean; preserveSelection?: boolean },
+      opts?: { silent?: boolean; preserveSelection?: boolean; pick?: { meta: SessionMeta; inspect?: boolean } },
     ) => {
       if (!refsToRun || refsToRun.length === 0) {
         analyzeReqSeqRef.current += 1;
@@ -1577,10 +1581,20 @@ export function App() {
           const prevMeta = prevIdx === null
             ? null
             : analysisRef.current?.sessions[prevIdx]?.report.meta;
+          const prior = analysisRef.current;
+          setInspectedTarget((target) => {
+            if (opts?.pick || !target) return null;
+            const meta = prior?.sessions[target.sessionOrigIdx]?.report.meta;
+            if (!meta) return null;
+            const idx = res.sessions.findIndex(({ report }) =>
+              matchesSession(report.meta, meta.source, meta.session_id, meta.path),
+            );
+            return idx < 0 ? null : { ...target, sessionOrigIdx: idx };
+          });
           setResult({ key: activeWorkspaceKey, data: res });
           if (activeWorkspaceKey) {
             setWorkspaceAnalyses((prev) =>
-              upsertLruWorkspaceCache(prev, activeWorkspaceKey, res),
+              upsertLruWorkspaceCache(prev, activeCacheKey, res),
             );
           }
           if (opts?.silent) {
@@ -1650,6 +1664,15 @@ export function App() {
             return;
           }
 
+          if (opts?.pick) {
+            const { meta, inspect } = opts.pick;
+            const idx = res.sessions.findIndex(({ report }) =>
+              matchesSession(report.meta, meta.source, meta.session_id, meta.path),
+            );
+            setSelectedSessionIdx(idx >= 0 ? idx : null);
+            if (idx >= 0 && inspect) setInspectedTarget({ sessionOrigIdx: idx, turnZeroIdx: 0 });
+            return;
+          }
           if (opts?.preserveSelection) {
             if (prevMeta) {
               const matchedIdx = res.sessions.findIndex((s) =>
@@ -1686,7 +1709,7 @@ export function App() {
           }
         });
     },
-    [since, until, activeWorkspaceKey],
+    [since, until, activeWorkspaceKey, activeCacheKey],
   );
 
   useEffect(() => {
@@ -1711,7 +1734,7 @@ export function App() {
       pendingSelectSessionRef.current = null;
     }
 
-    const cached = workspaceAnalysesRef.current[activeWorkspaceKey];
+    const cached = workspaceAnalysesRef.current[activeCacheKey];
     if (
       cached &&
       !isSameWorkspaceRefresh &&
@@ -1722,15 +1745,20 @@ export function App() {
       analysisBusyRef.current = false;
       setAnalyzing(false);
       setAnalyzeError(null);
-      setDrillDownFilter(null);
-      setInspectedTarget(null);
+      const pick = pendingPick?.meta;
+      const idx = pick ? cached.sessions.findIndex(({ report }) =>
+        matchesSession(report.meta, pick.source, pick.session_id, pick.path),
+      ) : -1;
+      setInspectedTarget(pendingPick?.inspect && idx >= 0 ? { sessionOrigIdx: idx, turnZeroIdx: 0 } : null);
       setTranscriptJump(null);
       setResult({ key: activeWorkspaceKey, data: cached });
       setWorkspaceAnalyses((prev) =>
-        touchLruWorkspaceCache(prev, activeWorkspaceKey),
+        touchLruWorkspaceCache(prev, activeCacheKey),
       );
-      setSelectedSessionIdx(pendingPick ? pendingPick.origIdx : null);
-      if (pendingPick?.openTranscript) {
+      setSelectedSessionIdx(idx >= 0 ? idx : null);
+      if (pendingPick?.inspect) {
+        setStageTab("overview");
+      } else if (pendingPick?.openTranscript) {
         setStageTab("transcript");
       } else if (
         cached.plane === "orchestration_flow" &&
@@ -1763,14 +1791,14 @@ export function App() {
     }
 
     if (!isSameWorkspaceRefresh) {
-      setDrillDownFilter(null);
       setInspectedTarget(null);
-      setSelectedSessionIdx(pendingPick ? pendingPick.origIdx : null);
+      setSelectedSessionIdx(null);
       setTranscriptJump(null);
     }
     runAnalyzeRefs(activeWorkspace.memberRefs, {
       silent: Boolean(cached),
-      preserveSelection: isSameWorkspaceRefresh || Boolean(pendingPick),
+      preserveSelection: isSameWorkspaceRefresh,
+      pick: pendingPick ?? undefined,
     });
   }, [activeWorkspaceKey, activeSource, directory, showExplorer, runAnalyzeRefs, since, until]);
 
@@ -1790,7 +1818,7 @@ export function App() {
           return false;
         }
         directorySigRef.current = { source: src, sig: nextSig };
-        setDirectory({ source: src, projects: list });
+        setDirectory({ revision: reqId, source: src, projects: list });
         return true;
       } catch {
         return false;
@@ -1878,14 +1906,6 @@ export function App() {
         if (workspaceChanged || tickCount % dirInterval === 0) {
           const dirChanged = await refreshDirectorySilent(activeSource);
           if (!disposed && dirChanged) {
-            for (const ws of filteredWorkspacesRef.current) {
-              if (
-                expandedWorkspacesRef.current[ws.id] &&
-                ws.id !== activeWorkspace?.id
-              ) {
-                preloadWorkspace(ws, { force: true });
-              }
-            }
             if (!workspaceChanged) {
               setLastLiveSyncTime(
                 new Date().toLocaleTimeString("zh-CN", { hour12: false }),
@@ -1915,7 +1935,6 @@ export function App() {
     runAnalyzeRefs,
     syncCalendarDay,
     refreshDirectorySilent,
-    preloadWorkspace,
   ]);
 
   const handleJumpToNative = useCallback(
@@ -2373,10 +2392,30 @@ export function App() {
     [timeMatchedWorkspaces],
   );
 
+  const terms = useMemo(() => searchTerms(sidebarQuery), [sidebarQuery]);
+  const searching = terms.length > 0 || flagOnly;
+  const matchers = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof workspaceMatcher>>();
+    if (searching) {
+      for (const ws of timeMatchedWorkspaces) {
+        map.set(ws.id, workspaceMatcher(ws, terms));
+      }
+    }
+    return map;
+  }, [timeMatchedWorkspaces, terms, searching]);
+  const searchIndex = useSidebarSearchIndex(
+    searching && !loadingProjects,
+    timeMatchedWorkspaces,
+    workspaceKeyFor,
+    workspaceAnalysesRef,
+    since,
+    until,
+  );
+
   const filterSessionsForAnalysis = useCallback(
-    (wsAnalysis: AnalyzedProjectDto | null) => {
+    (wsAnalysis: AnalyzedProjectDto | null, ws: SidebarWorkspaceItem | null) => {
       if (!wsAnalysis) return [];
-      const q = sidebarQuery.trim().toLowerCase();
+      const matcher = ws && matchers.get(ws.id);
       const items = wsAnalysis.sessions
         .map((env, origIdx) => ({
           env,
@@ -2384,81 +2423,82 @@ export function App() {
           pinned: isSessionPinned(env.report.meta),
           flagged: isSessionFlagged(env.report.meta),
         }))
-        .filter((item) => {
-          if (flagOnly && !item.flagged) return false;
-          if (!q) return true;
-          const m = item.env.report.meta;
-          const u = item.env.report.usage;
-          if ((m.title ?? "").toLowerCase().includes(q)) return true;
-          if ((m.session_id ?? "").toLowerCase().includes(q)) return true;
-          if (String(m.source ?? "").toLowerCase().includes(q)) return true;
-          if (u.models.some((mod) => mod.toLowerCase().includes(q))) return true;
-          const orchUnits = item.env.report.orchestration?.units ?? [];
-          if (
-            orchUnits.some(
-              (ou) =>
-                (ou.title ?? "").toLowerCase().includes(q) ||
-                (ou.model ?? "").toLowerCase().includes(q) ||
-                (ou.provider_key ?? "").toLowerCase().includes(q) ||
-                (ou.provider_instance_id ?? "").toLowerCase().includes(q),
-            )
-          ) {
-            return true;
-          }
-          return false;
-        });
+        .filter(({ env, flagged }) =>
+          (!flagOnly || flagged) && (!matcher || matcher.matches(sidebarSession(env.report))),
+        );
       return items.sort((a, b) => Number(b.pinned) - Number(a.pinned));
     },
-    [sidebarQuery, flagOnly, isSessionPinned, isSessionFlagged],
+    [matchers, flagOnly, isSessionPinned, isSessionFlagged],
   );
 
   const visibleSessions = useMemo(
-    () => filterSessionsForAnalysis(analysis),
-    [analysis, filterSessionsForAnalysis],
+    () => filterSessionsForAnalysis(analysis, activeWorkspace),
+    [analysis, activeWorkspace, filterSessionsForAnalysis],
   );
 
-  const filteredWorkspaces = useMemo(() => {
-    const q = sidebarQuery.trim().toLowerCase();
-    return timeMatchedWorkspaces.filter((ws) => {
-      if (hideEmptyProjects && !ws.hasSessions) return false;
-      if (!q) return true;
-      const wsData = workspaceAnalyses[workspaceKeyFor(ws)] ?? null;
-      if (wsData && filterSessionsForAnalysis(wsData).length > 0) {
-        return true;
+  const loadedSessions = useMemo(() => {
+    const rows = new Map<string, typeof visibleSessions>();
+    for (const ws of timeMatchedWorkspaces) {
+      if (ws.id === activeWorkspace?.id && analysis) {
+        rows.set(ws.id, visibleSessions);
+        continue;
       }
-      if (activeWorkspace?.id === ws.id && visibleSessions.length > 0) {
-        return true;
-      }
-      if (ws.baseName.toLowerCase().includes(q)) return true;
-      if ((ws.parentHint ?? "").toLowerCase().includes(q)) return true;
-      return ws.memberEntries.some(
-        (p) =>
-          p.project_ref.display_name.toLowerCase().includes(q) ||
-          p.project_ref.key.toLowerCase().includes(q) ||
-          p.source_label.toLowerCase().includes(q) ||
-          (p.project_ref.cwd ?? "").toLowerCase().includes(q) ||
-          (p.project_ref.config_root ?? "").toLowerCase().includes(q),
-      );
-    });
+      const cached = workspaceAnalyses[workspaceKeyFor(ws)];
+      if (cached) rows.set(ws.id, filterSessionsForAnalysis(cached, ws));
+    }
+    return rows;
   }, [
-    timeMatchedWorkspaces,
-    hideEmptyProjects,
-    sidebarQuery,
-    workspaceAnalyses,
-    workspaceKeyFor,
-    filterSessionsForAnalysis,
-    activeWorkspace?.id,
-    visibleSessions.length,
+    timeMatchedWorkspaces, activeWorkspace, analysis, visibleSessions,
+    workspaceAnalyses, workspaceKeyFor, filterSessionsForAnalysis,
   ]);
 
-  filteredWorkspacesRef.current = filteredWorkspaces;
+  const searchCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!searching) return counts;
+    for (const ws of timeMatchedWorkspaces) {
+      const loaded = loadedSessions.get(ws.id);
+      if (loaded) {
+        counts.set(ws.id, loaded.length);
+        continue;
+      }
+      const rows = searchIndex?.rows?.get(workspaceKeyFor(ws));
+      if (!rows) continue;
+      const matcher = matchers.get(ws.id)!;
+      let count = 0;
+      for (const row of rows) {
+        if ((!flagOnly || isSessionFlagged(row.meta)) && matcher.matches(row)) count++;
+      }
+      counts.set(ws.id, count);
+    }
+    return counts;
+  }, [
+    searching, timeMatchedWorkspaces, workspaceKeyFor, matchers,
+    loadedSessions, searchIndex?.rows, flagOnly, isSessionFlagged,
+  ]);
+
+  const filteredWorkspaces = useMemo(() => {
+    return timeMatchedWorkspaces.filter((ws) => {
+      if (hideEmptyProjects && !ws.hasSessions) return false;
+      if (!searching) return true;
+      const count = searchCounts.get(ws.id);
+      if (count !== undefined) return count > 0;
+      return !flagOnly && matchers.get(ws.id)?.projectMatches;
+    });
+  }, [timeMatchedWorkspaces, hideEmptyProjects, searching, searchCounts, flagOnly, matchers]);
+
+  // Reveal a unique hit without persisting every search in the expansion state.
+  const uniqueSearchHit =
+    searching && !searchIndex?.pending && filteredWorkspaces.length === 1 &&
+    !manuallyToggledWsRef.current.has(filteredWorkspaces[0].id)
+      ? filteredWorkspaces[0].id
+      : null;
 
   // Auto-expand all projects under default "today" window (and always ensure active project is expanded unless user collapsed it),
   // and preload expanded workspaces in the background so switching projects is instantaneous with zero re-parse.
   useEffect(() => {
     if (!showExplorer || loadingProjects) return;
     const autoExpandAll =
-      quickRange === "today" && filteredWorkspaces.length <= 12;
+      !searching && quickRange === "today" && filteredWorkspaces.length <= MAX_WORKSPACE_CACHE;
     const toExpand: SidebarWorkspaceItem[] = [];
     for (const ws of filteredWorkspaces) {
       if (manuallyToggledWsRef.current.has(ws.id)) continue;
@@ -2483,18 +2523,22 @@ export function App() {
     showExplorer,
     loadingProjects,
     quickRange,
+    searching,
     filteredWorkspaces,
     activeWorkspace?.id,
   ]);
 
+  // React to changes in requested projects, not to the LRU entries written by
+  // this effect. Otherwise 13 expanded projects keep evicting and loading one another.
+  const expandedIds = JSON.stringify(filteredWorkspaces
+    .filter((ws) => ws.id !== activeWorkspace?.id && (expandedWorkspaces[ws.id] || uniqueSearchHit === ws.id))
+    .map((ws) => ws.id));
+
   useEffect(() => {
     if (!showExplorer || loadingProjects) return;
-    const targets = filteredWorkspaces.filter((ws) => {
-      if (!expandedWorkspaces[ws.id]) return false;
-      if (activeWorkspace?.id === ws.id && !workspaceAnalysesRef.current[workspaceKeyFor(ws)]) {
-        // Active workspace is already loaded by foreground `runAnalyzeRefs`.
-        return false;
-      }
+    const requested = new Set<string>(JSON.parse(expandedIds));
+    const targets = timeMatchedWorkspaces.filter((ws) => {
+      if (!requested.has(ws.id)) return false;
       const wsKey = workspaceKeyFor(ws);
       return (
         !workspaceAnalysesRef.current[wsKey] &&
@@ -2510,42 +2554,7 @@ export function App() {
       while (!cancelled && cursor < targets.length) {
         const ws = targets[cursor++];
         if (!ws) break;
-        const wsKey = workspaceKeyFor(ws);
-        if (
-          workspaceAnalysesRef.current[wsKey] ||
-          inFlightPeeksRef.current.has(wsKey)
-        ) {
-          continue;
-        }
-        inFlightPeeksRef.current.add(wsKey);
-        setLoadingWorkspaceKeys((prev) =>
-          prev[wsKey] ? prev : { ...prev, [wsKey]: true },
-        );
-        try {
-          const res = await desktopApi.peekWorkspace(
-            ws.memberRefs,
-            since || undefined,
-            until || undefined,
-          );
-          setWorkspaceAnalyses((prev) =>
-            upsertLruWorkspaceCache(prev, wsKey, res),
-          );
-        } catch {
-          // Ignore background preload errors.
-        } finally {
-          inFlightPeeksRef.current.delete(wsKey);
-          setLoadingWorkspaceKeys((prev) => {
-            if (!prev[wsKey]) return prev;
-            const next = { ...prev };
-            delete next[wsKey];
-            return next;
-          });
-          const pendingRerun = rerunPendingPeeksRef.current.get(wsKey);
-          if (pendingRerun) {
-            rerunPendingPeeksRef.current.delete(wsKey);
-            preloadWorkspace(pendingRerun, { force: true });
-          }
-        }
+        await preloadWorkspace(ws);
       }
     };
     for (let i = 0; i < concurrency; i++) {
@@ -2557,12 +2566,10 @@ export function App() {
   }, [
     showExplorer,
     loadingProjects,
-    filteredWorkspaces,
-    expandedWorkspaces,
-    activeWorkspace?.id,
+    expandedIds,
+    timeMatchedWorkspaces,
     workspaceKeyFor,
-    since,
-    until,
+    preloadWorkspace,
   ]);
 
   const workspaceDisambigHints = useMemo(
@@ -2770,9 +2777,16 @@ export function App() {
         }
       }
 
+      if (showExplorer && mod && !e.altKey && e.shiftKey && keyLower === "b") {
+        if (stageTab === "overview" && analysis && (!hasActiveOverlay() || detailsPopoverOpen)) {
+          e.preventDefault();
+          toggleDetails();
+        }
+        return;
+      }
       if (hasActiveOverlay()) return;
 
-      if (showExplorer && mod && keyLower === "b") {
+      if (showExplorer && mod && !e.altKey && !e.shiftKey && keyLower === "b") {
         e.preventDefault();
         toggleSidebarCollapsed();
         return;
@@ -2860,6 +2874,10 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [
     showExplorer,
+    stageTab,
+    analysis,
+    detailsPopoverOpen,
+    toggleDetails,
     sidebarCollapsed,
     toggleSidebarCollapsed,
     visibleSessions,
@@ -2924,30 +2942,19 @@ export function App() {
   const isOrchView =
     route === "orchestration" || analysis?.plane === "orchestration_flow";
 
-  const stageTabs = useMemo(
-    () =>
-      isOrchView
-        ? ([
-            { id: "orchestration_dag", label: "编排树" },
-            { id: "overview", label: "概览" },
-            { id: "models", label: "模型", badge: analysis?.models.length },
-            { id: "timeline", label: "趋势" },
-            { id: "transcript", label: "对话" },
-            { id: "insights", label: "工具" },
-            { id: "semantics", label: "收敛" },
-          ] as { id: StageTab; label: string; badge?: number }[])
-        : ([
-            { id: "overview", label: "概览" },
-            { id: "models", label: "模型", badge: analysis?.models.length },
-            { id: "timeline", label: "趋势" },
-            { id: "transcript", label: "对话" },
-            { id: "insights", label: "工具" },
-            { id: "semantics", label: "收敛" },
-          ] as { id: StageTab; label: string; badge?: number }[]),
-    [isOrchView, analysis?.models.length],
-  );
+  const stageTabs = useMemo(() => {
+    const tabs: { id: StageTab; label: string; badge?: number }[] = [
+      { id: "overview", label: "概览" },
+      { id: "models", label: "模型", badge: analysis?.models.length },
+      { id: "timeline", label: "趋势" },
+      { id: "transcript", label: "对话" },
+      { id: "semantics", label: "收敛" },
+    ];
+    if (isOrchView) tabs.unshift({ id: "orchestration_dag", label: "编排树" });
+    return tabs;
+  }, [isOrchView, analysis?.models.length]);
 
-  // Alt+1..7 instantaneous stage sub-view tab switching
+  // Keep shortcuts in the same order as the visible tabs.
   useEffect(() => {
     const onTabKey = (e: KeyboardEvent) => {
       if (isComposingOrHandled(e)) return;
@@ -2956,7 +2963,7 @@ export function App() {
       if (!showExplorer || !analysis || !e.altKey || e.ctrlKey || e.metaKey) {
         return;
       }
-      if (/^[1-7]$/.test(e.key)) {
+      if (/^[1-9]$/.test(e.key)) {
         const idx = Number(e.key) - 1;
         const target = stageTabs[idx];
         if (target) {
@@ -2994,6 +3001,15 @@ export function App() {
             activeT3Origin.t3_thread_id ||
             "T3 Code",
           onRun: () => handleJumpToT3Origin(activeT3Origin),
+        });
+      }
+      if (showExplorer && stageTab === "overview") {
+        list.push({
+          id: "act-toggle-inspector",
+          group: "布局与帮助",
+          label: "切换会话详情",
+          shortcut: "Ctrl+Shift+B",
+          onRun: toggleDetails,
         });
       }
       stageTabs.forEach((tab, idx) => {
@@ -3073,28 +3089,22 @@ export function App() {
         onRun: () => toggleSidebarCollapsed(),
       },
       {
-        id: "act-toggle-inspector",
-        group: "布局与帮助",
-        label: showTelemetryInspector ? "收起右侧遥测检视栏" : "展开右侧遥测检视栏",
-        onRun: () => setShowTelemetryInspector((v) => !v),
-      },
-      {
         id: "act-shortcuts-modal",
         group: "布局与帮助",
-        label: "查看键盘快捷键与高效操作速查",
+        label: "查看键盘快捷键",
         shortcut: "?",
         onRun: () => setShortcutsOpen(true),
       },
       {
         id: "act-metering-guide",
         group: "布局与帮助",
-        label: "查看 TCER 计量口径与颜色语义指南",
+        label: "查看 TCER 指标与颜色说明",
         onRun: () => setGuideOpen(true),
       },
       {
         id: "act-toggle-live",
         group: "系统",
-        label: liveWatch ? "暂停实时跟随自动同步" : "开启实时跟随自动同步",
+        label: liveWatch ? "暂停自动同步会话" : "开启实时跟随自动同步",
         hint: liveWatch ? "实时开启中" : "已暂停",
         onRun: () => toggleLiveWatch(),
       },
@@ -3122,7 +3132,7 @@ export function App() {
       {
         id: "act-settings",
         group: "系统",
-        label: "打开外观与工作台设置",
+        label: "打开设置",
         shortcut: "Ctrl+,",
         onRun: () => setSettingsOpen(true),
       },
@@ -3237,6 +3247,7 @@ export function App() {
     handleJumpToT3Origin,
     stageTabs,
     stageTab,
+    toggleDetails,
     showExplorer,
     sidebarCollapsed,
     toggleSidebarCollapsed,
@@ -3336,6 +3347,44 @@ export function App() {
     ? parseProjectDisplay(analysis.project_ref, analysis.icon_key)
     : null;
 
+  const projectTitle =
+    activeWorkspace?.baseName || activeParsedProj?.baseName || analysis?.project_hash;
+  const windowControls = appWindow && (
+    <div className="t3-win-controls">
+      <button
+        type="button"
+        className="t3-win-btn"
+        aria-label="最小化"
+        title="最小化"
+        onClick={() => appWindow.minimize().catch(() => {})}
+      >
+        <Minus size={14} strokeWidth={1.5} />
+      </button>
+      <button
+        type="button"
+        className="t3-win-btn"
+        aria-label={windowMaximized ? "还原窗口" : "最大化窗口"}
+        title={windowMaximized ? "还原" : "最大化"}
+        onClick={() => appWindow.toggleMaximize().catch(() => {})}
+      >
+        {windowMaximized ? (
+          <WindowRestoreIcon size={12} />
+        ) : (
+          <Square size={11.5} strokeWidth={1.5} />
+        )}
+      </button>
+      <button
+        type="button"
+        className="t3-win-btn t3-win-btn-close"
+        aria-label="关闭窗口"
+        title="关闭"
+        onClick={() => appWindow.close().catch(() => {})}
+      >
+        <X size={14} strokeWidth={1.5} />
+      </button>
+    </div>
+  );
+
   const statusDomModel = activeEnvelope
     ? dominantModelId(
         activeEnvelope.report.usage.models,
@@ -3370,6 +3419,7 @@ export function App() {
     inspectedTarget &&
     analysis.sessions[inspectedTarget.sessionOrigIdx] ? (
       <DockedTurnInspector
+        floating={compactStage}
         sessionEnvelope={analysis.sessions[inspectedTarget.sessionOrigIdx]}
         sessionOrigIdx={inspectedTarget.sessionOrigIdx}
         totalSessions={analysis.sessions.length}
@@ -3395,16 +3445,6 @@ export function App() {
             };
           });
         }}
-        onOpenFullTranscript={(sIdx, tZero) => {
-          const env = analysis.sessions[sIdx];
-          setSelectedSessionIdx(sIdx);
-          setInspectedTarget(null);
-          if (env) {
-            jumpToTranscriptTurn(env, tZero, true);
-          } else {
-            setStageTab("transcript");
-          }
-        }}
         onClose={() => setInspectedTarget(null)}
       />
     ) : null;
@@ -3420,12 +3460,13 @@ export function App() {
     const m = rep.meta;
     const u = rep.usage;
     const isSelected = showExplorer && isActiveWs && selectedSessionIdx === origIdx;
-    const showHarnessIcon = (rowAnalysis.active_sources?.length ?? 0) > 1;
+    const commandOnly = isClaudeCommandOnly(sEnv);
+    const showHarnessIcon = (rowAnalysis.active_sources?.length ?? 0) > 1 || commandOnly;
     const title =
       m.title || m.session_id?.slice(0, 12) || `会话 #${origIdx + 1}`;
-    const timeLabel = fmtShortSessionTime(u.ended_at ?? u.started_at);
+    const time = sidebarSessionTime(u.ended_at ?? u.started_at, calendarDay);
     const domRawModel = dominantModelId(u.models, u.per_model);
-    const modelShort = prettyShortModel(domRawModel);
+    const modelShort = commandOnly ? "本地命令" : prettyShortModel(domRawModel);
     const durShort = fmtCompactDuration(
       u.session_duration_ms,
       u.started_at,
@@ -3438,12 +3479,14 @@ export function App() {
       toggleIfSelected?: boolean;
       openTranscript?: boolean;
       targetTab?: StageTab;
+      inspect?: boolean;
     }) => {
       clearHoveredSession();
       if (!showExplorer) {
         setRoute(lastExplorerRouteRef.current);
       }
       if (isActiveWs) {
+        setInspectedTarget(opts?.inspect ? { sessionOrigIdx: origIdx, turnZeroIdx: 0 } : null);
         if (
           showExplorer &&
           opts?.toggleIfSelected &&
@@ -3460,10 +3503,11 @@ export function App() {
         }
         return;
       }
-      const wsKey = workspaceKeyFor(rowWs);
+      const wsKey = workspaceIdentity(rowWs);
       pendingSelectSessionRef.current = {
         wsKey,
-        origIdx,
+        meta: m,
+        inspect: opts?.inspect,
         openTranscript: opts?.openTranscript,
       };
       setSelectedRef(rowWs.primaryRef);
@@ -3548,7 +3592,7 @@ export function App() {
             [
               {
                 id: "open-sess-overview",
-                label: "查看单会话概览与瀑布流",
+                label: "查看会话概览",
                 icon: <Eye size={14} />,
                 tone: "accent",
                 onSelect: () => {
@@ -3562,7 +3606,7 @@ export function App() {
               },
               {
                 id: "open-sess-transcript",
-                label: "打开完整对话与多轨泳道图",
+                label: "阅读完整对话",
                 icon: <MessageSquare size={14} />,
                 shortcut: "双击",
                 onSelect: () => {
@@ -3574,11 +3618,7 @@ export function App() {
                 label: "在右侧同屏检视窗打开",
                 icon: <PanelRight size={14} />,
                 onSelect: () => {
-                  activateRowSession({ targetTab: "overview" });
-                  setInspectedTarget({
-                    sessionOrigIdx: origIdx,
-                    turnZeroIdx: 0,
-                  });
+                  activateRowSession({ targetTab: "overview", inspect: true });
                 },
               },
               { kind: "divider", id: "div-sc-1" },
@@ -3661,7 +3701,9 @@ export function App() {
       >
         <div className="t3-session-top">
           <span className="t3-session-title">{title}</span>
-          <span className="t3-session-time tcer-num">{timeLabel}</span>
+          <span className="t3-session-time tcer-num" aria-label={time?.full}>
+            {time?.label ?? "-"}
+          </span>
         </div>
 
         <div className="t3-session-sub">
@@ -3711,29 +3753,33 @@ export function App() {
             )}
           </span>
 
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+          <span className="t3-session-right-slot">
             <span
               className={`t3-session-marks ${pinned || flagged ? "has-mark" : ""}`}
             >
               <button
                 type="button"
                 className={`session-mark-btn ${pinned ? "pinned" : ""}`}
+                aria-label={pinned ? "取消置顶" : "置顶该会话"}
+                aria-pressed={pinned}
                 title={pinned ? "取消置顶" : "置顶该会话"}
                 onClick={(e) => togglePinSession(m, e)}
               >
-                <Pin size={10} />
+                <Pin size={12} />
               </button>
               <button
                 type="button"
                 className={`session-mark-btn ${flagged ? "flagged" : ""}`}
+                aria-label={flagged ? "取消红旗标记" : "标记红旗"}
+                aria-pressed={flagged}
                 title={flagged ? "取消红旗标记" : "标记红旗"}
                 onClick={(e) => toggleFlagSession(m, e)}
               >
-                <Flag size={10} />
+                <Flag size={12} />
               </button>
             </span>
             <span
-              className="tcer-num"
+              className="tcer-num t3-session-cost"
               style={{
                 color: costInfo.muted
                   ? "var(--fg-muted)"
@@ -3813,7 +3859,7 @@ export function App() {
                     title={"命令面板与全局搜索\nCtrl+K"}
                     onClick={() => setPaletteOpen(true)}
                   >
-                    <CommandIcon size={14.5} strokeWidth={1.65} />
+                    <CommandIcon size={16} strokeWidth={1.65} />
                   </button>
                   <button
                     type="button"
@@ -3822,7 +3868,7 @@ export function App() {
                     title={"折叠左侧栏\nCtrl+B"}
                     onClick={toggleSidebarCollapsed}
                   >
-                    <PanelLeftClose size={15.5} strokeWidth={1.65} />
+                    <PanelLeftClose size={16} strokeWidth={1.65} />
                   </button>
                 </div>
               </div>
@@ -3832,14 +3878,17 @@ export function App() {
                 <div className="t3-sidebar-search-wrap">
                   <div className="t3-sidebar-search-row">
                     <div className="t3-search-box">
-                      <Search size={14} style={{ flexShrink: 0 }} />
+                      <span className="t3-search-icon" title={"搜索项目、路径、会话标题、会话 ID、来源或模型\n空格组合关键词 · Ctrl+F"}>
+                        <Search size={14} />
+                      </span>
                       <input
                         ref={sidebarSearchInputRef}
                         type="text"
                         className="t3-search-input"
-                        placeholder="搜索项目或会话…"
-                        aria-label="搜索项目或会话"
-                        title={"搜索项目或会话\nCtrl+F"}
+                        placeholder="搜索"
+                        aria-label="搜索"
+                        aria-description="可按项目、路径、会话标题、会话 ID、来源或模型搜索，空格组合关键词"
+                        aria-keyshortcuts="Control+F"
                         value={sidebarQuery}
                         onChange={(e) => setSidebarQuery(e.target.value)}
                         onKeyDown={(e) => {
@@ -3911,14 +3960,6 @@ export function App() {
                       title={"刷新目录与工作区\nF5"}
                       onClick={() => {
                         refreshProjects(activeSource, selectedRef);
-                        for (const ws of filteredWorkspaces) {
-                          if (
-                            expandedWorkspaces[ws.id] &&
-                            ws.id !== activeWorkspace?.id
-                          ) {
-                            preloadWorkspace(ws, { force: true });
-                          }
-                        }
                       }}
                     >
                       <RefreshCw size={14} />
@@ -4064,7 +4105,7 @@ export function App() {
                             ) : (
                               <Eye size={12} />
                             )}
-                            <span>隐藏无会话空项目</span>
+                            <span>隐藏空项目</span>
                           </span>
                           <span
                             className="tcer-num"
@@ -4091,7 +4132,7 @@ export function App() {
                             }}
                           >
                             <Flag size={12} />
-                            <span>只看红旗标记会话</span>
+                            <span>只看红旗会话</span>
                           </span>
                           <span style={{ color: "var(--fg-muted)" }}>
                             {flagOnly ? "开" : "关"}
@@ -4118,7 +4159,7 @@ export function App() {
                           <span style={{ color: "var(--fg-muted)" }}>
                             {workspaceSort === "volume"
                               ? "按会话量"
-                              : "按最近"}
+                              : "最近活跃"}
                           </span>
                         </button>
                       </div>
@@ -4156,7 +4197,7 @@ export function App() {
                   onScroll={clearHoveredSession}
                   onKeyDown={(e) =>
                     handleSidebarTreeKeyDown(e, treeScrollRef.current, {
-                      isExpanded: (wsId) => Boolean(expandedWorkspaces[wsId]),
+                      isExpanded: (wsId) => uniqueSearchHit === wsId || Boolean(expandedWorkspaces[wsId]),
                       setExpanded: (wsId, nextVal) => {
                         manuallyToggledWsRef.current.add(wsId);
                         if (nextVal) {
@@ -4174,6 +4215,12 @@ export function App() {
                     })
                   }
                 >
+                  {searchIndex?.incomplete && (
+                    <div className="t3-search-status" role="status">部分项目读取失败，结果可能不完整</div>
+                  )}
+                  {searchIndex?.pending && (
+                    <div className="t3-search-status" role="status">正在搜索本地会话…</div>
+                  )}
                   {loadingProjects && filteredWorkspaces.length === 0 ? (
                     <div
                       style={{
@@ -4187,33 +4234,44 @@ export function App() {
                       <Skeleton height={24} radius={7} width="84%" />
                       <Skeleton height={24} radius={7} width="92%" />
                     </div>
-                  ) : filteredWorkspaces.length === 0 ? (
-                    <div
-                      style={{
-                        padding: "14px 10px",
-                        fontSize: "var(--text-xs)",
-                        color: "var(--fg-muted)",
-                        display: "flex",
-                        flexDirection: "column",
-                        alignItems: "flex-start",
-                        gap: 8,
-                      }}
-                    >
+                  ) : filteredWorkspaces.length === 0 && searchIndex?.pending ? null : filteredWorkspaces.length === 0 ? (
+                    <div className="t3-tree-empty" role="status">
+                      <Search size={20} aria-hidden="true" />
                       <span>
                         {noSourceProjects
                           ? emptySourceTitle
-                          : timeWindowSinceMs !== null && !sidebarQuery.trim()
-                            ? "当前时间范围内暂无活跃项目"
-                            : "暂无匹配项目"}
+                          : flagOnly && !sidebarQuery.trim()
+                            ? "当前范围没有标记红旗的会话"
+                            : sidebarQuery.trim()
+                            ? "没有匹配的项目或会话"
+                            : timeWindowSinceMs !== null
+                              ? "这段时间内没有活跃项目"
+                              : "暂无匹配项目"}
                       </span>
-                      {!noSourceProjects && timeWindowSinceMs !== null && (
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          onClick={() => applyQuickRange("all")}
-                        >
-                          查看全部时间
-                        </button>
+                      {!noSourceProjects && (
+                        <div className="t3-tree-empty-actions">
+                          {sidebarQuery.trim() && (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={() => {
+                                setSidebarQuery("");
+                                sidebarSearchInputRef.current?.focus();
+                              }}
+                            >
+                              清空搜索
+                            </button>
+                          )}
+                          {timeWindowSinceMs !== null && (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={() => applyQuickRange("all")}
+                            >
+                              查看全部时间
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                   ) : (
@@ -4223,21 +4281,19 @@ export function App() {
                       const wsAnalysis = isSelectedProj
                         ? (analysis ?? workspaceAnalyses[wsKey] ?? null)
                         : (workspaceAnalyses[wsKey] ?? null);
-                      const wsSessions = isSelectedProj
-                        ? visibleSessions
-                        : filterSessionsForAnalysis(wsAnalysis);
-                      const isExpanded = Boolean(expandedWorkspaces[ws.id]);
+                      const wsSessions = loadedSessions.get(ws.id) ?? [];
+                      const isExpanded = uniqueSearchHit === ws.id || Boolean(expandedWorkspaces[ws.id]);
                       const isWsLoading =
                         !wsAnalysis &&
                         ((isSelectedProj && analyzing) ||
                           Boolean(loadingWorkspaceKeys[wsKey]));
-                      const displaySessionCount = wsAnalysis
-                        ? wsAnalysis.n_sessions
-                        : ws.approxSessions;
+                      const displaySessionCount = searching
+                        ? searchCounts.get(ws.id) ?? 0
+                        : wsAnalysis?.n_sessions ?? ws.approxSessions;
                       const disambigHint = workspaceDisambigHints.get(ws.id);
                       const showAllSessions =
                         Boolean(expandedFullSessions[ws.id]) ||
-                        sidebarQuery.trim().length > 0 ||
+                        (searching && !matchers.get(ws.id)?.projectMatches) ||
                         wsSessions.length <= PREVIEW_SESSION_LIMIT;
                       const renderedSessions = showAllSessions
                         ? wsSessions
@@ -4247,13 +4303,10 @@ export function App() {
 
                       const toggleThisExpand = () => {
                         manuallyToggledWsRef.current.add(ws.id);
-                        setExpandedWorkspaces((prev) => {
-                          const nextVal = !prev[ws.id];
-                          if (nextVal && !workspaceAnalysesRef.current[wsKey]) {
-                            preloadWorkspace(ws);
-                          }
-                          return { ...prev, [ws.id]: nextVal };
-                        });
+                        if (!isExpanded && !workspaceAnalysesRef.current[wsKey]) {
+                          preloadWorkspace(ws);
+                        }
+                        setExpandedWorkspaces((prev) => ({ ...prev, [ws.id]: !isExpanded }));
                       };
                       const windowEntries =
                         timeWindowSinceMs === null
@@ -4470,30 +4523,8 @@ export function App() {
                             }}
                           >
                             <span className="t3-project-main">
-                              <span
-                                data-ws-chevron="true"
-                                aria-hidden="true"
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  justifyContent: "center",
-                                  width: 16,
-                                  height: 16,
-                                  marginLeft: -2,
-                                  borderRadius: 4,
-                                  color: "var(--fg-muted)",
-                                  flexShrink: 0,
-                                }}
-                              >
-                                <ChevronDown
-                                  size={13}
-                                  style={{
-                                    transform: isExpanded
-                                      ? "rotate(0deg)"
-                                      : "rotate(-90deg)",
-                                    transition: "transform 0.14s ease",
-                                  }}
-                                />
+                              <span className="t3-project-folder" data-ws-chevron="true" aria-hidden="true">
+                                {isExpanded ? <FolderOpen size={16} /> : <Folder size={16} />}
                               </span>
                               <span className="t3-project-name">
                                 {ws.baseName}
@@ -4540,6 +4571,9 @@ export function App() {
                               {displaySessionCount > 0 && (
                                 <span>{displaySessionCount}</span>
                               )}
+                              <span className="t3-project-chevron" data-ws-chevron="true" aria-hidden="true">
+                                <ChevronDown size={13} />
+                              </span>
                             </span>
                           </button>
 
@@ -4558,7 +4592,11 @@ export function App() {
                                   <Skeleton height={34} radius={7} />
                                   <Skeleton height={34} radius={7} width="90%" />
                                 </div>
-                              ) : !wsAnalysis ? null : wsSessions.length ===
+                              ) : !wsAnalysis ? (
+                                <button type="button" className="btn btn-xs" onClick={() => preloadWorkspace(ws)}>
+                                  加载会话
+                                </button>
+                              ) : wsSessions.length ===
                                 0 ? (
                                 <div
                                   style={{
@@ -4615,9 +4653,8 @@ export function App() {
                                     >
                                       展开其余 {hiddenSessionCount} 场会话
                                     </button>
-                                  ) : wsSessions.length >
-                                      PREVIEW_SESSION_LIMIT &&
-                                    sidebarQuery.trim().length === 0 ? (
+                                  ) : wsSessions.length > PREVIEW_SESSION_LIMIT &&
+                                    expandedFullSessions[ws.id] ? (
                                     <button
                                       type="button"
                                       className="btn-link"
@@ -4892,6 +4929,7 @@ export function App() {
                 sideOffset={8}
                 closeDelay={80}
                 interactive={false}
+                role="tooltip"
                 ariaLabel="会话详情预览"
               >
                 {hoveredSession && (() => {
@@ -4929,6 +4967,9 @@ export function App() {
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                           <SourceIcon source={String(hsMeta.source)} size={12} />
                           <span>{sourceDisplayName(String(hsMeta.source))}</span>
+                        </span>
+                        <span className="tcer-num">
+                          {sidebarSessionTime(hsUsage.ended_at ?? hsUsage.started_at, calendarDay)?.full}
                         </span>
                         {hsDom && (
                           <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -5032,29 +5073,19 @@ export function App() {
         )}
 
         {/* Main Observatory Stage */}
-        <main className="wb-main">
+        <main ref={observeStage} className="wb-main">
           {showExplorer ? (
             <>
               {/* Minimal Integrated Frameless Topbar */}
               <header
-                className="wb-topbar"
+                className="wb-topbar wb-explorer-bar"
                 data-tauri-drag-region
                 onDoubleClick={(e) => {
                   if ((e.target as Element).closest("button, a, input")) return;
                   appWindow?.toggleMaximize().catch(() => {});
                 }}
               >
-                <div
-                  data-tauri-drag-region
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    minWidth: 0,
-                    overflow: "hidden",
-                    flex: 1,
-                  }}
-                >
+                <div className="wb-breadcrumbs" data-tauri-drag-region>
                   {sidebarCollapsed && (
                     <button
                       ref={expandSidebarBtnRef}
@@ -5089,37 +5120,19 @@ export function App() {
                       {selectedSessionIdx !== null ? (
                         <button
                           type="button"
-                          className="obs-inline-link"
-                          title="点击返回项目全量汇总"
-                          style={{
-                            fontSize: 13.5,
-                            fontWeight: 550,
-                            color: "var(--fg-secondary)",
-                            padding: "2px 4px",
-                            flexShrink: 0,
-                          }}
+                          className="wb-project-title"
+                          title={`返回项目汇总 · ${projectTitle}`}
                           onClick={() => setSelectedSessionIdx(null)}
                         >
-                          {activeWorkspace?.baseName ||
-                            activeParsedProj?.baseName ||
-                            analysis.project_hash}
+                          {projectTitle}
                         </button>
                       ) : (
-                        <span
-                          style={{
-                            fontSize: 13.5,
-                            fontWeight: 600,
-                            color: "var(--fg-white)",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {activeWorkspace?.baseName ||
-                            activeParsedProj?.baseName ||
-                            analysis.project_hash}
+                        <span className="wb-project-title" title={projectTitle}>
+                          {projectTitle}
                         </span>
                       )}
 
-                      <span style={{ color: "var(--fg-muted)" }}>/</span>
+                      <ChevronRight className="wb-breadcrumb-divider" size={13} aria-hidden="true" />
 
                       {selectedSessionIdx === null ? (
                         <span
@@ -5234,15 +5247,7 @@ export function App() {
                   )}
                 </div>
 
-                {/* Right Topbar: Flat Tabs + Quiet Live Dot + Inspector Toggle + More */}
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    flexShrink: 0,
-                  }}
-                >
+                <div className="wb-topbar-actions">
                   {analysis && activeEnvelope && (
                     <SegmentedTabs
                       tabs={stageTabs}
@@ -5252,9 +5257,7 @@ export function App() {
                   )}
 
                   {analysis && (
-                    <div
-                      style={{ display: "flex", alignItems: "center", gap: 3 }}
-                    >
+                    <div className="wb-view-tools">
                       <button
                         type="button"
                         className="icon-btn"
@@ -5279,6 +5282,8 @@ export function App() {
                               }，点击暂停`
                             : "实时跟随已暂停，点击开启"
                         }
+                        aria-label={liveWatch ? "暂停实时跟随" : "开启实时跟随"}
+                        aria-pressed={liveWatch}
                         onClick={toggleLiveWatch}
                       >
                         <span className="live-dot" />
@@ -5287,78 +5292,28 @@ export function App() {
 
                       {stageTab === "overview" && (
                         <button
+                          ref={detailsButtonRef}
                           type="button"
-                          className={`icon-btn ${
-                            showTelemetryInspector || inspectedTarget
-                              ? "active"
-                              : ""
-                          }`}
-                          aria-label={
-                            showTelemetryInspector
-                              ? "收起右侧遥测检视栏"
-                              : "展开右侧遥测检视栏"
-                          }
-                          title={
-                            showTelemetryInspector
-                              ? "收起右侧遥测检视栏"
-                              : "展开右侧遥测检视栏"
-                          }
-                          onClick={() => {
-                            if (inspectedTarget) {
-                              setInspectedTarget(null);
-                            } else {
-                              setShowTelemetryInspector((v) => !v);
-                            }
-                          }}
+                          className={`icon-btn ${detailsOpen ? "active" : ""}`}
+                          aria-label="切换会话详情"
+                          aria-keyshortcuts="Control+Shift+B"
+                          aria-expanded={detailsOpen}
+                          aria-haspopup={compactStage ? "dialog" : undefined}
+                          title="切换会话详情 (Ctrl+Shift+B)"
+                          onClick={toggleDetails}
                         >
-                          <PanelRight size={15.5} strokeWidth={1.65} />
+                          <SquareMenu size={16} strokeWidth={1.65} />
                         </button>
                       )}
                     </div>
                   )}
 
-                  {appWindow && (
-                    <div className="t3-win-controls">
-                      <button
-                        type="button"
-                        className="t3-win-btn"
-                        aria-label="最小化"
-                        title="最小化"
-                        onClick={() => appWindow.minimize().catch(() => {})}
-                      >
-                        <Minus size={14} strokeWidth={1.5} />
-                      </button>
-                      <button
-                        type="button"
-                        className="t3-win-btn"
-                        aria-label={windowMaximized ? "还原窗口" : "最大化窗口"}
-                        title={windowMaximized ? "还原" : "最大化"}
-                        onClick={() =>
-                          appWindow.toggleMaximize().catch(() => {})
-                        }
-                      >
-                        {windowMaximized ? (
-                          <WindowRestoreIcon size={12} />
-                        ) : (
-                          <Square size={11.5} strokeWidth={1.5} />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        className="t3-win-btn t3-win-btn-close"
-                        aria-label="关闭窗口"
-                        title="关闭"
-                        onClick={() => appWindow.close().catch(() => {})}
-                      >
-                        <X size={14} strokeWidth={1.5} />
-                      </button>
-                    </div>
-                  )}
+                  {windowControls}
                 </div>
               </header>
 
               {/* Stage Content */}
-              <div className="wb-stage">
+              <div className="wb-stage" key={stageTab}>
                 <ErrorBoundary
                   resetKey={`${route}:${activeWorkspaceKey}:${stageTab}:${selectedSessionIdx}`}
                 >
@@ -5547,8 +5502,11 @@ export function App() {
                           activeEnvelope={activeEnvelope}
                           schema={bootstrap.schema}
                           isAggregate={selectedSessionIdx === null}
-                          activeSessionOrigIdx={selectedSessionIdx}
-                          showTelemetryInspector={showTelemetryInspector}
+                          showTelemetryInspector={detailsOpen}
+                          detailsPopover={compactStage ? {
+                            anchorRef: detailsButtonRef,
+                            onOpenChange: setDetailsPopoverOpen,
+                          } : undefined}
                           inspectedTarget={inspectedTarget}
                           onInspectTarget={setInspectedTarget}
                           dockedInspectorSlot={dockedInspectorElement}
@@ -5561,37 +5519,6 @@ export function App() {
                               setInspectedTarget(null);
                             }
                           }}
-                          onOpenTranscript={(idx) => {
-                            setSelectedSessionIdx(idx);
-                            setInspectedTarget(null);
-                            setStageTab("transcript");
-                          }}
-                          onJumpTurn={(t) => {
-                            if (selectedSessionIdx !== null) {
-                              jumpToTranscriptTurn(activeEnvelope, t);
-                            }
-                          }}
-                          onJumpUserTurn={(oneBasedTurn) => {
-                            if (selectedSessionIdx !== null) {
-                              jumpToTranscriptTurn(
-                                activeEnvelope,
-                                Math.max(0, oneBasedTurn - 1),
-                                true,
-                              );
-                            }
-                          }}
-                          onOpenTimeline={() => setStageTab("timeline")}
-                          onOpenModels={() => setStageTab("models")}
-                          onOpenInsights={() => setStageTab("insights")}
-                          onJumpT3Origin={(origin) =>
-                            handleJumpToT3Origin(origin)
-                          }
-                          drillDownFilter={drillDownFilter}
-                          onClearDrillDown={() => setDrillDownFilter(null)}
-                          externalModelFilter={pendingModelFilter}
-                          onConsumeExternalModelFilter={() =>
-                            setPendingModelFilter(null)
-                          }
                         />
                       )}
 
@@ -5609,26 +5536,11 @@ export function App() {
                               ? activeEnvelope.report.usage.models
                               : undefined
                           }
-                          onSelectModel={(modelId) => {
-                            setPendingModelFilter(modelId);
-                            setSelectedSessionIdx(null);
-                            setStageTab("overview");
-                            notifyToast(
-                              `已按模型筛选：${prettyShortModel(modelId) || modelId}`,
-                              "info",
-                            );
-                          }}
                         />
                       )}
 
                       {stageTab === "timeline" && (
-                        <div
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 16,
-                          }}
-                        >
+                        <div className="trend-page">
                           {selectedSessionIdx === null ? (
                             /* Project Aggregate Timeline: Chronological Cost & TCER Evolution + Scatter Quadrant + Correlation + Activity Rhythm */
                             <>
@@ -5642,8 +5554,8 @@ export function App() {
                               >
                                 <SessionTrendChart
                                   title={meteredChronoSessions.length === chronoSessions.length
-                                    ? "各会话成本演进"
-                                    : "各会话成本演进（已排除未计量会话）"}
+                                    ? "会话成本趋势"
+                                    : "会话成本趋势（已排除未计量会话）"}
                                   unit="USD"
                                   color="#f59e0b"
                                   points={meteredChronoSessions.map((c, seqIdx) => ({
@@ -5662,7 +5574,7 @@ export function App() {
                                 />
 
                                 <SessionTrendChart
-                                  title="各会话 TCER 效率演进"
+                                  title="会话 TCER 趋势"
                                   unit="行/MT"
                                   color="#eab308"
                                   points={validTcerChronoSessions.map(
@@ -5685,7 +5597,7 @@ export function App() {
                               </div>
 
                               <BubbleScatterChart
-                                title="成本 vs TCER 投入产出象限（气泡大小 = 总 Token，点击定位会话）"
+                                title="成本与 TCER 分布"
                                 xLabel="成本 ($)"
                                 yLabel="TCER (行/MT)"
                                 points={validTcerChronoSessions.map((c) => ({
@@ -5720,88 +5632,24 @@ export function App() {
                           ) : (
                             /* Single-Session Timeline Deep-Dive: Pulse + Turn Stack + Trajectory + Context Anatomy + Turn Calls */
                             <>
-                              <div
-                                style={{
-                                  paddingBottom: 12,
-                                  borderBottom:
-                                    "1px solid var(--border-subtle)",
-                                  display: "flex",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                  gap: 10,
-                                  flexWrap: "wrap",
-                                }}
-                              >
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: 10,
-                                    flexWrap: "wrap",
-                                  }}
-                                >
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm"
-                                    onClick={() => setSelectedSessionIdx(null)}
-                                  >
-                                    <ArrowLeft size={12} />
-                                    <span>返回项目全量趋势</span>
-                                  </button>
-                                  <span
-                                    style={{
-                                      fontSize: "var(--text-sm)",
-                                      fontWeight: 600,
-                                      color: "var(--fg-primary)",
-                                    }}
-                                  >
-                                    {activeEnvelope.report.meta.title ||
-                                      activeEnvelope.report.meta.session_id ||
-                                      `会话 #${selectedSessionIdx + 1}`}
-                                  </span>
-                                  {statusDomModel && (
-                                    <span
-                                      style={{
-                                        display: "inline-flex",
-                                        alignItems: "center",
-                                        gap: 5,
-                                        fontSize: "var(--text-xs)",
-                                        color: "var(--fg-secondary)",
-                                      }}
-                                    >
-                                      <VendorIcon
-                                        model={statusDomModel}
-                                        size={13}
-                                      />
-                                      <span>
-                                        {prettyShortModel(statusDomModel)}
-                                      </span>
-                                    </span>
-                                  )}
-                                  <span
-                                    className="tcer-num"
-                                    style={{
-                                      fontSize: "var(--text-xs)",
-                                      color: "var(--fg-muted)",
-                                    }}
-                                  >
-                                    共{" "}
-                                    {
-                                      activeEnvelope.report.usage.turn_stats
-                                        .length
-                                    }{" "}
-                                    个请求回合
-                                  </span>
-                                </div>
-
+                              <div className="timeline-session-heading">
                                 <button
                                   type="button"
-                                  className="btn btn-sm btn-primary"
-                                  onClick={() => setStageTab("transcript")}
+                                  className="btn btn-sm"
+                                  onClick={() => setSelectedSessionIdx(null)}
                                 >
-                                  <MessageSquare size={12} />
-                                  <span>阅读完整对话</span>
+                                  <ArrowLeft size={12} />
+                                  <span>返回项目趋势</span>
                                 </button>
+                                {statusDomModel && (
+                                  <span>
+                                    <VendorIcon model={statusDomModel} size={13} />
+                                    {prettyShortModel(statusDomModel)}
+                                  </span>
+                                )}
+                                <span className="tcer-num">
+                                  {activeEnvelope.report.usage.turn_stats.length} 个请求回合
+                                </span>
                               </div>
 
                               <SessionTimelineDeepDive
@@ -5809,22 +5657,17 @@ export function App() {
                                 activeEnvelope={activeEnvelope}
                                 activeSessionOrigIdx={selectedSessionIdx}
                                 contextAnatomy={contextAnatomy}
-                                onJumpTurn={(t) =>
-                                  jumpToTranscriptTurn(activeEnvelope, t)
-                                }
-                                onJumpUserTurn={(oneBasedTurn) =>
-                                  jumpToTranscriptTurn(
-                                    activeEnvelope,
-                                    Math.max(0, oneBasedTurn - 1),
-                                    true,
-                                  )
-                                }
                                 inspectedTarget={inspectedTarget}
                                 onInspectTarget={setInspectedTarget}
                                 dockedInspectorSlot={dockedInspectorElement}
                               />
                             </>
                           )}
+                          <ToolActivitySection
+                            project={analysis}
+                            activeEnvelope={activeEnvelope}
+                            isAggregate={selectedSessionIdx === null}
+                          />
                         </div>
                       )}
 
@@ -5832,24 +5675,9 @@ export function App() {
                         <>
                           {selectedSessionIdx === null &&
                           analysis.sessions.length > 0 ? (
-                            <div className="card">
-                              <div
-                                style={{
-                                  marginBottom: 10,
-                                  fontWeight: 600,
-                                  fontSize: 13,
-                                  color: "var(--fg-secondary)",
-                                }}
-                              >
-                                选择会话查看对话与改动
-                              </div>
-                              <div
-                                style={{
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 5,
-                                }}
-                              >
+                            <div className="thread-picker">
+                              <h3 className="card-title">选择会话查看对话与改动</h3>
+                              <div className="thread-picker-list">
                                 {analysis.sessions.map((s, idx) => {
                                   const dm = dominantModelId(
                                     s.report.usage.models,
@@ -5860,11 +5688,7 @@ export function App() {
                                       key={idx}
                                       type="button"
                                       className="tree-item"
-                                      style={{
-                                        border:
-                                          "1px solid var(--border-subtle)",
-                                        padding: "8px 12px",
-                                      }}
+                                      title={s.report.meta.title || s.report.meta.session_id || undefined}
                                       onClick={() => setSelectedSessionIdx(idx)}
                                     >
                                       <span
@@ -5924,6 +5748,7 @@ export function App() {
                                         >
                                           {netLinesText(s)}
                                         </span>
+                                        <ChevronRight size={14} aria-hidden="true" />
                                       </span>
                                     </button>
                                   );
@@ -5944,43 +5769,13 @@ export function App() {
                         </>
                       )}
 
-                      {stageTab === "insights" && (
-                        <InsightsPanel
-                          project={analysis}
-                          activeEnvelope={activeEnvelope}
-                          isAggregate={selectedSessionIdx === null}
-                          schema={bootstrap.schema}
-                          onSelectSession={(idx, openTranscript) => {
-                            setSelectedSessionIdx(idx);
-                            setStageTab(
-                              openTranscript ? "transcript" : "overview",
-                            );
-                          }}
-                          onDrillDownSessions={(indices, label) => {
-                            setDrillDownFilter({ indices, label });
-                            setSelectedSessionIdx(null);
-                            setStageTab("overview");
-                          }}
-                        />
-                      )}
-
                       {stageTab === "semantics" && (
                         <SemanticsAndDynamicsPanel
+                          key={`${activeWorkspaceKey}:${sessionMarkKey(activeEnvelope.report.meta)}`}
                           sessionIndex={selectedSessionIdx}
                           initialLlmPrefs={bootstrap.llm_prefs}
                           initialTypesafeUsage={bootstrap.typesafe_usage}
                           initialTypesafeCost={bootstrap.typesafe_cost_usd}
-                          project={analysis}
-                          activeEnvelope={activeEnvelope}
-                          onSelectTurn={(t) => {
-                            if (selectedSessionIdx !== null) {
-                              jumpToTranscriptTurn(
-                                activeEnvelope,
-                                Math.max(0, t - 1),
-                                false,
-                              );
-                            }
-                          }}
                         />
                       )}
                     </>
@@ -6024,43 +5819,9 @@ export function App() {
                           : "工作周报"}
                   </span>
                 </div>
-                {appWindow && (
-                  <div className="t3-win-controls">
-                    <button
-                      type="button"
-                      className="t3-win-btn"
-                      aria-label="最小化"
-                      title="最小化"
-                      onClick={() => appWindow.minimize().catch(() => {})}
-                    >
-                      <Minus size={14} strokeWidth={1.5} />
-                    </button>
-                    <button
-                      type="button"
-                      className="t3-win-btn"
-                      aria-label={windowMaximized ? "还原窗口" : "最大化窗口"}
-                      title={windowMaximized ? "还原" : "最大化"}
-                      onClick={() => appWindow.toggleMaximize().catch(() => {})}
-                    >
-                      {windowMaximized ? (
-                        <WindowRestoreIcon size={12} />
-                      ) : (
-                        <Square size={11.5} strokeWidth={1.5} />
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      className="t3-win-btn t3-win-btn-close"
-                      aria-label="关闭窗口"
-                      title="关闭"
-                      onClick={() => appWindow.close().catch(() => {})}
-                    >
-                      <X size={14} strokeWidth={1.5} />
-                    </button>
-                  </div>
-                )}
+                {windowControls}
               </header>
-              <div className="wb-stage">
+              <div className="wb-stage wb-tools-page" key={route}>
                 <ErrorBoundary resetKey={route}>
                   <Suspense
                     fallback={
@@ -6079,10 +5840,10 @@ export function App() {
                     )}
                     {route === "termbase" && <TermbaseView />}
                     {route === "artifacts" && (
-                      <ArtifactsView onJumpToSession={handleJumpFromArtifact} />
+                      <ArtifactsView compact={compactStage} onJumpToSession={handleJumpFromArtifact} />
                     )}
                     {route === "weekly" && (
-                      <WeeklyView onOpenProject={handleOpenProjectFromRollup} />
+                      <WeeklyView compact={compactStage} onOpenProject={handleOpenProjectFromRollup} />
                     )}
                   </Suspense>
                 </ErrorBoundary>
@@ -6128,6 +5889,7 @@ export function App() {
       {/* Settings Modal (Appearance & Typography + Workbench Preferences + Tools & Ops) */}
       <Modal
         open={settingsOpen}
+        className="settings-panel"
         title="设置"
         onClose={() => setSettingsOpen(false)}
         large
@@ -6187,43 +5949,31 @@ export function App() {
           </>
         }
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-              flexWrap: "wrap",
-            }}
-          >
-            <SegmentedTabs<"typography" | "preferences" | "tools">
-              active={settingsTab}
-              onChange={setSettingsTab}
-              tabs={[
-                { id: "typography", label: "外观排版" },
-                { id: "preferences", label: "工作台偏好" },
-                { id: "tools", label: "工具与运维" },
-              ]}
-            />
-            <span
-              className="tcer-num"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: "var(--text-xs)",
-                color: "var(--fg-muted)",
-              }}
-            >
-              <ShieldCheck size={13} style={{ color: "#4ade80" }} />
-              <span>纯离线计量</span>
-              <span>v{bootstrap.version}</span>
+        <div className="settings-layout">
+          <nav className="settings-nav" aria-label="设置分类">
+            {([
+              ["typography", "外观排版", Type],
+              ["preferences", "工作台偏好", SlidersHorizontal],
+              ["tools", "工具与运维", Wrench],
+            ] as const).map(([id, label, Icon]) => (
+              <button
+                key={id}
+                type="button"
+                className="tree-item"
+                aria-current={settingsTab === id ? "page" : undefined}
+                onClick={() => setSettingsTab(id)}
+              >
+                <Icon size={16} aria-hidden="true" />
+                {label}
+              </button>
+            ))}
+            <span className="settings-version tcer-num">
+              <ShieldCheck size={14} aria-hidden="true" />
+              离线计量 · v{bootstrap.version}
             </span>
-          </div>
-
+          </nav>
           {settingsTab === "typography" ? (
-            <div className="t3-settings-stack">
+            <div className="settings-content t3-settings-stack" key={settingsTab}>
               <div className="t3-settings-block">
                 <div className="t3-settings-row">
                   <div>
@@ -6526,7 +6276,7 @@ export function App() {
               </div>
             </div>
           ) : settingsTab === "preferences" ? (
-            <div className="t3-settings-stack">
+            <div className="settings-content t3-settings-stack" key={settingsTab}>
               <div className="t3-settings-block">
                 <div className="t3-settings-row">
                   <div>
@@ -6564,7 +6314,7 @@ export function App() {
               <div className="t3-settings-block">
                 <div className="t3-settings-row">
                   <div>
-                    <div className="t3-settings-title">侧栏顶部氛围背景</div>
+                    <div className="t3-settings-title">侧栏背景</div>
                     <div className="t3-settings-desc">
                       开启或关闭左上角 80px 柔光融底氛围图。
                     </div>
@@ -6659,7 +6409,7 @@ export function App() {
               </div>
             </div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="settings-content" key={settingsTab}>
               {analysis && (
                 <div className="t3-settings-tool-row">
                   <div className="t3-settings-tool-left">
@@ -6718,7 +6468,7 @@ export function App() {
                   <div>
                     <div className="t3-settings-title">快捷键速查</div>
                     <div className="t3-settings-desc">
-                      查看全局搜索、目录折叠、缩放、会话步进与舞台切换快捷键。
+                      查看导航、搜索、缩放和切换会话的快捷键。
                     </div>
                   </div>
                 </div>
@@ -6730,7 +6480,7 @@ export function App() {
                     setShortcutsOpen(true);
                   }}
                 >
-                  查看速查
+                  查看快捷键
                 </button>
               </div>
 
@@ -6740,7 +6490,7 @@ export function App() {
                     <HelpCircle size={15} />
                   </span>
                   <div>
-                    <div className="t3-settings-title">计量口径与颜色语义指南</div>
+                    <div className="t3-settings-title">指标与颜色说明</div>
                     <div className="t3-settings-desc">
                       了解纯白实测真值、琥珀参考基准、缓存净省与双平面去重规则。
                     </div>
@@ -6853,7 +6603,8 @@ export function App() {
       {/* Keyboard Shortcuts & Power Operations Cheat Sheet Modal */}
       <Modal
         open={shortcutsOpen}
-        title="键盘快捷键与高效操作速查"
+        className="shortcuts-panel"
+        title="键盘快捷键"
         onClose={() => setShortcutsOpen(false)}
         large
         footer={
@@ -6870,16 +6621,24 @@ export function App() {
           <div className="shortcut-card">
             <h4>全局导航与布局</h4>
             <div className="shortcut-row">
-              <span>打开全局跨源双栏搜索与实时预览</span>
+              <span>全局搜索与命令</span>
               <span style={{ display: "inline-flex", gap: 4 }}>
                 <Keycap>Ctrl</Keycap>
                 <Keycap>K</Keycap>
               </span>
             </div>
             <div className="shortcut-row">
-              <span>折叠 / 展开左侧目录栏（全宽画布）</span>
+              <span>展开或收起侧栏</span>
               <span style={{ display: "inline-flex", gap: 4 }}>
                 <Keycap>Ctrl</Keycap>
+                <Keycap>B</Keycap>
+              </span>
+            </div>
+            <div className="shortcut-row">
+              <span>切换会话详情（概览）</span>
+              <span style={{ display: "inline-flex", gap: 4 }}>
+                <Keycap>Ctrl</Keycap>
+                <Keycap>Shift</Keycap>
                 <Keycap>B</Keycap>
               </span>
             </div>
@@ -6902,22 +6661,22 @@ export function App() {
               <Keycap>F5</Keycap>
             </div>
             <div className="shortcut-row">
-              <span>唤起本快捷键速查卡片</span>
+              <span>查看快捷键</span>
               <Keycap>?</Keycap>
             </div>
           </div>
 
           <div className="shortcut-card">
-            <h4>侧栏与跨源检索</h4>
+            <h4>侧栏与搜索</h4>
             <div className="shortcut-row">
-              <span>聚焦项目搜索或当前对话内检索</span>
+              <span>搜索侧栏或当前对话</span>
               <span style={{ display: "inline-flex", gap: 4 }}>
                 <Keycap>Ctrl</Keycap>
                 <Keycap>F</Keycap>
               </span>
             </div>
             <div className="shortcut-row">
-              <span>上 / 下快速步进切换会话</span>
+              <span>切换上一条或下一条会话</span>
               <span style={{ display: "inline-flex", gap: 4 }}>
                 <Keycap>Alt</Keycap>
                 <Keycap>
@@ -6929,63 +6688,62 @@ export function App() {
               </span>
             </div>
             <div className="shortcut-row">
-              <span>侧栏树焦点导航与右键菜单</span>
+              <span>在侧栏移动焦点</span>
               <span style={{ display: "inline-flex", gap: 4 }}>
                 <Keycap>方向键</Keycap>
-                <Keycap>Shift+F10</Keycap>
               </span>
             </div>
             <div className="shortcut-row">
-              <span>点击侧栏图钉或排序按钮</span>
-              <Keycap>置顶 / 切体量排序</Keycap>
+              <span>打开当前项目或会话的菜单</span>
+              <Keycap>Shift+F10</Keycap>
             </div>
           </div>
 
           <div className="shortcut-card">
-            <h4>舞台页签与深度对比</h4>
+            <h4>标签与对比</h4>
             <div className="shortcut-row">
-              <span>瞬切舞台子页签（概览 / 模型 / 趋势…）</span>
+              <span>按顺序切换工作区标签</span>
               <span className="shortcut-keys">
                 <Keycap>Alt</Keycap>
-                <Keycap>1~7</Keycap>
+                <Keycap>1–{stageTabs.length}</Keycap>
               </span>
             </div>
             <div className="shortcut-row">
-              <span>同屏联动检视窗上下切换回合</span>
+              <span>在检视窗切换回合</span>
               <span className="shortcut-keys">
                 <Keycap>J</Keycap>
                 <Keycap>K</Keycap>
               </span>
             </div>
             <div className="shortcut-row">
-              <span>双会话并排效能与成本曲线对比</span>
+              <span>对比两条会话</span>
               <Keycap>点选两行 A/B</Keycap>
             </div>
             <div className="shortcut-row">
-              <span>框选脉搏条或散点图触发归因对比</span>
+              <span>选择图表中的区间</span>
               <Keycap>拖拽框选</Keycap>
             </div>
           </div>
 
           <div className="shortcut-card">
-            <h4>转录取证与跨页联动</h4>
+            <h4>对话与代码</h4>
             <div className="shortcut-row">
-              <span>多轨泳道执行火焰图缩放与框选</span>
+              <span>缩放或框选执行时间线</span>
               <Keycap>Ctrl+滚轮 / 拖拽</Keycap>
             </div>
             <div className="shortcut-row">
-              <span>文件树代码审阅与返工版本步进</span>
+              <span>切换文件修订版本</span>
               <span className="shortcut-keys">
                 <Keycap>[</Keycap>
                 <Keycap>]</Keycap>
               </span>
             </div>
             <div className="shortcut-row">
-              <span>复制代码块或新建/修改补丁</span>
-              <Keycap>自动剥离行号</Keycap>
+              <span>定位下一处或上一处搜索结果</span>
+              <Keycap>Enter / Shift+Enter</Keycap>
             </div>
             <div className="shortcut-row">
-              <span>关闭任意弹窗或检视窗面板</span>
+              <span>关闭弹窗或检视窗</span>
               <Keycap>Esc</Keycap>
             </div>
           </div>
@@ -6995,7 +6753,7 @@ export function App() {
       {/* TCER Metering Semantics & Color Guide Modal */}
       <Modal
         open={guideOpen}
-        title="TCER 计量口径与颜色语义指南"
+        title="TCER 指标与颜色说明"
         onClose={() => setGuideOpen(false)}
         large
         footer={

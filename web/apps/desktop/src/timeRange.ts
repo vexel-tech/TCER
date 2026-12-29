@@ -9,6 +9,19 @@ export function formatLocalIsoDate(d: Date): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+/** Keep the full local timestamp available even when the tree shows only a date. */
+export function sidebarSessionTime(ms: number | null | undefined, today: string) {
+  if (!ms || ms <= 0) return null;
+  const date = new Date(ms);
+  if (!Number.isFinite(date.getTime())) return null;
+  const day = formatLocalIsoDate(date);
+  const clock = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  return {
+    label: day === today ? clock : day.slice(0, 4) === today.slice(0, 4) ? day.slice(5) : day,
+    full: `${day} ${clock}`,
+  };
+}
+
 export function shiftLocalIsoDate(isoDate: string, deltaDays: number): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
   if (!m) {

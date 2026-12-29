@@ -12,12 +12,16 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Download,
   FileCode2,
   Flame,
   GitFork,
+  ListTree,
+  MessageSquareCode,
   Minimize2,
   Search,
-  Sparkles,
   Terminal,
   X,
 } from "lucide-react";
@@ -25,7 +29,6 @@ import {
   Badge,
   CodeBlock,
   CommandBlock,
-  CopyButton,
   DiffViewer,
   Drawer,
   EmptyState,
@@ -49,6 +52,7 @@ import {
   type ToolDiffDto,
   type TranscriptBundleDto,
 } from "../ipc";
+import { AssistantMessage, UserMessage } from "./TranscriptMessages";
 import { FileTreeDiffReview } from "./FileTreeDiffReview";
 
 interface FullTurnTelemetry extends TurnTelemetry {
@@ -159,17 +163,6 @@ function TranscriptStreamSkeleton() {
       </div>
     </div>
   );
-}
-
-function fmtTs(ts: number | null | undefined): string {
-  if (!ts) return "";
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
 }
 
 function fmtCompactTok(n: number | null | undefined): string {
@@ -430,6 +423,25 @@ function findRowIndexForMatch(
   );
 }
 
+function TurnOutline({
+  open,
+  onClose,
+  children,
+}: {
+  open: boolean;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  if (open) {
+    return (
+      <Drawer open title="回合导航" className="tcer-outline-drawer" onClose={onClose}>
+        {children}
+      </Drawer>
+    );
+  }
+  return <nav className="tcer-turn-outline" aria-label="回合导航">{children}</nav>;
+}
+
 export function TranscriptReader({
   source,
   path,
@@ -458,6 +470,7 @@ export function TranscriptReader({
   );
 
   const [view, setView] = useState<SliceViewMode>("all");
+  const [outlineOpen, setOutlineOpen] = useState(false);
   const [outlineFilter, setOutlineFilter] = useState<OutlineFilter>("all");
   const [expandAll, setExpandAll] = useState(false);
   const [showInjected, setShowInjected] = useState(false);
@@ -557,6 +570,7 @@ export function TranscriptReader({
     setInspectedTurnIdx(null);
     setShowResumeCmd(false);
     setActiveFileChip(pendingFileChipRef.current);
+    setOutlineOpen(false);
     setOutlineFilter("all");
     requestedDiffsRef.current.clear();
     fileCycleMapRef.current = {};
@@ -1159,16 +1173,7 @@ export function TranscriptReader({
 
   if (loading && !bundle && !parentBundleCache) {
     return (
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          height: "calc(100vh - 82px)",
-          minHeight: 520,
-          background: "var(--surface-canvas)",
-          overflow: "hidden",
-        }}
-      >
+      <div className="tcer-transcript-reader">
         <TranscriptStreamSkeleton />
       </div>
     );
@@ -1252,63 +1257,21 @@ export function TranscriptReader({
       : undefined;
 
     return (
-      <div
-        style={{
-          display: "inline-flex",
-          alignItems: "center",
-          gap: 6,
-          flexWrap: "wrap",
-        }}
-      >
+      <div className="tcer-turn-usage">
         {mdl && (
-          <span
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 5,
-              padding: "1px 7px",
-              borderRadius: 999,
-              background: "rgba(255, 255, 255, 0.055)",
-              color: "var(--fg-primary)",
-              fontSize: 11,
-              fontWeight: 500,
-            }}
-            title={mdl}
-          >
-            <VendorIcon model={mdl} size={12} />
+          <span className="tcer-turn-model" title={mdl}>
+            <VendorIcon model={mdl} size={13} />
             <span>{prettyModelName(mdl)}</span>
           </span>
         )}
 
-        {(costUsd !== null || totalTok > 0) && (
+        {((costUsd !== null && costUsd > 0) || totalTok > 0) && (
           <button
             type="button"
-            className="tcer-num"
+            className="tcer-turn-cost tcer-num"
+            aria-expanded={inspectedTurnIdx === turnIdx}
             title={tokTip}
-            onClick={(e) => {
-              e.stopPropagation();
-              setInspectedTurnIdx((prev) =>
-                prev === turnIdx ? null : turnIdx,
-              );
-            }}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "1px 8px",
-              borderRadius: 999,
-              border:
-                inspectedTurnIdx === turnIdx
-                  ? "1px solid var(--border-strong)"
-                  : "1px solid var(--border-subtle)",
-              background:
-                inspectedTurnIdx === turnIdx
-                  ? "rgba(255, 255, 255, 0.1)"
-                  : "rgba(255, 255, 255, 0.035)",
-              color: "var(--fg-secondary)",
-              fontSize: 11,
-              cursor: "pointer",
-            }}
+            onClick={() => setInspectedTurnIdx((prev) => prev === turnIdx ? null : turnIdx)}
           >
             {costUsd !== null && costUsd > 0 && (
               <span style={{ color: "var(--metric-cost)", fontWeight: 600 }}>
@@ -1318,23 +1281,12 @@ export function TranscriptReader({
                   : ""}
               </span>
             )}
-            {totalTok > 0 && <span>{fmtCompactTok(totalTok)} tok</span>}
+            {totalTok > 0 && <span>{fmtCompactTok(totalTok)} Token</span>}
           </button>
         )}
 
         {!compact && (added > 0 || removed > 0) && (
-          <span
-            className="tcer-num"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-              padding: "1px 7px",
-              borderRadius: 999,
-              background: "rgba(34, 197, 94, 0.1)",
-              fontSize: 11,
-            }}
-          >
+          <span className="tcer-turn-diff tcer-num">
             <span style={{ color: "#86efac" }}>+{added}</span>
             <span style={{ color: "#fca5a5" }}>-{removed}</span>
           </span>
@@ -1384,7 +1336,7 @@ export function TranscriptReader({
           borderRadius: 6,
           background: "var(--surface-raised)",
           border: "1px solid var(--border-subtle)",
-          fontSize: 11,
+          fontSize: "var(--text-xs)",
           display: "flex",
           flexDirection: "column",
           gap: 5,
@@ -1991,37 +1943,22 @@ export function TranscriptReader({
   };
 
   return (
-    <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "calc(100vh - 82px)",
-        minHeight: 520,
-        background: "var(--bg-0)",
-        overflow: "hidden",
-      }}
-    >
-      {/* Clean Single-Row Conversation Toolbar */}
-      <div
-        style={{
-          padding: "6px 4px 10px",
-          borderBottom: "1px solid var(--border-subtle)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 10,
-          flexWrap: "wrap",
-          flexShrink: 0,
-        }}
-      >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 8,
-            flexWrap: "wrap",
-          }}
-        >
+    <div className="tcer-transcript-reader">
+      <div className="tcer-transcript-toolbar">
+        <div className="tcer-transcript-controls">
+          {!loading && !error && !(view === "changes" && changesLayout === "filetree") && (
+            <button
+              type="button"
+              className="icon-btn tcer-outline-toggle"
+              aria-label="回合导航"
+              aria-haspopup="dialog"
+              aria-expanded={outlineOpen}
+              title="回合导航"
+              onClick={() => setOutlineOpen(true)}
+            >
+              <ListTree size={16} />
+            </button>
+          )}
           <SegmentedTabs
             tabs={[
               { id: "all", label: "全部" },
@@ -2038,7 +1975,7 @@ export function TranscriptReader({
           {subagents.length > 0 && (
             <select
               className="t3-settings-select"
-              style={{ height: 28, fontSize: 12, maxWidth: 230 }}
+              aria-label="选择主会话或子代理"
               title="切换查看主会话或子代理对话"
               value={selectedSubagentId ?? ""}
               onChange={(e) =>
@@ -2089,32 +2026,22 @@ export function TranscriptReader({
               </button>
             </div>
           )}
+        </div>
 
-          {/* 150ms Debounced Search + [↑][↓] k/N Match Jumper */}
-          <div
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 5,
-            }}
-          >
-            <div style={{ position: "relative", display: "inline-flex", alignItems: "center" }}>
-              <Search
-                size={13}
-                style={{
-                  position: "absolute",
-                  left: 9,
-                  color: "var(--fg-muted)",
-                  pointerEvents: "none",
-                }}
-              />
+        <div className="tcer-transcript-tools">
+          <div className="tcer-transcript-find">
+            <div className="tcer-find-field">
+              <span className="t3-search-icon" title={"搜索对话或代码\nCtrl+F"}>
+                <Search size={14} aria-hidden="true" />
+              </span>
               <input
                 ref={searchInputRef}
                 id="tcer-transcript-search"
                 type="text"
-                className="input"
+                className="t3-search-input"
+                aria-label="搜索对话或代码"
+                aria-keyshortcuts="Control+f"
                 placeholder="搜索对话或代码…"
-                style={{ width: 196, paddingLeft: 28, paddingRight: searchInput ? 24 : 10 }}
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -2140,21 +2067,14 @@ export function TranscriptReader({
               {searchInput && (
                 <button
                   type="button"
+                  className="icon-btn"
+                  aria-label="清空检索"
                   title="清空检索"
                   onClick={() => {
+                    searchInputRef.current?.focus();
                     setSearchInput("");
                     setActiveQuery("");
                     void refreshSlice({ query: "" });
-                  }}
-                  style={{
-                    position: "absolute",
-                    right: 6,
-                    border: "none",
-                    background: "transparent",
-                    color: "var(--fg-muted)",
-                    cursor: "pointer",
-                    padding: 2,
-                    display: "inline-flex",
                   }}
                 >
                   <X size={12} />
@@ -2164,36 +2084,19 @@ export function TranscriptReader({
 
             {activeQuery.trim() !== "" && matchCount !== null && (
               <div
-                className="tcer-num"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 3,
-                  padding: "2px 6px",
-                  borderRadius: 6,
-                  background: "var(--bg-1)",
-                  border: "1px solid var(--border-subtle)",
-                  fontSize: 11.5,
-                }}
+                className="tcer-find-matches tcer-num"
                 title={`共命中 ${matchCount} 处文本（分布在 ${searchMatches.length} 个位置），回车或点击上下箭头跳转`}
               >
-                <span
-                  style={{
-                    color:
-                      searchMatches.length > 0
-                        ? "var(--fg-primary)"
-                        : "var(--fg-muted)",
-                    padding: "0 4px",
-                  }}
-                >
+                <span role="status">
                   {searchMatches.length > 0
                     ? `${activeMatchIdx + 1} / ${searchMatches.length}`
                     : "0 / 0"}
                 </span>
                 <button
                   type="button"
-                  className="wb-pane-icon-btn"
+                  className="icon-btn"
                   disabled={searchMatches.length === 0}
+                  aria-label="上一处命中"
                   title="上一处命中 (Shift+Enter)"
                   onClick={() => jumpToSearchMatch(activeMatchIdx - 1)}
                 >
@@ -2201,8 +2104,9 @@ export function TranscriptReader({
                 </button>
                 <button
                   type="button"
-                  className="wb-pane-icon-btn"
+                  className="icon-btn"
                   disabled={searchMatches.length === 0}
+                  aria-label="下一处命中"
                   title="下一处命中 (Enter)"
                   onClick={() => jumpToSearchMatch(activeMatchIdx + 1)}
                 >
@@ -2211,73 +2115,78 @@ export function TranscriptReader({
               </div>
             )}
           </div>
-        </div>
-
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            flexWrap: "wrap",
-          }}
-        >
-          {!(view === "changes" && changesLayout === "filetree") && (
-            <>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  const next = !expandAll;
-                  setExpandAll(next);
-                  setTurnOverrides({});
-                  setStepOverrides({});
-                  void refreshSlice({
-                    expandAll: next,
-                    turnOverrides: {},
-                    stepOverrides: {},
-                  });
-                }}
-              >
-                {expandAll ? "折叠步骤" : "展开步骤"}
-              </button>
-              <button
-                type="button"
-                className={`btn btn-sm ${showInjected ? "btn-subtle-accent" : ""}`}
-                title="切换是否显示系统注入提示词与上下文消息"
-                onClick={() => {
-                  const next = !showInjected;
-                  setShowInjected(next);
-                  void refreshSlice({ showInjected: next });
-                }}
-              >
-                {showInjected ? "隐藏系统消息" : "系统消息"}
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => setFilesDrawerOpen(true)}
-          >
-            文件 ({bundle.file_changes.length})
-          </button>
-          {bundle.resume_cli && (
+          <div className="tcer-transcript-actions">
+            {!(view === "changes" && changesLayout === "filetree") && (
+              <>
+                <button
+                  type="button"
+                  className={`icon-btn ${expandAll ? "active" : ""}`}
+                  aria-pressed={expandAll}
+                  aria-label={expandAll ? "折叠步骤" : "展开步骤"}
+                  title={expandAll ? "折叠步骤" : "展开步骤"}
+                  onClick={() => {
+                    const next = !expandAll;
+                    setExpandAll(next);
+                    setTurnOverrides({});
+                    setStepOverrides({});
+                    void refreshSlice({
+                      expandAll: next,
+                      turnOverrides: {},
+                      stepOverrides: {},
+                    });
+                  }}
+                >
+                  {expandAll ? <ChevronsDownUp size={16} /> : <ChevronsUpDown size={16} />}
+                </button>
+                <button
+                  type="button"
+                  className={`icon-btn ${showInjected ? "active" : ""}`}
+                  aria-label="显示系统消息"
+                  aria-pressed={showInjected}
+                  title={showInjected ? "隐藏系统消息" : "显示系统消息与注入的上下文"}
+                  onClick={() => {
+                    const next = !showInjected;
+                    setShowInjected(next);
+                    void refreshSlice({ showInjected: next });
+                  }}
+                >
+                  <MessageSquareCode size={16} />
+                </button>
+              </>
+            )}
             <button
               type="button"
-              className={`btn btn-sm ${showResumeCmd ? "btn-subtle-accent" : ""}`}
-              title="查看并复制本地终端续聊命令"
-              onClick={() => setShowResumeCmd((v) => !v)}
+              className="icon-btn tcer-changed-files"
+              aria-label={`变更文件（${bundle.file_changes.length}）`}
+              title={`变更文件（${bundle.file_changes.length}）`}
+              aria-haspopup="dialog"
+              onClick={() => setFilesDrawerOpen(true)}
             >
-              续聊命令
+              <FileCode2 size={16} />
+              {bundle.file_changes.length > 0 && <span className="tcer-num">{bundle.file_changes.length}</span>}
             </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => void handleExportMd(null)}
-          >
-            导出
-          </button>
+            {bundle.resume_cli && (
+              <button
+                type="button"
+                className={`icon-btn ${showResumeCmd ? "active" : ""}`}
+                aria-label="续聊命令"
+                aria-expanded={showResumeCmd}
+                title="查看并复制本地终端续聊命令"
+                onClick={() => setShowResumeCmd((v) => !v)}
+              >
+                <Terminal size={16} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="导出对话"
+              title="导出对话"
+              onClick={() => void handleExportMd(null)}
+            >
+              <Download size={16} />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -2472,18 +2381,7 @@ export function TranscriptReader({
       ) : (
         /* Body: Left Turn Outline Rail + Right Virtualized Stream */
         <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
-        {/* Left Turn Outline Rail */}
-        <div
-          style={{
-            width: 232,
-            flexShrink: 0,
-            borderRight: "1px solid var(--border-subtle)",
-            display: "flex",
-            flexDirection: "column",
-            minHeight: 0,
-            background: "var(--surface-sidebar)",
-          }}
-        >
+        <TurnOutline open={outlineOpen} onClose={() => setOutlineOpen(false)}>
           <div
             style={{
               padding: "8px 8px 6px",
@@ -2497,7 +2395,7 @@ export function TranscriptReader({
             <div
               className="tcer-num"
               style={{
-                fontSize: 11,
+                fontSize: "var(--text-sm)",
                 fontWeight: 600,
                 color: "var(--fg-muted)",
                 padding: "0 2px",
@@ -2506,7 +2404,7 @@ export function TranscriptReader({
                 justifyContent: "space-between",
               }}
             >
-              <span>回合导航</span>
+              <span>{outlineOpen ? "筛选回合" : "回合导航"}</span>
               <span>
                 {filteredOutlineItems.length} / {bundle.turn_index.length} 轮
               </span>
@@ -2532,10 +2430,11 @@ export function TranscriptReader({
                   className={`pill-btn ${outlineFilter === fid ? "active" : ""}`}
                   style={{
                     flex: 1,
-                    padding: "2px 4px",
-                    fontSize: 10.5,
-                    opacity: fid !== "all" && fcnt === 0 ? 0.45 : 1,
+                    padding: "4px 2px",
+                    fontSize: "var(--text-xs)",
+                    color: fid !== "all" && fcnt === 0 ? "var(--fg-muted)" : undefined,
                   }}
+                  aria-pressed={outlineFilter === fid}
                   title={`${flabel}回合 (${fcnt})`}
                   onClick={() => setOutlineFilter(fid)}
                 >
@@ -2556,7 +2455,7 @@ export function TranscriptReader({
               <div
                 style={{
                   padding: "16px 8px",
-                  fontSize: 11.5,
+                  fontSize: "var(--text-sm)",
                   color: "var(--fg-muted)",
                   textAlign: "center",
                 }}
@@ -2592,7 +2491,11 @@ export function TranscriptReader({
                       width: "100%",
                       alignItems: "flex-start",
                     }}
-                    onClick={() => revealTurn(tIdx)}
+                    aria-current={isCurrentTurn ? "step" : undefined}
+                    onClick={() => {
+                      setOutlineOpen(false);
+                      revealTurn(tIdx);
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
@@ -2670,7 +2573,7 @@ export function TranscriptReader({
                           alignItems: "center",
                           justifyContent: "space-between",
                           gap: 4,
-                          fontSize: 11.5,
+                          fontSize: "var(--text-sm)",
                           fontWeight: 600,
                         }}
                       >
@@ -2721,7 +2624,7 @@ export function TranscriptReader({
                               title="触发上下文压缩"
                               style={{
                                 color: "#22d3ee",
-                                fontSize: 10,
+                                fontSize: "var(--text-2xs)",
                                 fontWeight: 600,
                               }}
                             >
@@ -2729,7 +2632,7 @@ export function TranscriptReader({
                             </span>
                           )}
                           {ti.aborted && (
-                            <span style={{ color: "#f59e0b", fontSize: 10 }}>
+                            <span style={{ color: "#f59e0b", fontSize: "var(--text-2xs)" }}>
                               中断
                             </span>
                           )}
@@ -2739,7 +2642,7 @@ export function TranscriptReader({
                           <span
                             className="tcer-num"
                             style={{
-                              fontSize: 10.5,
+                              fontSize: "var(--text-xs)",
                               color: isHotspot
                                 ? "var(--metric-cost)"
                                 : "var(--fg-muted)",
@@ -2753,7 +2656,7 @@ export function TranscriptReader({
 
                       <div
                         style={{
-                          fontSize: 11,
+                          fontSize: "var(--text-sm)",
                           color: "var(--fg-secondary)",
                           whiteSpace: "nowrap",
                           overflow: "hidden",
@@ -2770,18 +2673,13 @@ export function TranscriptReader({
               })
             )}
           </div>
-        </div>
+        </TurnOutline>
 
         {/* Virtualized Main Transcript Stream */}
         <div
           ref={parentRef}
+          className="tcer-transcript-scroll"
           onScroll={handleStreamScroll}
-          style={{
-            flex: 1,
-            overflowY: "auto",
-            padding: "16px 20px 32px",
-            position: "relative",
-          }}
         >
           {rows.length === 0 ? (
             <div className="tcer-chat-stream">
@@ -2836,104 +2734,23 @@ export function TranscriptReader({
                   >
                     {row.kind === "turn_divider" && (
                       <div
-                        style={{
-                          height: 1,
-                          background: "rgba(255, 255, 255, 0.06)",
-                          margin: "8px 0",
-                        }}
+                        className="tcer-turn-spacer"
+                        aria-hidden="true"
                       />
                     )}
 
                     {row.kind === "question" && turnObj?.question && (
-                      <div
-                        className="tcer-user-bubble"
-                        style={
-                          isActiveSearchRow
-                            ? {
-                                boxShadow:
-                                  "0 0 0 1.5px rgba(245, 158, 11, 0.85)",
-                              }
-                            : undefined
-                        }
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            flexWrap: "wrap",
-                            marginBottom: 6,
-                            fontSize: 11.5,
-                            color: "var(--fg-secondary)",
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 9,
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            <strong
-                              className="tcer-num"
-                              style={{ color: "var(--fg-primary)" }}
-                            >
-                              用户提问 U{row.turn + 1}
-                            </strong>
-                            {turnObj.question.ts && (
-                              <span
-                                className="tcer-num"
-                                style={{
-                                  color: "var(--fg-muted)",
-                                  fontWeight: 400,
-                                }}
-                              >
-                                {fmtTs(turnObj.question.ts)}
-                              </span>
-                            )}
-                            {renderTurnTelemetryPills(
-                              row.turn,
-                              turnObj.final_reply?.model,
-                            )}
-                          </div>
-
-                          <div
-                            className="tcer-user-bubble-actions"
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 4,
-                            }}
-                          >
-                            <CopyButton
-                              text={turnObj.question.text}
-                              label="复制提问"
-                              className="btn btn-sm btn-ghost"
-                            />
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              onClick={() => void handleExportMd(row.turn)}
-                            >
-                              导出本轮
-                            </button>
-                          </div>
-                        </div>
-
-                        <div
-                          style={{
-                            whiteSpace: "pre-wrap",
-                            lineHeight: 1.6,
-                            color: "var(--fg-primary)",
-                          }}
-                        >
-                          {turnObj.question.text}
-                        </div>
-
+                      <>
+                        <UserMessage
+                          text={turnObj.question.text}
+                          turn={row.turn}
+                          timestamp={turnObj.question.ts}
+                          activeMatch={isActiveSearchRow}
+                          telemetry={renderTurnTelemetryPills(row.turn, turnObj.final_reply?.model)}
+                          onExport={() => void handleExportMd(row.turn)}
+                        />
                         {renderInspectedTurnBreakdown(row.turn)}
-                      </div>
+                      </>
                     )}
 
                     {row.kind === "timeline" && turnObj && (
@@ -3080,87 +2897,22 @@ export function TranscriptReader({
                     })()}
 
                     {row.kind === "final" && turnObj?.final_reply && (
-                      <div
-                        className="tcer-assistant-turn"
-                        style={
-                          isActiveSearchRow
-                            ? {
-                                boxShadow:
-                                  "0 0 0 1.5px rgba(245, 158, 11, 0.85)",
-                                borderRadius: 8,
-                                padding: "8px 10px",
-                              }
-                            : undefined
-                        }
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            flexWrap: "wrap",
-                            marginBottom: 8,
-                            fontSize: 11.5,
-                            color: "var(--fg-secondary)",
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 8,
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            <span
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 5,
-                                color: "var(--fg-primary)",
-                                fontWeight: 600,
-                              }}
-                            >
-                              <Sparkles
-                                size={12}
-                                style={{ color: "var(--fg-secondary)" }}
-                              />
-                              <span>助手回复</span>
-                            </span>
-
-                            {!turnObj.question &&
-                              renderTurnTelemetryPills(
-                                row.turn,
-                                turnObj.final_reply.model,
-                                true,
-                              )}
-
-                            {turnObj.final_reply.ts && (
-                              <span
-                                className="tcer-num"
-                                style={{ color: "var(--fg-muted)" }}
-                              >
-                                {fmtTs(turnObj.final_reply.ts)}
-                              </span>
-                            )}
-                          </div>
-
-                          <CopyButton
-                            text={turnObj.final_reply.text}
-                            label="复制回复"
-                            className="btn btn-sm btn-ghost"
-                          />
-                        </div>
-                        <MarkdownBlock text={turnObj.final_reply.text} />
-                        {!turnObj.question &&
-                          renderInspectedTurnBreakdown(row.turn)}
-                      </div>
+                      <>
+                        <AssistantMessage
+                          text={turnObj.final_reply.text}
+                          timestamp={turnObj.final_reply.ts}
+                          activeMatch={isActiveSearchRow}
+                          telemetry={!turnObj.question &&
+                            renderTurnTelemetryPills(row.turn, turnObj.final_reply.model, true)}
+                        />
+                        {!turnObj.question && renderInspectedTurnBreakdown(row.turn)}
+                      </>
                     )}
 
                     {row.kind === "event" && (
                       <div
                         style={{
+                          overflowWrap: "anywhere",
                           padding: "6px 12px",
                           borderRadius: 6,
                           background: "rgba(255, 255, 255, 0.03)",

@@ -806,12 +806,10 @@ function ModelEfficiencyFrontierChart({
   models,
   totalCost,
   effPerMtOverall,
-  onSelectModel,
 }: {
   models: ModelRowDto[];
   totalCost: number;
   effPerMtOverall: number | null;
-  onSelectModel?: (modelId: string) => void;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
@@ -861,7 +859,9 @@ function ModelEfficiencyFrontierChart({
     return { useCpd, pts };
   }, [models]);
 
-  if (frontier.pts.length < 2) return null;
+  if (frontier.pts.length < 2 || !frontier.pts.some((point) => point.y > 0)) {
+    return null;
+  }
 
   const { useCpd, pts } = frontier;
   const xs = pts.map((p) => p.x);
@@ -992,7 +992,9 @@ function ModelEfficiencyFrontierChart({
   const soloCountTotal = models.filter((m) => !m.comparison.mixed_only).length;
 
   const hov = hoverIdx !== null ? pts[hoverIdx] : null;
-  const hovLeftPct = hoverIdx !== null ? (placed[hoverIdx].cx / W) * 100 : 50;
+  const hovLeftPct = hoverIdx !== null && placed[hoverIdx]
+    ? (placed[hoverIdx].cx / W) * 100
+    : 50;
 
   return (
     <div
@@ -1003,9 +1005,11 @@ function ModelEfficiencyFrontierChart({
       }}
     >
       <div className="card-header" style={{ marginBottom: 6 }}>
-        <h3 className="card-title">成本 vs 产出效率前沿</h3>
+        <h3 className="card-title">
+          {useCpd ? "成本与产出效率" : "成本与缓存命中率"}
+        </h3>
         <span style={{ fontSize: 11, color: "var(--fg-muted)" }}>
-          {onSelectModel ? "点击气泡筛选对应会话" : "气泡大小 = Token 份额"}
+          气泡大小表示 Token 份额
         </span>
       </div>
 
@@ -1033,15 +1037,6 @@ function ModelEfficiencyFrontierChart({
             stroke="rgba(255,255,255,0.065)"
           />
 
-          {/* Top-left Sweet-Spot Frontier Quadrant Tint */}
-          <rect
-            x={padL}
-            y={padT}
-            width={Math.max(0, xAt(medX) - padL)}
-            height={Math.max(0, yAt(medY) - padT)}
-            fill="rgba(34, 197, 94, 0.055)"
-          />
-
           {/* P50 Quadrant Crosshairs */}
           <line
             x1={xAt(medX)}
@@ -1060,20 +1055,6 @@ function ModelEfficiencyFrontierChart({
             strokeDasharray="3 3"
           />
 
-          <text x={padL + 7} y={padT + 14} fill="#6ee7b7" fontSize={9.5} opacity={0.88}>
-            高效低耗区
-          </text>
-          <text
-            x={padL + plotW - 7}
-            y={padT + plotH - 7}
-            textAnchor="end"
-            fill="#9aa3b2"
-            fontSize={9}
-            opacity={0.55}
-          >
-            重度旗舰区
-          </text>
-
           {[0, 0.5, 1].map((f) => {
             const gy = padT + plotH * (1 - f);
             const gx = padL + plotW * f;
@@ -1089,7 +1070,7 @@ function ModelEfficiencyFrontierChart({
                   fontSize={9.5}
                   style={{ fontVariantNumeric: "tabular-nums" }}
                 >
-                  {useCpd ? fmtCompactCount(vy) : `${vy.toFixed(0)}%`}
+                  {useCpd ? fmtCompactCount(vy) : `${vy.toFixed(hiY - loY < 2 ? 1 : 0)}%`}
                 </text>
                 <text
                   x={gx}
@@ -1133,10 +1114,8 @@ function ModelEfficiencyFrontierChart({
             return (
               <g
                 key={p.id}
-                style={{ cursor: "pointer" }}
                 onMouseEnter={() => setHoverIdx(idx)}
                 onMouseLeave={() => setHoverIdx(null)}
-                onClick={() => onSelectModel?.(p.id)}
               >
                 {needsLeader && (
                   <line
@@ -1210,7 +1189,7 @@ function ModelEfficiencyFrontierChart({
           }
         >
           <span className="frontier-summary-label">
-            {useCpd ? "最高产出性价比" : "最高缓存复用"}
+            {useCpd ? "每美元产出最高" : "缓存命中率最高"}
           </span>
           <span className="frontier-summary-val">
             {bestRoiPt && <VendorIcon model={bestRoiPt.id} size={12} />}
@@ -1233,7 +1212,7 @@ function ModelEfficiencyFrontierChart({
               : undefined
           }
         >
-          <span className="frontier-summary-label">主力预算负载</span>
+          <span className="frontier-summary-label">成本占比最高</span>
           <span className="frontier-summary-val">
             {topBudgetRow && (
               <VendorIcon model={topBudgetRow.comparison.model_id} size={12} />
@@ -1256,7 +1235,7 @@ function ModelEfficiencyFrontierChart({
           className="frontier-summary-cell"
           title={`全工作区 ${models.length} 个计费模型加权有效单价（独立评估 ${soloCountTotal} 个）`}
         >
-          <span className="frontier-summary-label">全盘加权单价</span>
+          <span className="frontier-summary-label">加权平均单价</span>
           <span className="frontier-summary-val">
             {effPerMtOverall !== null ? `$${effPerMtOverall.toFixed(2)}/MT` : "-"}
           </span>
@@ -1276,7 +1255,6 @@ export function ModelComparisonGrid({
   modelTransitions,
   crossSourceModels,
   activeSessionModels,
-  onSelectModel,
 }: {
   schema: MetricSchemaBundle;
   models: ModelRowDto[];
@@ -1284,7 +1262,6 @@ export function ModelComparisonGrid({
   modelTransitions?: ModelTransitionDto[];
   crossSourceModels?: CrossSourceModelRow[];
   activeSessionModels?: string[];
-  onSelectModel?: (modelId: string) => void;
 }) {
   const [shareMode, setShareMode] = useState<"cost" | "tokens">("cost");
 
@@ -1348,7 +1325,7 @@ export function ModelComparisonGrid({
   }, [models]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+    <div className="model-comparison">
       {/* Top Bento Row: Decluttered Share & Overall Composition + 2D Cost-Output Efficiency Frontier */}
       <div
         className={multiModel ? "obs-bento-row obs-bento-primary" : undefined}
@@ -1357,7 +1334,7 @@ export function ModelComparisonGrid({
           <div className="card-header">
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <h3 className="card-title">
-                {multiModel ? "模型份额与缓存经济" : "模型 Token 与缓存经济构成"}
+                {multiModel ? "模型份额与缓存用量" : "模型与缓存用量"}
               </h3>
               {anyMixedOnly && (
                 <Badge
@@ -1483,8 +1460,6 @@ export function ModelComparisonGrid({
                 <div
                   key={mc.model_id}
                   className={`model-econ-row ${isActiveSess ? "is-active-session" : ""}`}
-                  style={onSelectModel ? { cursor: "pointer" } : undefined}
-                  onClick={() => onSelectModel?.(mc.model_id)}
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
@@ -1493,17 +1468,6 @@ export function ModelComparisonGrid({
                       e.clientX,
                       e.clientY,
                       [
-                        ...(onSelectModel
-                          ? [
-                              {
-                                id: "filter-model",
-                                label: "在概览工作台筛选该模型会话",
-                                tone: "accent" as const,
-                                onSelect: () => onSelectModel(mc.model_id),
-                              },
-                              { kind: "divider" as const, id: "div-m1" },
-                            ]
-                          : []),
                         {
                           id: "copy-model-id",
                           label: `复制模型标识 (${mc.model_id})`,
@@ -1515,11 +1479,11 @@ export function ModelComparisonGrid({
                         },
                         {
                           id: "copy-model-summary",
-                          label: "复制模型经济学摘要",
+                          label: "复制模型用量摘要",
                           onSelect: () =>
                             copyToClipboardToast(
                               summaryLine,
-                              "已复制模型经济学摘要",
+                              "已复制模型用量摘要",
                             ),
                         },
                       ],
@@ -1531,7 +1495,6 @@ export function ModelComparisonGrid({
                     `参与 ${mc.session_count} 会话（独立 ${mc.solo_session_count}${row.turn_count ? ` / ${row.turn_count} 回合` : ""}）`,
                     `Token 构成：缓存读 ${fmtCompactCount(mc.cache_read_tokens)} / 缓存写 ${fmtCompactCount(mc.cache_creation_tokens)} / 输入 ${fmtCompactCount(mc.input_tokens)} / 输出 ${fmtCompactCount(mc.output_tokens)}`,
                     row.pricing_note ? `计价说明：${cleanMiddleDots(row.pricing_note)}` : "",
-                    onSelectModel ? "点击在概览工作台中筛选该模型参与的会话" : "",
                   ]
                     .filter(Boolean)
                     .join("\n")}
@@ -1682,7 +1645,6 @@ export function ModelComparisonGrid({
             models={models}
             totalCost={summary.totalCost}
             effPerMtOverall={summary.effPerMt}
-            onSelectModel={onSelectModel}
           />
         )}
       </div>
@@ -1692,7 +1654,7 @@ export function ModelComparisonGrid({
         (modelTransitions && modelTransitions.length > 0)) && (
         <div className="card">
           <div className="card-header" style={{ marginBottom: 8 }}>
-            <h3 className="card-title">会话内模型切换与路由分布</h3>
+            <h3 className="card-title">会话内模型切换</h3>
             {modelSwitchStats && (
               <div className="chart-legend-inline tcer-num">
                 <span>单模型会话 {modelSwitchStats.single_model_sessions}</span>
@@ -1763,7 +1725,7 @@ export function ModelComparisonGrid({
         }
 
         return (
-          <div key={g.id} className="data-table-wrap">
+          <div key={g.id} className="data-table-wrap model-matrix">
             <div
               style={{
                 padding: "9px 14px",
@@ -1788,7 +1750,7 @@ export function ModelComparisonGrid({
                   }}
                 >
                   <Award size={12} />
-                  金色标记为该项对比最优
+                  金色标记本列最优值
                 </span>
               )}
             </div>

@@ -12,7 +12,7 @@
 //! 3. **Cooperative Cancellation**: Switching projects or sessions atomically flips the active
 //!    `AtomicBool` flag so background threads abort cleanly within milliseconds.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -45,8 +45,8 @@ use tcer_core::metrics::{
     self, ModelComparison, SessionForensics, ToolReliabilityRow, WorkflowDisciplineCounts,
 };
 use tcer_core::models::{
-    NATIVE_SOURCES, NativeExecutionRef, ORCHESTRATION_SOURCES, ProjectRef, SessionReport,
-    SourcePlane, source_plane,
+    NATIVE_SOURCES, NativeExecutionRef, ORCHESTRATION_SOURCES, OrchestrationUnit, ProjectRef,
+    SessionMeta, SessionReport, SourcePlane, source_plane,
 };
 use tcer_core::paths;
 use tcer_core::prefs;
@@ -304,6 +304,8 @@ pub struct ReportEnvelopeDto {
     pub insights: Vec<Insight>,
     pub metering_badge: MeteringBadgeDto,
     pub economics: EconomicsSummaryDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_profile: Option<ToolProfile>,
     #[serde(default)]
     pub forensics: SessionForensics,
     #[serde(default)]
@@ -1811,6 +1813,11 @@ pub fn wrap_report_envelope(
     };
     let orchestration_analytics = compute_orchestration_analytics(&report);
 
+    // The project profile also includes other sessions. Keep single-session
+    // extension counts scoped to this report, using the same core aggregation.
+    let tool_profile = (include_session_insights
+        && (!report.usage.tool_variants.is_empty() || !report.usage.mcp_calls_by_attr.is_empty()))
+        .then(|| analyze::tool_profile(std::slice::from_ref(&report)));
     let mut wire_report = report;
     wire_report.usage.tool_ops = Vec::new();
     wire_report.usage.user_message_texts = Vec::new();
@@ -1829,6 +1836,7 @@ pub fn wrap_report_envelope(
         insights,
         metering_badge,
         economics,
+        tool_profile,
         forensics,
         subagent_breakdown,
         t3_origin,
@@ -2430,6 +2438,49 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
             .then_with(|| a.project_ref.source.cmp(&b.project_ref.source))
     });
     entries
+}
+
+/// Only the fields used by the sidebar. Never activate a background project,
+/// evict an open workspace, or ship the report and transcript over IPC.
+#[derive(Serialize)]
+pub struct SidebarSessionDto {
+    meta: SessionMeta,
+    models: BTreeSet<String>,
+    units: Vec<OrchestrationUnit>,
+}
+
+fn sidebar_sessions_inner(
+    project_ref: &ProjectRef,
+    since: Option<&str>,
+    until: Option<&str>,
+) -> Result<Vec<SidebarSessionDto>, String> {
+    let hidden = hidden_store::hidden_keys(&project_ref.source);
+    let analysis = analyze::analyze_project(
+        &project_ref.key,
+        &AnalyzeOptions {
+            source: &project_ref.source,
+            project_ref: Some(project_ref),
+            since,
+            until,
+            no_loc: true,
+            exclude_keys: Some(&hidden),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(analysis
+        .reports
+        .into_iter()
+        .map(|report| {
+            let mut models = report.usage.models;
+            models.extend(report.usage.per_model.into_keys());
+            SidebarSessionDto {
+                meta: report.meta,
+                models,
+                units: report.orchestration.map(|o| o.units).unwrap_or_default(),
+            }
+        })
+        .collect())
 }
 
 fn workspace_cache_key(
@@ -5814,6 +5865,11 @@ pub fn execute_confirmed_llm_inner(
         );
     }
 
+    let exp = expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "安全门禁拦截：缺少外发预览摘要，请重新预览确认".to_string())?;
     let prepared = prepare_llm_request_inner(
         state,
         task,
@@ -5822,17 +5878,11 @@ pub fn execute_confirmed_llm_inner(
         dialog_detail_override,
         input_text.clone(),
     )?;
-    if let Some(exp) = expected_sha256
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if exp != prepared.payload_sha256 {
-            return Err(
-                "安全门禁拦截：外发载荷摘要与预览不一致（会话数据已变动），请重新预览确认后再发送"
-                    .to_string(),
-            );
-        }
+    if exp != prepared.payload_sha256 {
+        return Err(
+            "安全门禁拦截：外发载荷摘要与预览不一致（会话数据已变动），请重新预览确认后再发送"
+                .to_string(),
+        );
     }
     let cfg = prefs::llm::load();
 
@@ -5996,13 +6046,28 @@ pub fn execute_confirmed_llm_inner(
                 4096,
             )
             .map_err(|e| e.to_string())?;
+            let report_id = format!("weekly-{now_ms}");
+            let saved = prefs::llm_reports::append(json!({
+                "id": report_id,
+                "kind": "weekly",
+                "engine": "llm",
+                "model": cfg.model,
+                "title": format!("研发周报 · {}", chrono::Local::now().format("%Y-%m-%d %H:%M")),
+                "created_at": now_ms,
+                "markdown": reply,
+            }));
             let ts_usage = typesafe_client::usage_stats();
             Ok(ExecutedOutboundResultDto {
                 task: task.to_string(),
                 markdown: reply,
                 structured: None,
-                audit_warnings: Vec::new(),
-                saved_report_id: None,
+                audit_warnings: saved
+                    .as_ref()
+                    .err()
+                    .map(|e| format!("周报保存失败：{e}"))
+                    .into_iter()
+                    .collect(),
+                saved_report_id: saved.ok().map(|_| report_id),
                 typesafe_cost_usd: typesafe_client::usage_cost_usd(Some(&ts_usage)),
                 typesafe_usage: ts_usage,
             })
@@ -6881,15 +6946,9 @@ pub fn preview_upload_payload_inner(
         use_sem,
     );
     let payload_sha256 = upload_payload_sha256(&payload);
-    let pretty = serde_json::to_string_pretty(&payload).unwrap_or_default();
-    let bytes = pretty.len();
-    let preview = if pretty.chars().count() > 4000 {
-        let mut s: String = pretty.chars().take(4000).collect();
-        s.push_str("\n…（预览已截断）");
-        s
-    } else {
-        pretty
-    };
+    // The viewer folds long JSON locally. Confirmation and copying require the entire payload.
+    let preview = serde_json::to_string_pretty(&payload).map_err(|err| err.to_string())?;
+    let bytes = preview.len();
     Ok(UploadPreviewDto {
         server_url: cfg.url.clone(),
         has_auth_token: !is_anon,
@@ -6934,6 +6993,11 @@ pub fn execute_upload_inner(
                 .to_string(),
         );
     }
+    let exp = expected_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "安全门禁拦截：缺少上传预览摘要，请重新预览确认".to_string())?;
     let cfg = prefs::upload_config::stored_config();
     let url = server_url
         .filter(|s| !s.trim().is_empty())
@@ -6976,18 +7040,12 @@ pub fn execute_upload_inner(
         use_detail,
         use_sem,
     );
-    if let Some(exp) = expected_sha256
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let actual_sha = upload_payload_sha256(&payload);
-        if exp != actual_sha {
-            return Err(
-                "安全门禁拦截：上传载荷摘要与预览不一致（配置或项目数据已变动），请重新预览确认后再上传"
-                    .to_string(),
-            );
-        }
+    let actual_sha = upload_payload_sha256(&payload);
+    if exp != actual_sha {
+        return Err(
+            "安全门禁拦截：上传载荷摘要与预览不一致（配置或项目数据已变动），请重新预览确认后再上传"
+                .to_string(),
+        );
     }
     let inserted =
         upload_client::upload(&url, tok.as_deref(), &payload, 60).map_err(|e| e.to_string())?;
@@ -7234,6 +7292,19 @@ pub async fn analyze_workspace_cmd(
 }
 
 #[tauri::command]
+pub async fn sidebar_sessions_cmd(
+    project_ref: ProjectRef,
+    since: Option<String>,
+    until: Option<String>,
+) -> Result<Vec<SidebarSessionDto>, String> {
+    tokio::task::spawn_blocking(move || {
+        sidebar_sessions_inner(&project_ref, since.as_deref(), until.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn peek_workspace_cmd(
     state: State<'_, Arc<DesktopState>>,
     project_refs: Vec<ProjectRef>,
@@ -7411,6 +7482,12 @@ pub fn dispatch_web_bridge_rpc(
             let since: Option<String> = arg_opt(args, "since", "since")?;
             let until: Option<String> = arg_opt(args, "until", "until")?;
             to_val(analyze_workspace_inner(state, project_refs, since, until)?)
+        }
+        "sidebar_sessions_cmd" => {
+            let project_ref: ProjectRef = arg_req(args, "projectRef", "project_ref")?;
+            let since: Option<String> = arg_opt(args, "since", "since")?;
+            let until: Option<String> = arg_opt(args, "until", "until")?;
+            to_val(sidebar_sessions_inner(&project_ref, since.as_deref(), until.as_deref())?)
         }
         "peek_workspace_cmd" => {
             let project_refs: Vec<ProjectRef> = arg_req(args, "projectRefs", "project_refs")?;
@@ -8043,6 +8120,55 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_sessions_match_opening_the_project_in_the_same_window() {
+        let root = std::env::temp_dir().join(format!("tcer-sidebar-{}", std::process::id()));
+        let dir = root.join("projects").join("demo");
+        fs::create_dir_all(&dir).unwrap();
+        for (sid, day) in [("older", "01"), ("target", "10")] {
+            let prompt = json!({
+                "type": "user", "sessionId": sid,
+                "timestamp": format!("2026-01-{day}T12:00:00Z"),
+                "message": { "role": "user", "content": "检查侧栏" },
+            });
+            let reply = json!({
+                "type": "assistant", "sessionId": sid,
+                "timestamp": format!("2026-01-{day}T12:01:00Z"),
+                "message": { "role": "assistant", "id": sid, "model": "claude-sonnet-4-6",
+                    "content": [{"type":"text", "text":"done"}],
+                    "usage": { "input_tokens": 20, "output_tokens": 4 } },
+            });
+            fs::write(dir.join(format!("{sid}.jsonl")), format!("{prompt}\n{reply}\n")).unwrap();
+        }
+        let project = ProjectRef {
+            source: "claude".into(),
+            key: "demo".into(),
+            display_name: "demo".into(),
+            path: Some(dir.clone()),
+            cwd: None,
+            session_paths: Vec::new(),
+            config_root: Some(root.clone()),
+        };
+        let since = Some("2026-01-06");
+        let rows = sidebar_sessions_inner(&project, since, None).unwrap();
+        let opened = analyze::analyze_project(&project.key, &AnalyzeOptions {
+            source: &project.source, project_ref: Some(&project), since, ..Default::default()
+        }).unwrap();
+        for sid in ["older", "target"] {
+            fs::remove_file(dir.join(format!("{sid}.jsonl"))).unwrap();
+        }
+        fs::remove_dir(&dir).unwrap();
+        fs::remove_dir(root.join("projects")).unwrap();
+        fs::remove_dir(root).unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), opened.reports.len());
+        assert_eq!(rows[0].meta.session_id.as_deref(), Some("target"));
+        assert_eq!(rows[0].meta, opened.reports[0].meta);
+        assert_eq!(rows[0].models, opened.reports[0].usage.models);
+        assert!(rows[0].models.contains("claude-sonnet-4-6"));
+    }
+
+    #[test]
     fn live_poll_tracks_log_changes_but_ignores_workspace_writes() {
         let dir = std::env::temp_dir().join(format!("tcer-poll-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -8132,6 +8258,38 @@ mod tests {
                 .expect_err("/etc/hosts must be rejected by artifact root containment");
             assert!(art_err.contains("安全拦截"));
         }
+    }
+
+    #[test]
+    fn missing_preview_digests_are_rejected_before_resolving_payloads() {
+        let state = DesktopState::default();
+        for digest in [None, Some(" ".to_owned())] {
+            let err = execute_confirmed_llm_inner(
+                &state, true, digest.clone(), "weekly", None, None, None, None,
+            )
+            .unwrap_err();
+            assert!(err.contains("缺少外发预览摘要"));
+            let err = execute_upload_inner(&state, true, digest, None, None, None, None)
+                .unwrap_err();
+            assert!(err.contains("缺少上传预览摘要"));
+        }
+    }
+
+    #[test]
+    fn session_extension_profiles_do_not_leak_between_sessions() {
+        let mut first = SessionReport::default();
+        first.usage.tool_variants.insert("Skill:review".into(), 2);
+        first.usage.mcp_calls_by_attr.insert("docs".into(), 3);
+        let mut second = SessionReport::default();
+        second.usage.tool_variants.insert("Agent:research".into(), 1);
+        let schema = metric_defs::schema_bundle();
+        let first = wrap_report_envelope(first, &schema, true).tool_profile.unwrap();
+        let second = wrap_report_envelope(second, &schema, true).tool_profile.unwrap();
+        assert_eq!(first.skills, vec![("review".into(), 2)]);
+        assert_eq!(first.mcp, vec![("docs".into(), 3)]);
+        assert!(first.agents.is_empty());
+        assert_eq!(second.agents, vec![("research".into(), 1)]);
+        assert!(second.skills.is_empty() && second.mcp.is_empty());
     }
 
     #[test]
@@ -8246,9 +8404,20 @@ mod tests {
         assert!(prep_jev.user_payload.contains("pass2_candidate_state"));
         assert!(prep_jev.user_payload.contains("pass2_candidate_questions"));
 
+        // A large detailed upload must remain inspectable, including the final session.
+        {
+            let mut guard = state.last_analysis.lock().unwrap();
+            let analysis = guard.as_mut().unwrap();
+            analysis.reports = vec![analysis.reports[0].clone(); 12];
+            analysis.n_sessions = analysis.reports.len();
+        }
         let up_prev = preview_upload_payload_inner(&state, None, Some(true), Some(false))
             .expect("upload preview");
         assert_eq!(up_prev.payload_sha256.len(), 64);
+        assert_eq!(up_prev.payload_preview.len(), up_prev.payload_bytes);
+        assert!(up_prev.payload_bytes > 4000);
+        let preview: Value = serde_json::from_str(&up_prev.payload_preview).expect("complete JSON");
+        assert_eq!(preview["sessions"].as_array().unwrap().len(), 12);
         let up_sha_err = execute_upload_inner(
             &state,
             true,
