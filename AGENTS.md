@@ -1,4 +1,4 @@
-# TCER v3.0.1 — Token-to-Code Efficiency Ratio
+# TCER v3.1.0 — Token-to-Code Efficiency Ratio
 
 ## 项目目标
 

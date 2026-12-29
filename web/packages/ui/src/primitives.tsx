@@ -698,11 +698,10 @@ export function SegmentedTabs<T extends string>({
           <span>{t.label}</span>
           {t.badge !== undefined && (
             <span
+              className="tcer-num"
               style={{
-                fontSize: 10.5,
-                padding: "0 5px",
-                borderRadius: 999,
-                background: "rgba(255,255,255,0.09)",
+                fontSize: 11,
+                color: "var(--fg-muted)",
               }}
             >
               {t.badge}
@@ -726,26 +725,24 @@ export function EmptyState({
   return (
     <div
       style={{
-        padding: "44px 24px",
+        padding: "72px 24px",
         textAlign: "center",
         color: "var(--fg-secondary)",
-        border: "1px dashed var(--border-default)",
-        borderRadius: "var(--radius-md)",
-        background: "rgba(21, 25, 35, 0.45)",
       }}
     >
       <div
         style={{
-          fontSize: 14.5,
+          fontSize: 18,
           fontWeight: 600,
-          color: "var(--fg-primary)",
-          marginBottom: 6,
+          letterSpacing: "-0.02em",
+          color: "var(--fg-white)",
+          marginBottom: 8,
         }}
       >
         {title}
       </div>
       {description && (
-        <div style={{ fontSize: 12.5, maxWidth: 480, margin: "0 auto 14px" }}>
+        <div style={{ fontSize: 12.5, maxWidth: 420, margin: "0 auto 18px", color: "var(--fg-muted)" }}>
           {description}
         </div>
       )}
@@ -1117,4 +1114,187 @@ export function MarkdownBlock({ text }: { text: string }) {
   }
 
   return <div className="md-prose">{elements}</div>;
+}
+
+/**
+ * Global T3-style dark client TooltipHost.
+ * Intercepts native HTML `title` attributes on hover so WebView2 never flashes
+ * legacy white browser tooltips, rendering a crisp dark floating popover aligned
+ * with native desktop client aesthetics.
+ */
+export function TooltipHost() {
+  const [tip, setTip] = useState<{
+    text: string;
+    anchorRect: DOMRect;
+    placement: "top" | "bottom";
+    left: number;
+    top: number;
+  } | null>(null);
+  const tipRef = React.useRef<HTMLDivElement | null>(null);
+  const activeElRef = React.useRef<Element | null>(null);
+  const openTimerRef = React.useRef<number | null>(null);
+  const lastClosedAtRef = React.useRef<number>(0);
+
+  useEffect(() => {
+    const clearTimer = () => {
+      if (openTimerRef.current !== null) {
+        window.clearTimeout(openTimerRef.current);
+        openTimerRef.current = null;
+      }
+    };
+
+    const hide = () => {
+      clearTimer();
+      if (activeElRef.current) {
+        activeElRef.current = null;
+        lastClosedAtRef.current = Date.now();
+      }
+      setTip(null);
+    };
+
+    const findTipTarget = (start: EventTarget | null): Element | null => {
+      if (!(start instanceof Element)) return null;
+      return start.closest("[title], [data-tcer-tip]");
+    };
+
+    const extractTipText = (el: Element): string => {
+      if (el.hasAttribute("title")) {
+        const raw = (el.getAttribute("title") || "").trim();
+        el.removeAttribute("title");
+        if (raw) {
+          el.setAttribute("data-tcer-tip", raw);
+        } else {
+          el.removeAttribute("data-tcer-tip");
+        }
+        return raw;
+      }
+      return (el.getAttribute("data-tcer-tip") || "").trim();
+    };
+
+    const showForElement = (el: Element, text: string) => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+      const vw = window.innerWidth;
+      const placement: "top" | "bottom" = rect.top > 72 ? "top" : "bottom";
+      const centerX = rect.left + rect.width / 2;
+      const left = Math.max(12, Math.min(centerX, vw - 12));
+      const top = placement === "top" ? rect.top - 8 : rect.bottom + 8;
+      setTip({ text, anchorRect: rect, placement, left, top });
+    };
+
+    const onMouseOver = (e: MouseEvent) => {
+      const target = findTipTarget(e.target);
+      if (!target) {
+        if (activeElRef.current) hide();
+        return;
+      }
+      if (target === activeElRef.current) return;
+      const text = extractTipText(target);
+      if (!text) {
+        hide();
+        return;
+      }
+      clearTimer();
+      activeElRef.current = target;
+      const warm = Date.now() - lastClosedAtRef.current < 360;
+      const delay = warm ? 70 : 260;
+      openTimerRef.current = window.setTimeout(() => {
+        openTimerRef.current = null;
+        if (activeElRef.current === target && document.contains(target)) {
+          showForElement(target, text);
+        }
+      }, delay);
+    };
+
+    const onMouseOut = (e: MouseEvent) => {
+      const cur = activeElRef.current;
+      if (!cur) return;
+      const next = e.relatedTarget instanceof Element ? e.relatedTarget : null;
+      if (next && cur.contains(next)) return;
+      hide();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") hide();
+    };
+
+    document.addEventListener("mouseover", onMouseOver, true);
+    document.addEventListener("mouseout", onMouseOut, true);
+    document.addEventListener("pointerdown", hide, true);
+    window.addEventListener("scroll", hide, true);
+    window.addEventListener("blur", hide);
+    window.addEventListener("resize", hide);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      clearTimer();
+      document.removeEventListener("mouseover", onMouseOver, true);
+      document.removeEventListener("mouseout", onMouseOut, true);
+      document.removeEventListener("pointerdown", hide, true);
+      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("blur", hide);
+      window.removeEventListener("resize", hide);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!tip || !tipRef.current) return;
+    const el = tipRef.current;
+    const w = el.offsetWidth;
+    const h = el.offsetHeight;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 10;
+    const rect = tip.anchorRect;
+
+    let placement = tip.placement;
+    let top =
+      placement === "top" ? rect.top - h - 8 : rect.bottom + 8;
+    if (placement === "top" && top < pad) {
+      placement = "bottom";
+      top = rect.bottom + 8;
+    } else if (placement === "bottom" && top + h > vh - pad) {
+      placement = "top";
+      top = Math.max(pad, rect.top - h - 8);
+    }
+
+    const idealLeft = rect.left + rect.width / 2 - w / 2;
+    const left = Math.max(pad, Math.min(idealLeft, vw - w - pad));
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+    el.style.opacity = "1";
+    el.style.transform = "translateY(0)";
+  }, [tip]);
+
+  if (!tip) return null;
+
+  const lines = tip.text.split("\n").filter((l) => l.length > 0);
+
+  return (
+    <div
+      ref={tipRef}
+      role="tooltip"
+      className="tcer-tooltip"
+      style={{
+        left: Math.round(tip.left),
+        top: Math.round(tip.top),
+        opacity: 0,
+        transform:
+          tip.placement === "top" ? "translateY(3px)" : "translateY(-3px)",
+      }}
+    >
+      {lines.length <= 1 ? (
+        <span>{tip.text}</span>
+      ) : (
+        <div className="tcer-tooltip-lines">
+          <div className="tcer-tooltip-head">{lines[0]}</div>
+          {lines.slice(1).map((line, i) => (
+            <div key={i} className="tcer-tooltip-sub">
+              {line}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }

@@ -1264,9 +1264,9 @@ export function CommandPalette({
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-            <span>↑↓ 切换并实时预览</span>
-            <span>↵ 直达目标</span>
-            <span>Ctrl+↵ 直达会话对话</span>
+            <span>上下键 切换预览</span>
+            <span>Enter 打开</span>
+            <span>Ctrl+Enter 打开对话</span>
             <span>Esc 关闭</span>
           </div>
           <span>Ctrl+K 跨源双栏瞬时检索</span>

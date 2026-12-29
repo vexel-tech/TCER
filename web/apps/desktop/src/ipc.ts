@@ -387,6 +387,26 @@ export const desktopApi = {
       since: since || null,
       until: until || null,
     }),
+  peekWorkspace: (
+    projectRefs: ProjectRef[],
+    since?: string,
+    until?: string,
+  ) =>
+    call<AnalyzedProjectDto>("peek_workspace_cmd", {
+      projectRefs,
+      since: since || null,
+      until: until || null,
+    }),
+  activateCachedWorkspace: (
+    projectRefs: ProjectRef[],
+    since?: string,
+    until?: string,
+  ) =>
+    call<boolean>("activate_cached_workspace_cmd", {
+      projectRefs,
+      since: since || null,
+      until: until || null,
+    }),
   pollLiveTelemetry: (watchedRefs: ProjectRef[]) =>
     call<LiveTelemetryTickDto>("poll_live_telemetry_cmd", { watchedRefs }),
   previewProjectRule: (

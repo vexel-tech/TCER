@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, Calendar, Layers, RefreshCw, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Calendar,
+  ChevronDown,
+  ChevronRight,
+  Layers,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import {
   Badge,
   EmptyState,
@@ -423,8 +432,20 @@ export function RealProjectsView({
   };
 
   const hasDateFilter = Boolean(since || until);
-  const sortArrow = (field: SortField) =>
-    sortBy === field ? (sortDir === "desc" ? " ▾" : " ▴") : "";
+  const sortArrow = (field: SortField) => {
+    if (sortBy !== field) return null;
+    return sortDir === "desc" ? (
+      <ArrowDown
+        size={11}
+        style={{ verticalAlign: "-1.5px", marginLeft: 3 }}
+      />
+    ) : (
+      <ArrowUp
+        size={11}
+        style={{ verticalAlign: "-1.5px", marginLeft: 3 }}
+      />
+    );
+  };
 
   const grossBeforeDedupeCost = portfolio.nativeCost + portfolio.orchRawCost;
   const nativeBarPct =
@@ -869,10 +890,7 @@ export function RealProjectsView({
                       cursor: "pointer",
                       background: isExp
                         ? "var(--bg-active)"
-                        : "rgba(255, 255, 255, 0.018)",
-                      borderLeft: isExp
-                        ? "3px solid var(--accent-native)"
-                        : "3px solid transparent",
+                        : "rgba(255, 255, 255, 0.02)",
                     }}
                     title={`${row.key} — 占比 ${sharePct.toFixed(1)}%，累计 ${cumPct.toFixed(1)}%`}
                   >
@@ -1173,9 +1191,27 @@ export function RealProjectsView({
                       onClick={() => setExpandedKey(isExp ? null : row.key)}
                     >
                       <td>
-                        <div style={{ fontWeight: 650 }}>
-                          {isExp ? "▾ " : "▸ "}
-                          {ws.title}
+                        <div
+                          style={{
+                            fontWeight: 650,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                          }}
+                        >
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              color: "var(--fg-muted)",
+                            }}
+                          >
+                            {isExp ? (
+                              <ChevronDown size={13} />
+                            ) : (
+                              <ChevronRight size={13} />
+                            )}
+                          </span>
+                          <span>{ws.title}</span>
                         </div>
                         {ws.subtitle && (
                           <div
@@ -1407,6 +1443,11 @@ export function RealProjectsView({
                                         <button
                                           type="button"
                                           className="btn btn-sm"
+                                          style={{
+                                            display: "inline-flex",
+                                            alignItems: "center",
+                                            gap: 3,
+                                          }}
                                           onClick={(e) => {
                                             e.stopPropagation();
                                             onOpenProject(
@@ -1415,7 +1456,8 @@ export function RealProjectsView({
                                             );
                                           }}
                                         >
-                                          打开 ↗
+                                          <span>打开</span>
+                                          <ChevronRight size={12} />
                                         </button>
                                       </td>
                                     )}

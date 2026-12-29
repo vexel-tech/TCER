@@ -66,6 +66,7 @@ pub struct DesktopState {
     pub analysis_cancel: Mutex<Arc<AtomicBool>>,
     pub transcript_cancel: Mutex<Arc<AtomicBool>>,
     pub last_analysis: Mutex<Option<ProjectAnalysis>>,
+    pub workspace_cache: Mutex<HashMap<String, ProjectAnalysis>>,
     pub loaded_transcript: Mutex<Option<Arc<Transcript>>>,
     pub cached_release: Mutex<Option<ReleaseInfo>>,
     pub cached_weekly: Mutex<Option<WeeklyAggregate>>,
@@ -79,6 +80,7 @@ impl Default for DesktopState {
             analysis_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             transcript_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             last_analysis: Mutex::new(None),
+            workspace_cache: Mutex::new(HashMap::new()),
             loaded_transcript: Mutex::new(None),
             cached_release: Mutex::new(None),
             cached_weekly: Mutex::new(None),
@@ -2382,31 +2384,62 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
     entries
 }
 
-pub fn analyze_project_inner(
-    state: &DesktopState,
-    project_ref: ProjectRef,
-    since: Option<String>,
-    until: Option<String>,
-) -> Result<AnalyzedProjectDto, String> {
-    let cancel_flag = {
-        let mut guard = state
-            .analysis_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.store(true, Ordering::Relaxed);
-        let next = Arc::new(AtomicBool::new(false));
-        *guard = next.clone();
-        next
-    };
+fn workspace_cache_key(
+    project_refs: &[ProjectRef],
+    since: Option<&str>,
+    until: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = project_refs
+        .iter()
+        .map(|r| {
+            format!(
+                "{}:{}:{}",
+                r.source,
+                r.config_root
+                    .as_ref()
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or_default(),
+                r.key
+            )
+        })
+        .collect();
+    parts.sort();
+    format!(
+        "{}|{}|{}",
+        parts.join(","),
+        since.unwrap_or(""),
+        until.unwrap_or("")
+    )
+}
 
+fn store_workspace_cache(state: &DesktopState, key: String, analysis: ProjectAnalysis) {
+    let mut cache = state
+        .workspace_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 32
+        && !cache.contains_key(&key)
+        && let Some(evict_key) = cache.keys().next().cloned()
+    {
+        cache.remove(&evict_key);
+    }
+    cache.insert(key, analysis);
+}
+
+fn compute_project_analysis(
+    project_ref: ProjectRef,
+    since: Option<&str>,
+    until: Option<&str>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Result<(AnalyzedProjectDto, ProjectAnalysis), String> {
     let src = if project_ref.source.is_empty() {
         "claude".to_string()
     } else {
         project_ref.source.clone()
     };
     let hidden = hidden_store::hidden_keys(&src);
-    let since_clean = since.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let until_clean = until.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let since_clean = since.map(str::trim).filter(|s| !s.is_empty());
+    let until_clean = until.map(str::trim).filter(|s| !s.is_empty());
 
     let analysis = analyze::analyze_project(
         &project_ref.key,
@@ -2416,7 +2449,7 @@ pub fn analyze_project_inner(
             task_type: Some("auto"),
             since: since_clean,
             until: until_clean,
-            cancel_flag: Some(&cancel_flag),
+            cancel_flag: cancel_flag.map(|v| v.as_ref()),
             exclude_keys: if hidden.is_empty() {
                 None
             } else {
@@ -2427,7 +2460,7 @@ pub fn analyze_project_inner(
     )
     .map_err(|e| e.to_string())?;
 
-    if cancel_flag.load(Ordering::Relaxed) {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
         return Err("cancelled".to_string());
     }
 
@@ -2516,7 +2549,35 @@ pub fn analyze_project_inner(
         period_comparison,
     };
 
-    publish_analysis(state, &cancel_flag, analysis)?;
+    Ok((dto, analysis))
+}
+
+pub fn analyze_project_inner(
+    state: &DesktopState,
+    project_ref: ProjectRef,
+    since: Option<String>,
+    until: Option<String>,
+) -> Result<AnalyzedProjectDto, String> {
+    let cancel_flag = {
+        let mut guard = state
+            .analysis_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.store(true, Ordering::Relaxed);
+        let next = Arc::new(AtomicBool::new(false));
+        *guard = next.clone();
+        next
+    };
+
+    let since_clean = since.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let until_clean = until.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cache_key = workspace_cache_key(std::slice::from_ref(&project_ref), since_clean, until_clean);
+
+    let (dto, analysis) =
+        compute_project_analysis(project_ref, since_clean, until_clean, Some(&cancel_flag))?;
+
+    publish_analysis(state, &cancel_flag, analysis.clone())?;
+    store_workspace_cache(state, cache_key, analysis);
     Ok(dto)
 }
 
@@ -2537,39 +2598,26 @@ fn publish_analysis(
     Ok(())
 }
 
-/// Analyze and merge multiple native harness `ProjectRef`s belonging to the same physical workspace
-/// into one unified, chronologically interleaved `AnalyzedProjectDto` (`Σnumerator / Σdenominator`).
-pub fn analyze_workspace_inner(
-    state: &DesktopState,
+fn compute_workspace_analysis(
     project_refs: Vec<ProjectRef>,
-    since: Option<String>,
-    until: Option<String>,
-) -> Result<AnalyzedProjectDto, String> {
+    since: Option<&str>,
+    until: Option<&str>,
+    cancel_flag: Option<&Arc<AtomicBool>>,
+) -> Result<(AnalyzedProjectDto, ProjectAnalysis), String> {
     if project_refs.is_empty() {
         return Err("未指定要分析的工作区项目".to_string());
     }
     if project_refs.len() == 1 {
-        return analyze_project_inner(
-            state,
+        return compute_project_analysis(
             project_refs.into_iter().next().unwrap(),
             since,
             until,
+            cancel_flag,
         );
     }
 
-    let cancel_flag = {
-        let mut guard = state
-            .analysis_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.store(true, Ordering::Relaxed);
-        let next = Arc::new(AtomicBool::new(false));
-        *guard = next.clone();
-        next
-    };
-
-    let since_clean = since.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let until_clean = until.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let since_clean = since.map(str::trim).filter(|s| !s.is_empty());
+    let until_clean = until.map(str::trim).filter(|s| !s.is_empty());
 
     use rayon::prelude::*;
     let sub_results: Vec<(ProjectRef, Result<ProjectAnalysis, analyze::AnalyzeError>)> =
@@ -2590,7 +2638,7 @@ pub fn analyze_workspace_inner(
                         task_type: Some("auto"),
                         since: since_clean,
                         until: until_clean,
-                        cancel_flag: Some(&cancel_flag),
+                        cancel_flag: cancel_flag.map(|v| v.as_ref()),
                         exclude_keys: if hidden.is_empty() {
                             None
                         } else {
@@ -2612,7 +2660,7 @@ pub fn analyze_workspace_inner(
             Err(e) => last_err = Some(e.to_string()),
         }
     }
-    if cancel_flag.load(Ordering::Relaxed) {
+    if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
         return Err("cancelled".to_string());
     }
 
@@ -2621,7 +2669,7 @@ pub fn analyze_workspace_inner(
     }
     if analyses.len() == 1 {
         let (only_ref, _) = analyses.into_iter().next().unwrap();
-        return analyze_project_inner(state, only_ref, since, until);
+        return compute_project_analysis(only_ref, since_clean, until_clean, cancel_flag);
     }
 
     let mut merged_reports: Vec<SessionReport> = Vec::new();
@@ -2865,8 +2913,98 @@ pub fn analyze_workspace_inner(
         project_ref: Some(synth_ref),
     };
 
-    publish_analysis(state, &cancel_flag, merged_analysis)?;
+    Ok((dto, merged_analysis))
+}
+
+/// Analyze and merge multiple native harness `ProjectRef`s belonging to the same physical workspace
+/// into one unified, chronologically interleaved `AnalyzedProjectDto` (`Σnumerator / Σdenominator`).
+pub fn analyze_workspace_inner(
+    state: &DesktopState,
+    project_refs: Vec<ProjectRef>,
+    since: Option<String>,
+    until: Option<String>,
+) -> Result<AnalyzedProjectDto, String> {
+    if project_refs.is_empty() {
+        return Err("未指定要分析的工作区项目".to_string());
+    }
+    let cancel_flag = {
+        let mut guard = state
+            .analysis_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.store(true, Ordering::Relaxed);
+        let next = Arc::new(AtomicBool::new(false));
+        *guard = next.clone();
+        next
+    };
+
+    let since_clean = since.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let until_clean = until.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cache_key = workspace_cache_key(&project_refs, since_clean, until_clean);
+
+    let (dto, analysis) =
+        compute_workspace_analysis(project_refs, since_clean, until_clean, Some(&cancel_flag))?;
+
+    publish_analysis(state, &cancel_flag, analysis.clone())?;
+    store_workspace_cache(state, cache_key, analysis);
     Ok(dto)
+}
+
+/// Non-cancelling, non-mutating background analysis for multi-project sidebar expansion.
+/// Populates `state.workspace_cache` so subsequent clicks switch in <1ms without re-parsing.
+pub fn peek_workspace_inner(
+    state: &DesktopState,
+    project_refs: Vec<ProjectRef>,
+    since: Option<String>,
+    until: Option<String>,
+) -> Result<AnalyzedProjectDto, String> {
+    let since_clean = since.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let until_clean = until.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cache_key = workspace_cache_key(&project_refs, since_clean, until_clean);
+
+    let (dto, analysis) = compute_workspace_analysis(project_refs, since_clean, until_clean, None)?;
+    store_workspace_cache(state, cache_key, analysis);
+    Ok(dto)
+}
+
+/// Instantaneously promotes an already-cached workspace analysis to `state.last_analysis`
+/// so Export / Upload / LLM stay in sync without re-parsing disk logs.
+pub fn activate_cached_workspace_inner(
+    state: &DesktopState,
+    project_refs: Vec<ProjectRef>,
+    since: Option<String>,
+    until: Option<String>,
+) -> bool {
+    let since_clean = since.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let until_clean = until.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cache_key = workspace_cache_key(&project_refs, since_clean, until_clean);
+
+    let cached = {
+        let cache = state
+            .workspace_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.get(&cache_key).cloned()
+    };
+
+    let Some(analysis) = cached else {
+        return false;
+    };
+
+    let mut current = state
+        .analysis_cancel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    current.store(true, Ordering::Relaxed);
+    *current = Arc::new(AtomicBool::new(false));
+    let old = state
+        .last_analysis
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(analysis);
+    drop(current);
+    drop(old);
+    true
 }
 
 /// Zero-read-IO stat fingerprint across watched `ProjectRef`s (`mtime` + `len` metadata only).
@@ -6996,6 +7134,29 @@ pub async fn analyze_workspace_cmd(
 }
 
 #[tauri::command]
+pub async fn peek_workspace_cmd(
+    state: State<'_, Arc<DesktopState>>,
+    project_refs: Vec<ProjectRef>,
+    since: Option<String>,
+    until: Option<String>,
+) -> Result<AnalyzedProjectDto, String> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || peek_workspace_inner(&st, project_refs, since, until))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn activate_cached_workspace_cmd(
+    state: State<'_, Arc<DesktopState>>,
+    project_refs: Vec<ProjectRef>,
+    since: Option<String>,
+    until: Option<String>,
+) -> bool {
+    activate_cached_workspace_inner(&state, project_refs, since, until)
+}
+
+#[tauri::command]
 pub async fn poll_live_telemetry_cmd(
     watched_refs: Vec<ProjectRef>,
 ) -> Result<LiveTelemetryTickDto, String> {
@@ -7150,6 +7311,23 @@ pub fn dispatch_web_bridge_rpc(
             let since: Option<String> = arg_opt(args, "since", "since")?;
             let until: Option<String> = arg_opt(args, "until", "until")?;
             to_val(analyze_workspace_inner(state, project_refs, since, until)?)
+        }
+        "peek_workspace_cmd" => {
+            let project_refs: Vec<ProjectRef> = arg_req(args, "projectRefs", "project_refs")?;
+            let since: Option<String> = arg_opt(args, "since", "since")?;
+            let until: Option<String> = arg_opt(args, "until", "until")?;
+            to_val(peek_workspace_inner(state, project_refs, since, until)?)
+        }
+        "activate_cached_workspace_cmd" => {
+            let project_refs: Vec<ProjectRef> = arg_req(args, "projectRefs", "project_refs")?;
+            let since: Option<String> = arg_opt(args, "since", "since")?;
+            let until: Option<String> = arg_opt(args, "until", "until")?;
+            to_val(activate_cached_workspace_inner(
+                state,
+                project_refs,
+                since,
+                until,
+            ))
         }
         "poll_live_telemetry_cmd" => {
             let watched_refs: Vec<ProjectRef> =

@@ -588,8 +588,8 @@ export function WaddingtonPhasePortrait({
     ctx.textBaseline = "bottom";
     ctx.fillText(
       mode === "manifold"
-        ? "累计成本与时序推进占比 (0% → 100%)"
-        : "目标收敛度 1 − ds (0% 偏离 → 100% 契合)",
+        ? "累计成本与时序推进占比 (0% 至 100%)"
+        : "目标收敛度 1 − ds (0% 偏离至 100% 契合)",
       PAD_L + pW / 2,
       LOGICAL_H - 4,
     );
@@ -611,8 +611,8 @@ export function WaddingtonPhasePortrait({
     ctx.font = '600 10.5px "Google Sans", sans-serif';
     ctx.textBaseline = "top";
     if (mode === "manifold") {
-      const topTag = "↑ 收敛目标区 (100%)";
-      const botTag = "↓ 发散偏离区 (0%)";
+      const topTag = "收敛目标区 (100%)";
+      const botTag = "发散偏离区 (0%)";
       ctx.textAlign = "left";
       ctx.fillStyle = "rgba(125, 211, 252, 0.9)";
       ctx.fillText(topTag, PAD_L + 10, PAD_T + 8);
@@ -647,8 +647,8 @@ export function WaddingtonPhasePortrait({
         h: 14,
       });
     } else {
-      const trTag = "↗ 向心收敛加速区";
-      const blTag = "↙ 发散震荡退步区";
+      const trTag = "向心收敛加速区";
+      const blTag = "发散震荡退步区";
       ctx.textAlign = "right";
       ctx.fillStyle = "rgba(110, 231, 183, 0.9)";
       ctx.fillText(trTag, PAD_L + pW - 10, PAD_T + 8);

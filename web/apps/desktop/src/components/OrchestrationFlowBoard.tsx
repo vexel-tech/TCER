@@ -1566,17 +1566,15 @@ export function OrchestrationFlowBoard({
                         padding: "10px 13px",
                         borderRadius: 8,
                         background:
-                          u.depth === 0
-                            ? "rgba(6, 182, 212, 0.075)"
-                            : "rgba(15, 18, 25, 0.72)",
-                        border: "1px solid var(--border-subtle)",
-                        borderLeft: `3px solid ${
                           u.status === "failed" || u.status === "error"
-                            ? "#ef4444"
+                            ? "rgba(239, 68, 68, 0.06)"
                             : u.depth === 0
-                              ? "#06b6d4"
-                              : "#3b82f6"
-                        }`,
+                              ? "var(--bg-3)"
+                              : "var(--bg-2)",
+                        border:
+                          u.status === "failed" || u.status === "error"
+                            ? "1px solid rgba(239, 68, 68, 0.28)"
+                            : "1px solid var(--border-subtle)",
                         display: "grid",
                         gridTemplateColumns: "minmax(260px, 1.45fr) minmax(220px, 1fr)",
                         alignItems: "center",

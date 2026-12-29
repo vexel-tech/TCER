@@ -121,7 +121,7 @@ export function MiniSparkline({
     [color],
   );
 
-  if (clean.length < 2) return null;
+  if (clean.length < 4) return null;
 
   const minV = minimum(clean);
   const maxV = maximum(clean);
@@ -1019,11 +1019,11 @@ export function MultiSeriesLineChart({
         >
           <defs>
             <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={primary.color} stopOpacity={0.22} />
+              <stop offset="0%" stopColor={primary.color} stopOpacity={0.11} />
               <stop
                 offset="100%"
                 stopColor={primary.color}
-                stopOpacity={0.01}
+                stopOpacity={0.0}
               />
             </linearGradient>
           </defs>

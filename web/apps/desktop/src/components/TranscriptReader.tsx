@@ -8,7 +8,6 @@ import React, {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertCircle,
-  ArrowLeft,
   ArrowUpRight,
   ChevronDown,
   ChevronRight,
@@ -48,7 +47,6 @@ import {
   type ToolDiffDto,
   type TranscriptBundleDto,
 } from "../ipc";
-import { ExecutionSwimlaneChart } from "./ExecutionSwimlaneChart";
 import { FileTreeDiffReview } from "./FileTreeDiffReview";
 
 interface FullTurnTelemetry extends TurnTelemetry {
@@ -370,7 +368,6 @@ export function TranscriptReader({
   const [selectedSubagentId, setSelectedSubagentId] = useState<string | null>(
     null,
   );
-  const [swimlaneManual, setSwimlaneManual] = useState<boolean | null>(null);
   const [changesLayout, setChangesLayout] = useState<"filetree" | "stream">(
     "filetree",
   );
@@ -1694,40 +1691,38 @@ export function TranscriptReader({
       style={{
         display: "flex",
         flexDirection: "column",
-        height: "calc(100vh - 150px)",
-        minHeight: 500,
-        border: "1px solid var(--border-subtle)",
-        borderRadius: "var(--radius-md)",
-        background: "var(--bg-1)",
+        height: "calc(100vh - 82px)",
+        minHeight: 520,
+        background: "var(--bg-0)",
         overflow: "hidden",
       }}
     >
-      {/* Top Action & Filter Bar */}
+      {/* Clean Single-Row Conversation Toolbar */}
       <div
         style={{
-          padding: "9px 14px",
-          background: "var(--bg-2)",
+          padding: "6px 4px 10px",
           borderBottom: "1px solid var(--border-subtle)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 10,
           flexWrap: "wrap",
+          flexShrink: 0,
         }}
       >
         <div
           style={{
             display: "flex",
             alignItems: "center",
-            gap: 10,
+            gap: 8,
             flexWrap: "wrap",
           }}
         >
           <SegmentedTabs
             tabs={[
-              { id: "all", label: "全部轨迹" },
+              { id: "all", label: "全部" },
               { id: "conversation", label: "仅对话" },
-              { id: "changes", label: "仅代码变更" },
+              { id: "changes", label: "代码变更" },
             ]}
             active={view}
             onChange={(v) => {
@@ -1735,6 +1730,38 @@ export function TranscriptReader({
               void refreshSlice({ view: v, resetScroll: true });
             }}
           />
+
+          {subagents.length > 0 && (
+            <select
+              className="t3-settings-select"
+              style={{ height: 28, fontSize: 12, maxWidth: 230 }}
+              title="切换查看主会话或子代理对话"
+              value={selectedSubagentId ?? ""}
+              onChange={(e) =>
+                setSelectedSubagentId(e.target.value ? e.target.value : null)
+              }
+            >
+              <option value="">主会话，共 {subagents.length} 个子代理</option>
+              {subagents.map((sub, sIdx) => {
+                const costText =
+                  sub.cost_usd >= 0.01
+                    ? `$${sub.cost_usd.toFixed(2)}`
+                    : sub.cost_usd > 0
+                      ? `$${sub.cost_usd.toFixed(3)}`
+                      : "$0.00";
+                const shortMdl = sub.model ? shortenModelId(sub.model) : "";
+                const label =
+                  sub.label && sub.label !== sub.model
+                    ? sub.label
+                    : shortMdl || `子代理 #${sIdx + 1}`;
+                return (
+                  <option key={sub.id} value={sub.id}>
+                    子代理 #{sIdx + 1} {label.slice(0, 20)} {costText} / {sub.turns}轮
+                  </option>
+                );
+              })}
+            </select>
+          )}
 
           {view === "changes" && (
             <div className="pill-strip" title="切换代码变更审阅视图">
@@ -1745,7 +1772,7 @@ export function TranscriptReader({
                 }`}
                 onClick={() => setChangesLayout("filetree")}
               >
-                按文件树审阅
+                按文件树
               </button>
               <button
                 type="button"
@@ -1754,7 +1781,7 @@ export function TranscriptReader({
                 }`}
                 onClick={() => setChangesLayout("stream")}
               >
-                按回合流水
+                按回合
               </button>
             </div>
           )}
@@ -1781,8 +1808,8 @@ export function TranscriptReader({
                 ref={searchInputRef}
                 type="text"
                 className="input"
-                placeholder="全文检索对话、命令或代码…"
-                style={{ width: 214, paddingLeft: 28, paddingRight: searchInput ? 24 : 10 }}
+                placeholder="搜索对话或代码…"
+                style={{ width: 196, paddingLeft: 28, paddingRight: searchInput ? 24 : 10 }}
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -1885,31 +1912,10 @@ export function TranscriptReader({
           style={{
             display: "flex",
             alignItems: "center",
-            gap: 8,
+            gap: 6,
             flexWrap: "wrap",
           }}
         >
-          <button
-            type="button"
-            className={`btn btn-sm ${
-              (swimlaneManual ??
-              (subagents.length > 0 ||
-                (parentBundleCache ?? bundle).transcript.turns.length >= 2))
-                ? "btn-subtle-accent"
-                : ""
-            }`}
-            title="展开或收起多轨泳道执行火焰图（支持成本/时序双轴、Ctrl+滚轮缩放与拖拽框选）"
-            onClick={() => {
-              const cur =
-                swimlaneManual ??
-                (subagents.length > 0 ||
-                  (parentBundleCache ?? bundle).transcript.turns.length >= 2);
-              setSwimlaneManual(!cur);
-            }}
-          >
-            <GitFork size={12} />
-            <span>泳道火焰图</span>
-          </button>
           {!(view === "changes" && changesLayout === "filetree") && (
             <>
               <button
@@ -1927,18 +1933,19 @@ export function TranscriptReader({
                   });
                 }}
               >
-                {expandAll ? "折叠全部过程" : "展开全部过程"}
+                {expandAll ? "折叠步骤" : "展开步骤"}
               </button>
               <button
                 type="button"
-                className="btn btn-sm"
+                className={`btn btn-sm ${showInjected ? "btn-subtle-accent" : ""}`}
+                title="切换是否显示系统注入提示词与上下文消息"
                 onClick={() => {
                   const next = !showInjected;
                   setShowInjected(next);
                   void refreshSlice({ showInjected: next });
                 }}
               >
-                {showInjected ? "隐藏系统注入" : "显示系统注入"}
+                {showInjected ? "隐藏系统消息" : "系统消息"}
               </button>
             </>
           )}
@@ -1947,169 +1954,23 @@ export function TranscriptReader({
             className="btn btn-sm"
             onClick={() => setFilesDrawerOpen(true)}
           >
-            变更文件 ({bundle.file_changes.length})
+            文件 ({bundle.file_changes.length})
           </button>
           {bundle.resume_cli && (
             <CopyButton
               text={bundle.cd_resume_bash || bundle.resume_cli}
-              label="复制续聊命令"
+              label="续聊命令"
             />
           )}
           <button
             type="button"
-            className="btn btn-sm btn-primary"
+            className="btn btn-sm"
             onClick={() => void handleExportMd(null)}
           >
-            导出 Markdown
+            导出
           </button>
         </div>
       </div>
-
-      {/* Subagent / Swarm Forensic Topology Switcher Bar */}
-      {subagents.length > 0 && (
-        <div className="subagent-topology-bar">
-          <span className="subagent-topology-label">
-            <GitFork size={12} style={{ color: "#38bdf8" }} />
-            <span>执行拓扑 ({subagents.length + 1})</span>
-          </span>
-
-          <button
-            type="button"
-            className={`subagent-chip ${activeSubagent === null ? "active" : ""}`}
-            title="查看父会话主干对话与委派步骤"
-            onClick={() => setSelectedSubagentId(null)}
-          >
-            {activeSubagent !== null && <ArrowLeft size={11} />}
-            <span>父会话主干</span>
-          </button>
-
-          {subagents.map((sub, sIdx) => {
-            const isSel = activeSubagent?.id === sub.id;
-            const costText =
-              sub.cost_usd >= 0.01
-                ? `$${sub.cost_usd.toFixed(2)}`
-                : sub.cost_usd > 0
-                  ? `$${sub.cost_usd.toFixed(3)}`
-                  : "$0.00";
-            const shortMdl = sub.model ? shortenModelId(sub.model) : "";
-            const displayLabel =
-              sub.label && sub.label === sub.model
-                ? shortMdl || sub.label
-                : sub.label;
-            const tipParts = [
-              `子代理 #${sIdx + 1}: ${displayLabel}`,
-              sub.agent_type ? `角色/类型: ${sub.agent_type}` : "",
-              sub.model ? `模型: ${sub.model}` : "",
-              `用量: ${(sub.total_tokens / 1000).toFixed(1)}K tok  成本: ${costText}  轮次: ${sub.turns}  净增: ${sub.net_loc >= 0 ? `+${sub.net_loc}` : sub.net_loc} 行`,
-              sub.tool_errors > 0 ? `工具报错: ${sub.tool_errors} 次` : "",
-              sub.is_killed ? "状态: 被中途终止的废弃执行体 (killed=1)" : "",
-              sub.prompt_preview ? `委派指令: ${sub.prompt_preview}` : "",
-            ]
-              .filter(Boolean)
-              .join("\n");
-
-            return (
-              <button
-                key={sub.id}
-                type="button"
-                className={`subagent-chip ${isSel ? "active" : ""} ${
-                  sub.is_killed ? "killed" : ""
-                }`}
-                title={tipParts}
-                onClick={() => setSelectedSubagentId(sub.id)}
-              >
-                {sub.model && <VendorIcon model={sub.model} size={12} />}
-                <span className="tcer-num" style={{ opacity: 0.72 }}>
-                  #{sIdx + 1}
-                </span>
-                {sub.agent_type && (
-                  <span className="subagent-role-pill">{sub.agent_type}</span>
-                )}
-                <span
-                  style={{
-                    maxWidth: 168,
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                  }}
-                >
-                  {displayLabel}
-                </span>
-                {shortMdl && displayLabel !== shortMdl && (
-                  <span
-                    style={{
-                      fontSize: 10.5,
-                      color: "var(--fg-muted)",
-                    }}
-                  >
-                    {shortMdl}
-                  </span>
-                )}
-                <span
-                  className="tcer-num"
-                  style={{ color: "var(--metric-cost)", fontSize: 11 }}
-                >
-                  {costText}
-                </span>
-                <span
-                  className="tcer-num"
-                  style={{ color: "var(--fg-muted)", fontSize: 10.5 }}
-                >
-                  {sub.turns}轮
-                </span>
-                {sub.tool_errors > 0 && (
-                  <span
-                    className="tcer-num"
-                    style={{
-                      fontSize: 10,
-                      padding: "0 4px",
-                      borderRadius: 4,
-                      background: "rgba(239, 68, 68, 0.18)",
-                      color: "#fca5a5",
-                    }}
-                  >
-                    错{sub.tool_errors}
-                  </span>
-                )}
-                {sub.is_killed && (
-                  <span
-                    style={{
-                      fontSize: 10,
-                      padding: "0 5px",
-                      borderRadius: 4,
-                      background: "rgba(239, 68, 68, 0.22)",
-                      color: "#fecaca",
-                      fontWeight: 600,
-                    }}
-                  >
-                    已终止
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Paradigm 1: Perfetto / Speedscope Multi-Track Execution Swimlane Flamechart */}
-      {(swimlaneManual ??
-        (subagents.length > 0 ||
-          (parentBundleCache ?? bundle).transcript.turns.length >= 2)) && (
-        <ExecutionSwimlaneChart
-          parentBundle={parentBundleCache ?? bundle}
-          subagents={subagents}
-          activeSubagentId={selectedSubagentId}
-          activeTurnIdx={visibleTurnIdx}
-          onSelectSubagent={(sid) => setSelectedSubagentId(sid)}
-          onJumpToParentTurn={(turnZero) => {
-            if (selectedSubagentId !== null) {
-              pendingParentJumpRef.current = { index: turnZero, byQuestion: false };
-              setSelectedSubagentId(null);
-            } else {
-              revealTurn(turnZero);
-            }
-          }}
-        />
-      )}
 
       {/* Top Involved Files Churn Strip in `仅代码变更` (`changes`) Stream Mode */}
       {view === "changes" &&

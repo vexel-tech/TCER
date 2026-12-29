@@ -7,13 +7,10 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  ExternalLink,
   FileText,
   Info,
-  Layers,
   Plus,
   RefreshCw,
-  Search,
   Sparkles,
   Trash2,
 } from "lucide-react";
@@ -638,7 +635,7 @@ export function TermbaseView() {
                         {!isCanonical && (
                           <span style={{ fontSize: 11, opacity: 0.9 }}>
                             {" "}
-                            → {seg.hit.term.pref_label}
+                            标准：{seg.hit.term.pref_label}
                           </span>
                         )}
                       </mark>
@@ -664,7 +661,7 @@ export function TermbaseView() {
                       >
                         {isCanonical
                           ? `标准术语「${h.term.pref_label}」`
-                          : `别名「${h.matched_label}」→ 标准术语「${h.term.pref_label}」`}
+                          : `别名「${h.matched_label}」对应标准术语「${h.term.pref_label}」`}
                       </Badge>
                     );
                   })}
@@ -996,12 +993,12 @@ export function TermbaseView() {
                                       <div
                                         key={rk}
                                         style={{
-                                          padding: "7px 10px",
-                                          borderRadius: 6,
+                                          padding: "8px 11px",
+                                          borderRadius: 7,
                                           background: "var(--bg-1)",
-                                          borderLeft:
-                                            "3px solid var(--accent-native)",
-                                          fontSize: 12,
+                                          border:
+                                            "1px solid var(--border-subtle)",
+                                          fontSize: 12.5,
                                         }}
                                       >
                                         <div
@@ -1079,8 +1076,6 @@ export function TermbaseView() {
                                         <div
                                           style={{
                                             color: "#fca5a5",
-                                            borderLeft: "2px solid #ef4444",
-                                            paddingLeft: 8,
                                           }}
                                         >
                                           误解：{m.wrong}
@@ -1089,8 +1084,6 @@ export function TermbaseView() {
                                           <div
                                             style={{
                                               color: "#86efac",
-                                              borderLeft: "2px solid #22c55e",
-                                              paddingLeft: 8,
                                             }}
                                           >
                                             正源：{m.actual}
@@ -1725,13 +1718,12 @@ export function ArtifactsView({
     setLoading(true);
     desktopApi
       .collectArtifacts()
-      .then((res) => {
-        setItems(res);
-        if (res.length > 0 && !selected) {
-          handleSelect(res[0]);
+      .then((extItems) => {
+        setItems(extItems);
+        if (extItems.length > 0 && !selected) {
+          void handleSelect(extItems[0]);
         }
       })
-      .catch(() => {})
       .finally(() => setLoading(false));
   };
 
@@ -1816,18 +1808,14 @@ export function ArtifactsView({
             flexWrap: "wrap",
           }}
         >
-          <div>
-            <h2 style={{ margin: 0, fontSize: 16 }}>会话外部产物索引</h2>
-            <div
-              style={{
-                fontSize: 12,
-                color: "var(--fg-secondary)",
-                marginTop: 3,
-              }}
-            >
-              汇总代码仓库之外的规划方案、知识文档、验收走查与协同代理记录（共{" "}
-              <span className="tcer-num">{items.length}</span> 份）。
-            </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ fontWeight: 650, fontSize: 15, color: "var(--fg-white)" }}>
+              会话产物
+            </span>
+            <Badge tone="neutral">{items.length}</Badge>
+            <span style={{ fontSize: 12.5, color: "var(--fg-muted)" }}>
+              Antigravity brain、Claude 计划与协作工作流产出的本地文档
+            </span>
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <input
@@ -1997,9 +1985,6 @@ export function ArtifactsView({
                       style={{
                         cursor: "pointer",
                         background: isSel ? "var(--bg-active)" : undefined,
-                        boxShadow: isSel
-                          ? "inset 3px 0 0 var(--accent-native)"
-                          : undefined,
                       }}
                       title={hoverTip}
                       onClick={() => handleSelect(a)}
@@ -2168,10 +2153,104 @@ export function ArtifactsView({
 }
 
 /* ==========================================================================
-   3. Cross-Source Weekly Report (跨源工作回顾周报)
+   3. Cross-Source Weekly Report & Saved AI Documents Archive
    ========================================================================== */
 
+type WeeklyTopMode = "live" | "archive";
 type WeeklyContentMode = "board" | "markdown";
+type ArchiveSortField = "created_at" | "length";
+
+interface SavedReportItem {
+  id: string;
+  kind: string;
+  title: string;
+  text: string;
+  created_at: number;
+  model: string;
+  scope: string;
+  cost_display: string;
+  net_loc: number | null;
+  source: string;
+}
+
+function normalizeSavedReport(raw: Record<string, unknown>, idx: number): SavedReportItem {
+  const rawTs = raw.created_at ?? raw.saved_at ?? 0;
+  let ts = 0;
+  if (typeof rawTs === "number" && Number.isFinite(rawTs)) {
+    ts = rawTs > 1e11 ? rawTs : rawTs * 1000;
+  } else if (typeof rawTs === "string") {
+    const parsed = Date.parse(rawTs);
+    if (!Number.isNaN(parsed)) ts = parsed;
+  }
+  const text = String(raw.text ?? raw.markdown ?? raw.content ?? "");
+  const kind = String(raw.kind ?? "report").trim().toLowerCase() || "report";
+  const title = String(raw.title ?? "").trim() || `已存文档 #${idx + 1}`;
+  const rawScope = String(raw.scope ?? "").replace(/\s*\u00b7\s*/g, " ");
+  return {
+    id: String(raw.id ?? `rep-${idx}`),
+    kind,
+    title,
+    text,
+    created_at: ts,
+    model: String(raw.model ?? ""),
+    scope: rawScope,
+    cost_display: String(raw.cost_display ?? ""),
+    net_loc:
+      typeof raw.net_loc === "number" && Number.isFinite(raw.net_loc)
+        ? raw.net_loc
+        : null,
+    source: String(raw.source ?? ""),
+  };
+}
+
+function savedReportKindLabel(kind: string): string {
+  switch (kind) {
+    case "weekly":
+      return "研发周报";
+    case "dynamics":
+      return "收敛分析";
+    case "terms":
+      return "术语检测";
+    case "crosscheck":
+    case "jev_cascade":
+      return "交叉复核";
+    case "session":
+    case "convergence":
+      return "会话解读";
+    default:
+      return "分析文档";
+  }
+}
+
+function savedReportKindTone(
+  kind: string,
+): "native" | "orch" | "success" | "warn" | "neutral" {
+  switch (kind) {
+    case "weekly":
+      return "native";
+    case "dynamics":
+      return "orch";
+    case "terms":
+      return "warn";
+    case "crosscheck":
+    case "jev_cascade":
+      return "success";
+    default:
+      return "neutral";
+  }
+}
+
+function fmtSavedReportTime(ms: number): string {
+  if (!ms || ms <= 0) return "-";
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return "-";
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+}
 
 const WEEKDAY_SHORT = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
@@ -2262,6 +2341,15 @@ export function WeeklyView({
 }: {
   onOpenProject?: (source: string, projectName: string) => void;
 } = {}) {
+  const [topMode, setTopMode] = useState<WeeklyTopMode>("live");
+  const [savedReports, setSavedReports] = useState<SavedReportItem[]>([]);
+  const [archiveLoading, setArchiveLoading] = useState(false);
+  const [archiveSearch, setArchiveSearch] = useState("");
+  const [archiveKindFilter, setArchiveKindFilter] = useState<string>("all");
+  const [archiveSortBy, setArchiveSortBy] = useState<ArchiveSortField>("created_at");
+  const [archiveSortDir, setArchiveSortDir] = useState<"desc" | "asc">("desc");
+  const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
+
   const [preset, setPreset] = useState("this_week");
   const [workdayOnly, setWorkdayOnly] = useState(false);
   const [source, setSource] = useState("all");
@@ -2281,6 +2369,98 @@ export function WeeklyView({
   );
   const initialAutoCheckedRef = useRef(false);
   const skipNextPresetEffectRef = useRef(false);
+
+  const loadSavedReports = () => {
+    setArchiveLoading(true);
+    desktopApi
+      .listSavedLlmReports()
+      .then((rawReps) => {
+        const normalized = rawReps
+          .map((r, i) => normalizeSavedReport(r, i))
+          .sort((a, b) => b.created_at - a.created_at);
+        setSavedReports(normalized);
+        setSelectedReportId((prev) =>
+          prev && normalized.some((item) => item.id === prev)
+            ? prev
+            : (normalized[0]?.id ?? null),
+        );
+      })
+      .catch(() => {})
+      .finally(() => setArchiveLoading(false));
+  };
+
+  useEffect(() => {
+    loadSavedReports();
+  }, []);
+
+  const archiveKindOptions = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const r of savedReports) {
+      m.set(r.kind, (m.get(r.kind) || 0) + 1);
+    }
+    return Array.from(m.entries()).sort((a, b) => b[1] - a[1]);
+  }, [savedReports]);
+
+  const filteredSavedReports = useMemo(() => {
+    const q = archiveSearch.trim().toLowerCase();
+    const list = savedReports.filter((r) => {
+      if (archiveKindFilter !== "all" && r.kind !== archiveKindFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        r.title.toLowerCase().includes(q) ||
+        r.scope.toLowerCase().includes(q) ||
+        r.model.toLowerCase().includes(q) ||
+        savedReportKindLabel(r.kind).toLowerCase().includes(q) ||
+        r.text.toLowerCase().includes(q)
+      );
+    });
+    return [...list].sort((a, b) => {
+      const va = archiveSortBy === "created_at" ? a.created_at : a.text.length;
+      const vb = archiveSortBy === "created_at" ? b.created_at : b.text.length;
+      return archiveSortDir === "desc" ? vb - va : va - vb;
+    });
+  }, [
+    savedReports,
+    archiveKindFilter,
+    archiveSearch,
+    archiveSortBy,
+    archiveSortDir,
+  ]);
+
+  const activeSavedReport = useMemo(
+    () =>
+      filteredSavedReports.find((r) => r.id === selectedReportId) ??
+      filteredSavedReports[0] ??
+      null,
+    [filteredSavedReports, selectedReportId],
+  );
+
+  const toggleArchiveSort = (field: ArchiveSortField) => {
+    if (archiveSortBy === field) {
+      setArchiveSortDir((d) => (d === "desc" ? "asc" : "desc"));
+    } else {
+      setArchiveSortBy(field);
+      setArchiveSortDir("desc");
+    }
+  };
+
+  const handleDeleteSavedReport = async (rep: SavedReportItem) => {
+    try {
+      const nextRaw = await desktopApi.deleteSavedLlmReport(rep.id);
+      const next = nextRaw
+        .map((r, i) => normalizeSavedReport(r, i))
+        .sort((a, b) => b.created_at - a.created_at);
+      setSavedReports(next);
+      if (selectedReportId === rep.id) {
+        setSelectedReportId(next[0]?.id ?? null);
+      }
+      notifyToast(`已删除「${rep.title}」`, "info");
+    } catch (err) {
+      notifyToast(`删除失败：${String(err)}`, "warn");
+    }
+  };
 
   const generate = async () => {
     if (preset === "custom" && (!customSince || !customUntil)) {
@@ -2541,145 +2721,486 @@ export function WeeklyView({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Top Controls Card */}
+      {/* Top Mode Switcher + Contextual Controls Card */}
       <div
         className="card"
         style={{
           display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
+          flexDirection: "column",
           gap: 12,
-          flexWrap: "wrap",
         }}
       >
         <div
           style={{
             display: "flex",
             alignItems: "center",
-            gap: 10,
+            justifyContent: "space-between",
+            gap: 12,
             flexWrap: "wrap",
           }}
         >
-          <select
-            className="select"
-            value={preset}
-            onChange={(e) => {
-              setAutoFallbackNotice(null);
-              setPreset(e.target.value);
-            }}
-          >
-            <option value="this_week">本周迭代（周六 ~ 周五）</option>
-            <option value="last_week">上周迭代</option>
-            <option value="biweekly">近两周迭代（14 天）</option>
-            <option value="last_30_days">近 30 天</option>
-            <option value="custom">自定义日期区间</option>
-          </select>
+          <SegmentedTabs<WeeklyTopMode>
+            active={topMode}
+            onChange={setTopMode}
+            tabs={[
+              {
+                id: "live",
+                label: "周报汇总",
+              },
+              {
+                id: "archive",
+                label: "AI 文档库",
+                badge: savedReports.length,
+              },
+            ]}
+          />
 
-          {preset === "custom" && (
-            <>
-              <input
-                type="date"
-                className="input"
-                value={customSince}
-                onChange={(e) => setCustomSince(e.target.value)}
-              />
-              <span>~</span>
-              <input
-                type="date"
-                className="input"
-                value={customUntil}
-                onChange={(e) => setCustomUntil(e.target.value)}
-              />
-            </>
-          )}
-
-          <select
-            className="select"
-            value={source}
-            onChange={(e) => setSource(e.target.value)}
-          >
-            <option value="all">全部数据源（六原生 + T3 编排流）</option>
-            <option value="claude">Claude Code</option>
-            <option value="codex">Codex</option>
-            <option value="opencode">OpenCode</option>
-            <option value="omp">Oh My Pi</option>
-            <option value="pi">Pi</option>
-            <option value="antigravity">Antigravity</option>
-            <option value="t3">T3 Code</option>
-          </select>
-
-          {preset !== "last_30_days" && preset !== "custom" && (
-            <label
+          {topMode === "live" ? (
+            <div
               style={{
-                display: "inline-flex",
+                display: "flex",
+                gap: 8,
                 alignItems: "center",
-                gap: 5,
-                fontSize: 12.5,
-                cursor: "pointer",
+                flexWrap: "wrap",
+              }}
+            >
+              {(dedupeCost > 0 || dedupeTokens > 0) && (
+                <Badge
+                  tone="orch"
+                  title="双平面强关联去重\n已扣除 T3 编排流与本地原生执行会话的重叠开销，杜绝双计"
+                >
+                  已去重 -${dedupeCost.toFixed(2)} {fmtTok(dedupeTokens)}
+                  {dedupeNetLoc ? ` / ${dedupeNetLoc} 行` : ""}
+                </Badge>
+              )}
+              {activeMd && (
+                <>
+                  <CopyButton text={activeMd} label="复制周报" />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      triggerBrowserDownload(
+                        `tcer-weekly-${bundle?.aggregate.since || "report"}.md`,
+                        "text/markdown; charset=utf-8",
+                        activeMd,
+                      );
+                      notifyToast("已下载周报 Markdown", "success");
+                    }}
+                  >
+                    下载 Markdown
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!bundle || bundle.aggregate.total_sessions === 0}
+                onClick={() => setConfirmOpen(true)}
+                title="AI 归纳润色周报\n外发前需经明文载荷确认框审批，生成结果自动存入文档库"
+                style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+              >
+                <Sparkles size={13} />
+                <span>AI 润色周报</span>
+              </button>
+            </div>
+          ) : (
+            <div
+              style={{
+                display: "flex",
+                gap: 8,
+                alignItems: "center",
+                flexWrap: "wrap",
               }}
             >
               <input
-                type="checkbox"
-                checked={workdayOnly}
-                onChange={(e) => setWorkdayOnly(e.target.checked)}
+                type="search"
+                className="input"
+                placeholder="搜索标题、日期范围或正文…"
+                style={{ width: 230 }}
+                value={archiveSearch}
+                onChange={(e) => setArchiveSearch(e.target.value)}
               />
-              仅统计工作日
-            </label>
-          )}
-
-          <button
-            type="button"
-            className="btn"
-            disabled={loading}
-            onClick={generate}
-            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
-          >
-            <RefreshCw size={13} />
-            <span>{loading ? "汇总中…" : "重新生成"}</span>
-          </button>
-        </div>
-
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-          {(dedupeCost > 0 || dedupeTokens > 0) && (
-            <Badge
-              tone="orch"
-              title="已通过跨平面强关联对账扣除 T3 编排流与本地原生执行会话的重叠开销，杜绝双计"
-            >
-              双平面已去重 -${dedupeCost.toFixed(2)} ({fmtTok(dedupeTokens)}
-              {dedupeNetLoc ? ` / ${dedupeNetLoc} 行` : ""})
-            </Badge>
-          )}
-          {activeMd && (
-            <>
-              <CopyButton text={activeMd} label="复制周报" />
+              <div className="pill-strip">
+                <button
+                  type="button"
+                  className={`pill-btn ${archiveSortBy === "created_at" ? "pill-btn-active" : ""}`}
+                  onClick={() => toggleArchiveSort("created_at")}
+                >
+                  <Clock size={12} />
+                  <span>生成时间</span>
+                  {archiveSortBy === "created_at" &&
+                    (archiveSortDir === "desc" ? (
+                      <ArrowDown size={11} />
+                    ) : (
+                      <ArrowUp size={11} />
+                    ))}
+                </button>
+                <button
+                  type="button"
+                  className={`pill-btn ${archiveSortBy === "length" ? "pill-btn-active" : ""}`}
+                  onClick={() => toggleArchiveSort("length")}
+                >
+                  <FileText size={12} />
+                  <span>字数篇幅</span>
+                  {archiveSortBy === "length" &&
+                    (archiveSortDir === "desc" ? (
+                      <ArrowDown size={11} />
+                    ) : (
+                      <ArrowUp size={11} />
+                    ))}
+                </button>
+              </div>
               <button
                 type="button"
-                className="btn"
-                onClick={() => {
-                  triggerBrowserDownload(
-                    `tcer-weekly-${bundle?.aggregate.since || "report"}.md`,
-                    "text/markdown; charset=utf-8",
-                    activeMd,
-                  );
-                  notifyToast("已下载周报 Markdown", "success");
+                className="btn btn-sm"
+                disabled={archiveLoading}
+                onClick={loadSavedReports}
+                style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+              >
+                <RefreshCw size={12} />
+                <span>刷新</span>
+              </button>
+            </div>
+          )}
+        </div>
+
+        {topMode === "live" ? (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+              paddingTop: 8,
+              borderTop: "1px solid var(--border-subtle)",
+            }}
+          >
+            <select
+              className="select"
+              value={preset}
+              onChange={(e) => {
+                setAutoFallbackNotice(null);
+                setPreset(e.target.value);
+              }}
+            >
+              <option value="this_week">本周迭代</option>
+              <option value="last_week">上周迭代</option>
+              <option value="biweekly">近两周</option>
+              <option value="last_30_days">近 30 天</option>
+              <option value="custom">自定义区间</option>
+            </select>
+
+            {preset === "custom" && (
+              <>
+                <input
+                  type="date"
+                  className="input"
+                  value={customSince}
+                  onChange={(e) => setCustomSince(e.target.value)}
+                />
+                <span>~</span>
+                <input
+                  type="date"
+                  className="input"
+                  value={customUntil}
+                  onChange={(e) => setCustomUntil(e.target.value)}
+                />
+              </>
+            )}
+
+            <select
+              className="select"
+              value={source}
+              onChange={(e) => setSource(e.target.value)}
+            >
+              <option value="all">全部数据源</option>
+              <option value="claude">Claude Code</option>
+              <option value="codex">Codex</option>
+              <option value="opencode">OpenCode</option>
+              <option value="omp">Oh My Pi</option>
+              <option value="pi">Pi</option>
+              <option value="antigravity">Antigravity</option>
+              <option value="t3">T3 Code</option>
+            </select>
+
+            {preset !== "last_30_days" && preset !== "custom" && (
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  fontSize: 12.5,
+                  cursor: "pointer",
                 }}
               >
-                下载 Markdown
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={!bundle || bundle.aggregate.total_sessions === 0}
-            onClick={() => setConfirmOpen(true)}
-            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
-          >
-            <Sparkles size={13} />
-            <span>智能归纳润色（需确认外发）</span>
-          </button>
-        </div>
+                <input
+                  type="checkbox"
+                  checked={workdayOnly}
+                  onChange={(e) => setWorkdayOnly(e.target.checked)}
+                />
+                仅统计工作日
+              </label>
+            )}
+
+            <button
+              type="button"
+              className="btn"
+              disabled={loading}
+              onClick={generate}
+              style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+            >
+              <RefreshCw size={13} />
+              <span>{loading ? "汇总中…" : "重新生成"}</span>
+            </button>
+          </div>
+        ) : (
+          savedReports.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+                paddingTop: 8,
+                borderTop: "1px solid var(--border-subtle)",
+              }}
+            >
+              <div className="pill-strip">
+                <button
+                  type="button"
+                  className={`pill-btn ${archiveKindFilter === "all" ? "pill-btn-active" : ""}`}
+                  onClick={() => setArchiveKindFilter("all")}
+                >
+                  <span>全部文档</span>
+                  <span className="pill-count tcer-num">
+                    {savedReports.length}
+                  </span>
+                </button>
+                {archiveKindOptions.map(([k, cnt]) => (
+                  <button
+                    key={`wk-rk-${k}`}
+                    type="button"
+                    className={`pill-btn ${archiveKindFilter === k ? "pill-btn-active" : ""}`}
+                    onClick={() => setArchiveKindFilter(k)}
+                  >
+                    <span>{savedReportKindLabel(k)}</span>
+                    <span className="pill-count tcer-num">{cnt}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )
+        )}
       </div>
+
+      {topMode === "archive" ? (
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: "minmax(340px, 0.92fr) minmax(420px, 1.48fr)",
+            gap: 14,
+            minHeight: 560,
+          }}
+        >
+          <div
+            className="data-table-wrap"
+            style={{ maxHeight: "76vh", overflowY: "auto" }}
+          >
+            {filteredSavedReports.length === 0 ? (
+              <div style={{ padding: 24 }}>
+                <EmptyState
+                  title="暂无匹配的已存文档"
+                  description="AI 润色周报、收敛分析、术语检测与交叉复核的结果会自动归档保存在本地。"
+                />
+              </div>
+            ) : (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>标题与统计范围</th>
+                    <th style={{ whiteSpace: "nowrap" }}>类型</th>
+                    <th className="num" style={{ whiteSpace: "nowrap" }}>
+                      生成时间
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredSavedReports.map((rep) => {
+                    const isSel = activeSavedReport?.id === rep.id;
+                    return (
+                      <tr
+                        key={rep.id}
+                        style={{
+                          cursor: "pointer",
+                          background: isSel ? "var(--bg-active)" : undefined,
+                        }}
+                        onClick={() => setSelectedReportId(rep.id)}
+                      >
+                        <td style={{ maxWidth: 260 }}>
+                          <div
+                            style={{
+                              fontWeight: 600,
+                              color: isSel
+                                ? "var(--fg-white)"
+                                : "var(--fg-primary)",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {rep.title}
+                          </div>
+                          {(rep.scope || rep.cost_display) && (
+                            <div
+                              className="tcer-num"
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--fg-muted)",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                                marginTop: 2,
+                              }}
+                            >
+                              {[rep.scope, rep.cost_display]
+                                .filter(Boolean)
+                                .join("  ")}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ whiteSpace: "nowrap" }}>
+                          <Badge tone={savedReportKindTone(rep.kind)}>
+                            {savedReportKindLabel(rep.kind)}
+                          </Badge>
+                        </td>
+                        <td
+                          className="num tcer-num"
+                          style={{
+                            whiteSpace: "nowrap",
+                            fontSize: 12,
+                            color: "var(--fg-secondary)",
+                          }}
+                        >
+                          {fmtSavedReportTime(rep.created_at)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          <div className="card" style={{ maxHeight: "76vh", overflowY: "auto" }}>
+            {!activeSavedReport ? (
+              <EmptyState title="点击左侧条目即可预览全文" />
+            ) : (
+              <div>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    marginBottom: 14,
+                    paddingBottom: 12,
+                    borderBottom: "1px solid var(--border-subtle)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span
+                        style={{
+                          fontWeight: 650,
+                          fontSize: 15,
+                          color: "var(--fg-white)",
+                        }}
+                      >
+                        {activeSavedReport.title}
+                      </span>
+                      <Badge tone={savedReportKindTone(activeSavedReport.kind)}>
+                        {savedReportKindLabel(activeSavedReport.kind)}
+                      </Badge>
+                    </div>
+                    <div
+                      className="tcer-num"
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 12,
+                        flexWrap: "wrap",
+                        fontSize: 12,
+                        color: "var(--fg-muted)",
+                        marginTop: 5,
+                      }}
+                    >
+                      <span>{fmtSavedReportTime(activeSavedReport.created_at)}</span>
+                      {activeSavedReport.scope && (
+                        <span>{activeSavedReport.scope}</span>
+                      )}
+                      {activeSavedReport.cost_display && (
+                        <span>{activeSavedReport.cost_display}</span>
+                      )}
+                      {activeSavedReport.model && (
+                        <span>{shortenModelId(activeSavedReport.model)}</span>
+                      )}
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 6,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <CopyButton text={activeSavedReport.text} label="复制全文" />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        const safeName = activeSavedReport.title.replace(
+                          /[\\/:*?"<>|]/g,
+                          "_",
+                        );
+                        triggerBrowserDownload(
+                          `${safeName}.md`,
+                          "text/markdown;charset=utf-8",
+                          activeSavedReport.text,
+                        );
+                      }}
+                    >
+                      导出 Markdown
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="删除记录\n从本地文档库永久移除该条目"
+                      onClick={() =>
+                        void handleDeleteSavedReport(activeSavedReport)
+                      }
+                      style={{ color: "#fca5a5" }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                </div>
+                <MarkdownBlock text={activeSavedReport.text} />
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
 
       {autoFallbackNotice && (
         <div
@@ -3161,7 +3682,6 @@ export function WeeklyView({
                         display: "flex",
                         flexDirection: "column",
                         gap: 10,
-                        borderLeft: "3px solid var(--accent-native)",
                       }}
                     >
                       <div
@@ -3421,9 +3941,23 @@ export function WeeklyView({
                     }}
                     onClick={() => setShowSessionDetails((v) => !v)}
                   >
-                    <span style={{ fontWeight: 650, fontSize: 13 }}>
-                      {showSessionDetails ? "▾ " : "▸ "}会话逐条原始回顾明细（
-                      {bundle.session_details.length} 条）
+                    <span
+                      style={{
+                        fontWeight: 650,
+                        fontSize: 13,
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      {showSessionDetails ? (
+                        <ChevronDown size={13} />
+                      ) : (
+                        <ChevronRight size={13} />
+                      )}
+                      <span>
+                        会话逐条原始回顾明细，共 {bundle.session_details.length} 条
+                      </span>
                     </span>
                     <span style={{ fontSize: 11.5, color: "var(--fg-muted)" }}>
                       {showSessionDetails ? "点击收起" : "点击展开"}
@@ -3442,6 +3976,8 @@ export function WeeklyView({
           )}
         </>
       )}
+        </>
+      )}
 
       <OutboundConfirmModal
         open={confirmOpen}
@@ -3452,6 +3988,7 @@ export function WeeklyView({
           setPolishedMd(res.markdown);
           setShowRawMd(false);
           setContentMode("markdown");
+          loadSavedReports();
         }}
       />
     </div>
@@ -3989,87 +4526,193 @@ export function ExportModal({
   );
 }
 
+function extractUpdateBullets(renderedNotes: string, maxItems = 6): string[] {
+  return (renderedNotes || "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*[-*+•]\s+/, "").trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"))
+    .slice(0, maxItems);
+}
+
 export function UpdateModal({
   open,
+  cachedInfo,
+  onChecked,
   onClose,
 }: {
   open: boolean;
+  cachedInfo?: UpdateCheckDto | null;
+  onChecked?: (info: UpdateCheckDto) => void;
   onClose: () => void;
 }) {
-  const [info, setInfo] = useState<UpdateCheckDto | null>(null);
+  const [info, setInfo] = useState<UpdateCheckDto | null>(cachedInfo ?? null);
   const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!open) return;
+  const runCheck = () => {
     setChecking(true);
     setMsg(null);
     desktopApi
       .checkUpdate()
-      .then((res) => setInfo(res))
+      .then((res) => {
+        setInfo(res);
+        onChecked?.(res);
+      })
       .catch((err) => setMsg(String(err)))
       .finally(() => setChecking(false));
-  }, [open]);
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    setMsg(null);
+    if (cachedInfo) {
+      setInfo(cachedInfo);
+      return;
+    }
+    runCheck();
+  }, [open, cachedInfo]);
+
+  const notesBullets = useMemo(
+    () => extractUpdateBullets(info?.rendered_notes || "", 8),
+    [info?.rendered_notes],
+  );
+
+  const modalTitle = checking
+    ? "检查应用更新"
+    : info?.has_update
+      ? `安装更新 ${info.release?.tag ?? ""} 并重启 TCER？`
+      : info
+        ? "当前已是最新版本"
+        : "检查应用更新";
+
+  const footer = checking ? (
+    <button type="button" className="btn" onClick={onClose}>
+      取消
+    </button>
+  ) : info?.has_update ? (
+    <>
+      <button type="button" className="btn" onClick={onClose} disabled={applying}>
+        取消
+      </button>
+      {info.platform_asset_name ? (
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={applying}
+          onClick={async () => {
+            setApplying(true);
+            setMsg(null);
+            try {
+              const res = await desktopApi.applyUpdate();
+              setMsg(res);
+            } catch (err) {
+              setMsg(String(err));
+            } finally {
+              setApplying(false);
+            }
+          }}
+        >
+          {applying ? "正在下载更新…" : "确认"}
+        </button>
+      ) : (
+        <button type="button" className="btn btn-primary" onClick={onClose}>
+          知道了
+        </button>
+      )}
+    </>
+  ) : (
+    <>
+      <button type="button" className="btn" onClick={runCheck} disabled={checking}>
+        重新检查
+      </button>
+      <button type="button" className="btn btn-primary" onClick={onClose}>
+        关闭
+      </button>
+    </>
+  );
 
   return (
-    <Modal open={open} title="检查版本更新（发布中心）" onClose={onClose}>
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <Modal open={open} title={modalTitle} onClose={onClose} footer={footer}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         {checking ? (
-          <div>正在查询最新稳定版发布记录…</div>
-        ) : info ? (
+          <div style={{ fontSize: 13, color: "var(--fg-secondary)", padding: "8px 0" }}>
+            正在联网查询最新稳定版发布记录…
+          </div>
+        ) : info?.has_update ? (
           <>
-            <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
-              <span>
-                当前版本：
-                <strong className="tcer-mono">{info.current_version}</strong>
-              </span>
-              {info.release && (
-                <span>
-                  远端最新：
-                  <strong className="tcer-mono">{info.release.tag}</strong>
-                </span>
-              )}
+            <div style={{ fontSize: 13, color: "var(--fg-secondary)", lineHeight: 1.5 }}>
+              正在运行的分析任务会被中断。请确认已准备好再继续。
             </div>
-            {info.has_update ? (
-              <div className="card">
-                <div style={{ fontWeight: 600, marginBottom: 6 }}>
-                  发现新版本 {info.release?.tag}
+            <div
+              style={{
+                borderTop: "1px solid var(--border-subtle)",
+                paddingTop: 14,
+                display: "flex",
+                flexDirection: "column",
+                gap: 10,
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--fg-white)" }}>
+                  更新已可安装
                 </div>
-                <div style={{ whiteSpace: "pre-wrap", fontSize: 12.5 }}>
+                <div
+                  className="tcer-num"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 12,
+                    flexWrap: "wrap",
+                    marginTop: 4,
+                    fontSize: 12,
+                    color: "var(--fg-muted)",
+                  }}
+                >
+                  <span>目标版本 {info.release?.tag}</span>
+                  <span>当前版本 v{info.current_version}</span>
+                  {info.platform_asset_name && <span>{info.platform_asset_name}</span>}
+                </div>
+              </div>
+
+              {notesBullets.length > 0 ? (
+                <ul className="t3-update-hover-notes" style={{ marginTop: 2 }}>
+                  {notesBullets.map((line, i) => (
+                    <li key={i}>{line}</li>
+                  ))}
+                </ul>
+              ) : info.rendered_notes ? (
+                <div style={{ whiteSpace: "pre-wrap", fontSize: 12.5, color: "var(--fg-secondary)", lineHeight: 1.55 }}>
                   {info.rendered_notes}
                 </div>
-                {info.platform_asset_name && (
-                  <div style={{ marginTop: 12 }}>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={applying}
-                      onClick={async () => {
-                        setApplying(true);
-                        try {
-                          const res = await desktopApi.applyUpdate();
-                          setMsg(res);
-                        } catch (err) {
-                          setMsg(String(err));
-                        } finally {
-                          setApplying(false);
-                        }
-                      }}
-                    >
-                      {applying
-                        ? "正在下载更新包…"
-                        : `直接更新 (${info.platform_asset_name})`}
-                    </button>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="card">当前已是最新版本（或远端暂无更新发布）。</div>
-            )}
+              ) : null}
+            </div>
           </>
+        ) : info ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "4px 0" }}>
+            <div style={{ fontSize: 13, color: "var(--fg-secondary)", lineHeight: 1.55 }}>
+              本地版本 <strong className="tcer-mono" style={{ color: "var(--fg-white)" }}>v{info.current_version}</strong> 已是最新稳定版本，无需更新。
+            </div>
+            {info.release?.tag && (
+              <div className="tcer-num" style={{ fontSize: 12, color: "var(--fg-muted)" }}>
+                远端最新版本 {info.release.tag}
+              </div>
+            )}
+          </div>
         ) : null}
-        {msg && <div className="card">{msg}</div>}
+
+        {msg && (
+          <div
+            className="card"
+            style={{
+              fontSize: 12.5,
+              color: "var(--fg-primary)",
+              padding: "10px 12px",
+            }}
+          >
+            {msg}
+          </div>
+        )}
       </div>
     </Modal>
   );

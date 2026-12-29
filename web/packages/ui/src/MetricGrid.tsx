@@ -2,6 +2,8 @@ import React, { useMemo, useState } from "react";
 import {
   ArrowRight,
   Award,
+  ChevronDown,
+  ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   HelpCircle,
@@ -439,12 +441,15 @@ export function MetricGrid({
                   <span
                     style={{
                       color: "var(--fg-muted)",
-                      fontSize: 11.5,
-                      width: 11,
-                      display: "inline-block",
+                      display: "inline-flex",
+                      alignItems: "center",
                     }}
                   >
-                    {isCollapsed ? "▸" : "▾"}
+                    {isCollapsed ? (
+                      <ChevronRight size={13} />
+                    ) : (
+                      <ChevronDown size={13} />
+                    )}
                   </span>
                   <span style={{ fontWeight: 600, fontSize: 12.5, color: "var(--fg-primary)" }}>
                     {cleanMiddleDots(g.name)}
@@ -492,8 +497,15 @@ export function MetricGrid({
                 }
               }}
             >
-              <span className="forensic-ledger-chevron">
-                {isLedgerExpanded ? "▾" : "▸"}
+              <span
+                className="forensic-ledger-chevron"
+                style={{ display: "inline-flex", alignItems: "center" }}
+              >
+                {isLedgerExpanded ? (
+                  <ChevronDown size={13} />
+                ) : (
+                  <ChevronRight size={13} />
+                )}
               </span>
               <span className="forensic-ledger-title">
                 底层 {ledgerCounts.total} 项完整计量字典
@@ -1049,7 +1061,7 @@ function ModelEfficiencyFrontierChart({
           />
 
           <text x={padL + 7} y={padT + 14} fill="#6ee7b7" fontSize={9.5} opacity={0.88}>
-            ↖ 高效低耗区
+            高效低耗区
           </text>
           <text
             x={padL + plotW - 7}
@@ -1059,7 +1071,7 @@ function ModelEfficiencyFrontierChart({
             fontSize={9}
             opacity={0.55}
           >
-            重度旗舰区 ↘
+            重度旗舰区
           </text>
 
           {[0, 0.5, 1].map((f) => {
@@ -1917,8 +1929,14 @@ export function ConceptNotesPanel({ notes }: { notes: ConceptNote[] }) {
         onClick={() => setOpen((v) => !v)}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <span style={{ color: "var(--fg-muted)", fontSize: 12 }}>
-            {open ? "▾" : "▸"}
+          <span
+            style={{
+              color: "var(--fg-muted)",
+              display: "inline-flex",
+              alignItems: "center",
+            }}
+          >
+            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           </span>
           <span style={{ fontWeight: 600, fontSize: 13 }}>
             统计口径词典 ({notes.length})
