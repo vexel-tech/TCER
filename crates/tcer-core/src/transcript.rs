@@ -2399,8 +2399,11 @@ static TRANSCRIPT_LRU: Lazy<Mutex<VecDeque<(TranscriptCacheKey, Arc<Transcript>)
     Lazy::new(|| Mutex::new(VecDeque::new()));
 
 pub fn clear_cache() {
-    let mut guard = TRANSCRIPT_LRU.lock().unwrap_or_else(|e| e.into_inner());
-    guard.clear();
+    let old = {
+        let mut guard = TRANSCRIPT_LRU.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    drop(old);
 }
 
 fn cache_key(source: &str, path: &Path, session_id: Option<&str>) -> TranscriptCacheKey {

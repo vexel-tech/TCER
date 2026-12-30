@@ -344,3 +344,62 @@ fn claude_local_commands_survive_midnight_without_inventing_prompts_or_usage() {
     fs::remove_dir(root.join("projects")).unwrap();
     fs::remove_dir(root).unwrap();
 }
+
+#[test]
+fn batched_project_status_matches_independent_readers_after_changes() {
+    use tcer_core::{models::ProjectRef, paths, readers::opencode};
+    let root = std::env::temp_dir().join(format!("tcer-status-{}", std::process::id()));
+    let dir = root.join("projects").join("demo");
+    let agent_dir = dir.join("main").join("subagents");
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::write(dir.join("main.jsonl"), "{}").unwrap();
+    fs::write(dir.join("journal.jsonl"), "{}").unwrap();
+    fs::write(agent_dir.join("agent.jsonl"), "{}").unwrap();
+
+    let path = root.join("test.sqlite");
+    let con = Connection::open(&path).unwrap();
+    con.execute_batch(r#"
+        CREATE TABLE orchestration_v2_projection_threads(project_id, thread_id, created_at, updated_at, deleted_at, payload_json);
+        CREATE TABLE orchestration_v2_projection_subagents(child_thread_id);
+        INSERT INTO orchestration_v2_projection_subagents VALUES ('child');
+        INSERT INTO orchestration_v2_projection_threads VALUES
+            ('p','main',1,'2026-05-05T12:00:00Z',NULL,'{}'),
+            ('p','child',2,'2026-05-06T12:00:00Z',NULL,'{}'),
+            ('p','import:1',3,'2026-05-07T12:00:00Z',NULL,'{}'),
+            ('p','native',4,'2026-05-08T12:00:00Z',NULL,'{"lineage":{"relationshipToParent":"subagent"}}'),
+            ('p','deleted',5,'2026-05-09T12:00:00Z',1,'{}');
+        CREATE TABLE session(id, project_id, parent_id, directory, time_created);
+        INSERT INTO session VALUES ('a','w',NULL,'/alpha',1760000000000),
+            ('b','w','a','/alpha',1760000001000), ('c','w','orphan','/beta',1760000002000);
+    "#).unwrap();
+    let db_ref = |source: &str, key: String| ProjectRef {
+        source: source.into(), key, display_name: "demo".into(), path: Some(path.clone()),
+        cwd: None, session_paths: vec![], config_root: None,
+    };
+    let refs = vec![
+        ProjectRef {
+            path: Some(dir.clone()), config_root: Some(root.clone()),
+            ..db_ref("claude", "demo".into())
+        },
+        db_ref("t3", "t3::p".into()),
+        db_ref("t3", "t3::empty".into()),
+        db_ref("opencode", opencode::make_project_key("test.sqlite", "w", Some("/alpha"))),
+        db_ref("opencode", opencode::make_project_key("test.sqlite", "w", Some("/beta"))),
+    ];
+    let check = |counts: [usize; 5]| {
+        let statuses = paths::scan_project_summaries(&refs);
+        assert_eq!(statuses.len(), refs.len());
+        for ((r, status), count) in refs.iter().zip(statuses).zip(counts) {
+            assert_eq!(status.has_sessions, paths::project_has_sessions(r), "{}", r.key);
+            assert_eq!(status.latest_activity_ms, paths::project_latest_activity_ms(r), "{}", r.key);
+            assert_eq!(status.approx_sessions, count, "{}", r.key);
+        }
+    };
+    check([1, 1, 0, 1, 1]);
+    fs::write(dir.join("next.jsonl"), "{}").unwrap();
+    con.execute_batch("DELETE FROM orchestration_v2_projection_subagents;
+        INSERT INTO session VALUES ('d','w',NULL,'/alpha',1760000003000);").unwrap();
+    check([2, 2, 0, 2, 1]);
+    drop(con);
+    fs::remove_dir_all(root).unwrap();
+}

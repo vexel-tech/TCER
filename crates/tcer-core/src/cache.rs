@@ -71,11 +71,6 @@ impl MemCache {
         self.order.push_back(key.clone());
         self.map.insert(key, val);
     }
-
-    fn clear(&mut self) {
-        self.map.clear();
-        self.order.clear();
-    }
 }
 
 static MEM_CACHE: Lazy<Mutex<MemCache>> = Lazy::new(|| Mutex::new(MemCache::new()));
@@ -104,11 +99,16 @@ pub fn is_disk_enabled() -> bool {
     DISK_ENABLED.load(Ordering::Relaxed)
 }
 
+/// Release decoded file results without invalidating directory indexes
+/// (notably the child paths used by live monitoring) or touching disk.
+pub fn release_memory() {
+    let old = MEM_CACHE.lock().ok().map(|mut guard| std::mem::replace(&mut *guard, MemCache::new()));
+    drop(old);
+}
+
 /// Drop all in-memory cached scan results and static directory/SQLite indexes.
 pub fn clear() {
-    if let Ok(mut guard) = MEM_CACHE.lock() {
-        guard.clear();
-    }
+    release_memory();
     crate::paths::reset_claude_roots_cache();
     crate::paths::reset_peek_cwd_cache();
     crate::readers::antigravity::reset_summaries_cache();

@@ -465,6 +465,39 @@ pub fn resolve_project(project: &str) -> Option<ProjectRef> {
     }
 }
 
+/// Compute all sidebar counts and timestamps with one read-only statement.
+/// Use the same root selection, project identity and timestamp parser as the
+/// individual readers, including orphaned sessions and global projects.
+pub(crate) fn project_statuses(db: &Path) -> Option<HashMap<String, crate::paths::ProjectStatus>> {
+    let con = connect_ro(db).ok()?;
+    let sql = if has_table(&con, "project") {
+        "SELECT s.project_id, s.directory, p.worktree, s.time_created, s.id \
+         FROM session s LEFT JOIN project p ON p.id = s.project_id \
+         WHERE (s.parent_id IS NULL OR s.parent_id NOT IN (SELECT id FROM session))"
+    } else {
+        "SELECT COALESCE(project_id, directory, '__opencode_no_project__'), directory, NULL, time_created, id \
+         FROM session WHERE (parent_id IS NULL OR parent_id NOT IN (SELECT id FROM session))"
+    };
+    let mut stmt = con.prepare(sql).ok()?;
+    let mut rows = stmt.query([]).ok()?;
+    let mut result = HashMap::<String, crate::paths::ProjectStatus>::new();
+    let name = db.file_name()?.to_str()?;
+    while let Some(row) = rows.next().ok()? {
+        let pid: Option<String> = row.get(0).ok();
+        let dir: Option<String> = row.get(1).ok();
+        let tree: Option<String> = row.get(2).ok();
+        let (project, cwd) = row_project_identity(pid.as_deref(), dir.as_deref(), tree.as_deref());
+        let key = make_project_key(name, &project, cwd.as_deref());
+        let status = result.entry(key).or_default();
+        row.get::<_, String>(4).ok()?;
+        status.has_sessions = true;
+        status.approx_sessions += 1;
+        let ts = cell_to_json(row.get_ref(3).ok()?);
+        status.latest_activity_ms = status.latest_activity_ms.max(parse_timestamp_ms(Some(&ts)));
+    }
+    Some(result)
+}
+
 pub fn sessions_for_ref(r: &ProjectRef) -> Vec<String> {
     let Some(db_path) = r.path.as_deref() else {
         return Vec::new();

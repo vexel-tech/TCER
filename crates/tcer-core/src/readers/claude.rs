@@ -32,7 +32,9 @@ fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
         };
         for entry in rd.flatten() {
             let p = entry.path();
-            if p.is_dir() {
+            if entry.file_type().map_or_else(|_| p.is_dir(), |t| {
+                t.is_dir() || (t.is_symlink() && p.is_dir())
+            }) {
                 stack.push(p);
             } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
                 let safe_stem = p
@@ -58,7 +60,7 @@ pub fn discover_jsonl(project_hash: Option<&str>, roots: Option<&[PathBuf]>) -> 
         }
     };
 
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs = Vec::new();
     for root in scan_roots {
         let projs = root.join("projects");
         if !projs.is_dir() {
@@ -75,26 +77,28 @@ pub fn discover_jsonl(project_hash: Option<&str>, roots: Option<&[PathBuf]>) -> 
                 if let Ok(rd) = fs::read_dir(&projs) {
                     for entry in rd.flatten() {
                         let d = entry.path();
-                        if d.is_dir() {
-                            let d_name = d
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            if project_hash_key(&d_name) == want && !targets.contains(&d) {
-                                targets.push(d);
-                            }
+                        let d_name = entry.file_name();
+                        if project_hash_key(&d_name.to_string_lossy()) == want
+                            && !targets.contains(&d) && d.is_dir()
+                        {
+                            targets.push(d);
                         }
                     }
                 }
             }
-            for base in targets {
-                collect_jsonl_files(&base, &mut files);
-            }
+            dirs.extend(targets);
         } else {
-            collect_jsonl_files(&projs, &mut files);
+            dirs.push(projs);
         }
     }
+    discover_in_dirs(&dirs)
+}
 
+pub(crate) fn discover_in_dirs(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for dir in dirs {
+        collect_jsonl_files(dir, &mut files);
+    }
     files.sort();
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();

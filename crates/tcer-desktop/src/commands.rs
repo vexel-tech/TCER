@@ -63,36 +63,40 @@ use tcer_core::upload_client;
 use tcer_core::weekly::{self, WeeklyAggregate};
 
 pub const WORKSPACE_CACHE_CAPACITY: usize = 32;
+const IDLE_WORKSPACE_CAPACITY: usize = 12;
 
 #[derive(Default)]
 pub struct WorkspaceLruCache {
     next_seq: u64,
-    entries: HashMap<String, (u64, ProjectAnalysis)>,
+    entries: HashMap<String, (u64, Arc<ProjectAnalysis>)>,
 }
 
 impl WorkspaceLruCache {
-    pub fn insert(&mut self, key: String, analysis: ProjectAnalysis) {
+    pub fn insert(&mut self, key: String, analysis: Arc<ProjectAnalysis>) {
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
         if let Some(slot) = self.entries.get_mut(&key) {
             *slot = (seq, analysis);
             return;
         }
-        while self.entries.len() >= WORKSPACE_CACHE_CAPACITY {
-            let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (s, _))| *s)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.entries.remove(&oldest_key);
-        }
+        self.trim_to(WORKSPACE_CACHE_CAPACITY - 1);
         self.entries.insert(key, (seq, analysis));
     }
 
-    pub fn get_and_touch(&mut self, key: &str) -> Option<ProjectAnalysis> {
+    fn trim_to(&mut self, capacity: usize) -> Vec<Arc<ProjectAnalysis>> {
+        let mut retired = Vec::new();
+        while self.entries.len() > capacity {
+            let Some(oldest_key) = self.entries.iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(key, _)| key.clone()) else { break };
+            if let Some((_, analysis)) = self.entries.remove(&oldest_key) {
+                retired.push(analysis);
+            }
+        }
+        retired
+    }
+
+    pub fn get_and_touch(&mut self, key: &str) -> Option<Arc<ProjectAnalysis>> {
         let slot = self.entries.get_mut(key)?;
         self.next_seq = self.next_seq.wrapping_add(1);
         slot.0 = self.next_seq;
@@ -113,7 +117,7 @@ impl WorkspaceLruCache {
 pub struct DesktopState {
     pub analysis_cancel: Mutex<Arc<AtomicBool>>,
     pub transcript_cancel: Mutex<Arc<AtomicBool>>,
-    pub last_analysis: Mutex<Option<ProjectAnalysis>>,
+    pub last_analysis: Mutex<Option<Arc<ProjectAnalysis>>>,
     pub workspace_cache: Mutex<WorkspaceLruCache>,
     pub loaded_transcript: Mutex<Option<Arc<Transcript>>>,
     pub cached_release: Mutex<Option<ReleaseInfo>>,
@@ -2065,22 +2069,23 @@ fn build_dialogue_lines_for_report(report: &SessionReport) -> Vec<String> {
     lines
 }
 
+fn active_snapshot(state: &DesktopState) -> Option<Arc<ProjectAnalysis>> {
+    state.last_analysis.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn snapshot_name(analysis: &ProjectAnalysis) -> &str {
+    analysis.project_ref.as_ref()
+        .map(|r| r.display_name.as_str())
+        .unwrap_or(&analysis.project_hash)
+}
+
 fn resolve_active_report(
     state: &DesktopState,
     session_index: Option<usize>,
 ) -> Result<(SessionReport, String), String> {
-    let guard = state
-        .last_analysis
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let analysis = guard
-        .as_ref()
+    let analysis = active_snapshot(state)
         .ok_or_else(|| "当前尚未加载项目分析数据，请先在左侧选择项目".to_string())?;
-    let project_name = analysis
-        .project_ref
-        .as_ref()
-        .map(|r| r.display_name.clone())
-        .unwrap_or_else(|| analysis.project_hash.clone());
+    let project_name = snapshot_name(&analysis).to_owned();
     match session_index {
         Some(idx) => {
             let rep = analysis
@@ -2384,17 +2389,11 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
         }
     }
 
-    let (empty_set, latest_map) = paths::scan_projects_status(&refs);
+    let statuses = paths::scan_project_summaries(&refs);
     let mut entries: Vec<ProjectEntryDto> = refs
         .into_iter()
-        .enumerate()
-        .map(|(idx, r)| {
-            let has_sessions = !empty_set.contains(&idx);
-            let approx_sessions = if has_sessions {
-                approx_project_session_count(&r)
-            } else {
-                0
-            };
+        .zip(statuses)
+        .map(|(r, status)| {
             let plane = source_plane(&r.source);
             let lbl = source_display_label(&r.source).to_string();
             let icon_key = project_icon_key(&r);
@@ -2410,14 +2409,14 @@ pub fn list_projects_inner(source: &str) -> Vec<ProjectEntryDto> {
                 });
             ProjectEntryDto {
                 project_ref: r,
-                has_sessions,
-                latest_activity_ms: latest_map.get(&idx).copied().flatten(),
+                has_sessions: status.has_sessions,
+                latest_activity_ms: status.latest_activity_ms,
                 plane,
                 source_label: lbl,
                 icon_key,
                 workspace_key,
                 workspace_display,
-                approx_sessions,
+                approx_sessions: status.approx_sessions,
             }
         })
         .collect();
@@ -2511,7 +2510,7 @@ fn workspace_cache_key(
     )
 }
 
-fn store_workspace_cache(state: &DesktopState, key: String, analysis: ProjectAnalysis) {
+fn store_workspace_cache(state: &DesktopState, key: String, analysis: Arc<ProjectAnalysis>) {
     let mut cache = state
         .workspace_cache
         .lock()
@@ -2669,14 +2668,14 @@ pub fn analyze_project_inner(
     let (dto, analysis) =
         compute_project_analysis(project_ref, since_clean, until_clean, Some(&cancel_flag))?;
 
-    publish_analysis(state, &cancel_flag, analysis.clone())?;
-    store_workspace_cache(state, cache_key, analysis);
+    publish_analysis(state, &cancel_flag, cache_key, analysis)?;
     Ok(dto)
 }
 
 fn publish_analysis(
     state: &DesktopState,
     request: &Arc<AtomicBool>,
+    cache_key: String,
     analysis: ProjectAnalysis,
 ) -> Result<(), String> {
     // Check the request and replace export state atomically with respect to
@@ -2685,6 +2684,10 @@ fn publish_analysis(
     if !Arc::ptr_eq(&current, request) || request.load(Ordering::Relaxed) {
         return Err("cancelled".to_string());
     }
+    // Keep the active report and LRU on the same immutable snapshot. A cache
+    // activation only clones this handle, even for very long sessions.
+    let analysis = Arc::new(analysis);
+    store_workspace_cache(state, cache_key, Arc::clone(&analysis));
     let old = state.last_analysis.lock().unwrap_or_else(|e| e.into_inner()).replace(analysis);
     drop(current);
     drop(old);
@@ -3038,8 +3041,7 @@ pub fn analyze_workspace_inner(
     let (dto, analysis) =
         compute_workspace_analysis(project_refs, since_clean, until_clean, Some(&cancel_flag))?;
 
-    publish_analysis(state, &cancel_flag, analysis.clone())?;
-    store_workspace_cache(state, cache_key, analysis);
+    publish_analysis(state, &cancel_flag, cache_key, analysis)?;
     Ok(dto)
 }
 
@@ -3056,7 +3058,7 @@ pub fn peek_workspace_inner(
     let cache_key = workspace_cache_key(&project_refs, since_clean, until_clean);
 
     let (dto, analysis) = compute_workspace_analysis(project_refs, since_clean, until_clean, None)?;
-    store_workspace_cache(state, cache_key, analysis);
+    store_workspace_cache(state, cache_key, Arc::new(analysis));
     Ok(dto)
 }
 
@@ -3100,6 +3102,18 @@ pub fn activate_cached_workspace_inner(
     true
 }
 
+/// Keep the reader, active export, weekly preview and the front end's hot
+/// workspaces alive. Cold indexes and replay objects are reconstructible.
+fn release_idle_caches(state: &DesktopState) {
+    let index = state.cached_global_index.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(index);
+    let retired = state.workspace_cache.lock().unwrap_or_else(|e| e.into_inner())
+        .trim_to(IDLE_WORKSPACE_CAPACITY);
+    drop(retired);
+    transcript::clear_cache();
+    tcer_core::cache::release_memory();
+}
+
 /// Zero-read-IO stat fingerprint across watched `ProjectRef`s (`mtime` + `len` metadata only).
 pub fn poll_live_telemetry_inner(watched_refs: &[ProjectRef]) -> LiveTelemetryTickDto {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -3115,11 +3129,11 @@ pub fn poll_live_telemetry_inner(watched_refs: &[ProjectRef]) -> LiveTelemetryTi
     let mut latest_mtime_ms: Option<i64> = None;
     let mut visited: HashSet<PathBuf> = HashSet::new();
 
-    let mut inspect_file = |p: &Path| {
+    let mut inspect_file = |p: &Path, known: Option<fs::Metadata>| {
         if !visited.insert(p.to_path_buf()) {
             return;
         }
-        if let Ok(meta) = fs::metadata(p) {
+        if let Some(meta) = known.or_else(|| fs::metadata(p).ok()) {
             let len = meta.len();
             let mtime_ms = meta
                 .modified()
@@ -3139,58 +3153,61 @@ pub fn poll_live_telemetry_inner(watched_refs: &[ProjectRef]) -> LiveTelemetryTi
 
     for r in watched_refs {
         for sp in &r.session_paths {
-            inspect_file(sp);
+            inspect_file(sp, None);
             if r.source == "antigravity" {
                 let mut wal = sp.as_os_str().to_owned();
                 wal.push("-wal");
-                inspect_file(Path::new(&wal));
+                inspect_file(Path::new(&wal), None);
             }
         }
         // For these sources ProjectRef.path is the working directory, not a log directory.
         if r.source == "codex" {
             for child in tcer_core::readers::codex::known_children(&r.session_paths) {
-                inspect_file(&child);
+                inspect_file(&child, None);
             }
             continue;
         }
         if matches!(r.source.as_str(), "omp" | "pi") {
             for child in r.session_paths.iter().flat_map(|p| tcer_core::readers::omp::subagent_files(p)) {
-                inspect_file(&child);
+                inspect_file(&child, None);
             }
             continue;
         }
-        if let Some(ref p) = r.path {
-            if p.is_file() {
-                inspect_file(p);
-                // SHM is a reader coordination index, not evidence of new data.
-                let s = p.to_string_lossy();
-                let wal = PathBuf::from(format!("{s}-wal"));
-                if wal.exists() {
-                    inspect_file(&wal);
+        // Antigravity shares a directory across workspaces. We have already
+        // visited this workspace's databases and WALs above.
+        if r.source == "antigravity" && !r.session_paths.is_empty() {
+            continue;
+        }
+        let Some(p) = &r.path else { continue };
+        let Ok(meta) = fs::metadata(p) else { continue };
+        let is_dir = meta.is_dir();
+        inspect_file(p, Some(meta));
+        if !is_dir {
+            let mut wal = p.as_os_str().to_owned();
+            wal.push("-wal");
+            inspect_file(Path::new(&wal), None);
+            continue;
+        }
+        // Directory entries already carry metadata on Windows. Include nested
+        // Claude subagents and avoid an arbitrary cutoff on long histories.
+        let mut dirs = vec![(p.clone(), 0)];
+        while let Some((dir, depth)) = dirs.pop() {
+            let Ok(rd) = fs::read_dir(dir) else { continue };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if entry.file_name().to_string_lossy().ends_with("-shm") {
+                    continue;
                 }
-            } else if p.is_dir() {
-                inspect_file(p);
-                if let Ok(rd) = fs::read_dir(p) {
-                    for entry in rd.flatten().take(512) {
-                        let ep = entry.path();
-                        if ep.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.ends_with("-shm")) {
-                            continue;
-                        }
-                        if ep.is_file() {
-                            inspect_file(&ep);
-                        } else if ep.is_dir() {
-                            // 1-level subagent directory mtime check (Claude/OMP subagents)
-                            inspect_file(&ep);
-                            if let Ok(sub_rd) = fs::read_dir(&ep) {
-                                for sub_e in sub_rd.flatten().take(64) {
-                                    let sp = sub_e.path();
-                                    if sp.is_file() {
-                                        inspect_file(&sp);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let Ok(meta) = entry.metadata().and_then(|m| {
+                    if m.is_symlink() { fs::metadata(&path) } else { Ok(m) }
+                }) else { continue };
+                if meta.is_file() {
+                    inspect_file(&path, Some(meta));
+                } else if meta.is_dir() && (depth == 0 ||
+                    (depth == 1 && r.source == "claude" && entry.file_name() == "subagents"))
+                {
+                    inspect_file(&path, Some(meta));
+                    dirs.push((path, depth + 1));
                 }
             }
         }
@@ -5379,42 +5396,28 @@ pub fn export_report_inner(
             html,
         )
     } else {
-        let (raw_proj, analysis_source, reports, aggregate, n_sessions, n_subagents) = {
-            let guard = state
-                .last_analysis
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let analysis = guard
-                .as_ref()
-                .ok_or_else(|| "请先选择并分析一个项目后再导出".to_string())?;
-            let raw_p = analysis
-                .project_ref
-                .as_ref()
-                .map(|r| r.display_name.clone())
-                .unwrap_or_else(|| analysis.project_hash.clone());
-            (
-                raw_p,
-                analysis.source.clone(),
-                analysis.reports.clone(),
-                analysis.aggregate.clone(),
-                analysis.n_sessions,
-                analysis.n_subagents,
-            )
-        };
-        let proj_base = Path::new(&raw_proj)
+        let snapshot = active_snapshot(state)
+            .ok_or_else(|| "请先选择并分析一个项目后再导出".to_string())?;
+        let raw_proj = snapshot_name(&snapshot);
+        let analysis_source = &snapshot.source;
+        let reports = &snapshot.reports;
+        let aggregate = &snapshot.aggregate;
+        let n_sessions = snapshot.n_sessions;
+        let n_subagents = snapshot.n_subagents;
+        let proj_base = Path::new(raw_proj)
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(&raw_proj);
+            .unwrap_or(raw_proj);
         let mut distinct_srcs: Vec<&'static str> = Vec::new();
-        for r in &reports {
+        for r in reports {
             let lbl = source_display_label(&r.meta.source);
             if !distinct_srcs.contains(&lbl) {
                 distinct_srcs.push(lbl);
             }
         }
         let proj_src_lbl: String = if distinct_srcs.len() <= 1 {
-            source_display_label(&analysis_source).to_string()
+            source_display_label(analysis_source).to_string()
         } else if distinct_srcs.len() <= 3 {
             distinct_srcs.join(" / ")
         } else {
@@ -5464,8 +5467,8 @@ pub fn export_report_inner(
                 format!("tcer-{proj_base}.html"),
                 "text/html; charset=utf-8".to_string(),
                 html_report::render_project_html(
-                    &reports,
-                    &aggregate,
+                    reports,
+                    aggregate,
                     proj_base,
                     &proj_src_lbl,
                     Some(n_sessions),
@@ -5476,17 +5479,17 @@ pub fn export_report_inner(
             (_, "csv") => (
                 format!("tcer-{proj_base}.csv"),
                 "text/csv; charset=utf-8".to_string(),
-                export::to_csv(&reports),
+                export::to_csv(reports),
             ),
             (_, "json") => (
                 format!("tcer-{proj_base}.json"),
                 "application/json; charset=utf-8".to_string(),
-                export::to_json(&reports, &aggregate, n_sessions),
+                export::to_json(reports, aggregate, n_sessions),
             ),
             (_, "md") => (
                 format!("tcer-{proj_base}.md"),
                 "text/markdown; charset=utf-8".to_string(),
-                export::to_markdown(&reports, &aggregate, n_sessions, proj_base),
+                export::to_markdown(reports, aggregate, n_sessions, proj_base),
             ),
             _ => return Err(format!("不支持的导出格式：{kind}/{format}")),
         }
@@ -6907,23 +6910,10 @@ pub fn preview_upload_payload_inner(
     semantic_consent: Option<bool>,
 ) -> Result<UploadPreviewDto, String> {
     let cfg = prefs::upload_config::stored_config();
-    let (agg, reports, n_sessions, project_name) = {
-        let guard = state.last_analysis.lock().unwrap_or_else(|e| e.into_inner());
-        let analysis = guard
-            .as_ref()
-            .ok_or_else(|| "请先选择并分析要上传的项目".to_string())?;
-        let pname = analysis
-            .project_ref
-            .as_ref()
-            .map(|r| r.display_name.clone())
-            .unwrap_or_else(|| analysis.project_hash.clone());
-        (
-            analysis.aggregate.clone(),
-            analysis.reports.clone(),
-            analysis.n_sessions,
-            pname,
-        )
-    };
+    let snapshot = active_snapshot(state)
+        .ok_or_else(|| "请先选择并分析要上传的项目".to_string())?;
+    let project_name = snapshot_name(&snapshot).to_owned();
+    let n_sessions = snapshot.n_sessions;
     let eff_tok = resolve_effective_upload_token(token, &cfg);
     let is_anon = eff_tok.is_none();
     let use_detail = detail.unwrap_or(cfg.detail);
@@ -6936,8 +6926,8 @@ pub fn preview_upload_payload_inner(
         "已登录团队成员（服务端绑定）".to_string()
     };
     let payload = upload_client::build_payload(
-        &agg,
-        &reports,
+        &snapshot.aggregate,
+        &snapshot.reports,
         n_sessions,
         &project_name,
         user_arg,
@@ -7010,29 +7000,16 @@ pub fn execute_upload_inner(
     let use_detail = detail.unwrap_or(cfg.detail);
     let use_sem = semantic_consent.unwrap_or(cfg.semantic_consent) && !is_anon;
 
-    let (agg, reports, n_sessions, project_name) = {
-        let guard = state.last_analysis.lock().unwrap_or_else(|e| e.into_inner());
-        let analysis = guard
-            .as_ref()
-            .ok_or_else(|| "当前尚未加载项目分析数据".to_string())?;
-        let pname = analysis
-            .project_ref
-            .as_ref()
-            .map(|r| r.display_name.clone())
-            .unwrap_or_else(|| analysis.project_hash.clone());
-        (
-            analysis.aggregate.clone(),
-            analysis.reports.clone(),
-            analysis.n_sessions,
-            pname,
-        )
-    };
+    let snapshot = active_snapshot(state)
+        .ok_or_else(|| "当前尚未加载项目分析数据".to_string())?;
+    let project_name = snapshot_name(&snapshot).to_owned();
+    let n_sessions = snapshot.n_sessions;
 
     let seed = upload_client::anon_seed();
     let user_arg = if is_anon { Some(seed.as_str()) } else { None };
     let payload = upload_client::build_payload(
-        &agg,
-        &reports,
+        &snapshot.aggregate,
+        &snapshot.reports,
         n_sessions,
         &project_name,
         user_arg,
@@ -7328,6 +7305,14 @@ pub fn activate_cached_workspace_cmd(
 }
 
 #[tauri::command]
+pub async fn release_idle_caches_cmd(state: State<'_, Arc<DesktopState>>) -> Result<(), String> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || release_idle_caches(&state))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn poll_live_telemetry_cmd(
     watched_refs: Vec<ProjectRef>,
 ) -> Result<LiveTelemetryTickDto, String> {
@@ -7505,6 +7490,10 @@ pub fn dispatch_web_bridge_rpc(
                 since,
                 until,
             ))
+        }
+        "release_idle_caches_cmd" => {
+            release_idle_caches(state);
+            Ok(Value::Null)
         }
         "poll_live_telemetry_cmd" => {
             let watched_refs: Vec<ProjectRef> =
@@ -8109,10 +8098,12 @@ mod tests {
             project_ref: None,
         };
         let request = state.analysis_cancel.lock().unwrap().clone();
-        publish_analysis(&state, &request, analysis.clone()).unwrap();
+        publish_analysis(&state, &request, "current".into(), analysis.clone()).unwrap();
+        let cached = state.workspace_cache.lock().unwrap().get_and_touch("current").unwrap();
+        assert!(Arc::ptr_eq(state.last_analysis.lock().unwrap().as_ref().unwrap(), &cached));
         let mut stale = analysis;
         stale.project_hash = "stale".into();
-        assert!(publish_analysis(&state, &Arc::new(AtomicBool::new(false)), stale).is_err());
+        assert!(publish_analysis(&state, &Arc::new(AtomicBool::new(false)), "current".into(), stale).is_err());
         assert_eq!(state.last_analysis.lock().unwrap().as_ref().unwrap().project_hash, "current");
         assert!(Arc::ptr_eq(state.loaded_transcript.lock().unwrap().as_ref().unwrap(), &active));
         update_transcript_view_inner(&state, "all", false, HashMap::new(), HashMap::new(), None, false)
@@ -8187,6 +8178,33 @@ mod tests {
         fs::remove_file(log).unwrap();
         fs::remove_file(unrelated).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn live_poll_checks_claude_subagents_and_only_own_antigravity_databases() {
+        let dir = std::env::temp_dir().join(format!("tcer-poll-nested-{}", std::process::id()));
+        let child = dir.join("main").join("subagents");
+        fs::create_dir_all(&child).unwrap();
+        let agent = child.join("agent.jsonl");
+        let db = dir.join("a.db");
+        fs::write(&db, "data").unwrap();
+        fs::write(&agent, "{}").unwrap();
+        let mut project = ProjectRef {
+            source: "claude".into(), key: "test".into(), display_name: "test".into(),
+            path: Some(dir.clone()), cwd: None, session_paths: vec![], config_root: None,
+        };
+        let tick = |p: &ProjectRef| poll_live_telemetry_inner(std::slice::from_ref(p)).fingerprint;
+        let first = tick(&project);
+        fs::write(&agent, "{}\n{}").unwrap();
+        assert_ne!(first, tick(&project));
+        project.source = "antigravity".into();
+        project.session_paths.push(db);
+        let second = tick(&project);
+        fs::write(dir.join("b.db"), "other").unwrap();
+        assert_eq!(second, tick(&project));
+        fs::write(dir.join("a.db-wal"), "frame").unwrap();
+        assert_ne!(second, tick(&project));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -8362,7 +8380,7 @@ mod tests {
         let state = DesktopState::default();
         {
             let mut g = state.last_analysis.lock().unwrap();
-            *g = Some(ProjectAnalysis {
+            *g = Some(Arc::new(ProjectAnalysis {
                 project_hash: "demo".into(),
                 reports: vec![rep.clone()],
                 aggregate: rep,
@@ -8373,7 +8391,7 @@ mod tests {
                 source: "claude".into(),
                 plane: SourcePlane::NativeHarness,
                 project_ref: None,
-            });
+            }));
         }
 
         let html_export =
@@ -8407,7 +8425,7 @@ mod tests {
         // A large detailed upload must remain inspectable, including the final session.
         {
             let mut guard = state.last_analysis.lock().unwrap();
-            let analysis = guard.as_mut().unwrap();
+            let analysis = Arc::make_mut(guard.as_mut().unwrap());
             analysis.reports = vec![analysis.reports[0].clone(); 12];
             analysis.n_sessions = analysis.reports.len();
         }
@@ -9122,7 +9140,7 @@ mod tests {
         for idx in 0..WORKSPACE_CACHE_CAPACITY {
             let pref = make_ref(idx);
             let key = workspace_cache_key(std::slice::from_ref(&pref), None, None);
-            store_workspace_cache(&state, key, make_analysis(idx));
+            store_workspace_cache(&state, key, Arc::new(make_analysis(idx)));
         }
 
         // Touch proj-0 via activate_cached_workspace_inner so it becomes most recently used
@@ -9145,7 +9163,7 @@ mod tests {
         // Insert proj-32 -> must evict proj-1 (oldest untouched), NOT proj-0
         let pref_32 = make_ref(32);
         let key_32 = workspace_cache_key(std::slice::from_ref(&pref_32), None, None);
-        store_workspace_cache(&state, key_32, make_analysis(32));
+        store_workspace_cache(&state, key_32, Arc::new(make_analysis(32)));
 
         let key_0 = workspace_cache_key(&[make_ref(0)], None, None);
         let key_1 = workspace_cache_key(&[make_ref(1)], None, None);
@@ -9161,12 +9179,19 @@ mod tests {
         // Insert proj-33 -> must evict proj-2 next while keeping proj-0
         let pref_33 = make_ref(33);
         let key_33 = workspace_cache_key(std::slice::from_ref(&pref_33), None, None);
-        store_workspace_cache(&state, key_33, make_analysis(33));
+        store_workspace_cache(&state, key_33, Arc::new(make_analysis(33)));
         {
             let cache = state.workspace_cache.lock().unwrap();
             assert!(cache.contains_key(&key_0), "proj-0 must remain cached");
             assert!(!cache.contains_key(&key_2), "proj-2 must be evicted second");
         }
+        let snapshot = active_snapshot(&state).unwrap();
+        let reader = Arc::new(Transcript::default());
+        *state.loaded_transcript.lock().unwrap() = Some(Arc::clone(&reader));
+        release_idle_caches(&state);
+        assert_eq!(state.workspace_cache.lock().unwrap().len(), IDLE_WORKSPACE_CAPACITY);
+        assert!(Arc::ptr_eq(&snapshot, &active_snapshot(&state).unwrap()));
+        assert!(Arc::ptr_eq(&reader, state.loaded_transcript.lock().unwrap().as_ref().unwrap()));
     }
 
     #[test]

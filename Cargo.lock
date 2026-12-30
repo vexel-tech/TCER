@@ -3636,7 +3636,7 @@ dependencies = [
 
 [[package]]
 name = "tcer-audit"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3649,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "tcer-core"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "chrono",
  "once_cell",
@@ -3665,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "tcer-desktop"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "axum",
  "chrono",
@@ -3677,11 +3677,13 @@ dependencies = [
  "tauri-build",
  "tcer-core",
  "tokio",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]
 name = "tcer-server"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "anyhow",
  "axum",

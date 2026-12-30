@@ -426,31 +426,19 @@ pub fn list_projects() -> Vec<PathBuf> {
                 .unwrap_or_default()
         });
 
-        let mut best: BTreeMap<String, (PathBuf, usize)> = BTreeMap::new();
+        // Only a case collision needs a recursive count. The common case
+        // already has an unambiguous directory, regardless of its size.
+        let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for d in children {
-            let d_name = d
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let key = project_hash_key(&d_name);
-            let n = count_jsonl_recursive(&d);
-            match best.get(&key) {
-                None => {
-                    best.insert(key, (d, n));
-                }
-                Some((prev, best_n)) => {
-                    let prev_low = prev
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_lowercase())
-                        .unwrap_or_default();
-                    let cur_low = d_name.to_lowercase();
-                    if n > *best_n || (n == *best_n && cur_low < prev_low) {
-                        best.insert(key, (d, n));
-                    }
-                }
-            }
+            let name = d.file_name().unwrap_or_default().to_string_lossy();
+            groups.entry(project_hash_key(&name)).or_default().push(d);
         }
-        out.extend(best.into_values().map(|(p, _)| p));
+        for mut dirs in groups.into_values() {
+            if dirs.len() > 1 {
+                dirs.sort_by_cached_key(|p| std::cmp::Reverse(count_jsonl_recursive(p)));
+            }
+            out.push(dirs.remove(0));
+        }
     }
     out.sort_by_key(|p| {
         let root_low = p
@@ -555,67 +543,115 @@ pub fn project_latest_activity_ms(r: &ProjectRef) -> Option<i64> {
     }
 }
 
-/// Single-pass computation of `(empty_indices, latest_activity_ms_map)` across `refs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProjectStatus {
+    pub has_sessions: bool,
+    pub latest_activity_ms: Option<i64>,
+    pub approx_sessions: usize,
+}
+
+impl ProjectStatus {
+    pub(crate) fn from_count(count: usize, latest: Option<i64>) -> Self {
+        Self { has_sessions: count > 0, latest_activity_ms: latest, approx_sessions: count }
+    }
+}
+
+/// One directory listing per config root, including case aliases on Windows.
+/// Resolve symlinks and deduplicate session files exactly as the reader does.
+fn claude_project_dirs(root: &Path) -> HashMap<String, Vec<PathBuf>> {
+    let mut dirs = HashMap::<String, Vec<PathBuf>>::new();
+    if let Ok(rd) = fs::read_dir(root.join("projects")) {
+        for entry in rd.flatten() {
+            if entry.path().is_dir() {
+                let key = project_hash_key(&entry.file_name().to_string_lossy());
+                dirs.entry(key).or_default().push(entry.path());
+            }
+        }
+    }
+    dirs
+}
+
+/// Counts and timestamps come from the same discovery pass. All indexes here
+/// are scoped to this call so they never mask changes between refreshes.
+pub fn scan_project_summaries(refs: &[ProjectRef]) -> Vec<ProjectStatus> {
+    use crate::readers::{antigravity, claude, opencode, t3};
+    let mut roots = HashMap::new();
+    let mut agy_groups = None;
+    let mut t3_dbs = HashMap::new();
+    let mut opencode_dbs = HashMap::new();
+    refs.iter().map(|r| {
+        match r.source.as_str() {
+            "claude" => {
+                let files = if let Some(root) = ref_root(r).filter(|_| !r.key.is_empty()) {
+                    let groups = roots.entry(root.clone()).or_insert_with(|| claude_project_dirs(&root));
+                    if let Some(dirs) = groups.get(&project_hash_key(&r.key)) {
+                        claude::discover_in_dirs(dirs)
+                    } else {
+                        claude::discover_jsonl(Some(&r.key), Some(&[root]))
+                    }
+                } else {
+                    let roots = ref_root(r).map(|p| vec![p]);
+                    claude::discover_jsonl(Some(&r.key), roots.as_deref())
+                };
+                let valid = files.iter().filter(|p| p.file_name().and_then(|n| n.to_str()) != Some("journal.jsonl"));
+                ProjectStatus {
+                    has_sessions: !files.is_empty(),
+                    latest_activity_ms: max_mtime_ms(valid.clone()),
+                    approx_sessions: valid.filter(|p| !claude::is_subagent(p)).count(),
+                }
+            }
+            "codex" | "omp" | "pi" => ProjectStatus::from_count(
+                r.session_paths.len(), max_mtime_ms(&r.session_paths),
+            ),
+            "antigravity" => {
+                let paths = if r.session_paths.is_empty() {
+                    let groups = agy_groups.get_or_insert_with(antigravity::workspace_sessions);
+                    groups.get(r.cwd.as_deref().unwrap_or("")).map_or(&[][..], Vec::as_slice)
+                } else {
+                    &r.session_paths
+                };
+                let sessions = paths.iter().filter(|p| p.is_file());
+                ProjectStatus::from_count(sessions.clone().count(), max_mtime_ms(sessions))
+            }
+            "t3" if r.path.is_some() => {
+                let db = r.path.as_deref().unwrap();
+                let statuses = t3_dbs.entry(db).or_insert_with(|| t3::project_statuses(db));
+                if let Some(statuses) = statuses {
+                    return statuses.get(r.key.strip_prefix("t3::").unwrap_or(&r.key)).copied().unwrap_or_default();
+                }
+                single_database_status(r)
+            }
+            "opencode" if r.path.is_some() && r.key.splitn(3, "::").count() == 3 => {
+                let db = r.path.as_deref().unwrap();
+                let statuses = opencode_dbs.entry(db).or_insert_with(|| opencode::project_statuses(db));
+                if let Some(status) = statuses.as_ref().and_then(|s| s.get(&r.key)) {
+                    return *status;
+                }
+                single_database_status(r)
+            }
+            "t3" | "opencode" => single_database_status(r),
+            _ => ProjectStatus::default(),
+        }
+    }).collect()
+}
+
+fn single_database_status(r: &ProjectRef) -> ProjectStatus {
+    let count = if r.source == "t3" {
+        crate::readers::t3::sessions_for_ref(r).len()
+    } else {
+        crate::readers::opencode::sessions_for_ref(r).len()
+    };
+    ProjectStatus::from_count(count, project_latest_activity_ms(r))
+}
+
 pub fn scan_projects_status(refs: &[ProjectRef]) -> (BTreeSet<usize>, BTreeMap<usize, Option<i64>>) {
     let mut empty = BTreeSet::new();
     let mut activity = BTreeMap::new();
-    let mut agy_groups: Option<HashMap<String, Vec<PathBuf>>> = None;
-
-    for (i, r) in refs.iter().enumerate() {
-        match r.source.as_str() {
-            "claude" => {
-                let roots = ref_root(r).map(|rt| vec![rt]);
-                let files = crate::readers::claude::discover_jsonl(Some(&r.key), roots.as_deref());
-                if files.is_empty() {
-                    empty.insert(i);
-                    activity.insert(i, None);
-                } else {
-                    let valid: Vec<PathBuf> = files
-                        .into_iter()
-                        .filter(|f| f.file_name().and_then(|n| n.to_str()) != Some("journal.jsonl"))
-                        .collect();
-                    activity.insert(i, max_mtime_ms(&valid));
-                }
-            }
-            "codex" | "omp" | "pi" => {
-                if r.session_paths.is_empty() {
-                    empty.insert(i);
-                    activity.insert(i, None);
-                } else {
-                    activity.insert(i, max_mtime_ms(&r.session_paths));
-                }
-            }
-            "antigravity" => {
-                let sessions: Vec<PathBuf> = if !r.session_paths.is_empty() {
-                    r.session_paths
-                        .iter()
-                        .filter(|p| p.is_file())
-                        .cloned()
-                        .collect()
-                } else {
-                    let groups = agy_groups
-                        .get_or_insert_with(crate::readers::antigravity::workspace_sessions);
-                    groups
-                        .get(r.cwd.as_deref().unwrap_or(""))
-                        .map(|ps| ps.iter().filter(|p| p.is_file()).cloned().collect())
-                        .unwrap_or_default()
-                };
-                if sessions.is_empty() {
-                    empty.insert(i);
-                    activity.insert(i, None);
-                } else {
-                    activity.insert(i, max_mtime_ms(&sessions));
-                }
-            }
-            _ => {
-                if !project_has_sessions(r) {
-                    empty.insert(i);
-                    activity.insert(i, None);
-                } else {
-                    activity.insert(i, project_latest_activity_ms(r));
-                }
-            }
+    for (i, status) in scan_project_summaries(refs).into_iter().enumerate() {
+        if !status.has_sessions {
+            empty.insert(i);
         }
+        activity.insert(i, status.latest_activity_ms);
     }
     (empty, activity)
 }
@@ -679,10 +715,15 @@ fn peek_claude_project_cwd(dir: &Path) -> Option<String> {
             if !fname.ends_with(".jsonl") || fname == "journal.jsonl" {
                 continue;
             }
-            if let Some((mt, sz)) = crate::cache::stat_signature(&p) {
-                if p.is_file() {
-                    candidates.push((p, fname, mt, sz));
-                }
+            let Ok(meta) = entry.metadata().and_then(|m| {
+                if m.is_symlink() { fs::metadata(&p) } else { Ok(m) }
+            }) else {
+                continue;
+            };
+            if meta.is_file() {
+                let mt = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos() as i128);
+                candidates.push((p, fname, mt, meta.len()));
             }
         }
     }

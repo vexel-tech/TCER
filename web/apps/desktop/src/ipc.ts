@@ -415,6 +415,7 @@ export const desktopApi = {
       since: since || null,
       until: until || null,
     }),
+  releaseIdleCaches: () => call<void>("release_idle_caches_cmd"),
   pollLiveTelemetry: (watchedRefs: ProjectRef[]) =>
     call<LiveTelemetryTickDto>("poll_live_telemetry_cmd", { watchedRefs }),
   previewProjectRule: (

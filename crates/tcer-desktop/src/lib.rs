@@ -135,6 +135,31 @@ fn restore_window_bounds(win: &tauri::WebviewWindow) -> Option<WindowBounds> {
     Some(valid)
 }
 
+#[cfg(windows)]
+fn set_webview_memory_target(win: &tauri::WebviewWindow, minimized: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        ICoreWebView2_19,
+    };
+    use windows_core::Interface;
+
+    // Keep the document running so the delayed cache release can still fire.
+    // Older WebView2 runtimes may not expose this optional interface.
+    let _ = win.with_webview(move |webview| {
+        // SAFETY: Tauri runs this callback on the WebView's owning UI thread.
+        // All COM references stay inside the callback.
+        unsafe {
+            let Ok(core) = webview.controller().CoreWebView2() else { return };
+            let Ok(view) = core.cast::<ICoreWebView2_19>() else { return };
+            let _ = view.SetMemoryUsageTargetLevel(if minimized {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            });
+        }
+    });
+}
+
 fn attach_window_bounds_listener(
     win: &tauri::WebviewWindow,
     initial_bounds: Option<WindowBounds>,
@@ -162,11 +187,18 @@ fn attach_window_bounds_listener(
 
     let last_normal = Arc::new(Mutex::new(initial_bounds));
     let win_handle = win.clone();
+    #[cfg(windows)]
+    let was_minimized = std::sync::atomic::AtomicBool::new(false);
     win.on_window_event(move |event| {
         if !matches!(event, WindowEvent::Resized(_) | WindowEvent::Moved(_)) {
             return;
         }
-        if win_handle.is_minimized().unwrap_or(false) {
+        let Ok(minimized) = win_handle.is_minimized() else { return };
+        #[cfg(windows)]
+        if was_minimized.swap(minimized, std::sync::atomic::Ordering::Relaxed) != minimized {
+            set_webview_memory_target(&win_handle, minimized);
+        }
+        if minimized {
             return;
         }
         let is_maximized = win_handle.is_maximized().unwrap_or(false);
@@ -511,6 +543,7 @@ pub fn run() {
             commands::sidebar_sessions_cmd,
             commands::peek_workspace_cmd,
             commands::activate_cached_workspace_cmd,
+            commands::release_idle_caches_cmd,
             commands::poll_live_telemetry_cmd,
             commands::preview_project_rule_cmd,
             commands::apply_project_rule_cmd,

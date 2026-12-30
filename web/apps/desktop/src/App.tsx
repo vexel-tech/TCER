@@ -8,6 +8,7 @@ import React, {
   useState,
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { sameWatchTargets, startLiveSync } from "./liveSync";
 import { matchesSession } from "./sessionNavigation";
 import { searchTerms, sidebarSession, workspaceMatcher } from "./sidebarSearch";
 import { useSidebarSearchIndex } from "./useSidebarSearchIndex";
@@ -607,6 +608,24 @@ export function App() {
     return () => observer.disconnect();
   }, []);
   const [windowMaximized, setWindowMaximized] = useState<boolean>(false);
+  const [windowMinimized, setWindowMinimized] = useState(false);
+  const [pageHidden, setPageHidden] = useState(() => document.hidden);
+  const suspended = windowMinimized || pageHidden;
+  const resumePending = useRef(false);
+  useEffect(() => {
+    const visibilityChanged = () => setPageHidden(document.hidden);
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => document.removeEventListener("visibilitychange", visibilityChanged);
+  }, []);
+  useEffect(() => {
+    if (!suspended) return;
+    resumePending.current = true;
+    // A quick Alt+Tab or minimize/restore should keep the warm caches.
+    const timer = window.setTimeout(() => {
+      void desktopApi.releaseIdleCaches().catch(() => {});
+    }, 60_000);
+    return () => window.clearTimeout(timer);
+  }, [suspended]);
   const [windowFocused, setWindowFocused] = useState<boolean>(true);
   const [showAnalyzeSkeleton, setShowAnalyzeSkeleton] = useState<boolean>(false);
 
@@ -653,6 +672,13 @@ export function App() {
         if (active) setWindowFocused(f);
       })
       .catch(() => {});
+    let minimizeCheck = 0;
+    const checkMinimized = () => {
+      const ticket = ++minimizeCheck;
+      appWindow.isMinimized().then((minimized) => {
+        if (active && ticket === minimizeCheck) setWindowMinimized(minimized);
+      }).catch(() => {});
+    };
     let unlistenResize: (() => void) | null = null;
     let unlistenFocus: (() => void) | null = null;
     let resizeDebounceTimer: number | null = null;
@@ -663,6 +689,7 @@ export function App() {
         }
         resizeDebounceTimer = window.setTimeout(() => {
           resizeDebounceTimer = null;
+          checkMinimized();
           appWindow
             .isMaximized()
             .then((m) => {
@@ -672,15 +699,24 @@ export function App() {
         }, 100);
       })
       .then((fn) => {
-        unlistenResize = fn;
+        if (active) unlistenResize = fn;
+        else fn();
       })
       .catch(() => {});
     appWindow
       .onFocusChanged(({ payload }) => {
-        if (active) setWindowFocused(Boolean(payload));
+        if (!active) return;
+        setWindowFocused(Boolean(payload));
+        if (payload) {
+          minimizeCheck++;
+          setWindowMinimized(false);
+        } else {
+          checkMinimized();
+        }
       })
       .then((fn) => {
-        unlistenFocus = fn;
+        if (active) unlistenFocus = fn;
+        else fn();
       })
       .catch(() => {});
     return () => {
@@ -734,8 +770,9 @@ export function App() {
   const [liveWatch, setLiveWatch] = useState<boolean>(true);
   const [liveSyncedPulse, setLiveSyncedPulse] = useState(false);
   const [lastLiveSyncTime, setLastLiveSyncTime] = useState<string | null>(null);
-  const liveFingerprintRef = useRef<{ key: string; fp: string } | null>(null);
+  const liveFingerprintRef = useRef<{ refs: ProjectRef[]; fp: string } | null>(null);
   const livePollingBusyRef = useRef<boolean>(false);
+  const [liveRevision, setLiveRevision] = useState(0);
   const dirSyncBusyRef = useRef<boolean>(false);
   const directorySigRef = useRef<{ source: string; sig: string } | null>(null);
 
@@ -1026,12 +1063,33 @@ export function App() {
     (ws: SidebarWorkspaceItem) => JSON.stringify([activeSource, ws.id, since, until]),
     [activeSource, since, until],
   );
-  const workspaceKeyFor = useCallback(
-    (ws: SidebarWorkspaceItem) => JSON.stringify([
-      workspaceIdentity(ws), directory?.revision, projectDirectorySignature(ws.memberEntries),
-    ]),
-    [workspaceIdentity, directory?.revision],
+  const workspaceKeyFor = useMemo(() => {
+    const keys = new WeakMap<SidebarWorkspaceItem, string>();
+    return (ws: SidebarWorkspaceItem) => {
+      const cached = keys.get(ws);
+      if (cached) return cached;
+      const key = JSON.stringify([
+        workspaceIdentity(ws), directory?.revision, projectDirectorySignature(ws.memberEntries),
+      ]);
+      keys.set(ws, key);
+      return key;
+    };
+  }, [workspaceIdentity, directory?.revision]);
+
+  // A live session changes the cache key on every write. Do not let previous
+  // versions of a single large project fill all twelve slots.
+  const currentKeys = useMemo(
+    () => new Set(allWorkspaces.map(workspaceKeyFor)),
+    [allWorkspaces, workspaceKeyFor],
   );
+  const currentKeysRef = useRef(currentKeys);
+  currentKeysRef.current = currentKeys;
+  useEffect(() => {
+    setWorkspaceAnalyses((prev) => {
+      if (Object.keys(prev).every((key) => currentKeys.has(key))) return prev;
+      return Object.fromEntries(Object.entries(prev).filter(([key]) => currentKeys.has(key)));
+    });
+  }, [currentKeys]);
 
   const activeWorkspace = useMemo(() => {
     if (!selectedRef) return null;
@@ -1067,7 +1125,7 @@ export function App() {
       setLoadingWorkspaceKeys((prev) => ({ ...prev, [wsKey]: true }));
       try {
         const res = await desktopApi.peekWorkspace(ws.memberRefs, since || undefined, until || undefined);
-        if (directory?.revision !== projectsReqSeqRef.current) return;
+        if (directory?.revision !== projectsReqSeqRef.current || !currentKeysRef.current.has(wsKey)) return;
         setWorkspaceAnalyses((prev) => prev[wsKey] ? prev : upsertLruWorkspaceCache(prev, wsKey, res));
       } catch {
         // The project remains clickable for a foreground retry.
@@ -1723,6 +1781,9 @@ export function App() {
       runAnalyzeRefs([]);
       return;
     }
+    // A global jump selects a project and requests a fresh directory together.
+    // Wait for that directory instead of starting a replay with the old refs.
+    if (loadingProjects) return;
     const isSameWorkspaceRefresh =
       resultKeyRef.current === activeWorkspaceKey &&
       resultKeyRef.current !== "";
@@ -1800,11 +1861,12 @@ export function App() {
       preserveSelection: isSameWorkspaceRefresh,
       pick: pendingPick ?? undefined,
     });
-  }, [activeWorkspaceKey, activeSource, directory, showExplorer, runAnalyzeRefs, since, until]);
+  }, [activeWorkspaceKey, activeSource, directory?.source, activeCacheKey, liveRevision,
+    loadingProjects, showExplorer, runAnalyzeRefs, since, until]);
 
   // Silent directory sync: updates project activity/counts without resetting open session or flashing loading state
   const refreshDirectorySilent = useCallback(
-    async (srcOverride?: string): Promise<boolean> => {
+    async (srcOverride?: string, changedKey?: string): Promise<boolean> => {
       const src = srcOverride ?? activeSource;
       if (dirSyncBusyRef.current) return false;
       dirSyncBusyRef.current = true;
@@ -1818,6 +1880,12 @@ export function App() {
           return false;
         }
         directorySigRef.current = { source: src, sig: nextSig };
+        // Batch a file change with its directory update, including changes
+        // that leave the project's maximum mtime and session count untouched.
+        if (changedKey && activeWorkspaceRef.current &&
+            workspaceIdentity(activeWorkspaceRef.current) === changedKey) {
+          setLiveRevision((revision) => revision + 1);
+        }
         setDirectory({ revision: reqId, source: src, projects: list });
         return true;
       } catch {
@@ -1826,7 +1894,7 @@ export function App() {
         dirSyncBusyRef.current = false;
       }
     },
-    [activeSource],
+    [activeSource, workspaceIdentity],
   );
 
   // Local calendar day rollover detector (exact midnight timer + wake/focus + live-watch safety net)
@@ -1847,7 +1915,7 @@ export function App() {
     const armMidnightTimer = () => {
       const delay = msUntilNextLocalMidnight(new Date());
       timerId = window.setTimeout(() => {
-        syncCalendarDay();
+        if (!document.hidden && !windowMinimized) syncCalendarDay();
         armMidnightTimer();
       }, delay);
     };
@@ -1864,7 +1932,7 @@ export function App() {
       window.removeEventListener("focus", onResume);
       document.removeEventListener("visibilitychange", onResume);
     };
-  }, [syncCalendarDay]);
+  }, [syncCalendarDay, windowMinimized]);
 
   // 4. Real-Time Local File Watcher ("Live Copilot Pulse" — zero-read stat() FNV-1a delta polling + cross-day directory sync)
   useEffect(() => {
@@ -1880,61 +1948,59 @@ export function App() {
   }, [liveSyncedPulse, lastLiveSyncTime]);
 
   useEffect(() => {
-    if (!liveWatch || !showExplorer) return;
+    if (!liveWatch || !showExplorer || suspended || loadingProjects) return;
     let disposed = false;
-    let tickCount = 0;
     const watchedRefs = activeWorkspace?.memberRefs ?? [];
-    const checkDelta = async () => {
-      if (document.hidden || livePollingBusyRef.current || analysisBusyRef.current) return;
-      if (syncCalendarDay()) return;
+    const stop = startLiveSync(watchedRefs.length > 0, async (directoryDue) => {
+      if (document.hidden || livePollingBusyRef.current) return "busy";
+      if (syncCalendarDay()) return "changed";
+      const prev = liveFingerprintRef.current;
+      const baseline = prev && sameWatchTargets(prev.refs, watchedRefs) ? prev.fp : null;
+      if (analysisBusyRef.current && baseline !== null) return "busy";
       livePollingBusyRef.current = true;
-      tickCount += 1;
       try {
         let workspaceChanged = false;
-        if (watchedRefs.length > 0 && activeWorkspaceKey) {
+        if (watchedRefs.length && activeWorkspaceKey) {
           const tick = await desktopApi.pollLiveTelemetry(watchedRefs);
-          if (disposed || analysisBusyRef.current) return;
-          const prev = liveFingerprintRef.current;
-          liveFingerprintRef.current = { key: activeWorkspaceKey, fp: tick.fingerprint };
-          if (prev?.key === activeWorkspaceKey && prev.fp !== tick.fingerprint) {
-            workspaceChanged = true;
-            runAnalyzeRefs(watchedRefs, { silent: true, preserveSelection: true });
-          }
+          if (disposed || document.hidden) return "busy";
+          if (analysisBusyRef.current && baseline !== null) return "busy";
+          liveFingerprintRef.current = { refs: watchedRefs, fp: tick.fingerprint };
+          if (analysisBusyRef.current) return "busy";
+          workspaceChanged = baseline !== null && baseline !== tick.fingerprint;
         }
-        // Keep sidebar projects/activity fresh across projects & after midnight (every 5s when empty, 10s otherwise, or right after a change)
-        const dirInterval = watchedRefs.length === 0 ? 2 : 4;
-        if (workspaceChanged || tickCount % dirInterval === 0) {
-          const dirChanged = await refreshDirectorySilent(activeSource);
-          if (!disposed && dirChanged) {
+        if (workspaceChanged || directoryDue) {
+          const dirChanged = await refreshDirectorySilent(
+            activeSource, workspaceChanged ? activeWorkspaceKey : undefined,
+          );
+          if (disposed) return "busy";
+          if (dirChanged) {
             if (!workspaceChanged) {
-              setLastLiveSyncTime(
-                new Date().toLocaleTimeString("zh-CN", { hour12: false }),
-              );
+              setLastLiveSyncTime(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
               setLiveSyncedPulse(true);
             }
+            return "changed";
+          }
+          if (workspaceChanged) {
+            runAnalyzeRefs(watchedRefs, { silent: true, preserveSelection: true });
+            return "changed";
           }
         }
+        return "quiet";
       } catch {
-        // A transient file lock should not interrupt navigation.
+        return "busy";
       } finally {
         livePollingBusyRef.current = false;
       }
-    };
-    void checkDelta();
-    const timer = window.setInterval(checkDelta, 2500);
+    }, resumePending.current);
+    resumePending.current = false;
     return () => {
       disposed = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, [
-    liveWatch,
-    showExplorer,
-    activeSource,
-    activeWorkspace,
-    activeWorkspaceKey,
-    runAnalyzeRefs,
-    syncCalendarDay,
-    refreshDirectorySilent,
+    liveWatch, showExplorer, suspended, loadingProjects,
+    activeSource, activeWorkspace, activeWorkspaceKey, runAnalyzeRefs,
+    syncCalendarDay, refreshDirectorySilent,
   ]);
 
   const handleJumpToNative = useCallback(
@@ -1970,7 +2036,7 @@ export function App() {
         t3ProjectKey: origin.t3_project_key || "",
         t3ThreadId: origin.t3_thread_id || "",
         unitId: origin.unit_id || "",
-        cwdHint: analysis?.code_dir || selectedRef?.cwd || null,
+        cwdHint: analysisRef.current?.code_dir || selectedRef?.cwd || null,
       };
       setStageTab("orchestration_dag");
       if (route === "orchestration") {
@@ -1979,7 +2045,7 @@ export function App() {
         setRoute("orchestration");
       }
     },
-    [analysis?.code_dir, selectedRef?.cwd, route, refreshProjects, since, applyQuickRange],
+    [selectedRef?.cwd, route, refreshProjects, since, applyQuickRange],
   );
 
   const handleOpenProjectFromRollup = useCallback(
@@ -2074,6 +2140,9 @@ export function App() {
     [route, nativeSource, refreshProjects, since, applyQuickRange],
   );
 
+  // Resolve the selection against the current snapshot when the command runs.
+  // Capturing a report in these callbacks can retain the previous render's
+  // callbacks and their entire report history across alternating live updates.
   const handlePickGlobalSession = useCallback(
     (sess: GlobalSessionHitDto) => {
       const startMs = parseLocalDateBoundaryMs(since, false);
@@ -2090,6 +2159,7 @@ export function App() {
       const destTab: StageTab =
         targetRoute === "orchestration" ? "orchestration_dag" : "overview";
 
+      const analysis = analysisRef.current;
       if (!needClearDate && analysis) {
         const existingIdx = analysis.sessions.findIndex(
           (s) =>
@@ -2137,7 +2207,7 @@ export function App() {
         refreshProjects(nextSrc, sess.project_ref);
       }
     },
-    [since, applyQuickRange, analysis, route, nativeSource, refreshProjects],
+    [since, applyQuickRange, route, nativeSource, refreshProjects],
   );
 
   const handleOpenGlobalSessionTranscript = useCallback(
@@ -2151,6 +2221,7 @@ export function App() {
       setFlagOnly(false);
       const targetRoute: ActivityRoute =
         sess.plane === "orchestration_flow" ? "orchestration" : "native";
+      const analysis = analysisRef.current;
       if (!needClearDate && analysis) {
         const existingIdx = analysis.sessions.findIndex(
           (s) =>
@@ -2197,7 +2268,7 @@ export function App() {
         refreshProjects(nextSrc, sess.project_ref);
       }
     },
-    [since, applyQuickRange, analysis, route, nativeSource, refreshProjects],
+    [since, applyQuickRange, route, nativeSource, refreshProjects],
   );
 
   const handleSpotlightPreview = useCallback(
@@ -2258,6 +2329,7 @@ export function App() {
         file.plane === "orchestration_flow" ? "orchestration" : "native";
       const zeroBasedTurn = Math.max(0, (file.turn_index || 1) - 1);
 
+      const analysis = analysisRef.current;
       if (!since && analysis) {
         const existingIdx = analysis.sessions.findIndex(
           (s) =>
@@ -2316,7 +2388,6 @@ export function App() {
     [
       since,
       applyQuickRange,
-      analysis,
       route,
       nativeSource,
       jumpToTranscriptTurn,
@@ -2404,7 +2475,7 @@ export function App() {
     return map;
   }, [timeMatchedWorkspaces, terms, searching]);
   const searchIndex = useSidebarSearchIndex(
-    searching && !loadingProjects,
+    searching && !loadingProjects && !suspended,
     timeMatchedWorkspaces,
     workspaceKeyFor,
     workspaceAnalysesRef,
@@ -2535,7 +2606,7 @@ export function App() {
     .map((ws) => ws.id));
 
   useEffect(() => {
-    if (!showExplorer || loadingProjects) return;
+    if (!showExplorer || loadingProjects || suspended) return;
     const requested = new Set<string>(JSON.parse(expandedIds));
     const targets = timeMatchedWorkspaces.filter((ws) => {
       if (!requested.has(ws.id)) return false;
@@ -2566,6 +2637,7 @@ export function App() {
   }, [
     showExplorer,
     loadingProjects,
+    suspended,
     expandedIds,
     timeMatchedWorkspaces,
     workspaceKeyFor,
@@ -2978,6 +3050,7 @@ export function App() {
 
   // Enriched Dynamic CommandPalette items: Workbench Tabs, Active Sessions, Loaded Workspaces, Sources & Global Tools
   const commands: CommandItem[] = useMemo(() => {
+    if (!paletteOpen) return [];
     const list: CommandItem[] = [];
 
     // 1. Current Stage Tabs & Context Navigation
@@ -3240,6 +3313,7 @@ export function App() {
 
     return list;
   }, [
+    paletteOpen,
     bootstrap,
     analysis,
     selectedSessionIdx,
@@ -6349,7 +6423,7 @@ export function App() {
                   <div>
                     <div className="t3-settings-title">实时跟随自动同步</div>
                     <div className="t3-settings-desc">
-                      纯本地文件元数据指纹监听，会话变化时自动静默刷新。
+                      本地会话变化时自动刷新。空闲或失焦时降低检查频率，最小化时暂停，恢复窗口后补查。
                     </div>
                   </div>
                   <div className="t3-settings-controls">

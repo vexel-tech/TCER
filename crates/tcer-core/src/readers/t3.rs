@@ -144,6 +144,27 @@ fn root_threads_where(con: &Connection) -> String {
 // Projects & root orchestration threads
 // ---------------------------------------------------------------------------
 
+fn root_statuses(con: &Connection) -> Option<HashMap<String, crate::paths::ProjectStatus>> {
+    let sql = format!(
+        "select project_id, count(*), max(updated_at) from {T3_THREADS} \
+         where deleted_at is null and {} group by project_id",
+        root_threads_where(con),
+    );
+    let mut stmt = con.prepare(&sql).ok()?;
+    let rows = stmt.query_map([], |row| {
+        let latest: Option<String> = row.get(2).ok().flatten();
+        Ok((
+            row.get::<_, String>(0)?,
+            crate::paths::ProjectStatus::from_count(row.get(1)?, ts_str_opt(latest.as_deref())),
+        ))
+    }).ok()?;
+    rows.collect::<rusqlite::Result<_>>().ok()
+}
+
+pub(crate) fn project_statuses(db: &Path) -> Option<HashMap<String, crate::paths::ProjectStatus>> {
+    root_statuses(&connect_ro(db).ok()?)
+}
+
 pub fn list_project_refs() -> Vec<ProjectRef> {
     let Some(db) = t3_state_db() else {
         return Vec::new();
@@ -162,6 +183,7 @@ pub fn list_project_refs() -> Vec<ProjectRef> {
     ) else {
         return Vec::new();
     };
+    let statuses = root_statuses(&con);
     let count_sql = format!(
         "select count(*) from {T3_THREADS} where project_id = ?1 and deleted_at is null and {root_where}"
     );
@@ -178,10 +200,12 @@ pub fn list_project_refs() -> Vec<ProjectRef> {
     let mut refs = Vec::new();
     for r in rows.flatten() {
         let (project_id, title_opt, ws_opt) = r;
-        let n: i64 = con
-            .query_row(&count_sql, params![&project_id], |cr| cr.get(0))
-            .unwrap_or(0);
-        if n <= 0 {
+        let has_roots = match &statuses {
+            Some(all) => all.contains_key(&project_id),
+            None => con.query_row(&count_sql, params![&project_id], |cr| cr.get::<_, i64>(0))
+                .unwrap_or(0) > 0,
+        };
+        if !has_roots {
             continue;
         }
         let cwd_norm = norm_cwd(ws_opt.as_deref());
