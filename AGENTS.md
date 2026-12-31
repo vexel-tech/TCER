@@ -1,4 +1,4 @@
-# TCER v3.1.5 — Token-to-Code Efficiency Ratio
+# TCER v3.1.6 — Token-to-Code Efficiency Ratio
 
 ## 项目目标
 
@@ -102,7 +102,7 @@ TCER/
 2. **界面全中文**：桌面端与服务端前端完整自然中文，仅 `TCER` 保留英文缩写。
 3. **纯离线与外发门禁**：桌面端默认零联网。两处 opt-in 例外：①团队上传（`upload_client`）；②LLM / TypeSafe Jev 语义解读（`llm_client` / `typesafe_client`），**每次外发必须经不可跳过的明文载荷确认框且由 Rust 校验 `confirmed == true`**。
 4. **核心层改动必跑审计**：修改 `crates/tcer-core` 后必须通过 `cargo test --workspace` 与 `cargo run -p tcer-audit -- verify-golden`。
-5. **绿色便携兼容**：Windows 发布版优先使用 `.exe` 同目录存储 `tcer_*.json`，不可写时回退 `~/.tcer/`，首次启动自动从 `~/.tcer/` 补迁缺失的配置与 AI 文档库，并与历史 JSON 配置 100% 兼容。
+5. **单文件状态存储**：桌面端全部本地配置、隐藏会话、AI 文档库与 TypeSafe 缓存统一收纳于单文件 SQLite `~/.tcer/tcer.db`（`tcer_core::state_db`，`DELETE` 日志模式无 `-wal`/`-shm` 伴生文件），单文件 `.exe` 放桌面或任意目录均零文件污染；仅当显式设置 `TCER_PORTABLE=1` 或 `.exe` 同目录存在 `.tcer-portable` 标记文件时才写入 `.exe` 同目录，首次打开自动事务迁移历史 `tcer_*.json`。
 6. **单一 `main` 分支**：发版前同步工作区 `Cargo.toml`、`Cargo.lock` 中四个 TCER 包、Tauri 配置、根目录及三个前端包的版本，更新本文件与 README。两份 `RELEASE_NOTES.md`（根目录和 `doc/`）保持相同且仅含本版。将 `vX.Y.Z` 标签指向已验证的发布提交，推送标签默认仅触发 Windows 桌面便携版构建并发布 Release（需要全平台或服务端时手动触发 `workflow_dispatch` 选择 `all`）。
 
 ## 关键不变量
@@ -156,6 +156,6 @@ TCER/
 14. **磁盘持久化缓存 `tcer_core::cache`**：按路径、mtime、文件大小、子代理签名与配置 SHA-256 哈希做线程安全 LRU + 原子落盘。[architecture.md#file-cache](doc/architecture.md#file-cache)。
 24. **Workbench 3.0 界面规范**：四区工作台（ActivityBar / ExplorerSidebar / MainStage / StatusBar），`tabular-nums` 等宽数字对齐，代码与 Diff 行号 `user-select: none` 复制不带行号，转录流采用 `@tanstack/react-virtual` 虚拟化。[style.md](doc/style.md) · [gui-notes.md](doc/gui-notes.md)。
 29. **`tcer-server` 聚合口径**：`db::agg_metrics` 比率恒按「Σ分子 ÷ Σ分母」重算（杜绝 Simpson 悖论），聚合效率分由聚合三轴重算；决策实验室（`analysis.rs`）按「任务类型 × 会话规模 S/M/L」分层做固定种子 Bootstrap（`20260729`，1000 次重采样）。[server.md#aggregation](doc/server.md#aggregation)。
-30. **发版、更新与便携存储**：`RELEASE_NOTES.md` 与 `doc/RELEASE_NOTES.md` 每次发版只保留本版本内容；`app_dirs::prefs_dir()` 发布版优先 exe 同目录、回退 `~/.tcer/`（非 `TCER_PREFS_DIR` 覆盖时自动从 `~/.tcer/` 与 `~/.claude/` 补迁缺失配置与文档库）。[release-ops.md#update-config](doc/release-ops.md#update-config)。
+30. **发版、更新与单文件状态库**：`RELEASE_NOTES.md` 与 `doc/RELEASE_NOTES.md` 每次发版只保留本版本内容；`app_dirs::prefs_dir()` 默认指向 `~/.tcer/`（仅 `TCER_PREFS_DIR` / `TCER_PORTABLE=1` / `.tcer-portable` 覆盖），所有配置与 AI 文档库统一存于 `tcer.db`（首次打开自动迁移历史 `tcer_*.json` 与 `~/.claude/tcer_*.json`）。[release-ops.md#update-config](doc/release-ops.md#update-config)。
 38. **LLM 与 Jev 语义层**：输出仅进解读层、永不污染指标/CSV；模型接口配置统一收口在全局「设置 → 模型接口」；每次外发必须通过前端 `OutboundConfirmModal` 与 Rust `confirmed == true` 双重门禁；周报总结与收敛分析统一走 SSE 流式（`llm_client::chat_stream_events` + `tcer://llm-progress` 实时推送思考/输出进度，不传人为 `max_tokens` 上限，收到 `[DONE]` 立即结束并容忍 `finish_reason` 后断流）；周报支持三项发送范围与三档内容详略（含并发转录 AI 进展回复与关键命令结果提取、后台预热与非阻塞流水线执行）；服务端术语匹配统一复用 `tcer_core::termbase::find_terms_in_text`。[llm-layer.md](doc/llm-layer.md)。
 41. **服务端团队概念对齐（红线 R1–R5）**：仅处理 `semantic_consent=1` 实名会话，撤回即级联清除派生表；概念模块绝不 join 效率评分列（R1）；个人视图仅本人或显式被授权人可见（R2）；管理诊断强制 ≥5 人披露门槛（R3）；所有特权/授权访问写审计日志（R4）；11 条无环视正则 PII 脱敏与子代理转录硬隔离（R5）。[concept-alignment-server.md](doc/concept-alignment-server.md)。

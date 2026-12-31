@@ -1,13 +1,10 @@
-//! TypeSafe AI (System One / Jev) client with 128-entry SHA-256 disk cache and billing usage ledger
+//! TypeSafe AI (System One / Jev) client with 128-entry SHA-256 SQLite cache and billing usage ledger
 //! (`core/typesafe_client.py` port).
 //!
 //! Endpoint: `POST {base_url}/v1/systemone`
-//! Disk files (100% compatible with legacy JSON schemas in `prefs_dir()`):
-//! - `tcer_typesafe_cache.json`: 128-entry content-addressed response cache
-//! - `tcer_typesafe_usage.json`: cumulative real-network billing ledger (`$0.042/MTok` input)
+//! Persisted in `~/.tcer/tcer.db` (`typesafe_cache` table + `kv_config['typesafe_usage']`).
 
 use std::fmt;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,20 +12,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use once_cell::sync::Lazy;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::app_dirs::{atomic_write, prefs_dir};
 use crate::llm_prompts::{self, LlmDerived};
 use crate::models::SessionReport;
+use crate::state_db;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.typesafe.ai";
 pub const DEFAULT_MODEL: &str = "jev-latest";
 pub const TIMEOUT_S: u64 = 25;
 
-const CACHE_FILENAME: &str = "tcer_typesafe_cache.json";
 const CACHE_MAX_ENTRIES: usize = 128;
-const USAGE_FILENAME: &str = "tcer_typesafe_usage.json";
 pub const USAGE_PRICE_PER_MTOK: f64 = 0.042;
 
 #[derive(Debug, Clone)]
@@ -60,33 +55,23 @@ struct TypesafeStore {
 
 static STORE: Lazy<Mutex<TypesafeStore>> = Lazy::new(|| Mutex::new(TypesafeStore::default()));
 
-fn usage_path() -> PathBuf {
-    prefs_dir().join(USAGE_FILENAME)
-}
-
-fn cache_path() -> PathBuf {
-    prefs_dir().join(CACHE_FILENAME)
-}
-
 fn ensure_usage_loaded(store: &mut TypesafeStore) {
-    let cur_dir = prefs_dir();
-    if store.usage_loaded_dir.as_ref() == Some(&cur_dir) {
+    let cur_db = state_db::db_path();
+    if store.usage_loaded_dir.as_ref() == Some(&cur_db) {
         return;
     }
-    store.usage_loaded_dir = Some(cur_dir.clone());
+    store.usage_loaded_dir = Some(cur_db);
     store.usage = TypesafeUsageStats::default();
-    if let Ok(raw) = fs::read_to_string(cur_dir.join(USAGE_FILENAME)) {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
-            store.usage.requests = map.get("requests").and_then(|v| v.as_i64()).unwrap_or(0);
-            store.usage.input_tokens = map
-                .get("input_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            store.usage.output_tokens = map
-                .get("output_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-        }
+    if let Some(Value::Object(map)) = state_db::get_kv_json("typesafe_usage") {
+        store.usage.requests = map.get("requests").and_then(|v| v.as_i64()).unwrap_or(0);
+        store.usage.input_tokens = map
+            .get("input_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        store.usage.output_tokens = map
+            .get("output_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
     }
 }
 
@@ -108,8 +93,8 @@ fn record_usage(data: &Value) {
     guard.usage.requests += 1;
     guard.usage.input_tokens += in_tok;
     guard.usage.output_tokens += out_tok;
-    if let Ok(serialized) = serde_json::to_vec(&guard.usage) {
-        let _ = atomic_write(&usage_path(), &serialized);
+    if let Ok(val) = serde_json::to_value(&guard.usage) {
+        let _ = state_db::set_kv_json("typesafe_usage", &val);
     }
 }
 
@@ -134,35 +119,22 @@ pub fn usage_cost_usd(stats: Option<&TypesafeUsageStats>) -> f64 {
 }
 
 fn ensure_cache_loaded(store: &mut TypesafeStore) {
-    let cur_dir = prefs_dir();
-    if store.cache_loaded_dir.as_ref() == Some(&cur_dir) {
+    let cur_db = state_db::db_path();
+    if store.cache_loaded_dir.as_ref() == Some(&cur_db) {
         return;
     }
-    store.cache_loaded_dir = Some(cur_dir.clone());
-    store.cache_entries.clear();
-    if let Ok(raw) = fs::read_to_string(cur_dir.join(CACHE_FILENAME)) {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
-            for (k, v) in map {
-                if v.as_object().is_some_and(|o| o.contains_key("resp")) {
-                    store.cache_entries.push((k, v));
-                }
-            }
-        }
-    }
+    store.cache_loaded_dir = Some(cur_db);
+    store.cache_entries = state_db::load_typesafe_cache();
 }
 
-fn save_cache(store: &mut TypesafeStore) {
+fn persist_cache_entry(store: &mut TypesafeStore, key: String, entry: Value) {
+    store.cache_entries.retain(|(k, _)| k != &key);
+    store.cache_entries.push((key.clone(), entry.clone()));
     if store.cache_entries.len() > CACHE_MAX_ENTRIES {
         let excess = store.cache_entries.len() - CACHE_MAX_ENTRIES;
         store.cache_entries.drain(0..excess);
     }
-    let mut obj = Map::new();
-    for (k, v) in &store.cache_entries {
-        obj.insert(k.clone(), v.clone());
-    }
-    if let Ok(bytes) = serde_json::to_vec(&Value::Object(obj)) {
-        let _ = atomic_write(&cache_path(), &bytes);
-    }
+    let _ = state_db::put_typesafe_cache_entry(&key, &entry, CACHE_MAX_ENTRIES);
 }
 
 /// Deterministic sorted-key JSON serialization (independent of `serde_json` `preserve_order`).
@@ -218,7 +190,7 @@ pub fn cache_clear() {
         guard.cache_entries.clear();
         guard.cache_loaded_dir = None;
     }
-    let _ = fs::remove_file(cache_path());
+    let _ = state_db::clear_typesafe_cache();
 }
 
 /// `strip` -> trim trailing `/` -> strip `/v1` suffix (`evaluate_url` appends `/v1/systemone`).
@@ -390,15 +362,14 @@ pub fn evaluate(
             .unwrap_or(0);
         let mut guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
         ensure_cache_loaded(&mut guard);
-        guard.cache_entries.retain(|(k, _)| k != &ck);
-        guard.cache_entries.push((
+        persist_cache_entry(
+            &mut guard,
             ck,
             json!({
                 "resp": data,
                 "cached_at": now_s,
             }),
-        ));
-        save_cache(&mut guard);
+        );
     }
 
     Ok(data)

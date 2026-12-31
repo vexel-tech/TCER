@@ -29,6 +29,7 @@ pub mod paths;
 pub mod prefs;
 pub mod pricing;
 pub mod readers;
+pub mod state_db;
 pub mod termbase;
 pub mod tool_summary;
 pub mod transcript;

@@ -1,19 +1,17 @@
-//! Persistence for TCER UI preferences (`tcer_ui.json`), upload selection (`tcer_upload.json`),
-//! upload server config (`tcer_ui.json["upload"]`), LLM config (`tcer_llm.json`), and saved
-//! LLM interpretation reports (`tcer_llm_reports.json`).
+//! Persistence for TCER UI preferences (`ui`), upload selection (`upload_prefs`),
+//! upload server config (`ui["upload"]`), LLM config (`llm`), and saved
+//! LLM interpretation reports (`llm_reports`) in the unified SQLite store (`~/.tcer/tcer.db`).
 //!
-//! 100% JSON schema compatible with legacy TCER configuration files.
+//! Automatically migrates legacy `tcer_*.json` files on first open (see `crate::state_db`).
 
-use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::app_dirs::{atomic_write, prefs_dir};
+use crate::state_db;
 
 // ---------------------------------------------------------------------------
 // 1. UI Preferences (`tcer_ui.json`)
@@ -58,17 +56,11 @@ pub mod ui {
         Lazy::new(|| Regex::new(r"^\d{3,5}x\d{3,5}[+-]-?\d+[+-]-?\d+$").expect("valid regex"));
 
     pub fn prefs_path() -> PathBuf {
-        prefs_dir().join("tcer_ui.json")
+        state_db::db_path()
     }
 
     pub fn load() -> Map<String, Value> {
-        let Ok(raw) = fs::read_to_string(prefs_path()) else {
-            return Map::new();
-        };
-        match serde_json::from_str::<Value>(&raw) {
-            Ok(Value::Object(m)) => m,
-            _ => Map::new(),
-        }
+        state_db::get_ui_map()
     }
 
     pub fn load_typed() -> UiPrefs {
@@ -98,9 +90,7 @@ pub mod ui {
     }
 
     pub fn save(prefs: &Map<String, Value>) {
-        if let Ok(text) = serde_json::to_string_pretty(&Value::Object(prefs.clone())) {
-            let _ = atomic_write(&prefs_path(), text.as_bytes());
-        }
+        let _ = state_db::set_kv_json("ui", &Value::Object(prefs.clone()));
     }
 
     pub fn valid_geometry(geometry: &str) -> bool {
@@ -145,14 +135,11 @@ pub mod upload_prefs {
     }
 
     pub fn prefs_path() -> PathBuf {
-        prefs_dir().join("tcer_upload.json")
+        state_db::db_path()
     }
 
     pub fn load() -> UploadPrefs {
-        let Ok(raw) = fs::read_to_string(prefs_path()) else {
-            return UploadPrefs::default();
-        };
-        let Ok(Value::Object(stored)) = serde_json::from_str::<Value>(&raw) else {
+        let Some(Value::Object(stored)) = state_db::get_kv_json("upload_prefs") else {
             return UploadPrefs::default();
         };
         let mut last_projects: Vec<String> = stored
@@ -193,8 +180,7 @@ pub mod upload_prefs {
             "last_projects": prefs.last_projects,
             "hidden_dirs": prefs.hidden_dirs,
         });
-        let text = serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".to_string());
-        atomic_write(&prefs_path(), text.as_bytes())
+        state_db::set_kv_json("upload_prefs", &out)
     }
 }
 
@@ -422,7 +408,7 @@ pub mod llm {
     }
 
     pub fn prefs_path() -> PathBuf {
-        prefs_dir().join("tcer_llm.json")
+        state_db::db_path()
     }
 
     pub fn normalize_scopes_from_value(raw: Option<&Value>) -> Vec<String> {
@@ -525,10 +511,7 @@ pub mod llm {
 
     pub fn load() -> LlmPrefs {
         let mut prefs = LlmPrefs::default();
-        let Ok(raw) = fs::read_to_string(prefs_path()) else {
-            return prefs;
-        };
-        let Ok(Value::Object(stored)) = serde_json::from_str::<Value>(&raw) else {
+        let Some(Value::Object(stored)) = state_db::get_kv_json("llm") else {
             return prefs;
         };
         if let Some(v) = stored.get("base_url").and_then(|x| x.as_str()) {
@@ -577,8 +560,8 @@ pub mod llm {
         }
         normalized.scope = scopes_summary(&normalized.scopes);
         normalized.dialog_detail = normalize_dialog_detail(Some(&normalized.dialog_detail));
-        let text = serde_json::to_string_pretty(&normalized).unwrap_or_else(|_| "{}".to_string());
-        atomic_write(&prefs_path(), text.as_bytes())
+        let val = serde_json::to_value(&normalized).unwrap_or_else(|_| json!({}));
+        state_db::set_kv_json("llm", &val)
     }
 
     pub fn enabled() -> bool {
@@ -599,58 +582,29 @@ pub mod llm_reports {
     use super::*;
 
     pub const MAX_REPORTS: usize = 200;
-    static LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
     pub fn reports_path() -> PathBuf {
-        prefs_dir().join("tcer_llm_reports.json")
-    }
-
-    fn created_at_of(v: &Value) -> i64 {
-        v.get("created_at")
-            .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)))
-            .unwrap_or(0)
+        state_db::db_path()
     }
 
     pub fn load() -> Vec<Value> {
-        let Ok(raw) = fs::read_to_string(reports_path()) else {
-            return Vec::new();
-        };
-        let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {
-            return Vec::new();
-        };
-        let mut reports: Vec<Value> = arr.into_iter().filter(|v| v.is_object()).collect();
-        reports.sort_by_key(|r| std::cmp::Reverse(created_at_of(r)));
-        reports
+        state_db::load_llm_reports()
     }
 
     pub fn save(reports: &[Value]) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(reports).unwrap_or_else(|_| "[]".to_string());
-        atomic_write(&reports_path(), text.as_bytes())
+        state_db::save_llm_reports(reports)
     }
 
     pub fn append(entry: Value) -> std::io::Result<()> {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut reports = load();
-        reports.push(entry);
-        reports.sort_by_key(|r| std::cmp::Reverse(created_at_of(r)));
-        if reports.len() > MAX_REPORTS {
-            reports.truncate(MAX_REPORTS);
-        }
-        save(&reports)
+        state_db::append_llm_report(entry, MAX_REPORTS)
     }
 
     pub fn delete(report_id: &str) -> std::io::Result<()> {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let kept: Vec<Value> = load()
-            .into_iter()
-            .filter(|r| r.get("id").and_then(|v| v.as_str()) != Some(report_id))
-            .collect();
-        save(&kept)
+        state_db::delete_llm_report(report_id)
     }
 
     pub fn clear() -> std::io::Result<()> {
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        save(&[])
+        state_db::clear_llm_reports()
     }
 }
 

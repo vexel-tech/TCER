@@ -1,6 +1,6 @@
 {
   "name": "tcer-monorepo",
-  "version": "3.1.5",
+  "version": "3.1.6",
   "private": true,
   "packageManager": "pnpm@12.21.0",
   "scripts": {

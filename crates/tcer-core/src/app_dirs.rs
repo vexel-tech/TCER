@@ -1,17 +1,13 @@
-//! TCER configuration storage directory (`prefs_dir()`).
+//! TCER state & configuration directory (`prefs_dir()`).
 //!
 //! Resolution order:
 //! 1. `TCER_PREFS_DIR` environment variable override (if non-empty, for tests/deployments).
-//! 2. Portable release binary mode (`!cfg!(debug_assertions)` or `TCER_PORTABLE=1`):
-//!    directory alongside the running executable when writable (excluding Cargo `target/`,
-//!    macOS `.app/Contents/`, and system `/usr`/`/bin` directories).
-//! 3. Fallback `~/.tcer/`.
+//! 2. Opt-in portable mode ONLY when `TCER_PORTABLE=1` (or `true`) is set, or a `.tcer-portable`
+//!    marker file sits next to the executable (and that directory is writable).
+//! 3. Default `~/.tcer/` (keeps single-file `.exe` drops on Desktop/Downloads completely clean).
 //!
-//! One-time migration (skipped when `TCER_PREFS_DIR` is explicitly overridden):
-//! - When portable mode resolves to a directory other than `~/.tcer/`, copy any missing TCER
-//!   data/config files (`tcer_*.json`) from `~/.tcer/` without deleting originals.
-//! - If legacy `~/.claude/tcer_ui.json` or `~/.claude/tcer_upload.json` exists and the destination
-//!   file still does not, copy it across without deleting `~/.claude` files.
+//! All local TCER state is consolidated into a single SQLite file `prefs_dir()/tcer.db`
+//! (see `crate::state_db`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,20 +16,9 @@ use std::sync::Mutex;
 use once_cell::sync::Lazy;
 
 use crate::paths;
+use crate::state_db;
 
-const PORTABLE_DATA_FILES: &[&str] = &[
-    "tcer_ui.json",
-    "tcer_upload.json",
-    "tcer_llm.json",
-    "tcer_llm_reports.json",
-    "tcer_typesafe_cache.json",
-    "tcer_typesafe_usage.json",
-    "tcer_hidden.json",
-];
-
-const LEGACY_CLAUDE_FILES: &[&str] = &["tcer_ui.json", "tcer_upload.json"];
-
-static CACHE: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
+static CACHE: Lazy<Mutex<Option<(PathBuf, bool)>>> = Lazy::new(|| Mutex::new(None));
 
 fn is_writable(base: &Path) -> bool {
     if fs::create_dir_all(base).is_err() {
@@ -47,20 +32,14 @@ fn is_writable(base: &Path) -> bool {
     true
 }
 
-fn is_portable_candidate(exe_dir: &Path) -> bool {
-    let s = exe_dir.to_string_lossy();
-    let norm = s.replace('\\', "/");
-    if norm.contains("/target/debug")
-        || norm.contains("/target/release")
-        || norm.contains(".app/Contents/")
-        || norm.starts_with("/usr/")
-        || norm == "/usr"
-        || norm.starts_with("/bin")
-        || norm.starts_with("/sbin")
+fn is_portable_opt_in(exe_dir: &Path) -> bool {
+    if std::env::var("TCER_PORTABLE")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        .unwrap_or(false)
     {
-        return false;
+        return true;
     }
-    true
+    exe_dir.join(".tcer-portable").is_file()
 }
 
 fn compute_prefs_dir() -> (PathBuf, bool) {
@@ -73,18 +52,12 @@ fn compute_prefs_dir() -> (PathBuf, bool) {
         }
     }
 
-    let force_portable = std::env::var("TCER_PORTABLE")
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
-        .unwrap_or(false);
-
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if (!cfg!(debug_assertions) && !cfg!(test)) || force_portable {
-        if let Ok(exe) = std::env::current_exe() {
-            let resolved = fs::canonicalize(&exe).unwrap_or(exe);
-            if let Some(parent) = resolved.parent() {
-                if force_portable || is_portable_candidate(parent) {
-                    candidates.push(parent.to_path_buf());
-                }
+    if let Ok(exe) = std::env::current_exe() {
+        let resolved = fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(parent) = resolved.parent() {
+            if is_portable_opt_in(parent) {
+                candidates.push(parent.to_path_buf());
             }
         }
     }
@@ -100,57 +73,42 @@ fn compute_prefs_dir() -> (PathBuf, bool) {
     (fallback, false)
 }
 
-fn copy_missing_files(src_dir: &Path, dst_dir: &Path, files: &[&str]) {
-    if !src_dir.is_dir() {
-        return;
-    }
-    let same_dir = match (fs::canonicalize(src_dir), fs::canonicalize(dst_dir)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => src_dir == dst_dir,
-    };
-    if same_dir {
-        return;
-    }
-    for &name in files {
-        let src = src_dir.join(name);
-        let dst = dst_dir.join(name);
-        if src.is_file() && !dst.exists() {
-            if let Ok(bytes) = fs::read(&src) {
-                let _ = fs::create_dir_all(dst_dir);
-                let _ = fs::write(&dst, bytes);
-            }
-        }
-    }
-}
-
-fn migrate_legacy(new_dir: &Path) {
-    let home = paths::home_dir();
-    migrate_from_home(&home, new_dir);
-}
-
-fn migrate_from_home(home: &Path, new_dir: &Path) {
-    copy_missing_files(&home.join(".tcer"), new_dir, PORTABLE_DATA_FILES);
-    copy_missing_files(&home.join(".claude"), new_dir, LEGACY_CLAUDE_FILES);
-}
-
-/// Returns the TCER configuration directory, cached per process.
+/// Returns the TCER state directory (`~/.tcer/` by default), cached per process.
 pub fn prefs_dir() -> PathBuf {
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ref p) = *guard {
+    if let Some((ref p, _)) = *guard {
         return p.clone();
     }
-    let (dir, is_env_override) = compute_prefs_dir();
-    if !is_env_override {
-        migrate_legacy(&dir);
-    }
-    *guard = Some(dir.clone());
+    let computed = compute_prefs_dir();
+    let dir = computed.0.clone();
+    *guard = Some(computed);
     dir
 }
 
-/// Clears the process-level `prefs_dir` cache (for tests switching `HOME` / `TCER_PREFS_DIR`).
-pub fn reset_cache() {
+/// Returns the unified SQLite state database path (`~/.tcer/tcer.db` by default).
+pub fn db_path() -> PathBuf {
+    prefs_dir().join(state_db::DB_FILENAME)
+}
+
+pub(crate) fn is_env_override() -> bool {
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
+    if let Some((_, ov)) = *guard {
+        return ov;
+    }
+    let computed = compute_prefs_dir();
+    let ov = computed.1;
+    *guard = Some(computed);
+    ov
+}
+
+/// Clears the process-level `prefs_dir` and `state_db` initialization caches
+/// (for tests switching `HOME` / `TCER_PREFS_DIR`).
+pub fn reset_cache() {
+    {
+        let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+    state_db::reset_cache();
 }
 
 /// Atomically writes UTF-8 bytes to `dest` via a sibling temporary file + `fs::rename`.
@@ -196,54 +154,18 @@ mod tests {
     }
 
     #[test]
-    fn test_migrate_from_home_copies_missing_tcer_and_legacy_files() {
-        let root = std::env::temp_dir().join(format!(
-            "tcer_app_dirs_migrate_test_{}",
+    fn test_portable_opt_in_requires_marker_or_env() {
+        let dir = std::env::temp_dir().join(format!(
+            "tcer_portable_marker_test_{}",
             std::process::id()
         ));
-        let _ = fs::remove_dir_all(&root);
-        let fake_home = root.join("home");
-        let dot_tcer = fake_home.join(".tcer");
-        let dot_claude = fake_home.join(".claude");
-        let portable_dir = root.join("portable");
-        fs::create_dir_all(&dot_tcer).unwrap();
-        fs::create_dir_all(&dot_claude).unwrap();
-        fs::create_dir_all(&portable_dir).unwrap();
-
-        fs::write(dot_tcer.join("tcer_llm_reports.json"), br#"[{"id":"r1"}]"#).unwrap();
-        fs::write(dot_tcer.join("tcer_llm.json"), br#"{"model":"gpt-5"}"#).unwrap();
-        fs::write(dot_tcer.join("tcer_hidden.json"), br#"[]"#).unwrap();
-        fs::write(dot_tcer.join("tcer_ui.json"), br#"{"from":"tcer"}"#).unwrap();
-        fs::write(dot_claude.join("tcer_upload.json"), br#"{"from":"claude"}"#).unwrap();
-
-        // Pre-existing file in portable dir must not be overwritten.
-        fs::write(portable_dir.join("tcer_ui.json"), br#"{"from":"portable"}"#).unwrap();
-
-        migrate_from_home(&fake_home, &portable_dir);
-
-        assert_eq!(
-            fs::read_to_string(portable_dir.join("tcer_llm_reports.json")).unwrap(),
-            r#"[{"id":"r1"}]"#
-        );
-        assert_eq!(
-            fs::read_to_string(portable_dir.join("tcer_llm.json")).unwrap(),
-            r#"{"model":"gpt-5"}"#
-        );
-        assert_eq!(
-            fs::read_to_string(portable_dir.join("tcer_hidden.json")).unwrap(),
-            r#"[]"#
-        );
-        assert_eq!(
-            fs::read_to_string(portable_dir.join("tcer_ui.json")).unwrap(),
-            r#"{"from":"portable"}"#
-        );
-        assert_eq!(
-            fs::read_to_string(portable_dir.join("tcer_upload.json")).unwrap(),
-            r#"{"from":"claude"}"#
-        );
-        // Originals in ~/.tcer remain untouched.
-        assert!(dot_tcer.join("tcer_llm_reports.json").is_file());
-
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        if std::env::var("TCER_PORTABLE").is_err() {
+            assert!(!is_portable_opt_in(&dir));
+        }
+        fs::write(dir.join(".tcer-portable"), b"").unwrap();
+        assert!(is_portable_opt_in(&dir));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
