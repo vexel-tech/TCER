@@ -28,6 +28,19 @@ use crate::paths;
 
 pub const DB_FILENAME: &str = "tcer.db";
 const MIGRATION_META_KEY: &str = "legacy_json_migrated_v1";
+const CLEANUP_META_KEY: &str = "legacy_artifacts_cleaned_v1";
+
+const LEGACY_JSON_FILES: &[&str] = &[
+    "tcer_ui.json",
+    "tcer_upload.json",
+    "tcer_llm.json",
+    "tcer_llm_reports.json",
+    "tcer_typesafe_cache.json",
+    "tcer_typesafe_usage.json",
+    "tcer_hidden.json",
+];
+
+const LEGACY_CLAUDE_FILES: &[&str] = &["tcer_ui.json", "tcer_upload.json"];
 
 static DB_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static INIT_DIRS: Lazy<Mutex<HashSet<PathBuf>>> = Lazy::new(|| Mutex::new(HashSet::new()));
@@ -655,6 +668,158 @@ pub fn get_ui_map() -> Map<String, Value> {
     }
 }
 
+fn verify_and_finalize_migration_before_cleanup(
+    conn: &mut Connection,
+    active_dir: &Path,
+    home_dir: &Path,
+) -> rusqlite::Result<bool> {
+    let cleaned: Option<String> = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![CLEANUP_META_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if cleaned.is_some() {
+        return Ok(false);
+    }
+
+    // Re-import any legacy sources one final time inside a transaction before deleting them.
+    let tx = conn.transaction()?;
+    let _ = import_legacy_dir_on_conn(&tx, active_dir, false)?;
+    let home_tcer = home_dir.join(".tcer");
+    if !same_path(&home_tcer, active_dir) {
+        let _ = import_existing_db_on_conn(&tx, &home_tcer.join(DB_FILENAME))?;
+        let _ = import_legacy_dir_on_conn(&tx, &home_tcer, false)?;
+    }
+    let claude_dir = home_dir.join(".claude");
+    if claude_dir.is_dir() {
+        let ts = now_secs();
+        for &(file, key) in &[
+            ("tcer_ui.json", "ui"),
+            ("tcer_upload.json", "upload_prefs"),
+        ] {
+            let p = claude_dir.join(file);
+            if let Ok(raw) = fs::read_to_string(&p) {
+                if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(&raw) {
+                    if let Ok(text) = serde_json::to_string(&val) {
+                        let _ = tx.execute(
+                            "INSERT OR IGNORE INTO kv_config (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+                            params![key, text, ts],
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
+        params![MIGRATION_META_KEY],
+    )?;
+    tx.commit()?;
+
+    // Require SQLite integrity check to pass before touching any legacy file.
+    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    Ok(check.eq_ignore_ascii_case("ok"))
+}
+
+fn delete_legacy_files_on_disk(
+    active_dir: &Path,
+    home_dir: &Path,
+    appdata_dir: Option<&Path>,
+) {
+    // 1. Remove allowlisted migrated JSON files in the active portable directory.
+    for &name in LEGACY_JSON_FILES {
+        let _ = fs::remove_file(active_dir.join(name));
+    }
+
+    // 2. Remove ancient ~/.claude/tcer_ui.json & tcer_upload.json leftovers.
+    let claude_dir = home_dir.join(".claude");
+    for &name in LEGACY_CLAUDE_FILES {
+        let _ = fs::remove_file(claude_dir.join(name));
+    }
+
+    // 3. When running portable beside `.exe`, clean migrated TCER files in `~/.tcer/`
+    //    and remove `~/.tcer/` ONLY if it is now completely empty (non-recursive).
+    let home_tcer = home_dir.join(".tcer");
+    if home_tcer.is_dir() && !same_path(&home_tcer, active_dir) {
+        for &name in LEGACY_JSON_FILES {
+            let _ = fs::remove_file(home_tcer.join(name));
+        }
+        for db_name in [DB_FILENAME, "tcer.db-wal", "tcer.db-shm"] {
+            let _ = fs::remove_file(home_tcer.join(db_name));
+        }
+        let _ = fs::remove_dir(&home_tcer);
+    }
+
+    // 4. Remove obsolete scattered scan-cache directories (100% rebuildable cache).
+    let mut cache_parents: Vec<PathBuf> = vec![home_dir.join(".cache").join("tcer")];
+    if let Some(ad) = appdata_dir {
+        cache_parents.push(ad.join("tcer"));
+    }
+    for parent in cache_parents {
+        if !parent.is_dir() {
+            continue;
+        }
+        for sub in ["scan-cache", "scan-cache-rs"] {
+            let target = parent.join(sub);
+            if target.is_dir() {
+                let _ = fs::remove_dir_all(&target);
+            }
+        }
+        let _ = fs::remove_dir(&parent);
+    }
+}
+
+/// Runs a one-time, non-blocking background cleanup for loyal users upgrading from older
+/// TCER versions (removes obsolete `AppData/Roaming/tcer/scan-cache*` and already-migrated
+/// `tcer_*.json` / `~/.tcer/` files strictly AFTER verifying `tcer.db` migration + `quick_check`).
+///
+/// Automatically disabled in debug/test builds and whenever `TCER_PREFS_DIR` or `TCER_CACHE_DIR`
+/// is overridden.
+pub fn cleanup_legacy_artifacts_background() {
+    if cfg!(debug_assertions) || cfg!(test) || app_dirs::is_env_override() {
+        return;
+    }
+    if std::env::var("TCER_CACHE_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("tcer-legacy-cleanup".to_string())
+        .spawn(|| {
+            let active_dir = app_dirs::prefs_dir();
+            let home_dir = paths::home_dir();
+            let appdata_dir = std::env::var("APPDATA")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+
+            let should_delete = with_db(|conn| {
+                verify_and_finalize_migration_before_cleanup(conn, &active_dir, &home_dir)
+            })
+            .unwrap_or(false);
+
+            if !should_delete {
+                return;
+            }
+
+            // Perform potentially large filesystem deletions outside DB_LOCK.
+            delete_legacy_files_on_disk(&active_dir, &home_dir, appdata_dir.as_deref());
+
+            let _ = with_db(|conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
+                    params![CLEANUP_META_KEY],
+                )?;
+                Ok(())
+            });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -750,5 +915,96 @@ mod tests {
 
         drop(conn);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_cleanup_verifies_migration_cleans_tcer_trash_and_preserves_custom_files() {
+        let root = std::env::temp_dir().join(format!(
+            "tcer_legacy_cleanup_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let active_dir = root.join("portable_exe_dir");
+        let home_dir = root.join("home");
+        let home_tcer = home_dir.join(".tcer");
+        let home_claude = home_dir.join(".claude");
+        let appdata_dir = root.join("appdata_roaming");
+        let old_py_cache = appdata_dir.join("tcer").join("scan-cache");
+        let old_rs_cache = appdata_dir.join("tcer").join("scan-cache-rs");
+
+        for d in [
+            &active_dir,
+            &home_tcer,
+            &home_claude,
+            &old_py_cache,
+            &old_rs_cache,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Seed legacy data across portable dir, ~/.tcer, ~/.claude, and AppData caches.
+        fs::write(active_dir.join("tcer_ui.json"), br#"{"sidebar_width":320}"#).unwrap();
+        fs::write(
+            home_tcer.join("tcer_llm_reports.json"),
+            br#"[{"id":"r-old","created_at":999,"title":"weekly"}]"#,
+        )
+        .unwrap();
+        fs::write(
+            home_claude.join("tcer_upload.json"),
+            br#"{"last_projects":["TCER"],"hidden_dirs":[]}"#,
+        )
+        .unwrap();
+        fs::write(home_claude.join("settings.json"), br#"{"keep":true}"#).unwrap();
+        fs::write(old_py_cache.join("a.json"), b"{}").unwrap();
+        fs::write(old_rs_cache.join("b.json"), b"{}").unwrap();
+
+        let db_file = active_dir.join(DB_FILENAME);
+        let mut conn = Connection::open(&db_file).unwrap();
+        configure_conn(&conn).unwrap();
+        init_schema(&conn).unwrap();
+
+        let ok = verify_and_finalize_migration_before_cleanup(&mut conn, &active_dir, &home_dir)
+            .unwrap();
+        assert!(ok);
+        delete_legacy_files_on_disk(&active_dir, &home_dir, Some(&appdata_dir));
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
+            params![CLEANUP_META_KEY],
+        )
+        .unwrap();
+
+        // Verify all data safely arrived in portable tcer.db.
+        let rep_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM llm_reports", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rep_cnt, 1);
+        let kv_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kv_config", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kv_cnt, 2);
+
+        // Verify all legacy TCER trash was cleaned up cleanly.
+        assert!(!active_dir.join("tcer_ui.json").exists());
+        assert!(!home_tcer.exists(), "empty ~/.tcer should be removed");
+        assert!(!home_claude.join("tcer_upload.json").exists());
+        assert!(
+            home_claude.join("settings.json").is_file(),
+            "non-TCER files in ~/.claude must never be touched"
+        );
+        assert!(
+            !appdata_dir.join("tcer").exists(),
+            "AppData/Roaming/tcer cache dir should be removed"
+        );
+
+        // Second call is a no-op because CLEANUP_META_KEY is already set.
+        assert!(!verify_and_finalize_migration_before_cleanup(
+            &mut conn,
+            &active_dir,
+            &home_dir
+        )
+        .unwrap());
+
+        drop(conn);
+        let _ = fs::remove_dir_all(&root);
     }
 }

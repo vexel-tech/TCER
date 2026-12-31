@@ -533,6 +533,9 @@ pub fn run() {
                 // Always unconditionally show the main window so startup errors can never leave it hidden.
                 let _ = win.show();
             }
+            // One-time background cleanup of obsolete legacy caches & already-migrated JSONs
+            // (release builds only, strictly after verifying tcer.db migration + quick_check).
+            tcer_core::state_db::cleanup_legacy_artifacts_background();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
