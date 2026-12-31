@@ -3150,7 +3150,7 @@ export function App() {
       {
         id: "nav-weekly",
         group: "工具",
-        label: "打开「工作周报」",
+        label: "打开「研发周报」",
         onRun: () => setRoute("weekly"),
       },
       {
@@ -4825,9 +4825,9 @@ export function App() {
                     className={`t3-dock-btn ${
                       route === "weekly" ? "active" : ""
                     }`}
-                    aria-label="工作周报"
+                    aria-label="研发周报"
                     aria-current={route === "weekly" ? "page" : undefined}
-                    title={"工作周报\n周报汇总与 AI 文档库"}
+                    title={"研发周报\n周报汇总与 AI 文档库"}
                     onClick={() => setRoute("weekly")}
                   >
                     <Calendar size={16} />
@@ -5881,7 +5881,7 @@ export function App() {
                       ? "项目聚合"
                       : route === "artifacts"
                         ? "会话产物"
-                        : "工作周报"}
+                        : "研发周报"}
                   </span>
                 </div>
                 {windowControls}

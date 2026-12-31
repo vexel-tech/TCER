@@ -6181,12 +6181,13 @@ pub fn execute_confirmed_llm_inner_with_progress(
             })
         }
         "weekly" => {
-            let agg_opt = {
+            let (snap_gen, agg_opt) = {
                 let guard = state
                     .cached_weekly
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                guard.clone()
+                let g = state.weekly_gen.load(Ordering::SeqCst);
+                (g, guard.clone())
             };
             let reply = stream_chat_with_progress(
                 task,
@@ -6203,8 +6204,22 @@ pub fn execute_confirmed_llm_inner_with_progress(
                 0,
                 &mut on_progress,
             )?;
+            let cached_digests = {
+                let guard = state
+                    .cached_weekly_digests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .filter(|(g, _)| *g == snap_gen)
+                    .map(|(_, d)| Arc::clone(d))
+            };
             let full_markdown = match agg_opt.as_ref() {
-                Some(agg) => weekly::append_offline_appendix(&reply, agg),
+                Some(agg) => weekly::append_offline_appendix_with_digests(
+                    &reply,
+                    agg,
+                    cached_digests.as_deref(),
+                ),
                 None => reply,
             };
             let (title, scope, cost_display, net_loc, source) = match agg_opt.as_ref() {

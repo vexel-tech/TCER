@@ -875,7 +875,7 @@ export function LlmConfigForm({
         }}
       >
         <div style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-          用于工作周报 AI 总结与会话收敛分析；外发前始终弹出明文确认框。
+          用于研发周报 AI 总结与会话收敛分析；外发前始终弹出明文确认框。
         </div>
         <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
           <Badge tone={llmConfigured ? "success" : "warn"}>

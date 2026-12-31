@@ -8,7 +8,6 @@ import {
   ChevronRight,
   Clock,
   FileText,
-  Info,
   RefreshCw,
   Sparkles,
   Trash2,
@@ -760,29 +759,6 @@ function enumerateDateRange(since: string, until: string): string[] {
   return out;
 }
 
-function computeBiweeklyFallbackRange(workdayOnly: boolean): {
-  since: string;
-  until: string;
-} {
-  const now = new Date();
-  const jsDay = now.getDay(); // Sun=0..Sat=6
-  const daysSinceSat = (jsDay + 1) % 7;
-  const thisSat = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysSinceSat);
-  const lastSat = new Date(thisSat);
-  lastSat.setDate(thisSat.getDate() - 7);
-
-  const start = new Date(lastSat);
-  if (workdayOnly) start.setDate(start.getDate() + 2);
-  const end = new Date(thisSat);
-  end.setDate(thisSat.getDate() + (workdayOnly ? 5 : 6));
-
-  const fmt = (d: Date) =>
-    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
-      d.getDate(),
-    ).padStart(2, "0")}`;
-  return { since: fmt(start), until: fmt(end) };
-}
-
 function formatDayHeader(dateStr: string): { md: string; wd: string } {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
   if (!m) return { md: dateStr, wd: "" };
@@ -809,6 +785,24 @@ function projSessionCount(p: WeeklyProjectSummaryDto): number {
   return p.sessions?.length ?? p.session_count ?? 0;
 }
 
+function fmtLocalYmd(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function computeThisWeekRange(now = new Date()): { since: string; until: string } {
+  const base = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  // Saturday-to-Friday iteration week (上周六 ~ 本周五)
+  const daysBack = (base.getDay() + 1) % 7;
+  const start = new Date(base);
+  start.setDate(base.getDate() - daysBack);
+  const end = new Date(start);
+  end.setDate(start.getDate() + 6);
+  return { since: fmtLocalYmd(start), until: fmtLocalYmd(end) };
+}
+
 // Rust keeps one weekly snapshot for the outbound preview. Serialize writes
 // across navigation, and skip obsolete filters before they reach the bridge.
 let weeklyQueue = Promise.resolve();
@@ -830,10 +824,9 @@ export function WeeklyView({
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
 
   const [preset, setPreset] = useState("this_week");
-  const [workdayOnly, setWorkdayOnly] = useState(false);
   const [source, setSource] = useState("all");
-  const [customSince, setCustomSince] = useState("");
-  const [customUntil, setCustomUntil] = useState("");
+  const [since, setSince] = useState(() => computeThisWeekRange().since);
+  const [until, setUntil] = useState(() => computeThisWeekRange().until);
   const [bundle, setBundle] = useState<WeeklyBundleDto | null>(null);
   const [polishedMd, setPolishedMd] = useState<string | null>(null);
   const [showRawMd, setShowRawMd] = useState(false);
@@ -864,9 +857,6 @@ export function WeeklyView({
   const [showLivePreview, setShowLivePreview] = useState(true);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [aiError, setAiError] = useState<string | null>(null);
-  const [autoFallbackNotice, setAutoFallbackNotice] = useState<string | null>(
-    null,
-  );
   const latestBundleRef = useRef<WeeklyBundleDto | null>(null);
   latestBundleRef.current = bundle;
   const latestErrorRef = useRef<string | null>(null);
@@ -918,8 +908,6 @@ export function WeeklyView({
     });
   }, [Boolean(aiJob)]);
   const weeklyRequest = useRef(0);
-  const initialAutoCheckedRef = useRef(false);
-  const skipNextPresetEffectRef = useRef(false);
 
   const archiveRequest = useRef(0);
   const loadSavedReports = () => {
@@ -1012,12 +1000,11 @@ export function WeeklyView({
   const generate = () => {
     const request = ++weeklyRequest.current;
     const current = () => request === weeklyRequest.current;
-    if (preset === "custom" && (!customSince || !customUntil || customSince > customUntil)) {
+    if (!since || !until || since > until) {
       setError("请选择有效的日期区间，结束日期不能早于起始日期");
       return;
     }
     setBundle(null);
-    setAutoFallbackNotice(null);
     setLoading(true);
     setError(null);
     setAiError(null);
@@ -1025,70 +1012,16 @@ export function WeeklyView({
     setActiveDateFilter(null);
     weeklyQueue = weeklyQueue.then(async () => {
       if (!current()) return;
-      let res = await desktopApi.collectWeekly({
-        preset,
-        workdayOnly,
-        customSince,
-        customUntil,
+      const res = await desktopApi.collectWeekly({
+        preset: "custom",
+        workdayOnly: false,
+        customSince: since,
+        customUntil: until,
         source,
       });
       if (!current()) return;
-      // Defensive fallback if binary predates native `biweekly` preset arm
-      if (preset === "biweekly") {
-        const span = enumerateDateRange(
-          res.aggregate.since,
-          res.aggregate.until,
-        );
-        if (span.length > 0 && span.length <= 7) {
-          const fb = computeBiweeklyFallbackRange(workdayOnly);
-          res = await desktopApi.collectWeekly({
-            preset: "custom",
-            workdayOnly,
-            customSince: fb.since,
-            customUntil: fb.until,
-            source,
-          });
-          if (!current()) return;
-        }
-      }
-
-      // Smart initial-mount fallback: when opening on Saturday morning before
-      // any sessions in the new Sat..Fri cycle, seamlessly fall back to `last_week`
-      if (!initialAutoCheckedRef.current) {
-        initialAutoCheckedRef.current = true;
-        if (
-          preset === "this_week" &&
-          (res.aggregate.total_sessions ?? 0) === 0 &&
-          (res.aggregate.project_summaries?.length ?? 0) === 0
-        ) {
-          const lastRes = await desktopApi.collectWeekly({
-            preset: "last_week",
-            workdayOnly,
-            customSince: "",
-            customUntil: "",
-            source,
-          });
-          if (!current()) return;
-          if (
-            (lastRes.aggregate.total_sessions ?? 0) > 0 ||
-            (lastRes.aggregate.project_summaries?.length ?? 0) > 0
-          ) {
-            skipNextPresetEffectRef.current = true;
-            setPreset("last_week");
-            latestBundleRef.current = lastRes;
-            setBundle(lastRes);
-            setAutoFallbackNotice(
-              "本周新周期（周六起算）尚无会话记录，已自动切换展示上一完整周报",
-            );
-            return;
-          }
-        }
-      }
-
-      if (current()) {
-        latestBundleRef.current = res;
-        setBundle(res);
-      }
+      latestBundleRef.current = res;
+      setBundle(res);
     }).catch((err) => {
       if (current()) {
         latestErrorRef.current = String(err);
@@ -1100,13 +1033,8 @@ export function WeeklyView({
   };
 
   useLayoutEffect(() => {
-    if (skipNextPresetEffectRef.current) {
-      skipNextPresetEffectRef.current = false;
-      setLoading(false);
-    } else if (preset !== "custom") {
-      generate();
-    } else if (customSince && customUntil) {
-      if (customSince <= customUntil) {
+    if (since && until) {
+      if (since <= until) {
         generate();
       } else {
         setBundle(null);
@@ -1121,7 +1049,7 @@ export function WeeklyView({
       setLoading(false);
     }
     return () => { weeklyRequest.current++; };
-  }, [preset, workdayOnly, source, customSince, customUntil]);
+  }, [source, since, until]);
 
   useEffect(() => {
     if (!confirmOpen || loading) return;
@@ -1133,12 +1061,10 @@ export function WeeklyView({
     }
   }, [confirmOpen, loading, error, bundle]);
 
-  const customRangeInvalid =
-    preset === "custom" &&
-    (!customSince || !customUntil || customSince > customUntil);
+  const dateRangeInvalid = !since || !until || since > until;
   const canStartAiSummary =
     !aiJob &&
-    !customRangeInvalid &&
+    !dateRangeInvalid &&
     (loading || (Boolean(bundle) && (bundle?.aggregate.total_sessions ?? 0) > 0));
 
   const startWeeklyAiBackgroundJob = async (req: {
@@ -1154,8 +1080,8 @@ export function WeeklyView({
       model: req.prepared?.model || "",
       range: latestBundleRef.current
         ? `${latestBundleRef.current.aggregate.since} ~ ${latestBundleRef.current.aggregate.until}`
-        : preset === "custom" && customSince && customUntil
-          ? `${customSince} ~ ${customUntil}`
+        : since && until
+          ? `${since} ~ ${until}`
           : "",
       estimatedTokens: req.prepared?.estimated_tokens ?? null,
       chars: 0,
@@ -1522,34 +1448,44 @@ export function WeeklyView({
               className="select"
               value={preset}
               onChange={(e) => {
-                setAutoFallbackNotice(null);
-                setPreset(e.target.value);
+                const next = e.target.value;
+                setPreset(next);
+                if (next === "this_week") {
+                  const tw = computeThisWeekRange();
+                  setSince(tw.since);
+                  setUntil(tw.until);
+                }
               }}
             >
               <option value="this_week">本周迭代</option>
-              <option value="last_week">上周迭代</option>
-              <option value="biweekly">近两周</option>
-              <option value="last_30_days">近 30 天</option>
               <option value="custom">自定义区间</option>
             </select>
 
-            {preset === "custom" && (
-              <>
-                <input
-                  type="date"
-                  className="input"
-                  value={customSince}
-                  onChange={(e) => setCustomSince(e.target.value)}
-                />
-                <span>~</span>
-                <input
-                  type="date"
-                  className="input"
-                  value={customUntil}
-                  onChange={(e) => setCustomUntil(e.target.value)}
-                />
-              </>
-            )}
+            <input
+              type="date"
+              className="input"
+              aria-label="起始日期"
+              value={since}
+              onChange={(e) => {
+                const nextSince = e.target.value;
+                setSince(nextSince);
+                const tw = computeThisWeekRange();
+                setPreset(nextSince === tw.since && until === tw.until ? "this_week" : "custom");
+              }}
+            />
+            <span>~</span>
+            <input
+              type="date"
+              className="input"
+              aria-label="结束日期"
+              value={until}
+              onChange={(e) => {
+                const nextUntil = e.target.value;
+                setUntil(nextUntil);
+                const tw = computeThisWeekRange();
+                setPreset(since === tw.since && nextUntil === tw.until ? "this_week" : "custom");
+              }}
+            />
 
             <select
               className="select"
@@ -1565,25 +1501,6 @@ export function WeeklyView({
               <option value="antigravity">Antigravity</option>
               <option value="t3">T3 Code</option>
             </select>
-
-            {preset !== "last_30_days" && preset !== "custom" && (
-              <label
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                  fontSize: 12.5,
-                  cursor: "pointer",
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={workdayOnly}
-                  onChange={(e) => setWorkdayOnly(e.target.checked)}
-                />
-                仅统计工作日
-              </label>
-            )}
 
             <button
               type="button"
@@ -1914,47 +1831,6 @@ export function WeeklyView({
         )
       ) : (
         <>
-
-      {autoFallbackNotice && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            padding: "8px 13px",
-            borderRadius: 8,
-            background: "rgba(59, 130, 246, 0.08)",
-            border: "1px solid rgba(96, 165, 250, 0.24)",
-            fontSize: 12,
-            color: "#bfdbfe",
-          }}
-        >
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
-            <Info size={13} />
-            <span>{autoFallbackNotice}</span>
-          </div>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <button
-              type="button"
-              className="btn btn-xs"
-              onClick={() => {
-                setAutoFallbackNotice(null);
-                setPreset("this_week");
-              }}
-            >
-              查看本周空周期
-            </button>
-            <button
-              type="button"
-              className="btn btn-xs btn-ghost"
-              onClick={() => setAutoFallbackNotice(null)}
-            >
-              知道了
-            </button>
-          </div>
-        </div>
-      )}
 
       {error && (
         <div

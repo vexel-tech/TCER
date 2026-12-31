@@ -993,6 +993,31 @@ fn files_line(files: &[String], cwd: Option<&str>, max_shown: usize) -> String {
 }
 
 pub fn render_session_details(agg: &WeeklyAggregate) -> Vec<String> {
+    render_session_details_with_digests(agg, None)
+}
+
+fn pick_concise_session_conclusions(
+    replies: &[SessionAssistantReply],
+) -> Vec<&SessionAssistantReply> {
+    // Keep up to the last 2 substantive assistant replies (preferring replies >= 24 chars)
+    // so each local session entry clearly shows what was delivered/concluded.
+    let substantive: Vec<&SessionAssistantReply> = replies
+        .iter()
+        .filter(|r| r.text.trim().chars().count() >= 24)
+        .collect();
+    let pool = if substantive.is_empty() {
+        replies.iter().collect::<Vec<_>>()
+    } else {
+        substantive
+    };
+    let take_n = pool.len().min(2);
+    pool[pool.len().saturating_sub(take_n)..].to_vec()
+}
+
+pub fn render_session_details_with_digests(
+    agg: &WeeklyAggregate,
+    digests: Option<&HashMap<String, SessionTranscriptDigest>>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     if agg.project_summaries.is_empty() {
         lines.push("所选区间内没有有内容的会话。".to_string());
@@ -1019,7 +1044,12 @@ pub fn render_session_details(agg: &WeeklyAggregate) -> Vec<String> {
         lines.push(meta.join("，"));
         lines.push(String::new());
         for (i, s) in ps.sessions.iter().enumerate() {
-            lines.push(session_header(i + 1, s));
+            let title_part = if !s.title.trim().is_empty() {
+                format!(" · {}", md_safe(&one_line(&s.title, 72)))
+            } else {
+                String::new()
+            };
+            lines.push(format!("#### {}{title_part}", session_header(i + 1, s)));
             let multi_day = s.active_dates.len() > 1;
             for (idx, p) in s.prompts.iter().enumerate() {
                 let ts = s.prompt_times.get(idx).copied().flatten();
@@ -1041,6 +1071,44 @@ pub fn render_session_details(agg: &WeeklyAggregate) -> Vec<String> {
             }
             if !extra.is_empty() {
                 lines.push(format!("- （{}）", extra.join("；")));
+            }
+            if let Some(dg) =
+                digests.and_then(|m| m.get(&weekly_digest_key(&s.source, &s.session_id)))
+            {
+                let conclusions = pick_concise_session_conclusions(&dg.assistant_replies);
+                for rep in conclusions {
+                    let t = prompt_time_prefix(rep.ts, multi_day);
+                    let t = t.trim();
+                    let label = if t.is_empty() {
+                        "**AI 结论**".to_string()
+                    } else {
+                        format!("**AI 结论**（{t}）")
+                    };
+                    lines.push(format!(
+                        "- {label}：{}",
+                        md_safe(&one_line(&rep.text, 320))
+                    ));
+                }
+                let failed_tools: Vec<String> = dg
+                    .tool_actions
+                    .iter()
+                    .filter(|a| {
+                        a.status.eq_ignore_ascii_case("error")
+                            || a.status.eq_ignore_ascii_case("failed")
+                            || a.exit_code.is_some_and(|c| c != 0)
+                    })
+                    .take(3)
+                    .map(|a| {
+                        if a.detail.is_empty() {
+                            md_safe(&a.title)
+                        } else {
+                            format!("{}（{}）", md_safe(&a.title), md_safe(&one_line(&a.detail, 80)))
+                        }
+                    })
+                    .collect();
+                if !failed_tools.is_empty() {
+                    lines.push(format!("- **异常命令/工具**：{}", failed_tools.join("；")));
+                }
             }
             if !s.edited_files.is_empty() {
                 lines.push(format!(
@@ -1412,7 +1480,7 @@ fn sample_indices_preserve_tail(total: usize, limit: usize, keep_tail: usize) ->
 fn build_weekly_system_prompt(include_metrics: bool, include_dialog: bool, include_tools: bool) -> String {
     let mut sources_desc = Vec::new();
     if include_metrics {
-        sources_desc.push("项目与会话概览、净增代码行和编辑过的文件");
+        sources_desc.push("项目与会话概览、净增代码行、纠偏/报错计数和编辑过的文件");
     }
     if include_dialog {
         sources_desc.push("TA 亲自发出的提问原文以及 AI 在对话中的阶段性进展与交付总结回复");
@@ -1426,25 +1494,42 @@ fn build_weekly_system_prompt(include_metrics: bool, include_dialog: bool, inclu
         sources_desc.join("、")
     };
     format!(
-        "你在帮一位开发者全面回顾 TA 自己这段时间做了什么、具体推进到什么程度。TA 的工作分散在多个 AI 编程助手（Claude Code、Codex、Antigravity、T3 Code 等）的会话里，下面给出的是{facts_line}。\n\n\
-【结构策略：先总览摘要，后详细展开】\n\
-1. **上半部分必须是高密度「项目速览摘要」**：让 TA 在 10~20 秒内就能快速知道自己在每个项目干了什么、结果如何。按项目主次/工作量排序，每个项目给 1 块精炼摘要（2~4 条短要点或一段紧凑总结），标明核心产出与当前状态（已完成 / 已验证 / 进行中 / 受阻），不要堆砌琐碎过程。\n\
-2. **「悬而未决」紧跟速览之后**：若提问、AI 回复或报错记录中明确出现了未解决的问题、失败测试或待跟进事项，单独列在这里方便快速扫一眼待办；没有就省略这一节。\n\
-3. **下半部分用 `---` 分隔，放「项目详细进展」**：把所有实现细节、排查路径、涉及日期、关键改动模块/文件与测试验证结果全部放到下面按项目详尽展开。同一件事分散在多条提问或多个会话里的，合并成一条完整叙述。\n\
-4. **严格基于事实**：务必依据提供的提问、AI 进展回复和命令结果如实总结，**不要猜、不要编造未出现的事实**；看不出明确结果时写「进行中」或如实注明未验证。\n\
-5. **风格要求**：不评价效率分，不分析 Token/成本，不写下周建议，不写空洞套话和管理层汇报腔。输出 Markdown，只用 `#`、`##`、`###` 标题、`---` 分隔线和 `- ` 列表，可用 **粗体** 与行内代码，不要用表格。\n\n\
+        "你在帮一位研发工程师整理「研发周报」并做一周复盘。TA 的工作分散在多个 AI 编程助手（Claude Code、Codex、Antigravity、T3 Code 等）和多个代码仓库里，下面提供的是{facts_line}。\n\n\
+【写作要求】\n\
+1. **讲人话，禁黑话**：禁止使用互联网黑话、造词和汇报套话（例如赋能、沉淀、抓手、闭环、高杠杆、收口、生态、矩阵、链路、维度、心智等），直接用工程师日常交流的平实语言写清楚事实和判断。\n\
+2. **不要写流水账**：程序会在你的输出下方自动拼接「按会话整理的本地详细记录」，因此你**不要**再写「项目详细进展」，也不要按时间复述每场会话的过程。\n\
+3. **按项目归纳 + 编号（1. 2. 3.）**：\n\
+   - 同一个项目的工作全部归到同一个 `### <项目名>` 下面（按主要项目在前排序），不要把同一个项目拆成好几块。\n\
+   - 每个项目下用 `1.` `2.` `3.` 列出合并后的事情；同一件事跨多天或多场会话的合并成一条。每条 1~2 句，写清做了什么、涉及日期和目前结果（已完成/已验证/进行中/待提交）。\n\
+   - `## 悬而未决` 同样按 `### <项目名>` + `1.` `2.` `3.` 列出还没解决的问题、没合入的改动、失败的测试或外部卡点；没有就省略这一节。\n\
+4. **写好「本周复盘」，真正帮人想明白问题**（有真话才写，没证据就少写，绝不凑字数）：\n\
+   - `这周重心分布`：概括这周主要时间花在哪些大块上（业务开发 / 工具脚本 / 环境维护），客观指出有没有同时开太多线导致进度分散。\n\
+   - `定下来的关键方案`：从本周的重构、拆仓、推翻重写或范围调整里，挑出 3~5 个真正定下来的技术或产品决定（写清定下了什么、为什么这么定）。\n\
+   - `反复折腾的地方`：跨会话找出这周反复出现或最耗时间的问题（环境、构建、依赖、或者让 AI 干活时老跑偏的地方），给出具体能落地的改法（精确到文件、规则或脚本）。\n\
+   - `下周优先收尾`：从快做完但还没提交/没验证、或者一直挡着其他事的项目里，挑出下周开工最值得先处理的 2~3 件事，说明原因。\n\
+5. **严守事实**：所有结论、数字和状态必须来自输入数据，**不要猜、不要编**；看不出结果的写「进行中」或「待验证」。不评人为效率分，不分析 Token 和费用。\n\
+6. **排版**：输出 Markdown，只用 `#`、`##`、`###` 标题和 `1.` `2.` `3.` 有序列表（或简短段落），可用 **粗体** 和行内代码，不要用表格。\n\n\
 【输出格式】\n\
-# 本周工作总结（<起始日期> ~ <结束日期>）\n\
-（2~3 句总述本周主线与核心里程碑）\n\n\
-## 项目速览摘要\n\
-- **<项目名>**（<状态>）：一句话概括主线；核心产出 A、B、C。\n\
-- **<项目名>**（<状态>）：……\n\n\
-## 悬而未决\n\
-- **<项目名>**：……（无则省略本节）\n\n\
----\n\n\
-## 项目详细进展\n\
-### <项目名>\n\
-- **<主题/事项>**（MM-DD、MM-DD · 已完成/已验证/进行中）：背景、具体实现与改动、验证结果……"
+# 研发周报（<起始日期> ~ <结束日期>）\n\
+（2~3 句说清这周主要做了什么、整体进度如何）\n\n\
+## 按项目汇总\n\n\
+### <项目名 A>\n\
+1. **<事情 1>**（MM-DD ~ MM-DD · 已完成/已验证）：具体改动与结果……\n\
+2. **<事情 2>**（MM-DD · 进行中）：目前进度与卡点……\n\n\
+### <项目名 B>\n\
+1. **<事情 1>**（MM-DD · 已发布）：……\n\n\
+## 悬而未决\n\n\
+### <项目名 A>\n\
+1. **<待办/问题 1>**：卡在哪里或还缺哪一步。\n\n\
+## 本周复盘\n\n\
+### 这周重心分布\n\
+1. ……\n\n\
+### 定下来的关键方案\n\
+1. **<方案/决定>**（涉及项目）：定下了什么做法，原因是什么。\n\n\
+### 反复折腾的地方\n\
+1. **<问题>**（涉及项目/现象）：为什么反复耗时间，具体怎么改能省事。\n\n\
+### 下周优先收尾\n\
+1. **<事项>**（所属项目）：为什么下周先处理它最划算。"
     )
 }
 
@@ -1678,7 +1763,7 @@ pub fn build_weekly_prompt_payload_with_options(
 
     let system_prompt = build_weekly_system_prompt(include_metrics, include_dialog, include_tools);
     let user_payload = format!(
-        "以下是这段时间的会话事实与执行进展，请按要求帮我详细总结我做了什么与当前进度：\n\n```json\n{pretty}\n```"
+        "以下是这段时间跨项目、跨会话的真实工作记录，请用平实的工程师语言整理研发周报并做复盘：\n\n```json\n{pretty}\n```"
     );
     (system_prompt, user_payload)
 }
@@ -1693,15 +1778,23 @@ pub fn build_weekly_prompt_payload(agg: &WeeklyAggregate) -> (String, String) {
 }
 
 pub fn append_offline_appendix(llm_markdown: &str, agg: &WeeklyAggregate) -> String {
+    append_offline_appendix_with_digests(llm_markdown, agg, None)
+}
+
+pub fn append_offline_appendix_with_digests(
+    llm_markdown: &str,
+    agg: &WeeklyAggregate,
+    digests: Option<&HashMap<String, SessionTranscriptDigest>>,
+) -> String {
     let llm_text = llm_markdown.trim();
     let mut appendix = vec![
         String::new(),
         "---".to_string(),
         String::new(),
-        "## 附：逐会话原始记录（离线生成，可核对上文）".to_string(),
+        "## 附：按会话整理的详细记录（本地离线生成，可核对上文）".to_string(),
         String::new(),
     ];
-    appendix.extend(render_session_details(agg));
+    appendix.extend(render_session_details_with_digests(agg, digests));
     appendix.extend(footer_lines(agg));
     format!("{llm_text}\n{}\n", appendix.join("\n").trim_end())
 }
@@ -1842,5 +1935,12 @@ mod tests {
         assert!(user_metrics_only.contains("edited_files"));
         assert!(!user_metrics_only.contains("assistant_progress_replies"));
         assert!(!user_metrics_only.contains("key_tool_actions"));
+
+        let combined = append_offline_appendix_with_digests("# 本周工作总结", &agg, Some(&digests));
+        assert!(combined.contains("## 附：按会话整理的详细记录"));
+        assert!(combined.contains("#### **1."));
+        assert!(combined.contains("周报 AI 总结增强"));
+        assert!(combined.contains("- **AI 结论**：已完成 weekly.rs 转录提取并全部测试通过。"));
+        assert!(!combined.contains("AI 结论**（）"));
     }
 }
