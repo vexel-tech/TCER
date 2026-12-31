@@ -36,6 +36,7 @@ import {
 import {
   desktopApi,
   listenLlmProgress,
+  listenUpdateProgress,
   triggerBrowserDownload,
   type DeleteOutcomeDto,
   type DeletePreviewDto,
@@ -44,6 +45,7 @@ import {
   type SessionIdentity,
   type StoredUploadConfig,
   type UpdateCheckDto,
+  type UpdateProgressDto,
   type UploadPreviewDto,
   type WeeklyBundleDto,
   type WeeklyProjectSummaryDto,
@@ -3265,11 +3267,18 @@ export function ExportModal({
 }
 
 function extractUpdateBullets(renderedNotes: string, maxItems = 6): string[] {
-  return (renderedNotes || "")
+  const lines = (renderedNotes || "")
     .split(/\r?\n/)
-    .map((line) => line.replace(/^\s*[-*+•]\s+/, "").trim())
-    .filter((line) => line.length > 0 && !line.startsWith("#"))
-    .slice(0, maxItems);
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  const bullets = lines
+    .filter((line) => /^[-*+•]\s+/.test(line))
+    .map((line) => line.replace(/^[-*+•]\s+/, "").trim())
+    .filter(Boolean);
+  if (bullets.length > 0) {
+    return bullets.slice(0, maxItems);
+  }
+  return lines.slice(0, maxItems);
 }
 
 function renderInlineUpdateBullet(text: string): React.ReactNode {
@@ -3327,28 +3336,48 @@ export function UpdateModal({
   const [info, setInfo] = useState<UpdateCheckDto | null>(cachedInfo ?? null);
   const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [progress, setProgress] = useState<UpdateProgressDto | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [msgIsError, setMsgIsError] = useState(false);
+
+  const busy = applying || restarting;
 
   useEffect(() => {
-    onStatusChange?.({ checking, applying });
-  }, [checking, applying, onStatusChange]);
+    onStatusChange?.({ checking, applying: busy });
+  }, [checking, busy, onStatusChange]);
+
+  useEffect(() => {
+    if (!busy) return;
+    return listenUpdateProgress((ev) => {
+      setProgress(ev);
+    });
+  }, [busy]);
 
   const runCheck = () => {
     setChecking(true);
     setMsg(null);
+    setMsgIsError(false);
     desktopApi
       .checkUpdate()
       .then((res) => {
         setInfo(res);
         onChecked?.(res);
       })
-      .catch((err) => setMsg(String(err)))
+      .catch((err) => {
+        setMsg(String(err));
+        setMsgIsError(true);
+      })
       .finally(() => setChecking(false));
   };
 
   useEffect(() => {
     if (!open) return;
-    setMsg(null);
+    if (!busy) {
+      setMsg(null);
+      setMsgIsError(false);
+      setProgress(null);
+    }
     if (cachedInfo) {
       setInfo(cachedInfo);
       return;
@@ -3369,6 +3398,25 @@ export function UpdateModal({
         ? "当前已是最新版本"
         : "检查应用更新";
 
+  const pct =
+    progress && progress.total && progress.total > 0
+      ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100))
+      : null;
+
+  const progressLabel = progress
+    ? progress.stage === "restarting"
+      ? "正在退出并重启 TCER…"
+      : progress.stage === "applying"
+        ? "正在校验更新包并准备重启…"
+        : progress.total && progress.total > 0
+          ? `正在下载更新… ${fmtBytes(progress.downloaded)} / ${fmtBytes(progress.total)} (${pct}%)`
+          : progress.downloaded > 0
+            ? `正在下载更新… ${fmtBytes(progress.downloaded)}`
+            : "正在连接下载服务器…"
+    : restarting
+      ? "正在退出并重启 TCER…"
+      : "正在下载更新…";
+
   const footer = checking ? (
     <button type="button" className="btn" onClick={onClose}>
       取消
@@ -3379,32 +3427,41 @@ export function UpdateModal({
         type="button"
         className="btn"
         onClick={runCheck}
-        disabled={checking || applying}
+        disabled={checking || busy}
       >
         重新检查
       </button>
-      <button type="button" className="btn" onClick={onClose} disabled={applying}>
+      <button type="button" className="btn" onClick={onClose} disabled={busy}>
         取消
       </button>
       {info.platform_asset_name ? (
         <button
           type="button"
           className="btn btn-primary"
-          disabled={applying}
+          disabled={busy}
           onClick={async () => {
             setApplying(true);
             setMsg(null);
+            setMsgIsError(false);
+            setProgress({
+              stage: "downloading",
+              downloaded: 0,
+              total: info.platform_asset_size ?? null,
+            });
             try {
               const res = await desktopApi.applyUpdate();
+              setRestarting(true);
               setMsg(res);
+              setMsgIsError(false);
             } catch (err) {
               setMsg(String(err));
+              setMsgIsError(true);
             } finally {
               setApplying(false);
             }
           }}
         >
-          {applying ? "正在下载更新…" : "确认"}
+          {restarting ? "正在重启…" : applying ? "正在下载更新…" : "确认"}
         </button>
       ) : (
         <button type="button" className="btn btn-primary" onClick={onClose}>
@@ -3424,7 +3481,12 @@ export function UpdateModal({
   );
 
   return (
-    <Modal open={open} title={modalTitle} onClose={onClose} footer={footer}>
+    <Modal
+      open={open}
+      title={modalTitle}
+      onClose={busy ? () => {} : onClose}
+      footer={footer}
+    >
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         {checking ? (
           <div style={{ fontSize: 13, color: "var(--fg-secondary)", padding: "8px 0" }}>
@@ -3462,7 +3524,12 @@ export function UpdateModal({
                 >
                   <span>目标版本 {info.release?.tag}</span>
                   <span>当前版本 v{info.current_version}</span>
-                  {info.platform_asset_name && <span>{info.platform_asset_name}</span>}
+                  {info.platform_asset_name && (
+                    <span>
+                      {info.platform_asset_name}
+                      {info.platform_asset_size ? ` · ${fmtBytes(info.platform_asset_size)}` : ""}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -3492,12 +3559,60 @@ export function UpdateModal({
           </div>
         ) : null}
 
-        {msg && (
+        {busy && (
+          <div
+            className="card"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              padding: "10px 12px",
+              borderColor: "rgba(96, 165, 250, 0.35)",
+              background: "rgba(59, 130, 246, 0.08)",
+            }}
+          >
+            <div
+              className="tcer-num"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12.5,
+                color: "#dbeafe",
+              }}
+            >
+              <UpdateSpinnerIcon size={13} />
+              <span>{progressLabel}</span>
+            </div>
+            {pct !== null && (
+              <div
+                style={{
+                  height: 4,
+                  borderRadius: 999,
+                  background: "rgba(148, 163, 184, 0.2)",
+                  overflow: "hidden",
+                }}
+              >
+                <div
+                  style={{
+                    width: `${pct}%`,
+                    height: "100%",
+                    background: "var(--accent)",
+                    transition: "width 120ms linear",
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {msg && !busy && (
           <div
             className="card"
             style={{
               fontSize: 12.5,
-              color: "var(--fg-primary)",
+              color: msgIsError ? "#fca5a5" : "var(--fg-primary)",
+              borderColor: msgIsError ? "rgba(239, 68, 68, 0.45)" : undefined,
               padding: "10px 12px",
             }}
           >

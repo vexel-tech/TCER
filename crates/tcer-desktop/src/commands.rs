@@ -7101,6 +7101,13 @@ pub async fn execute_upload_cmd(
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateProgressDto {
+    pub stage: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
 #[tauri::command]
 pub async fn check_update_cmd(state: State<'_, Arc<DesktopState>>) -> Result<UpdateCheckDto, String> {
     let st = state.inner().clone();
@@ -7109,11 +7116,13 @@ pub async fn check_update_cmd(state: State<'_, Arc<DesktopState>>) -> Result<Upd
         let mut has_update = false;
         let mut rendered_notes = String::new();
         let mut asset_name = None;
+        let mut asset_size = None;
         if let Some(ref r) = rel {
             has_update = updater::is_newer(&r.tag, Some(tcer_core::VERSION));
             rendered_notes = updater::render_notes(&r.notes);
             if let Some(a) = updater::asset_for_current_platform(r) {
                 asset_name = Some(a.name);
+                asset_size = a.size;
             }
         }
         {
@@ -7126,7 +7135,7 @@ pub async fn check_update_cmd(state: State<'_, Arc<DesktopState>>) -> Result<Upd
             release: rel,
             rendered_notes,
             platform_asset_name: asset_name,
-            platform_asset_size: None,
+            platform_asset_size: asset_size,
         }
     })
     .await
@@ -7134,9 +7143,13 @@ pub async fn check_update_cmd(state: State<'_, Arc<DesktopState>>) -> Result<Upd
 }
 
 #[tauri::command]
-pub async fn apply_update_cmd(state: State<'_, Arc<DesktopState>>) -> Result<String, String> {
+pub async fn apply_update_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<DesktopState>>,
+) -> Result<String, String> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || {
+    let app_for_emit = app.clone();
+    let tag = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let rel = {
             let guard = st.cached_release.lock().unwrap_or_else(|e| e.into_inner());
             guard.clone()
@@ -7146,12 +7159,76 @@ pub async fn apply_update_cmd(state: State<'_, Arc<DesktopState>>) -> Result<Str
         let asset = updater::asset_for_current_platform(&rel)
             .ok_or_else(|| "当前操作系统/架构暂无预编译更新包，请前往 GitHub Releases 下载".to_string())?;
         let dest = updater::download_target()?;
-        updater::download::<fn(u64, Option<u64>)>(&asset.download_url, &dest, None)?;
+        let _ = app_for_emit.emit(
+            "tcer://update-progress",
+            &UpdateProgressDto {
+                stage: "downloading".to_string(),
+                downloaded: 0,
+                total: asset.size,
+            },
+        );
+        let mut last_emit = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let mut last_done = 0u64;
+        let mut final_total = asset.size;
+        updater::download(
+            &asset.download_url,
+            &dest,
+            Some(|done: u64, total: Option<u64>| {
+                last_done = done;
+                if total.is_some() {
+                    final_total = total;
+                }
+                let finished = total.map(|t| done >= t).unwrap_or(false);
+                if finished || last_emit.elapsed() >= std::time::Duration::from_millis(80) {
+                    last_emit = std::time::Instant::now();
+                    let _ = app_for_emit.emit(
+                        "tcer://update-progress",
+                        &UpdateProgressDto {
+                            stage: "downloading".to_string(),
+                            downloaded: done,
+                            total: final_total,
+                        },
+                    );
+                }
+            }),
+        )?;
+        let _ = app_for_emit.emit(
+            "tcer://update-progress",
+            &UpdateProgressDto {
+                stage: "applying".to_string(),
+                downloaded: last_done,
+                total: final_total.or(Some(last_done)),
+            },
+        );
         updater::apply_and_restart(&dest)?;
-        Ok(format!("已下载 {} 并准备重启应用", rel.tag))
+        let _ = app_for_emit.emit(
+            "tcer://update-progress",
+            &UpdateProgressDto {
+                stage: "restarting".to_string(),
+                downloaded: last_done,
+                total: final_total.or(Some(last_done)),
+            },
+        );
+        Ok(rel.tag)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    // Exit the running app shortly after returning the IPC response so the platform updater
+    // (especially Windows `_tcer_updater.bat`) can immediately move the new binary over the
+    // unlocked executable and relaunch TCER.
+    let app_for_exit = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        app_for_exit.exit(0);
+        // Hard fallback in case WebView2 / event loop lingers and keeps the .exe handle locked.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        std::process::exit(0);
+    });
+
+    Ok(format!("已下载 {tag}，正在退出并重启 TCER…"))
 }
 
 static UI_PREFS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -7974,11 +8051,13 @@ pub fn dispatch_web_bridge_rpc(
             let mut has_update = false;
             let mut rendered_notes = String::new();
             let mut asset_name = None;
+            let mut asset_size = None;
             if let Some(ref r) = rel {
                 has_update = updater::is_newer(&r.tag, Some(tcer_core::VERSION));
                 rendered_notes = updater::render_notes(&r.notes);
                 if let Some(a) = updater::asset_for_current_platform(r) {
                     asset_name = Some(a.name);
+                    asset_size = a.size;
                 }
             }
             {
@@ -7994,7 +8073,7 @@ pub fn dispatch_web_bridge_rpc(
                 release: rel,
                 rendered_notes,
                 platform_asset_name: asset_name,
-                platform_asset_size: None,
+                platform_asset_size: asset_size,
             })
         }
         "apply_update_cmd" => {
@@ -8012,7 +8091,11 @@ pub fn dispatch_web_bridge_rpc(
             let dest = updater::download_target()?;
             updater::download::<fn(u64, Option<u64>)>(&asset.download_url, &dest, None)?;
             updater::apply_and_restart(&dest)?;
-            to_val(format!("已下载 {} 并准备重启应用", rel.tag))
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::process::exit(0);
+            });
+            to_val(format!("已下载 {}，正在退出并重启 TCER…", rel.tag))
         }
         "save_ui_prefs_cmd" => {
             let patch: Map<String, Value> = arg_req(args, "patch", "patch")?;

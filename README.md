@@ -38,9 +38,9 @@
 
 前往 [Releases](https://github.com/vexel-tech/TCER/releases) 下载对应平台的原生二进制（Windows 为单文件绿色便携版）：
 
-- **Windows x64** — `TCER-windows-x64-v3.1.4.exe`
-- **macOS Apple Silicon** — `TCER-macos-arm64-v3.1.4.zip`
-- **Linux x64** — `TCER-linux-x64-v3.1.4`
+- **Windows x64** — `TCER-windows-x64-v3.1.5.exe`
+- **macOS Apple Silicon** — `TCER-macos-arm64-v3.1.5.zip`
+- **Linux x64** — `TCER-linux-x64-v3.1.5`
 
 或从源码运行（需 Rust stable · Node.js 24 · pnpm 12.21.0 · Tauri v2 依赖）：
 

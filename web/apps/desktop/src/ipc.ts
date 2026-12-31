@@ -736,6 +736,42 @@ export function listenLlmProgress(
   };
 }
 
+export interface UpdateProgressDto {
+  stage: "downloading" | "applying" | "restarting" | string;
+  downloaded: number;
+  total: number | null;
+}
+
+export function listenUpdateProgress(
+  onEvent: (ev: UpdateProgressDto) => void,
+): () => void {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  let disposed = false;
+  let unlistenFn: (() => void) | null = null;
+  listen<UpdateProgressDto>("tcer://update-progress", (evt) => {
+    if (!disposed && evt.payload) {
+      onEvent(evt.payload);
+    }
+  })
+    .then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenFn = fn;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    if (unlistenFn) {
+      unlistenFn();
+      unlistenFn = null;
+    }
+  };
+}
+
 export function triggerBrowserDownload(
   filename: string,
   mimeType: string,

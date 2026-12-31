@@ -20,7 +20,8 @@ use crate::VERSION;
 
 pub const GITHUB_REPO: &str = "vexel-tech/TCER";
 const CHECK_TIMEOUT_SECS: u64 = 8;
-const DOWNLOAD_TIMEOUT_SECS: u64 = 120;
+const DOWNLOAD_CONNECT_TIMEOUT_SECS: u64 = 20;
+const DOWNLOAD_TIMEOUT_SECS: u64 = 600;
 
 static HEADING_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^(#{1,6})\s+(.*)$").expect("valid HEADING_RE"));
@@ -37,6 +38,8 @@ static ITALIC_RE: Lazy<Regex> =
 pub struct ReleaseAsset {
     pub name: String,
     pub download_url: String,
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,7 +160,12 @@ pub fn latest_release_from_url(api_url: &str) -> Option<ReleaseInfo> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            assets.push(ReleaseAsset { name, download_url });
+            let size = a.get("size").and_then(|v| v.as_u64());
+            assets.push(ReleaseAsset {
+                name,
+                download_url,
+                size,
+            });
         }
     }
     Some(ReleaseInfo {
@@ -373,6 +381,8 @@ where
     ));
 
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(DOWNLOAD_CONNECT_TIMEOUT_SECS))
+        .tcp_keepalive(Duration::from_secs(30))
         .timeout(Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
         .build()
         .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
@@ -426,6 +436,7 @@ where
         if done == 0 {
             return Err("下载内容为空".to_string());
         }
+        let _ = fs::remove_file(dest);
         fs::rename(&part, dest).map_err(|e| format!("原子替换下载包失败：{e}"))?;
         verify_update_payload_magic(dest)?;
         Ok(())
@@ -468,48 +479,51 @@ pub fn apply_and_restart(new_binary: &Path) -> Result<(), String> {
 }
 
 pub fn build_windows_updater_bat(exe: &Path, new_binary: &Path) -> String {
-    let exe_s = crate::parse_util::strip_windows_verbatim(&exe.to_string_lossy()).replace('%', "%%");
-    let new_s =
-        crate::parse_util::strip_windows_verbatim(&new_binary.to_string_lossy()).replace('%', "%%");
+    let exe_clean = crate::parse_util::strip_windows_verbatim(&exe.to_string_lossy());
+    let dir_clean = exe
+        .parent()
+        .map(|p| crate::parse_util::strip_windows_verbatim(&p.to_string_lossy()))
+        .unwrap_or_default();
+    let new_clean = crate::parse_util::strip_windows_verbatim(&new_binary.to_string_lossy());
+    let exe_s = exe_clean.replace('%', "%%");
+    let dir_s = dir_clean.replace('%', "%%");
+    let new_s = new_clean.replace('%', "%%");
     format!(
         "@echo off\r\n\
          setlocal DisableDelayedExpansion\r\n\
          chcp 65001 >nul 2>nul\r\n\
          set \"EXE={exe_s}\"\r\n\
+         set \"DIR={dir_s}\"\r\n\
          set \"NEW={new_s}\"\r\n\
          set /A TRIES=0\r\n\
          :wait\r\n\
          move /Y \"%NEW%\" \"%EXE%\" >nul 2>nul\r\n\
          if not exist \"%NEW%\" goto launched\r\n\
          set /A TRIES+=1\r\n\
-         if %TRIES% GEQ 30 goto done\r\n\
+         if %TRIES% GEQ 60 goto done\r\n\
          ping -n 2 127.0.0.1 >nul\r\n\
          goto wait\r\n\
          :launched\r\n\
-         start \"\" \"%EXE%\"\r\n\
+         if exist \"%EXE%\" start \"\" /D \"%DIR%\" \"%EXE%\"\r\n\
          :done\r\n\
          del \"%~f0\" >nul 2>nul\r\n"
     )
 }
 
-fn windows_replace(exe: &Path, new_binary: &Path) -> Result<(), String> {
-    let parent = exe
-        .parent()
-        .ok_or_else(|| "可执行文件缺少父目录".to_string())?;
-    let bat = parent.join("_tcer_updater.bat");
-    let script = build_windows_updater_bat(exe, new_binary);
-    fs::write(&bat, script.as_bytes()).map_err(|e| format!("写入更新脚本失败：{e}"))?;
+fn spawn_windows_updater_bat(bat: &Path) -> Result<(), String> {
     let bat_clean = crate::parse_util::strip_windows_verbatim(&bat.to_string_lossy());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         let comspec = std::env::var("COMSPEC")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "cmd.exe".to_string());
         let mut c = Command::new(comspec);
         c.raw_arg(format!("/d /v:off /s /c \"\"{bat_clean}\"\""));
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         c.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -527,6 +541,16 @@ fn windows_replace(exe: &Path, new_binary: &Path) -> Result<(), String> {
             .map_err(|e| format!("启动 Windows 更新脚本失败：{e}"))?;
     }
     Ok(())
+}
+
+fn windows_replace(exe: &Path, new_binary: &Path) -> Result<(), String> {
+    let parent = exe
+        .parent()
+        .ok_or_else(|| "可执行文件缺少父目录".to_string())?;
+    let bat = parent.join("_tcer_updater.bat");
+    let script = build_windows_updater_bat(exe, new_binary);
+    fs::write(&bat, script.as_bytes()).map_err(|e| format!("写入更新脚本失败：{e}"))?;
+    spawn_windows_updater_bat(&bat)
 }
 
 fn mac_replace(exe: &Path, new_archive: &Path) -> Result<(), String> {
@@ -593,6 +617,7 @@ fn mac_replace(exe: &Path, new_archive: &Path) -> Result<(), String> {
         }
         fs::rename(&new_app, app_bundle).map_err(|e| format!("替换新 .app 失败：{e}"))?;
         let _ = fs::remove_dir_all(&extract_dir);
+        let _ = fs::remove_file(new_archive);
 
         let _ = Command::new("xattr")
             .args(["-dr", "com.apple.quarantine", &app_bundle.to_string_lossy()])
@@ -695,18 +720,22 @@ mod tests {
                 ReleaseAsset {
                     name: "tcer-server-linux-x64.tar.gz".into(),
                     download_url: "https://example.com/server".into(),
+                    size: None,
                 },
                 ReleaseAsset {
                     name: "TCER-linux-x64.tar.gz".into(),
                     download_url: "https://example.com/linux-tar".into(),
+                    size: None,
                 },
                 ReleaseAsset {
                     name: "TCER-windows-x64.exe".into(),
                     download_url: "https://example.com/win.exe".into(),
+                    size: Some(12_345_678),
                 },
                 ReleaseAsset {
                     name: "TCER-macos-arm64.app.zip".into(),
                     download_url: "https://example.com/mac.zip".into(),
+                    size: Some(11_000_000),
                 },
             ],
         };
@@ -730,5 +759,80 @@ mod tests {
         assert!(!bat.contains(r"\\?\"));
         assert!(!bat.contains("del \"%EXE%\""));
         assert!(bat.contains("move /Y \"%NEW%\" \"%EXE%\""));
+        assert!(bat.contains(r#"if exist "%EXE%" start "" /D "%DIR%" "%EXE%""#));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_updater_bat_replaces_locked_file_relaunches_and_cleans_up() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tcer_upd_test_{}_测试 路径",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp updater test dir");
+
+        let target = dir.join("TCER_fake.cmd");
+        let new_file = dir.join("TCER.update.cmd");
+        let marker = dir.join("relaunched.txt");
+        let bat = dir.join("_tcer_updater.bat");
+
+        fs::write(&target, b"@echo off\r\necho old\r\n").expect("write old target");
+        let new_script = format!(
+            "@echo off\r\nchcp 65001 >nul 2>nul\r\necho updated>\"{}\"\r\nexit\r\n",
+            marker.to_string_lossy()
+        );
+        fs::write(&new_file, new_script.as_bytes()).expect("write new payload");
+
+        // Hold an exclusive lock (share_mode = 0) on target to simulate a running Windows .exe.
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .expect("lock target exclusively");
+
+        let script = build_windows_updater_bat(&target, &new_file);
+        fs::write(&bat, script.as_bytes()).expect("write updater bat");
+        spawn_windows_updater_bat(&bat).expect("spawn updater bat");
+
+        // Keep target locked for 700ms so the bat must retry after move /Y fails on try 0.
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(
+            new_file.exists(),
+            "new file must still exist while target is locked"
+        );
+        drop(lock_handle);
+
+        // Wait up to 10s for move /Y, relaunch, and self-deletion of _tcer_updater.bat.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if marker.is_file() && !new_file.exists() && !bat.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+
+        assert!(
+            !new_file.exists(),
+            "TCER.update payload should be moved away after unlock"
+        );
+        assert!(
+            marker.is_file(),
+            "relaunched binary should have executed and written marker"
+        );
+        let target_body = fs::read_to_string(&target).unwrap_or_default();
+        assert!(
+            target_body.contains("updated"),
+            "target should contain the updated payload"
+        );
+        assert!(
+            !bat.exists(),
+            "_tcer_updater.bat should self-delete after completion"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
