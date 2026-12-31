@@ -479,6 +479,18 @@ pub fn apply_and_restart(new_binary: &Path) -> Result<(), String> {
 }
 
 pub fn build_windows_updater_bat(exe: &Path, new_binary: &Path) -> String {
+    build_windows_updater_bat_with_launch(
+        exe,
+        new_binary,
+        r#"if exist "%EXE%" start "" /D "%DIR%" "%EXE%""#,
+    )
+}
+
+fn build_windows_updater_bat_with_launch(
+    exe: &Path,
+    new_binary: &Path,
+    launch_line: &str,
+) -> String {
     let exe_clean = crate::parse_util::strip_windows_verbatim(&exe.to_string_lossy());
     let dir_clean = exe
         .parent()
@@ -504,7 +516,7 @@ pub fn build_windows_updater_bat(exe: &Path, new_binary: &Path) -> String {
          ping -n 2 127.0.0.1 >nul\r\n\
          goto wait\r\n\
          :launched\r\n\
-         if exist \"%EXE%\" start \"\" /D \"%DIR%\" \"%EXE%\"\r\n\
+         {launch_line}\r\n\
          :done\r\n\
          del \"%~f0\" >nul 2>nul\r\n"
     )
@@ -781,7 +793,7 @@ mod tests {
 
         fs::write(&target, b"@echo off\r\necho old\r\n").expect("write old target");
         let new_script = format!(
-            "@echo off\r\nchcp 65001 >nul 2>nul\r\necho updated>\"{}\"\r\nexit\r\n",
+            "@echo off\r\nchcp 65001 >nul 2>nul\r\necho updated>\"{}\"\r\n",
             marker.to_string_lossy()
         );
         fs::write(&new_file, new_script.as_bytes()).expect("write new payload");
@@ -794,7 +806,13 @@ mod tests {
             .open(&target)
             .expect("lock target exclusively");
 
-        let script = build_windows_updater_bat(&target, &new_file);
+        // Use `call` for the `.cmd` test fixture so it stays inside the hidden CREATE_NO_WINDOW
+        // cmd.exe instead of popping up a Windows Terminal tab via `start "" *.cmd`.
+        let script = build_windows_updater_bat_with_launch(
+            &target,
+            &new_file,
+            r#"if exist "%EXE%" call "%EXE%""#,
+        );
         fs::write(&bat, script.as_bytes()).expect("write updater bat");
         spawn_windows_updater_bat(&bat).expect("spawn updater bat");
 
