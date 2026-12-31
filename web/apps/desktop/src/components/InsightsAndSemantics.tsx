@@ -4,18 +4,17 @@ import {
   AlertTriangle,
   CheckCircle2,
   GitCommit,
-  Sliders,
   Sparkles,
 } from "lucide-react";
 import {
   Badge,
   CodeBlock,
   CopyButton,
-  Drawer,
   EmptyState,
   MarkdownBlock,
   Modal,
   WaddingtonPhasePortrait,
+  notifyToast,
   type AnalyzedProjectDto,
   type ReportEnvelopeDto,
 } from "@tcer/ui";
@@ -26,6 +25,7 @@ import {
   type PreparedOutboundRequestDto,
   type TypesafeUsageStats,
 } from "../ipc";
+import { UpdateSpinnerIcon } from "../sidebarTree";
 
 function singularityKindLabel(raw: string): string {
   switch ((raw || "").toLowerCase()) {
@@ -806,6 +806,214 @@ export function ToolActivitySection({
 }
 
 /**
+ * Shared LLM & TypeSafe Jev configuration form used inside Global Settings.
+ */
+export function LlmConfigForm({
+  initialPrefs,
+  onSaved,
+}: {
+  initialPrefs: LlmPrefs;
+  onSaved?: (saved: LlmPrefs) => void;
+}) {
+  const [cfg, setCfg] = useState<LlmPrefs>(initialPrefs);
+  const [saving, setSaving] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [connMsg, setConnMsg] = useState<{
+    tone: "ok" | "err" | "info";
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setCfg(initialPrefs);
+  }, [initialPrefs]);
+
+  const llmConfigured = Boolean(cfg.base_url.trim() && cfg.model.trim());
+  const typesafeConfigured = Boolean(cfg.typesafe_key.trim());
+
+  const handleSaveCfg = async () => {
+    setSaving(true);
+    setConnMsg(null);
+    try {
+      const saved = await desktopApi.saveLlmConfig(cfg);
+      setCfg(saved);
+      onSaved?.(saved);
+      setConnMsg({ tone: "ok", text: "配置已保存至本地配置文件" });
+      notifyToast("模型接口配置已保存", "success");
+    } catch (err) {
+      setConnMsg({ tone: "err", text: `保存失败：${String(err)}` });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTestConn = async () => {
+    setTestingConn(true);
+    setConnMsg(null);
+    try {
+      const reply = await desktopApi.testLlmConnection(
+        cfg.base_url,
+        cfg.api_key,
+        cfg.model,
+      );
+      setConnMsg({ tone: "ok", text: `连接成功：${reply}` });
+    } catch (err) {
+      setConnMsg({ tone: "err", text: `连接失败：${String(err)}` });
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <div style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+          用于工作周报 AI 总结与会话收敛分析；外发前始终弹出明文确认框。
+        </div>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <Badge tone={llmConfigured ? "success" : "warn"}>
+            {llmConfigured ? `外部模型：${cfg.model.trim()}` : "外部模型未配置"}
+          </Badge>
+          {typesafeConfigured && <Badge tone="orch">TypeSafe Jev 已配置</Badge>}
+        </div>
+      </div>
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--fg-white)" }}>
+          OpenAI 兼容模型接口（周报总结 / 收敛诊断）
+        </div>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+          <span style={{ color: "var(--fg-secondary)" }}>服务地址</span>
+          <input
+            type="text"
+            className="input"
+            placeholder="例如 https://api.openai.com/v1"
+            value={cfg.base_url}
+            onChange={(e) => setCfg({ ...cfg, base_url: e.target.value })}
+          />
+        </label>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+          <span style={{ color: "var(--fg-secondary)" }}>接口密钥</span>
+          <input
+            type="password"
+            className="input"
+            placeholder="sk-..."
+            value={cfg.api_key}
+            onChange={(e) => setCfg({ ...cfg, api_key: e.target.value })}
+          />
+        </label>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+          <span style={{ color: "var(--fg-secondary)" }}>推理模型名称</span>
+          <input
+            type="text"
+            className="input"
+            placeholder="例如 gpt-5.4 / claude-sonnet-4-6 / deepseek-reasoner"
+            value={cfg.model}
+            onChange={(e) => setCfg({ ...cfg, model: e.target.value })}
+          />
+        </label>
+      </div>
+
+      <hr
+        style={{
+          border: "none",
+          borderTop: "1px solid var(--border-subtle)",
+          width: "100%",
+          margin: 0,
+        }}
+      />
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+        <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--fg-white)" }}>
+          TypeSafe Jev 接口（可选 · 双阶段复核）
+        </div>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+          <span style={{ color: "var(--fg-secondary)" }}>TypeSafe Jev 服务地址</span>
+          <input
+            type="text"
+            className="input"
+            value={cfg.typesafe_base_url}
+            onChange={(e) =>
+              setCfg({ ...cfg, typesafe_base_url: e.target.value })
+            }
+          />
+        </label>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+          <span style={{ color: "var(--fg-secondary)" }}>TypeSafe 接口密钥</span>
+          <input
+            type="password"
+            className="input"
+            placeholder="可选，未填写时不影响周报总结"
+            value={cfg.typesafe_key}
+            onChange={(e) => setCfg({ ...cfg, typesafe_key: e.target.value })}
+          />
+        </label>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+          <span style={{ color: "var(--fg-secondary)" }}>TypeSafe Jev 模型</span>
+          <input
+            type="text"
+            className="input"
+            value={cfg.typesafe_model}
+            onChange={(e) =>
+              setCfg({ ...cfg, typesafe_model: e.target.value })
+            }
+          />
+        </label>
+      </div>
+
+      {connMsg && (
+        <div
+          className="card"
+          style={{
+            fontSize: 12,
+            borderColor:
+              connMsg.tone === "err"
+                ? "rgba(239, 68, 68, 0.45)"
+                : connMsg.tone === "ok"
+                  ? "rgba(34, 197, 94, 0.4)"
+                  : undefined,
+            color:
+              connMsg.tone === "err"
+                ? "#fca5a5"
+                : connMsg.tone === "ok"
+                  ? "#86efac"
+                  : "var(--fg-secondary)",
+          }}
+        >
+          {connMsg.text}
+        </div>
+      )}
+
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="btn"
+          disabled={testingConn || !llmConfigured}
+          onClick={handleTestConn}
+        >
+          {testingConn ? "测试中…" : "测试接口连通性"}
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={saving}
+          onClick={handleSaveCfg}
+        >
+          {saving ? "保存中…" : "保存本地配置"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
  * Unskippable Outbound Confirmation Modal — enforces TCER's strict offline & privacy boundary.
  */
 export function OutboundConfirmModal({
@@ -813,6 +1021,10 @@ export function OutboundConfirmModal({
   task,
   sessionIndex,
   inputText,
+  configVersion = 0,
+  waitingForData = false,
+  waitingMessage,
+  onConfirmedStart,
   onClose,
   onCompleted,
 }: {
@@ -820,6 +1032,14 @@ export function OutboundConfirmModal({
   task: string;
   sessionIndex: number | null;
   inputText?: string | null;
+  configVersion?: number;
+  waitingForData?: boolean;
+  waitingMessage?: string;
+  onConfirmedStart?: (req: {
+    prepared: PreparedOutboundRequestDto | null;
+    scopes: string[];
+    detail: string;
+  }) => void;
   onClose: () => void;
   onCompleted: (result: ExecutedOutboundResultDto) => void;
 }) {
@@ -834,7 +1054,10 @@ export function OutboundConfirmModal({
 
   useLayoutEffect(() => {
     setPrepared(null);
-    if (!open || !task) return;
+    if (!open || !task || waitingForData) {
+      setLoadingPrep(false);
+      return;
+    }
     let cancelled = false;
     setLoadingPrep(true);
     setError(null);
@@ -858,16 +1081,49 @@ export function OutboundConfirmModal({
     return () => {
       cancelled = true;
     };
-  }, [open, task, sessionIndex, scopes.join(","), detail, inputText]);
+  }, [
+    open,
+    task,
+    sessionIndex,
+    scopes.join(","),
+    detail,
+    inputText,
+    configVersion,
+    waitingForData,
+  ]);
 
   const toggleScope = (k: string) => {
-    setScopes((prev) =>
-      prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k],
-    );
+    setScopes((prev) => {
+      if (prev.includes(k)) {
+        if (prev.length <= 1) return prev;
+        return prev.filter((x) => x !== k);
+      }
+      return [...prev, k];
+    });
   };
 
+  const canInstantBackgroundConfirm =
+    Boolean(onConfirmedStart) &&
+    !sending &&
+    (!prepared || prepared.warnings.length === 0);
+
   const handleConfirmSend = async () => {
-    if (sending || loadingPrep || !prepared?.payload_sha256 || prepared.warnings.length) return;
+    if (onConfirmedStart) {
+      if (!canInstantBackgroundConfirm) return;
+      const snap = prepared;
+      onClose();
+      onConfirmedStart({ prepared: snap, scopes: [...scopes], detail });
+      return;
+    }
+    if (
+      sending ||
+      waitingForData ||
+      loadingPrep ||
+      !prepared?.payload_sha256 ||
+      prepared.warnings.length
+    ) {
+      return;
+    }
     setSending(true);
     setError(null);
     try {
@@ -905,16 +1161,21 @@ export function OutboundConfirmModal({
             type="button"
             className="btn btn-primary"
             disabled={
-              sending ||
-              loadingPrep ||
-              !prepared?.payload_sha256 ||
-              prepared.warnings.length > 0
+              onConfirmedStart
+                ? !canInstantBackgroundConfirm
+                : sending ||
+                  waitingForData ||
+                  loadingPrep ||
+                  !prepared?.payload_sha256 ||
+                  prepared.warnings.length > 0
             }
             onClick={handleConfirmSend}
           >
             {sending
               ? "正在请求远端模型…"
-              : "我已核对内容，确认发送"}
+              : onConfirmedStart && (waitingForData || loadingPrep || !prepared)
+                ? "立即后台准备并发送"
+                : "我已核对内容，确认发送"}
           </button>
         </>
       }
@@ -926,7 +1187,8 @@ export function OutboundConfirmModal({
 
         {(task === "convergence" ||
           task === "dynamics" ||
-          task === "jev_cascade") && (
+          task === "jev_cascade" ||
+          task === "weekly") && (
           <div
             style={{
               display: "flex",
@@ -940,11 +1202,18 @@ export function OutboundConfirmModal({
               <span className="page-caption">
                 发送范围
               </span>
-              {[
-                ["metrics", "指标与时序摘要"],
-                ["dialog", "用户与 AI 对话"],
-                ["tools", "工具调用与反馈"],
-              ].map(([k, lbl]) => (
+              {(task === "weekly"
+                ? [
+                    ["metrics", "概览与变更文件"],
+                    ["dialog", "提问与 AI 进展回复"],
+                    ["tools", "关键命令与工具结果"],
+                  ]
+                : [
+                    ["metrics", "指标与时序摘要"],
+                    ["dialog", "用户与 AI 对话"],
+                    ["tools", "工具调用与反馈"],
+                  ]
+              ).map(([k, lbl]) => (
                 <label
                   key={k}
                   style={{
@@ -973,9 +1242,15 @@ export function OutboundConfirmModal({
               value={detail}
               onChange={(e) => setDetail(e.target.value)}
             >
-              <option value="standard">采样密度：标准采样</option>
-              <option value="rich">采样密度：详尽采样</option>
-              <option value="full">采样密度：全量采样</option>
+              <option value="standard">
+                {task === "weekly" ? "内容详略：精简摘要" : "采样密度：标准采样"}
+              </option>
+              <option value="rich">
+                {task === "weekly" ? "内容详略：详尽回顾" : "采样密度：详尽采样"}
+              </option>
+              <option value="full">
+                {task === "weekly" ? "内容详略：全量详情" : "采样密度：全量采样"}
+              </option>
             </select>
           </div>
         )}
@@ -989,9 +1264,33 @@ export function OutboundConfirmModal({
           </div>
         )}
 
-        {loadingPrep ? (
-          <div style={{ padding: 20, textAlign: "center" }}>
-            正在本地组装外发提示词并估算 Token…
+        {waitingForData || loadingPrep ? (
+          <div
+            style={{
+              padding: "20px 16px",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: 8,
+              color: "var(--fg-secondary)",
+              fontSize: 13,
+              textAlign: "center",
+            }}
+          >
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 9 }}>
+              <UpdateSpinnerIcon size={15} />
+              <span>
+                {waitingForData
+                  ? waitingMessage || "正在收集本地会话数据，完成后自动准备外发明文…"
+                  : "正在本地组装外发提示词并估算 Token…"}
+              </span>
+            </div>
+            {onConfirmedStart && (
+              <span style={{ fontSize: 12, color: "var(--fg-muted)" }}>
+                无需等待，可直接点击下方「立即后台准备并发送」，后续步骤自动在后台执行并实时流式展示进度。
+              </span>
+            )}
           </div>
         ) : (
           prepared && (
@@ -1188,19 +1487,16 @@ function parseOfflineTopologyPayload(
 
 export function SemanticsAndDynamicsPanel({
   sessionIndex,
-  initialLlmPrefs,
   initialTypesafeUsage,
   initialTypesafeCost,
+  configVersion = 0,
 }: {
   sessionIndex: number | null;
-  initialLlmPrefs: LlmPrefs;
   initialTypesafeUsage: TypesafeUsageStats;
   initialTypesafeCost: number;
+  configVersion?: number;
 }) {
-  const [cfg, setCfg] = useState<LlmPrefs>(initialLlmPrefs);
-  const [configOpen, setConfigOpen] = useState(false);
-  const [testingConn, setTestingConn] = useState(false);
-  const [connMsg, setConnMsg] = useState<string | null>(null);
+  const [cacheNotice, setCacheNotice] = useState<string | null>(null);
 
   const [pendingTask, setPendingTask] = useState<string | null>(null);
   const [latestResult, setLatestResult] =
@@ -1232,33 +1528,6 @@ export function SemanticsAndDynamicsPanel({
       cancelled = true;
     };
   }, [sessionIndex]);
-
-  const handleSaveCfg = async () => {
-    try {
-      const saved = await desktopApi.saveLlmConfig(cfg);
-      setCfg(saved);
-      setConnMsg("配置已保存至本地配置文件");
-    } catch (err) {
-      setConnMsg(`保存失败：${String(err)}`);
-    }
-  };
-
-  const handleTestConn = async () => {
-    setTestingConn(true);
-    setConnMsg(null);
-    try {
-      const reply = await desktopApi.testLlmConnection(
-        cfg.base_url,
-        cfg.api_key,
-        cfg.model,
-      );
-      setConnMsg(`连接成功：${reply}`);
-    } catch (err) {
-      setConnMsg(`连接失败：${String(err)}`);
-    } finally {
-      setTestingConn(false);
-    }
-  };
 
   const activeMarkdown = latestResult?.markdown ?? "";
   const activeDynamics = latestResult?.structured ?? null;
@@ -1294,15 +1563,6 @@ export function SemanticsAndDynamicsPanel({
               flexWrap: "wrap",
             }}
           >
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setConfigOpen(true)}
-              style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
-            >
-              <Sliders size={13} />
-              <span>接口设置</span>
-            </button>
             <button
               type="button"
               className="btn btn-primary"
@@ -1360,12 +1620,18 @@ export function SemanticsAndDynamicsPanel({
             className="btn btn-xs btn-ghost"
             onClick={async () => {
               await desktopApi.clearTypesafeCache();
-              setConnMsg("已清空本地 TypeSafe 缓存");
+              setCacheNotice("已清空本地 TypeSafe 缓存");
+              notifyToast("已清空本地 TypeSafe 缓存", "info");
             }}
           >
             清空本地 Jev 缓存
           </button>
         </div>
+        {cacheNotice && (
+          <div style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
+            {cacheNotice}
+          </div>
+        )}
       </div>
 
       {/* Offline Deterministic Session Convergence Summary Strip (Zero Network) */}
@@ -1545,6 +1811,7 @@ export function SemanticsAndDynamicsPanel({
         open={pendingTask !== null}
         task={pendingTask ?? ""}
         sessionIndex={sessionIndex}
+        configVersion={configVersion}
         onClose={() => setPendingTask(null)}
         onCompleted={(res) => {
           setLatestResult(res);
@@ -1552,113 +1819,6 @@ export function SemanticsAndDynamicsPanel({
           setTsCost(res.typesafe_cost_usd);
         }}
       />
-
-      {/* LLM & TypeSafe Config Drawer */}
-      <Drawer
-        open={configOpen}
-        title="外部模型与 TypeSafe Jev 接口配置"
-        onClose={() => setConfigOpen(false)}
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>OpenAI 兼容服务地址</span>
-            <input
-              type="text"
-              className="input"
-              placeholder="例如 https://api.openai.com/v1"
-              value={cfg.base_url}
-              onChange={(e) => setCfg({ ...cfg, base_url: e.target.value })}
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>接口密钥</span>
-            <input
-              type="password"
-              className="input"
-              placeholder="sk-..."
-              value={cfg.api_key}
-              onChange={(e) => setCfg({ ...cfg, api_key: e.target.value })}
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>推理模型名称</span>
-            <input
-              type="text"
-              className="input"
-              placeholder="例如 gpt-5.4 / claude-sonnet-4-6 / deepseek-reasoner"
-              value={cfg.model}
-              onChange={(e) => setCfg({ ...cfg, model: e.target.value })}
-            />
-          </label>
-
-          <hr
-            style={{
-              border: "none",
-              borderTop: "1px solid var(--border-subtle)",
-              width: "100%",
-            }}
-          />
-
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>TypeSafe Jev 服务地址</span>
-            <input
-              type="text"
-              className="input"
-              value={cfg.typesafe_base_url}
-              onChange={(e) =>
-                setCfg({ ...cfg, typesafe_base_url: e.target.value })
-              }
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>TypeSafe 接口密钥</span>
-            <input
-              type="password"
-              className="input"
-              value={cfg.typesafe_key}
-              onChange={(e) => setCfg({ ...cfg, typesafe_key: e.target.value })}
-            />
-          </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span>TypeSafe Jev 模型</span>
-            <input
-              type="text"
-              className="input"
-              value={cfg.typesafe_model}
-              onChange={(e) =>
-                setCfg({ ...cfg, typesafe_model: e.target.value })
-              }
-            />
-          </label>
-
-          {connMsg && (
-            <div
-              className="card"
-              style={{ fontSize: 12, color: "var(--fg-secondary)" }}
-            >
-              {connMsg}
-            </div>
-          )}
-
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              type="button"
-              className="btn"
-              disabled={testingConn}
-              onClick={handleTestConn}
-            >
-              {testingConn ? "测试中…" : "测试接口连通性"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={handleSaveCfg}
-            >
-              保存本地配置
-            </button>
-          </div>
-        </div>
-      </Drawer>
     </div>
   );
 }

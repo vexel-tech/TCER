@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { SidebarSession } from "./sidebarSearch";
 import {
   notifyToast,
@@ -12,9 +13,6 @@ import {
   type ProjectRef,
   type RealProjectSummaryRow,
   type SourceDescriptorDto,
-  type TermEntry,
-  type TermHit,
-  type Termbase,
   type ToolCallBlock,
   type Transcript,
   type TranscriptRow,
@@ -252,12 +250,6 @@ export interface DeleteOutcomeDto {
   }[];
   errors: { key: string; message: string }[];
   hidden_entries: HiddenEntry[];
-}
-
-export interface TermbaseBundleDto {
-  path: string;
-  termbase: Termbase;
-  alias_index: Record<string, string[]>;
 }
 
 export interface PreparedOutboundRequestDto {
@@ -616,22 +608,6 @@ export const desktopApi = {
     }),
   unhideSession: (source: string, key: string) =>
     call<HiddenEntry[]>("unhide_session_cmd", { source, key }),
-  loadTermbase: () => call<TermbaseBundleDto>("load_termbase_cmd"),
-  saveTermbaseEntry: (entry: TermEntry, originalSlug?: string | null) =>
-    call<TermbaseBundleDto>("save_termbase_entry_cmd", {
-      entry,
-      originalSlug: originalSlug ?? null,
-    }),
-  deleteTermbaseEntry: (slug: string) =>
-    call<TermbaseBundleDto>("delete_termbase_entry_cmd", { slug }),
-  setTermbasePath: (path: string | null) =>
-    call<TermbaseBundleDto>("set_termbase_path_cmd", { path }),
-  exportTermbaseMarkdown: (targetPath?: string | null) =>
-    call<ExportResultDto>("export_termbase_markdown_cmd", {
-      targetPath: targetPath ?? null,
-    }),
-  scanTextTerms: (text: string, includeDeprecated = false) =>
-    call<TermHit[]>("scan_text_terms_cmd", { text, includeDeprecated }),
   saveLlmConfig: (cfg: LlmPrefs) =>
     call<LlmPrefs>("save_llm_config_cmd", { cfg }),
   testLlmConnection: (baseUrl: string, apiKey: string, model: string) =>
@@ -720,6 +696,45 @@ export const desktopApi = {
   saveUiPrefs: (patch: Record<string, unknown>) =>
     call<Record<string, unknown>>("save_ui_prefs_cmd", { patch }),
 };
+
+export interface LlmStreamProgressDto {
+  task: string;
+  stage: "connecting" | "connected" | "thinking" | "streaming" | "saving" | string;
+  delta: string;
+  chars: number;
+  reasoning_chars: number;
+  chunks: number;
+}
+
+export function listenLlmProgress(
+  onEvent: (ev: LlmStreamProgressDto) => void,
+): () => void {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  let disposed = false;
+  let unlistenFn: (() => void) | null = null;
+  listen<LlmStreamProgressDto>("tcer://llm-progress", (evt) => {
+    if (!disposed && evt.payload) {
+      onEvent(evt.payload);
+    }
+  })
+    .then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlistenFn = fn;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    if (unlistenFn) {
+      unlistenFn();
+      unlistenFn = null;
+    }
+  };
+}
 
 export function triggerBrowserDownload(
   filename: string,

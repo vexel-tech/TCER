@@ -7,9 +7,11 @@
 //!    macOS `.app/Contents/`, and system `/usr`/`/bin` directories).
 //! 3. Fallback `~/.tcer/`.
 //!
-//! One-time legacy migration: when locating the directory for the first time, if legacy
-//! `~/.claude/tcer_ui.json` or `~/.claude/tcer_upload.json` exists and the destination file
-//! does not, copy it across without deleting `~/.claude` files.
+//! One-time migration (skipped when `TCER_PREFS_DIR` is explicitly overridden):
+//! - When portable mode resolves to a directory other than `~/.tcer/`, copy any missing TCER
+//!   data/config files (`tcer_*.json`) from `~/.tcer/` without deleting originals.
+//! - If legacy `~/.claude/tcer_ui.json` or `~/.claude/tcer_upload.json` exists and the destination
+//!   file still does not, copy it across without deleting `~/.claude` files.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,7 +21,17 @@ use once_cell::sync::Lazy;
 
 use crate::paths;
 
-const LEGACY_FILES: &[&str] = &["tcer_ui.json", "tcer_upload.json"];
+const PORTABLE_DATA_FILES: &[&str] = &[
+    "tcer_ui.json",
+    "tcer_upload.json",
+    "tcer_llm.json",
+    "tcer_llm_reports.json",
+    "tcer_typesafe_cache.json",
+    "tcer_typesafe_usage.json",
+    "tcer_hidden.json",
+];
+
+const LEGACY_CLAUDE_FILES: &[&str] = &["tcer_ui.json", "tcer_upload.json"];
 
 static CACHE: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
 
@@ -51,13 +63,13 @@ fn is_portable_candidate(exe_dir: &Path) -> bool {
     true
 }
 
-fn compute_prefs_dir() -> PathBuf {
+fn compute_prefs_dir() -> (PathBuf, bool) {
     if let Ok(ov) = std::env::var("TCER_PREFS_DIR") {
         let trimmed = ov.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
             let _ = fs::create_dir_all(&p);
-            return p;
+            return (p, true);
         }
     }
 
@@ -82,27 +94,43 @@ fn compute_prefs_dir() -> PathBuf {
 
     for base in candidates {
         if is_writable(&base) {
-            return base;
+            return (base, false);
         }
     }
-    fallback
+    (fallback, false)
 }
 
-fn migrate_legacy(new_dir: &Path) {
-    let legacy_dir = paths::home_dir().join(".claude");
-    if !legacy_dir.is_dir() {
+fn copy_missing_files(src_dir: &Path, dst_dir: &Path, files: &[&str]) {
+    if !src_dir.is_dir() {
         return;
     }
-    for &name in LEGACY_FILES {
-        let src = legacy_dir.join(name);
-        let dst = new_dir.join(name);
+    let same_dir = match (fs::canonicalize(src_dir), fs::canonicalize(dst_dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => src_dir == dst_dir,
+    };
+    if same_dir {
+        return;
+    }
+    for &name in files {
+        let src = src_dir.join(name);
+        let dst = dst_dir.join(name);
         if src.is_file() && !dst.exists() {
             if let Ok(bytes) = fs::read(&src) {
-                let _ = fs::create_dir_all(new_dir);
+                let _ = fs::create_dir_all(dst_dir);
                 let _ = fs::write(&dst, bytes);
             }
         }
     }
+}
+
+fn migrate_legacy(new_dir: &Path) {
+    let home = paths::home_dir();
+    migrate_from_home(&home, new_dir);
+}
+
+fn migrate_from_home(home: &Path, new_dir: &Path) {
+    copy_missing_files(&home.join(".tcer"), new_dir, PORTABLE_DATA_FILES);
+    copy_missing_files(&home.join(".claude"), new_dir, LEGACY_CLAUDE_FILES);
 }
 
 /// Returns the TCER configuration directory, cached per process.
@@ -111,8 +139,10 @@ pub fn prefs_dir() -> PathBuf {
     if let Some(ref p) = *guard {
         return p.clone();
     }
-    let dir = compute_prefs_dir();
-    migrate_legacy(&dir);
+    let (dir, is_env_override) = compute_prefs_dir();
+    if !is_env_override {
+        migrate_legacy(&dir);
+    }
     *guard = Some(dir.clone());
     dir
 }
@@ -163,5 +193,57 @@ mod tests {
         atomic_write(&target, br#"{"ok":true}"#).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"ok":true}"#);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_migrate_from_home_copies_missing_tcer_and_legacy_files() {
+        let root = std::env::temp_dir().join(format!(
+            "tcer_app_dirs_migrate_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let fake_home = root.join("home");
+        let dot_tcer = fake_home.join(".tcer");
+        let dot_claude = fake_home.join(".claude");
+        let portable_dir = root.join("portable");
+        fs::create_dir_all(&dot_tcer).unwrap();
+        fs::create_dir_all(&dot_claude).unwrap();
+        fs::create_dir_all(&portable_dir).unwrap();
+
+        fs::write(dot_tcer.join("tcer_llm_reports.json"), br#"[{"id":"r1"}]"#).unwrap();
+        fs::write(dot_tcer.join("tcer_llm.json"), br#"{"model":"gpt-5"}"#).unwrap();
+        fs::write(dot_tcer.join("tcer_hidden.json"), br#"[]"#).unwrap();
+        fs::write(dot_tcer.join("tcer_ui.json"), br#"{"from":"tcer"}"#).unwrap();
+        fs::write(dot_claude.join("tcer_upload.json"), br#"{"from":"claude"}"#).unwrap();
+
+        // Pre-existing file in portable dir must not be overwritten.
+        fs::write(portable_dir.join("tcer_ui.json"), br#"{"from":"portable"}"#).unwrap();
+
+        migrate_from_home(&fake_home, &portable_dir);
+
+        assert_eq!(
+            fs::read_to_string(portable_dir.join("tcer_llm_reports.json")).unwrap(),
+            r#"[{"id":"r1"}]"#
+        );
+        assert_eq!(
+            fs::read_to_string(portable_dir.join("tcer_llm.json")).unwrap(),
+            r#"{"model":"gpt-5"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(portable_dir.join("tcer_hidden.json")).unwrap(),
+            r#"[]"#
+        );
+        assert_eq!(
+            fs::read_to_string(portable_dir.join("tcer_ui.json")).unwrap(),
+            r#"{"from":"portable"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(portable_dir.join("tcer_upload.json")).unwrap(),
+            r#"{"from":"claude"}"#
+        );
+        // Originals in ~/.tcer remain untouched.
+        assert!(dot_tcer.join("tcer_llm_reports.json").is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -84,6 +84,48 @@ fn parse_http_error(code: u16, raw_bytes: &[u8]) -> LlmError {
     LlmError(format!("HTTP {code}: {msg}"))
 }
 
+fn format_error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![e.to_string()];
+    let mut cur = e.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !parts.iter().any(|p| p == &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(" -> ")
+}
+
+fn format_reqwest_error(e: &reqwest::Error) -> String {
+    format_error_chain(e)
+}
+
+fn build_http_client(timeout_secs: u64, streaming: bool) -> Result<Client, LlmError> {
+    let secs = if streaming {
+        timeout_secs.max(600)
+    } else {
+        timeout_secs.max(1)
+    };
+    Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .timeout(Duration::from_secs(secs))
+        .build()
+        .map_err(|e| LlmError(format!("初始化 HTTP 客户端失败：{}", format_reqwest_error(&e))))
+}
+
+fn build_chat_payload(mdl: &str, messages: Value, max_tokens: u32, stream: bool) -> Value {
+    let mut body = serde_json::Map::new();
+    body.insert("model".into(), Value::String(mdl.to_string()));
+    body.insert("messages".into(), messages);
+    if max_tokens > 0 {
+        body.insert("max_tokens".into(), json!(max_tokens));
+    }
+    body.insert("stream".into(), Value::Bool(stream));
+    Value::Object(body)
+}
+
 /// Execute a non-streaming chat completion with explicit `messages`.
 pub fn chat_messages(
     base_url: &str,
@@ -99,23 +141,14 @@ pub fn chat_messages(
         return Err(LlmError("未配置 LLM 模型名称 (model)".to_string()));
     }
 
-    let payload = json!({
-        "model": mdl,
-        "messages": messages,
-        "max_tokens": max_tokens,
-        "stream": false,
-    });
+    let payload = build_chat_payload(mdl, json!(messages), max_tokens, false);
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(timeout_secs.max(1)))
-        .build()
-        .map_err(|e| LlmError(format!("初始化 HTTP 客户端失败：{e}")))?;
+    let client = build_http_client(timeout_secs, false)?;
 
     let mut req = client
         .post(&url)
         .header("Content-Type", "application/json; charset=utf-8")
-        .header("Accept", "application/json")
-        .header("Connection", "close");
+        .header("Accept", "application/json");
 
     // Local servers like Ollama/LM Studio require no auth; omit empty Bearer header.
     if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
@@ -125,12 +158,12 @@ pub fn chat_messages(
     let resp = req
         .json(&payload)
         .send()
-        .map_err(|e| LlmError(format!("无法连接 LLM 服务：{e}")))?;
+        .map_err(|e| LlmError(format!("无法连接 LLM 服务：{}", format_reqwest_error(&e))))?;
 
     let status = resp.status();
     let raw = resp
         .bytes()
-        .map_err(|e| LlmError(format!("读取 LLM 响应中断：{e}")))?;
+        .map_err(|e| LlmError(format!("读取 LLM 响应中断：{}", format_reqwest_error(&e))))?;
 
     if !status.is_success() {
         return Err(parse_http_error(status.as_u16(), &raw));
@@ -176,6 +209,13 @@ pub fn chat(
     chat_messages(base_url, api_key, model, &msgs, timeout_secs, max_tokens)
 }
 
+#[derive(Debug, Clone)]
+pub enum StreamEvent<'a> {
+    Connected,
+    Reasoning(&'a str),
+    Content(&'a str),
+}
+
 /// SSE streaming chat completion (`stream: true`), invoking `on_delta` for each content chunk
 /// and returning the concatenated full text (also gracefully handles servers that ignore
 /// `stream: true` and return a single JSON completion object).
@@ -192,32 +232,58 @@ pub fn chat_stream<F>(
 where
     F: FnMut(&str),
 {
+    chat_stream_events(
+        base_url,
+        api_key,
+        model,
+        system,
+        user,
+        timeout_secs,
+        max_tokens,
+        |ev| {
+            if let StreamEvent::Content(text) = ev {
+                on_delta(text);
+            }
+        },
+    )
+}
+
+/// SSE streaming chat completion emitting connection, reasoning, and content events in real time.
+pub fn chat_stream_events<F>(
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    system: &str,
+    user: &str,
+    timeout_secs: u64,
+    max_tokens: u32,
+    mut on_event: F,
+) -> Result<String, LlmError>
+where
+    F: FnMut(StreamEvent<'_>),
+{
     let url = chat_url(base_url)?;
     let mdl = model.trim();
     if mdl.is_empty() {
         return Err(LlmError("未配置 LLM 模型名称 (model)".to_string()));
     }
 
-    let payload = json!({
-        "model": mdl,
-        "messages": [
+    let payload = build_chat_payload(
+        mdl,
+        json!([
             {"role": "system", "content": system},
             {"role": "user", "content": user},
-        ],
-        "max_tokens": max_tokens,
-        "stream": true,
-    });
+        ]),
+        max_tokens,
+        true,
+    );
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(timeout_secs.max(1)))
-        .build()
-        .map_err(|e| LlmError(format!("初始化 HTTP 客户端失败：{e}")))?;
+    let client = build_http_client(timeout_secs, true)?;
 
     let mut req = client
         .post(&url)
         .header("Content-Type", "application/json; charset=utf-8")
-        .header("Accept", "text/event-stream, application/json")
-        .header("Connection", "close");
+        .header("Accept", "text/event-stream, application/json");
 
     if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.header("Authorization", format!("Bearer {key}"));
@@ -226,13 +292,15 @@ where
     let resp = req
         .json(&payload)
         .send()
-        .map_err(|e| LlmError(format!("无法连接 LLM 服务：{e}")))?;
+        .map_err(|e| LlmError(format!("无法连接 LLM 服务：{}", format_reqwest_error(&e))))?;
 
     let status = resp.status();
     if !status.is_success() {
         let raw = resp.bytes().unwrap_or_default();
         return Err(parse_http_error(status.as_u16(), &raw));
     }
+
+    on_event(StreamEvent::Connected);
 
     let content_type = resp
         .headers()
@@ -244,9 +312,16 @@ where
     if !content_type.contains("event-stream") {
         let raw = resp
             .bytes()
-            .map_err(|e| LlmError(format!("读取 LLM 响应中断：{e}")))?;
+            .map_err(|e| LlmError(format!("读取 LLM 响应中断：{}", format_reqwest_error(&e))))?;
         let data: Value = serde_json::from_slice(&raw)
             .map_err(|_| LlmError("LLM 返回了无法解析的响应".to_string()))?;
+        if let Some(err_obj) = data.get("error") {
+            let msg = err_obj
+                .as_str()
+                .or_else(|| err_obj.get("message").and_then(Value::as_str))
+                .unwrap_or("上游模型返回错误");
+            return Err(LlmError(format!("LLM 错误：{msg}")));
+        }
         let content = data
             .get("choices")
             .and_then(|c| c.get(0))
@@ -257,43 +332,112 @@ where
         if content.is_empty() {
             return Err(LlmError("LLM 返回了空内容".to_string()));
         }
-        on_delta(content);
+        on_event(StreamEvent::Content(content));
         return Ok(content.to_string());
     }
 
-    let mut reader = BufReader::new(resp);
-    let mut line = String::new();
+    parse_sse_stream_events(BufReader::new(resp), on_event)
+}
+
+#[cfg(test)]
+fn parse_sse_stream<R: BufRead, F: FnMut(&str)>(
+    reader: R,
+    mut on_delta: F,
+) -> Result<String, LlmError> {
+    parse_sse_stream_events(reader, |ev| {
+        if let StreamEvent::Content(text) = ev {
+            on_delta(text);
+        }
+    })
+}
+
+fn parse_sse_stream_events<R: BufRead, F: FnMut(StreamEvent<'_>)>(
+    mut reader: R,
+    mut on_event: F,
+) -> Result<String, LlmError> {
+    let mut buf: Vec<u8> = Vec::new();
     let mut full = String::new();
+    let mut chunks_seen: usize = 0;
+    let mut saw_finish_reason = false;
+
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| LlmError(format!("读取 LLM 流式响应中断：{e}")))?;
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                if saw_finish_reason && !full.is_empty() {
+                    break;
+                }
+                let chars = full.chars().count();
+                return Err(LlmError(format!(
+                    "读取 LLM 流式响应中断（已收 {chunks_seen} 分片 / {chars} 字符）：{}",
+                    format_error_chain(&e)
+                )));
+            }
+        };
         if n == 0 {
             break;
         }
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         let Some(data_str) = trimmed.strip_prefix("data:") else {
             continue;
         };
         let data_str = data_str.trim();
-        if data_str == "[DONE]" || data_str.is_empty() {
+        if data_str == "[DONE]" {
+            break;
+        }
+        if data_str.is_empty() {
             continue;
         }
         if let Ok(chunk) = serde_json::from_str::<Value>(data_str) {
-            if let Some(delta) = chunk
-                .get("choices")
-                .and_then(|c| c.get(0))
-                .and_then(|c0| {
-                    c0.get("delta")
-                        .and_then(|d| d.get("content"))
-                        .or_else(|| c0.get("message").and_then(|m| m.get("content")))
-                })
+            chunks_seen += 1;
+            if let Some(err_obj) = chunk.get("error") {
+                let msg = err_obj
+                    .as_str()
+                    .or_else(|| err_obj.get("message").and_then(Value::as_str))
+                    .unwrap_or("上游模型返回错误");
+                return Err(LlmError(format!("LLM 流式错误：{msg}")));
+            }
+            let choice0 = chunk.get("choices").and_then(|c| c.get(0));
+            if let Some(fr) = choice0
+                .and_then(|c0| c0.get("finish_reason"))
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
             {
+                let _ = fr;
+                saw_finish_reason = true;
+            }
+            let reasoning_val = choice0.and_then(|c0| {
+                c0.get("delta").and_then(|d| {
+                    d.get("reasoning_content")
+                        .or_else(|| d.get("reasoning"))
+                        .or_else(|| d.get("thinking"))
+                })
+            });
+            if let Some(r_txt) = reasoning_val.and_then(|v| v.as_str()) {
+                if !r_txt.is_empty() {
+                    on_event(StreamEvent::Reasoning(r_txt));
+                }
+            }
+            let content_val = choice0.and_then(|c0| {
+                c0.get("delta")
+                    .and_then(|d| d.get("content"))
+                    .or_else(|| c0.get("message").and_then(|m| m.get("content")))
+            });
+            if let Some(delta) = content_val.and_then(|v| v.as_str()) {
                 if !delta.is_empty() {
-                    on_delta(delta);
+                    on_event(StreamEvent::Content(delta));
                     full.push_str(delta);
+                }
+            } else if let Some(arr) = content_val.and_then(|v| v.as_array()) {
+                for part in arr {
+                    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                        if !text.is_empty() {
+                            on_event(StreamEvent::Content(text));
+                            full.push_str(text);
+                        }
+                    }
                 }
             }
         }
@@ -305,7 +449,7 @@ where
     Ok(full)
 }
 
-/// Minimal end-to-end connectivity ping covering URL + auth + model name (`max_tokens = 16`).
+/// Minimal end-to-end connectivity ping covering URL + auth + model name.
 pub fn test_connection(
     base_url: &str,
     api_key: Option<&str>,
@@ -316,10 +460,10 @@ pub fn test_connection(
         base_url,
         api_key,
         model,
-        "You are a connectivity test.",
+        "You are a connectivity test. Reply briefly with OK.",
         "ping",
         timeout_secs,
-        16,
+        0,
     )
 }
 
@@ -343,5 +487,74 @@ mod tests {
             "http://localhost:11434/v1/chat/completions"
         );
         assert!(chat_url("   ").is_err());
+
+        let unlimited = build_chat_payload("gpt-6.3-astra", json!([]), 0, false);
+        assert!(unlimited.get("max_tokens").is_none());
+        let capped = build_chat_payload("gpt-6.3-astra", json!([]), 16, false);
+        assert_eq!(capped.get("max_tokens").and_then(Value::as_u64), Some(16));
+    }
+
+    struct FailAfterBytes {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl std::io::Read for FailAfterBytes {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos < self.data.len() {
+                let n = (self.data.len() - self.pos).min(out.len());
+                out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "request or response body error",
+                ))
+            }
+        }
+    }
+
+    #[test]
+    fn test_sse_stream_stops_on_done_and_tolerates_eof_after_finish_reason() {
+        let done_payload = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"# 本周\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"总结\"}}]}\n\n",
+            "data: [DONE]\n"
+        );
+        let res = parse_sse_stream(
+            BufReader::new(FailAfterBytes {
+                data: done_payload.as_bytes().to_vec(),
+                pos: 0,
+            }),
+            |_| {},
+        )
+        .expect("should break cleanly on [DONE]");
+        assert_eq!(res, "# 本周总结");
+
+        let finish_payload = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"完成内容\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        );
+        let res2 = parse_sse_stream(
+            BufReader::new(FailAfterBytes {
+                data: finish_payload.as_bytes().to_vec(),
+                pos: 0,
+            }),
+            |_| {},
+        )
+        .expect("should succeed when EOF arrives after finish_reason");
+        assert_eq!(res2, "完成内容");
+
+        let truncated_payload = "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\n\n";
+        let err = parse_sse_stream(
+            BufReader::new(FailAfterBytes {
+                data: truncated_payload.as_bytes().to_vec(),
+                pos: 0,
+            }),
+            |_| {},
+        )
+        .expect_err("mid-stream EOF without finish_reason must fail");
+        assert!(err.0.contains("已收 1 分片 / 2 字符"));
     }
 }

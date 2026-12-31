@@ -9,7 +9,6 @@ import {
   Clock,
   FileText,
   Info,
-  Plus,
   RefreshCw,
   Sparkles,
   Trash2,
@@ -33,28 +32,28 @@ import {
   shortenModelId,
   sourceDisplayName,
   type Artifact,
-  type Misconception,
   type ProjectRef,
-  type TermEntry,
-  type TermHit,
 } from "@tcer/ui";
 import {
   desktopApi,
+  listenLlmProgress,
   triggerBrowserDownload,
   type DeleteOutcomeDto,
   type DeletePreviewDto,
   type HiddenEntry,
+  type PreparedOutboundRequestDto,
   type SessionIdentity,
   type StoredUploadConfig,
-  type TermbaseBundleDto,
   type UpdateCheckDto,
   type UploadPreviewDto,
   type WeeklyBundleDto,
   type WeeklyProjectSummaryDto,
 } from "../ipc";
 import { OutboundConfirmModal } from "./InsightsAndSemantics";
+import { UpdateSpinnerIcon } from "../sidebarTree";
 
 function fmtTok(n: number): string {
+  if (Math.abs(n) >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
   if (Math.abs(n) >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
   if (Math.abs(n) >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(Math.round(n));
@@ -78,116 +77,6 @@ function fmtMtimeNs(ns: number | undefined | null): string {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
-/* ==========================================================================
-   1. Termbase Workbench (术语库工作台)
-   ========================================================================== */
-
-const EMPTY_TERM: TermEntry = {
-  slug: "",
-  pref_label: "",
-  term_en: "",
-  alt_labels: [],
-  status: "active",
-  mda_layer: "mechanics",
-  definition: "",
-  renderings: {},
-  misconceptions: [],
-  notes: "",
-  owner: "",
-};
-
-// Canonical roles accepted by tcer_core::termbase validation
-const PRIMARY_RENDERING_ROLES: { key: string; label: string; placeholder: string }[] = [
-  {
-    key: "eng",
-    label: "工程研发视角",
-    placeholder: "面向工程师的实现口径、数据结构或代码边界…",
-  },
-  {
-    key: "designer",
-    label: "产品与策划视角",
-    placeholder: "面向产品经理与业务策划的机制语义与预期行为…",
-  },
-  {
-    key: "ux",
-    label: "交互与设计视角",
-    placeholder: "面向设计师的界面呈现、状态反馈与感知规则…",
-  },
-  {
-    key: "qa",
-    label: "质量与管理验收视角",
-    placeholder: "面向测试验收与项目管理的度量口径与判定标准…",
-  },
-];
-
-const EXTENDED_RENDERING_ROLES: { key: string; label: string }[] = [
-  { key: "art", label: "视觉美术视角" },
-  { key: "audio", label: "音频表现视角" },
-];
-
-function roleDisplayName(role: string): string {
-  switch ((role || "").trim().toLowerCase()) {
-    case "eng":
-    case "engineering":
-    case "developer":
-    case "program":
-      return "工程研发";
-    case "pm":
-    case "product":
-      return "产品管理";
-    case "designer":
-    case "design":
-      return "产品策划";
-    case "ux":
-      return "交互设计";
-    case "qa":
-    case "test":
-      return "质量与管理";
-    case "mgmt":
-    case "management":
-      return "工程管理";
-    case "art":
-      return "视觉美术";
-    case "audio":
-    case "sound":
-      return "音频设计";
-    case "":
-      return "通用跨职能";
-    default:
-      return "跨职能角色";
-  }
-}
-
-function mdaLayerLabel(layer: string): string {
-  switch (layer) {
-    case "mechanics":
-      return "机制层";
-    case "dynamics":
-      return "动态层";
-    case "aesthetics":
-      return "体验层";
-    case "cross":
-      return "跨层";
-    case "":
-      return "通用层";
-    default:
-      return "通用层";
-  }
-}
-
-function termStatusLabel(status: string): string {
-  switch (status) {
-    case "active":
-      return "生效";
-    case "draft":
-      return "草稿";
-    case "deprecated":
-      return "已废弃";
-    default:
-      return "生效";
-  }
-}
-
 function deleteModeLabel(mode: string): string {
   switch (mode) {
     case "official":
@@ -201,1337 +90,6 @@ function deleteModeLabel(mode: string): string {
     default:
       return "本地清理";
   }
-}
-
-/**
- * Deduplicate overlapping TermHit intervals on Unicode scalar offsets `[start, end)`.
- * Longest span wins so `"自返工率"` (`[s, s+4)`) suppresses overlapping `"返工率"` (`[s+1, s+4)`).
- */
-function dedupeOverlappingTermHits(hits: TermHit[]): TermHit[] {
-  const valid = hits.filter(
-    (h) =>
-      typeof h.start === "number" &&
-      typeof h.end === "number" &&
-      h.end > h.start,
-  );
-  const prioritized = [...valid].sort((a, b) => {
-    const lenDiff = b.end - b.start - (a.end - a.start);
-    if (lenDiff !== 0) return lenDiff;
-    const aCanonical = a.matched_label === a.term.pref_label ? 1 : 0;
-    const bCanonical = b.matched_label === b.term.pref_label ? 1 : 0;
-    if (bCanonical !== aCanonical) return bCanonical - aCanonical;
-    return a.start - b.start;
-  });
-
-  const accepted: TermHit[] = [];
-  for (const cand of prioritized) {
-    const hasOverlap = accepted.some(
-      (ex) => cand.start < ex.end && cand.end > ex.start,
-    );
-    if (!hasOverlap) {
-      accepted.push(cand);
-    }
-  }
-  return accepted.sort((a, b) => a.start - b.start);
-}
-
-export function TermbaseView() {
-  const [bundle, setBundle] = useState<TermbaseBundleDto | null>(null);
-  const [editing, setEditing] = useState<TermEntry | null>(null);
-  const [origSlug, setOrigSlug] = useState<string | null>(null);
-  const [aliasesText, setAliasesText] = useState("");
-  const [showExtendedRoles, setShowExtendedRoles] = useState(false);
-
-  const [termQuery, setTermQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
-  const [layerFilter, setLayerFilter] = useState<string>("all");
-  const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
-
-  const [scanInput, setScanInput] = useState("");
-  const [scannedSnapshot, setScannedSnapshot] = useState("");
-  const [scanHits, setScanHits] = useState<TermHit[]>([]);
-  const [scanDone, setScanDone] = useState(false);
-  const [outboundTask, setOutboundTask] = useState<
-    "ambiguity" | "lookup" | null
-  >(null);
-  const [outboundReport, setOutboundReport] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = () => {
-    desktopApi
-      .loadTermbase()
-      .then((res) => setBundle(res))
-      .catch((err) => setError(String(err)));
-  };
-
-  useEffect(() => {
-    load();
-  }, []);
-
-  const openEditor = (entry?: TermEntry) => {
-    const target: TermEntry = entry
-      ? {
-          ...entry,
-          alt_labels: [...(entry.alt_labels || [])],
-          renderings: { ...(entry.renderings || {}) },
-          misconceptions: (entry.misconceptions || []).map((m) => ({ ...m })),
-        }
-      : {
-          ...EMPTY_TERM,
-          renderings: {},
-          misconceptions: [],
-        };
-    setEditing(target);
-    setOrigSlug(entry ? entry.slug : null);
-    setAliasesText((target.alt_labels || []).join("、"));
-    setShowExtendedRoles(
-      Boolean(target.renderings?.art || target.renderings?.audio),
-    );
-    setError(null);
-  };
-
-  const handleSaveEntry = async () => {
-    if (!editing) return;
-    setError(null);
-
-    const cleanedRenderings: Record<string, string> = {};
-    for (const [k, v] of Object.entries(editing.renderings || {})) {
-      const trimmed = (v || "").trim();
-      if (trimmed) {
-        cleanedRenderings[k] = trimmed;
-      }
-    }
-
-    const cleanedMisconceptions: Misconception[] = [];
-    for (const m of editing.misconceptions || []) {
-      const wrong = (m.wrong || "").trim();
-      const actual = (m.actual || "").trim();
-      if (!wrong && !actual) continue;
-      if (!wrong) {
-        setError("常见误解条目中的「误解表述」不能为空");
-        return;
-      }
-      cleanedMisconceptions.push({
-        role: (m.role || "").trim(),
-        wrong,
-        actual,
-      });
-    }
-
-    const next: TermEntry = {
-      ...editing,
-      slug: editing.slug.trim(),
-      pref_label: editing.pref_label.trim(),
-      term_en: editing.term_en.trim(),
-      alt_labels: aliasesText
-        .split(/[,，、]/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-      renderings: cleanedRenderings,
-      misconceptions: cleanedMisconceptions,
-    };
-    try {
-      const updated = await desktopApi.saveTermbaseEntry(next, origSlug);
-      setBundle(updated);
-      setExpandedSlug(next.slug);
-      setEditing(null);
-    } catch (err) {
-      setError(String(err));
-    }
-  };
-
-  const handleOfflineScan = async () => {
-    setError(null);
-    try {
-      const text = scanInput;
-      const hits = await desktopApi.scanTextTerms(text, false);
-      setScannedSnapshot(text);
-      setScanHits(hits);
-      setScanDone(true);
-    } catch (err) {
-      setError(String(err));
-    }
-  };
-
-  const dedupedHits = useMemo(
-    () => dedupeOverlappingTermHits(scanHits),
-    [scanHits],
-  );
-
-  // Build inline highlighted segments using Unicode scalar indices (`Array.from`)
-  const highlightedSegments = useMemo(() => {
-    if (!scanDone || !scannedSnapshot) return [];
-    const chars = Array.from(scannedSnapshot);
-    if (dedupedHits.length === 0) {
-      return [{ kind: "plain" as const, text: scannedSnapshot }];
-    }
-    const segs: (
-      | { kind: "plain"; text: string }
-      | { kind: "hit"; text: string; hit: TermHit }
-    )[] = [];
-    let cursor = 0;
-    for (const h of dedupedHits) {
-      const st = Math.max(cursor, Math.min(chars.length, h.start));
-      const en = Math.max(st, Math.min(chars.length, h.end));
-      if (st > cursor) {
-        segs.push({
-          kind: "plain",
-          text: chars.slice(cursor, st).join(""),
-        });
-      }
-      if (en > st) {
-        segs.push({
-          kind: "hit",
-          text: chars.slice(st, en).join(""),
-          hit: h,
-        });
-      }
-      cursor = en;
-    }
-    if (cursor < chars.length) {
-      segs.push({
-        kind: "plain",
-        text: chars.slice(cursor).join(""),
-      });
-    }
-    return segs;
-  }, [scanDone, scannedSnapshot, dedupedHits]);
-
-  const allTerms = bundle?.termbase.terms || [];
-
-  const statusCounts = useMemo(() => {
-    const c = { all: allTerms.length, active: 0, draft: 0, deprecated: 0 };
-    for (const t of allTerms) {
-      if (t.status === "active") c.active += 1;
-      else if (t.status === "draft") c.draft += 1;
-      else if (t.status === "deprecated") c.deprecated += 1;
-    }
-    return c;
-  }, [allTerms]);
-
-  const layerCounts = useMemo(() => {
-    const c = {
-      all: allTerms.length,
-      mechanics: 0,
-      dynamics: 0,
-      aesthetics: 0,
-    };
-    for (const t of allTerms) {
-      if (t.mda_layer === "mechanics") c.mechanics += 1;
-      else if (t.mda_layer === "dynamics") c.dynamics += 1;
-      else if (t.mda_layer === "aesthetics") c.aesthetics += 1;
-    }
-    return c;
-  }, [allTerms]);
-
-  const filteredTerms = useMemo(() => {
-    const q = termQuery.trim().toLowerCase();
-    return allTerms.filter((t) => {
-      if (statusFilter !== "all" && t.status !== statusFilter) return false;
-      if (layerFilter !== "all" && t.mda_layer !== layerFilter) return false;
-      if (!q) return true;
-      const inBasic =
-        t.pref_label.toLowerCase().includes(q) ||
-        (t.term_en || "").toLowerCase().includes(q) ||
-        t.slug.toLowerCase().includes(q) ||
-        (t.definition || "").toLowerCase().includes(q) ||
-        (t.alt_labels || []).some((a) => a.toLowerCase().includes(q));
-      if (inBasic) return true;
-      const inRend = Object.values(t.renderings || {}).some((v) =>
-        v.toLowerCase().includes(q),
-      );
-      if (inRend) return true;
-      return (t.misconceptions || []).some(
-        (m) =>
-          m.wrong.toLowerCase().includes(q) ||
-          m.actual.toLowerCase().includes(q),
-      );
-    });
-  }, [allTerms, termQuery, statusFilter, layerFilter]);
-
-  return (
-    <div className="report-page term-page">
-      <div className="page-toolbar page-controls">
-        <div className="term-storage">
-          <span className="page-caption tcer-num">{allTerms.length} 个词条</span>
-          {bundle?.path && (
-            <span className="tcer-mono" title={bundle.path}>{prettifyHomePath(bundle.path)}</span>
-          )}
-        </div>
-        <div className="page-actions">
-          <button
-            type="button"
-            className="btn"
-            onClick={async () => {
-              const res = await desktopApi.exportTermbaseMarkdown();
-              triggerBrowserDownload(res.filename, res.mime_type, res.content);
-              notifyToast("已导出术语库 Markdown", "success");
-            }}
-          >
-            导出 Markdown
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => openEditor()}
-            style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
-          >
-            <Plus size={14} />
-            <span>新建词条</span>
-          </button>
-        </div>
-      </div>
-
-      {error && (
-        <div
-          className="card"
-          style={{ borderColor: "rgba(239,68,68,0.45)", color: "#fca5a5" }}
-        >
-          {error}
-        </div>
-      )}
-
-      {bundle?.termbase.errors && bundle.termbase.errors.length > 0 && (
-        <div
-          className="card"
-          style={{
-            borderColor: "rgba(245, 158, 11, 0.4)",
-            color: "#fde68a",
-            fontSize: 12,
-          }}
-        >
-          词条格式校验提示：{bundle.termbase.errors.join("；")}
-        </div>
-      )}
-
-      {/* Offline Term Scanner & Inline Highlighted Text Preview */}
-      <div className="term-scanner">
-        <div className="card-header">
-          <h3 className="card-title">术语检测</h3>
-          <span className="page-caption">重叠时优先匹配最长术语</span>
-        </div>
-        <textarea
-          className="textarea"
-          style={{ width: "100%", marginBottom: 8 }}
-          aria-label="待检测文本"
-          placeholder="粘贴文本，查找术语和别名…"
-          value={scanInput}
-          onChange={(e) => {
-            setScanInput(e.target.value);
-            setScanDone(false);
-          }}
-        />
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={!scanInput.trim()}
-            onClick={handleOfflineScan}
-          >
-            本地扫描
-          </button>
-          <button
-            type="button"
-            className="btn btn-orch"
-            disabled={!scanInput.trim()}
-            onClick={() => setOutboundTask("ambiguity")}
-          >
-            Jev 歧义检测
-          </button>
-          <button
-            type="button"
-            className="btn btn-orch"
-            disabled={!scanInput.trim()}
-            onClick={() => setOutboundTask("lookup")}
-          >
-            Jev 反向查词
-          </button>
-          <span className="page-caption" style={{ alignSelf: "center" }}>使用 Jev 前需确认外发内容</span>
-        </div>
-
-        {scanDone && (
-          <div
-            style={{
-              marginTop: 12,
-              display: "flex",
-              flexDirection: "column",
-              gap: 10,
-            }}
-          >
-            {dedupedHits.length === 0 ? (
-              <span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-                未在当前文本中检测到已收录的标准术语或别名。
-              </span>
-            ) : (
-              <>
-                <div
-                  style={{
-                    padding: "10px 12px",
-                    borderRadius: 7,
-                    background: "var(--bg-1)",
-                    border: "1px solid var(--border-subtle)",
-                    fontSize: 13,
-                    lineHeight: 1.75,
-                    whiteSpace: "pre-wrap",
-                  }}
-                >
-                  <div
-                    style={{
-                      fontSize: 11,
-                      color: "var(--fg-muted)",
-                      marginBottom: 6,
-                    }}
-                  >
-                    原文内联标注预览（绿色 = 标准术语直击，琥珀 = 别名命中建议归一）：
-                  </div>
-                  {highlightedSegments.map((seg, idx) => {
-                    if (seg.kind === "plain") {
-                      return (
-                        <React.Fragment key={idx}>{seg.text}</React.Fragment>
-                      );
-                    }
-                    const isCanonical =
-                      seg.hit.matched_label === seg.hit.term.pref_label;
-                    return (
-                      <mark
-                        key={idx}
-                        title={`标准术语：${seg.hit.term.pref_label} | 定义：${seg.hit.term.definition || "暂无定义"}`}
-                        style={{
-                          padding: "1px 5px",
-                          margin: "0 1px",
-                          borderRadius: 4,
-                          background: isCanonical
-                            ? "rgba(34, 197, 94, 0.18)"
-                            : "rgba(245, 158, 11, 0.2)",
-                          color: isCanonical ? "#86efac" : "#fde68a",
-                          borderBottom: isCanonical
-                            ? "1.5px solid #22c55e"
-                            : "1.5px dashed #f59e0b",
-                          cursor: "help",
-                        }}
-                      >
-                        {seg.text}
-                        {!isCanonical && (
-                          <span style={{ fontSize: 11, opacity: 0.9 }}>
-                            {" "}
-                            标准：{seg.hit.term.pref_label}
-                          </span>
-                        )}
-                      </mark>
-                    );
-                  })}
-                </div>
-
-                <div
-                  style={{
-                    display: "flex",
-                    gap: 6,
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                  }}
-                >
-                  {dedupedHits.map((h, i) => {
-                    const isCanonical = h.matched_label === h.term.pref_label;
-                    return (
-                      <Badge
-                        key={`${h.term.slug}-${h.start}-${i}`}
-                        tone={isCanonical ? "success" : "warn"}
-                        title={`概念标识：${h.term.slug}${h.term.definition ? ` — ${h.term.definition}` : ""}`}
-                      >
-                        {isCanonical
-                          ? `标准术语「${h.term.pref_label}」`
-                          : `别名「${h.matched_label}」对应标准术语「${h.term.pref_label}」`}
-                      </Badge>
-                    );
-                  })}
-                </div>
-              </>
-            )}
-          </div>
-        )}
-
-        {outboundReport && (
-          <div style={{ marginTop: 12 }}>
-            <MarkdownBlock text={outboundReport} />
-          </div>
-        )}
-      </div>
-
-      {/* Filter Bar & Term Directory Table */}
-      <div className="term-catalog">
-        <div
-          style={{
-            paddingBottom: 10,
-            borderBottom: "1px solid var(--border-subtle)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            flexWrap: "wrap",
-          }}
-        >
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              flexWrap: "wrap",
-            }}
-          >
-            <div className="pill-strip">
-              {(
-                [
-                  ["all", "全部状态", statusCounts.all],
-                  ["active", "生效", statusCounts.active],
-                  ["draft", "草稿", statusCounts.draft],
-                  ["deprecated", "已废弃", statusCounts.deprecated],
-                ] as [string, string, number][]
-              )
-                .filter(([k, , cnt]) => k === "all" || cnt > 0)
-                .map(([k, lbl, cnt]) => (
-                  <button
-                    key={`st-${k}`}
-                    type="button"
-                    className="pill-btn"
-                    aria-pressed={statusFilter === k}
-                    onClick={() => setStatusFilter(k)}
-                  >
-                    <span>{lbl}</span>
-                    <span className="pill-count tcer-num">{cnt}</span>
-                  </button>
-                ))}
-            </div>
-
-            <div className="pill-strip">
-              {(
-                [
-                  ["all", "全部层级", layerCounts.all],
-                  ["mechanics", "机制层", layerCounts.mechanics],
-                  ["dynamics", "动态层", layerCounts.dynamics],
-                  ["aesthetics", "体验层", layerCounts.aesthetics],
-                ] as [string, string, number][]
-              )
-                .filter(([k, , cnt]) => k === "all" || cnt > 0)
-                .map(([k, lbl, cnt]) => (
-                  <button
-                    key={`ly-${k}`}
-                    type="button"
-                    className="pill-btn"
-                    aria-pressed={layerFilter === k}
-                    onClick={() => setLayerFilter(k)}
-                  >
-                    <span>{lbl}</span>
-                    <span className="pill-count tcer-num">{cnt}</span>
-                  </button>
-                ))}
-            </div>
-          </div>
-
-          <div style={{ position: "relative" }}>
-            <input
-              type="search"
-              className="input"
-              aria-label="搜索术语、别名、译本或误解"
-              placeholder="搜索术语"
-              style={{ width: 240, padding: "4.5px 10px" }}
-              value={termQuery}
-              onChange={(e) => setTermQuery(e.target.value)}
-            />
-          </div>
-        </div>
-
-        {!bundle || allTerms.length === 0 ? (
-          <div style={{ padding: 28 }}>
-            <EmptyState
-              title="术语库暂无词条"
-              description="新建词条，记录定义、别名和不同岗位的常用说法。"
-            />
-          </div>
-        ) : filteredTerms.length === 0 ? (
-          <div style={{ padding: 24 }}>
-            <EmptyState title="未找到匹配筛选条件的术语词条" />
-          </div>
-        ) : (
-          <table className="data-table term-table">
-            <thead>
-              <tr>
-                <th>标准术语</th>
-                <th>常见别名</th>
-                <th>架构层级</th>
-                <th>状态</th>
-                <th>核心定义</th>
-                <th>译本与正源</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredTerms.map((t) => {
-                const isExp = expandedSlug === t.slug;
-                const rendEntries = Object.entries(t.renderings || {}).filter(
-                  ([, v]) => Boolean(v && v.trim()),
-                );
-                const miscList = t.misconceptions || [];
-                const hasDetails =
-                  rendEntries.length > 0 ||
-                  miscList.length > 0 ||
-                  Boolean(t.notes);
-
-                return (
-                  <React.Fragment key={t.slug}>
-                    <tr
-                      className="term-row"
-                      style={{
-                        cursor: "pointer",
-                        background: isExp ? "var(--bg-active)" : undefined,
-                      }}
-                      title={`概念标识：${t.slug}${t.owner ? ` | 负责人：${t.owner}` : ""}`}
-                      onClick={() =>
-                        setExpandedSlug(isExp ? null : t.slug)
-                      }
-                    >
-                      <td>
-                        <button type="button" className="table-disclosure" aria-expanded={isExp}>
-                          {isExp ? (
-                            <ChevronDown size={13} />
-                          ) : (
-                            <ChevronRight size={13} />
-                          )}
-                          <span>{t.pref_label}</span>
-                        </button>
-                        {(t.term_en || t.owner) && (
-                          <div
-                            style={{
-                              fontSize: 11,
-                              color: "var(--fg-muted)",
-                              paddingLeft: 18,
-                            }}
-                          >
-                            {[t.term_en, t.owner ? `负责：${t.owner}` : ""]
-                              .filter(Boolean)
-                              .join(" / ")}
-                          </div>
-                        )}
-                      </td>
-                      <td data-label="别名">{(t.alt_labels || []).join("、") || "-"}</td>
-                      <td>
-                        <Badge tone="neutral">
-                          {mdaLayerLabel(t.mda_layer)}
-                        </Badge>
-                      </td>
-                      <td>
-                        <Badge
-                          tone={
-                            t.status === "active"
-                              ? "success"
-                              : t.status === "deprecated"
-                                ? "danger"
-                                : "warn"
-                          }
-                        >
-                          {termStatusLabel(t.status)}
-                        </Badge>
-                      </td>
-                      <td className="term-definition">{t.definition || "-"}</td>
-                      <td>
-                        <div
-                          style={{
-                            display: "flex",
-                            gap: 5,
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          {rendEntries.length > 0 && (
-                            <Badge tone="native">
-                              跨职能译本 {rendEntries.length}
-                            </Badge>
-                          )}
-                          {miscList.length > 0 && (
-                            <Badge tone="warn">
-                              误解辨析 {miscList.length}
-                            </Badge>
-                          )}
-                          {!hasDetails && (
-                            <span
-                              style={{
-                                fontSize: 11.5,
-                                color: "var(--fg-muted)",
-                              }}
-                            >
-                              暂无补充
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td onClick={(e) => e.stopPropagation()}>
-                        <div style={{ display: "flex", gap: 6 }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => openEditor(t)}
-                          >
-                            编辑
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-danger"
-                            onClick={async () => {
-                              const next =
-                                await desktopApi.deleteTermbaseEntry(t.slug);
-                              setBundle(next);
-                            }}
-                          >
-                            删除
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-
-                    {isExp && (
-                      <tr>
-                        <td
-                          colSpan={7}
-                          style={{
-                            background: "rgba(11, 13, 18, 0.68)",
-                            padding: "14px 18px",
-                          }}
-                        >
-                          <div
-                            style={{
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: 12,
-                            }}
-                          >
-                            <div
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                justifyContent: "space-between",
-                                gap: 10,
-                                flexWrap: "wrap",
-                                fontSize: 12,
-                                color: "var(--fg-secondary)",
-                              }}
-                            >
-                              <span>
-                                内部唯一标识：
-                                <span className="tcer-mono" style={{ marginLeft: 4 }}>
-                                  {t.slug}
-                                </span>
-                                {t.notes ? ` | 边界备注：${t.notes}` : ""}
-                              </span>
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-primary"
-                                onClick={() => openEditor(t)}
-                              >
-                                编辑跨职能译本与误解辨析
-                              </button>
-                            </div>
-
-                            <div
-                              style={{
-                                display: "grid",
-                                gridTemplateColumns:
-                                  "repeat(auto-fit, minmax(300px, 1fr))",
-                                gap: 12,
-                              }}
-                            >
-                              {/* Cross-functional renderings */}
-                              <div className="card" style={{ padding: "11px 14px" }}>
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: 6,
-                                    fontWeight: 650,
-                                    fontSize: 12.5,
-                                    marginBottom: 8,
-                                  }}
-                                >
-                                  <span>跨职能角色译本</span>
-                                  <Badge tone="neutral">{rendEntries.length}</Badge>
-                                </div>
-                                {rendEntries.length === 0 ? (
-                                  <div
-                                    style={{
-                                      fontSize: 12,
-                                      color: "var(--fg-muted)",
-                                    }}
-                                  >
-                                    暂未录入跨职能译本，点击右上角「编辑」可补充工程、产品、设计、管理视角阐释。
-                                  </div>
-                                ) : (
-                                  <div
-                                    style={{
-                                      display: "flex",
-                                      flexDirection: "column",
-                                      gap: 7,
-                                    }}
-                                  >
-                                    {rendEntries.map(([rk, rv]) => (
-                                      <div
-                                        key={rk}
-                                        style={{
-                                          padding: "8px 11px",
-                                          borderRadius: 7,
-                                          background: "var(--bg-1)",
-                                          border:
-                                            "1px solid var(--border-subtle)",
-                                          fontSize: 12.5,
-                                        }}
-                                      >
-                                        <div
-                                          style={{
-                                            fontWeight: 600,
-                                            color: "#93c5fd",
-                                            marginBottom: 2,
-                                          }}
-                                        >
-                                          {roleDisplayName(rk)}
-                                        </div>
-                                        <div style={{ color: "var(--fg-primary)" }}>
-                                          {rv}
-                                        </div>
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-
-                              {/* Misconceptions & ground truth */}
-                              <div className="card" style={{ padding: "11px 14px" }}>
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: 6,
-                                    fontWeight: 650,
-                                    fontSize: 12.5,
-                                    marginBottom: 8,
-                                  }}
-                                >
-                                  <span>常见误解与正本清源</span>
-                                  <Badge tone="neutral">{miscList.length}</Badge>
-                                </div>
-                                {miscList.length === 0 ? (
-                                  <div
-                                    style={{
-                                      fontSize: 12,
-                                      color: "var(--fg-muted)",
-                                    }}
-                                  >
-                                    暂未录入常见误解边界，点击右上角「编辑」可添加易混误区与权威口径对比。
-                                  </div>
-                                ) : (
-                                  <div
-                                    style={{
-                                      display: "flex",
-                                      flexDirection: "column",
-                                      gap: 8,
-                                    }}
-                                  >
-                                    {miscList.map((m, mi) => (
-                                      <div
-                                        key={mi}
-                                        style={{
-                                          padding: "8px 10px",
-                                          borderRadius: 6,
-                                          background: "var(--bg-1)",
-                                          border:
-                                            "1px solid var(--border-subtle)",
-                                          fontSize: 12,
-                                          display: "flex",
-                                          flexDirection: "column",
-                                          gap: 4,
-                                        }}
-                                      >
-                                        <div
-                                          style={{
-                                            display: "flex",
-                                            alignItems: "center",
-                                            justifyContent: "space-between",
-                                          }}
-                                        >
-                                          <Badge tone="neutral">
-                                            {roleDisplayName(m.role)}
-                                          </Badge>
-                                        </div>
-                                        <div
-                                          style={{
-                                            color: "#fca5a5",
-                                          }}
-                                        >
-                                          误解：{m.wrong}
-                                        </div>
-                                        {m.actual && (
-                                          <div
-                                            style={{
-                                              color: "#86efac",
-                                            }}
-                                          >
-                                            正源：{m.actual}
-                                          </div>
-                                        )}
-                                      </div>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                  </React.Fragment>
-                );
-              })}
-            </tbody>
-          </table>
-        )}
-      </div>
-
-      {/* Term Editor Modal (Full Renderings & Misconceptions Editor) */}
-      <Modal
-        open={editing !== null}
-        className="term-editor"
-        large
-        title={
-          origSlug && editing
-            ? `编辑标准术语：${editing.pref_label || origSlug}`
-            : "新建标准术语词条"
-        }
-        onClose={() => setEditing(null)}
-        footer={
-          <>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => setEditing(null)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={handleSaveEntry}
-            >
-              保存词条
-            </button>
-          </>
-        }
-      >
-        {editing && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
-                gap: 10,
-              }}
-            >
-              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>标准中文术语（必填）</span>
-                <input
-                  className="input"
-                  placeholder="例如 自返工率"
-                  value={editing.pref_label}
-                  onChange={(e) =>
-                    setEditing({ ...editing, pref_label: e.target.value })
-                  }
-                />
-              </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>内部标识（小写字母与连字符）</span>
-                <input
-                  className="input tcer-mono"
-                  placeholder="例如 self-rework-rate"
-                  value={editing.slug}
-                  onChange={(e) =>
-                    setEditing({ ...editing, slug: e.target.value })
-                  }
-                />
-              </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>英文对照（可选）</span>
-                <input
-                  className="input"
-                  placeholder="例如 Self-Rework Rate"
-                  value={editing.term_en}
-                  onChange={(e) =>
-                    setEditing({ ...editing, term_en: e.target.value })
-                  }
-                />
-              </label>
-            </div>
-
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
-                gap: 10,
-              }}
-            >
-              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>词条状态</span>
-                <select
-                  className="select"
-                  value={editing.status}
-                  onChange={(e) =>
-                    setEditing({ ...editing, status: e.target.value })
-                  }
-                >
-                  <option value="active">生效</option>
-                  <option value="draft">草稿</option>
-                  <option value="deprecated">已废弃</option>
-                </select>
-              </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>架构层级</span>
-                <select
-                  className="select"
-                  value={editing.mda_layer}
-                  onChange={(e) =>
-                    setEditing({ ...editing, mda_layer: e.target.value })
-                  }
-                >
-                  <option value="mechanics">机制层</option>
-                  <option value="dynamics">动态层</option>
-                  <option value="aesthetics">体验层</option>
-                  <option value="">通用层</option>
-                </select>
-              </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <span>概念负责人</span>
-                <input
-                  className="input"
-                  placeholder="例如 核心架构组"
-                  value={editing.owner}
-                  onChange={(e) =>
-                    setEditing({ ...editing, owner: e.target.value })
-                  }
-                />
-              </label>
-            </div>
-
-            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span>常见别名列表（顿号或逗号分隔）</span>
-              <input
-                className="input"
-                placeholder="例如 回炉率、重写占比"
-                value={aliasesText}
-                onChange={(e) => setAliasesText(e.target.value)}
-              />
-            </label>
-
-            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span>权威核心定义</span>
-              <textarea
-                className="textarea"
-                rows={2}
-                value={editing.definition}
-                onChange={(e) =>
-                  setEditing({ ...editing, definition: e.target.value })
-                }
-              />
-            </label>
-
-            {/* Cross-Functional Renderings Editor */}
-            <div
-              className="card"
-              style={{
-                background: "var(--bg-1)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                }}
-              >
-                <span style={{ fontWeight: 650, fontSize: 13 }}>
-                  跨职能译本（工程 / 产品 / 设计 / 管理验收）
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => setShowExtendedRoles((v) => !v)}
-                >
-                  {showExtendedRoles ? "收起美术与音频译本" : "展开美术与音频译本"}
-                </button>
-              </div>
-
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
-                  gap: 10,
-                }}
-              >
-                {PRIMARY_RENDERING_ROLES.map((r) => (
-                  <label
-                    key={r.key}
-                    style={{ display: "flex", flexDirection: "column", gap: 4 }}
-                  >
-                    <span style={{ fontSize: 12, color: "var(--fg-secondary)" }}>
-                      {r.label}
-                    </span>
-                    <textarea
-                      className="textarea"
-                      rows={2}
-                      placeholder={r.placeholder}
-                      value={editing.renderings?.[r.key] ?? ""}
-                      onChange={(e) =>
-                        setEditing({
-                          ...editing,
-                          renderings: {
-                            ...(editing.renderings || {}),
-                            [r.key]: e.target.value,
-                          },
-                        })
-                      }
-                    />
-                  </label>
-                ))}
-
-                {Object.keys(editing.renderings || {})
-                  .filter(
-                    (k) =>
-                      !PRIMARY_RENDERING_ROLES.some((p) => p.key === k) &&
-                      !EXTENDED_RENDERING_ROLES.some((p) => p.key === k),
-                  )
-                  .map((extraKey) => (
-                    <label
-                      key={extraKey}
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                      }}
-                    >
-                      <span
-                        style={{ fontSize: 12, color: "var(--fg-secondary)" }}
-                      >
-                        {roleDisplayName(extraKey)}视角
-                      </span>
-                      <textarea
-                        className="textarea"
-                        rows={2}
-                        value={editing.renderings?.[extraKey] ?? ""}
-                        onChange={(e) =>
-                          setEditing({
-                            ...editing,
-                            renderings: {
-                              ...(editing.renderings || {}),
-                              [extraKey]: e.target.value,
-                            },
-                          })
-                        }
-                      />
-                    </label>
-                  ))}
-
-                {showExtendedRoles &&
-                  EXTENDED_RENDERING_ROLES.map((r) => (
-                    <label
-                      key={r.key}
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 4,
-                      }}
-                    >
-                      <span
-                        style={{ fontSize: 12, color: "var(--fg-secondary)" }}
-                      >
-                        {r.label}
-                      </span>
-                      <textarea
-                        className="textarea"
-                        rows={2}
-                        value={editing.renderings?.[r.key] ?? ""}
-                        onChange={(e) =>
-                          setEditing({
-                            ...editing,
-                            renderings: {
-                              ...(editing.renderings || {}),
-                              [r.key]: e.target.value,
-                            },
-                          })
-                        }
-                      />
-                    </label>
-                  ))}
-              </div>
-            </div>
-
-            {/* Misconceptions Editor */}
-            <div
-              className="card"
-              style={{
-                background: "var(--bg-1)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 10,
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                }}
-              >
-                <span
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    fontWeight: 650,
-                    fontSize: 13,
-                  }}
-                >
-                  <span>常见误解与正本清源</span>
-                  <Badge tone="neutral">{(editing.misconceptions || []).length}</Badge>
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() =>
-                    setEditing({
-                      ...editing,
-                      misconceptions: [
-                        ...(editing.misconceptions || []),
-                        { role: "", wrong: "", actual: "" },
-                      ],
-                    })
-                  }
-                  style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-                >
-                  <Plus size={12} />
-                  <span>新增误解辨析</span>
-                </button>
-              </div>
-
-              {(editing.misconceptions || []).length === 0 ? (
-                <div style={{ fontSize: 12, color: "var(--fg-muted)" }}>
-                  记录团队或 AI 常犯的概念混淆（例如「把正常重构删行误算为返工」），明确正本清源边界。
-                </div>
-              ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {(editing.misconceptions || []).map((m, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "9rem repeat(2, minmax(0, 1fr)) auto",
-                        gap: 8,
-                        alignItems: "start",
-                      }}
-                    >
-                      <select
-                        className="select"
-                        value={m.role}
-                        onChange={(e) => {
-                          const next = [...editing.misconceptions];
-                          next[idx] = { ...m, role: e.target.value };
-                          setEditing({ ...editing, misconceptions: next });
-                        }}
-                      >
-                        <option value="">通用跨职能</option>
-                        <option value="eng">工程研发</option>
-                        <option value="designer">产品策划</option>
-                        <option value="ux">交互设计</option>
-                        <option value="qa">质量与管理</option>
-                        <option value="art">视觉美术</option>
-                        <option value="audio">音频设计</option>
-                        {m.role &&
-                          ![
-                            "",
-                            "eng",
-                            "designer",
-                            "ux",
-                            "qa",
-                            "art",
-                            "audio",
-                          ].includes(m.role) && (
-                            <option value={m.role}>
-                              {roleDisplayName(m.role)}
-                            </option>
-                          )}
-                      </select>
-
-                      <input
-                        className="input"
-                        placeholder="常见误解表述（必填）"
-                        value={m.wrong}
-                        onChange={(e) => {
-                          const next = [...editing.misconceptions];
-                          next[idx] = { ...m, wrong: e.target.value };
-                          setEditing({ ...editing, misconceptions: next });
-                        }}
-                      />
-
-                      <input
-                        className="input"
-                        placeholder="正本清源：真实口径与边界"
-                        value={m.actual}
-                        onChange={(e) => {
-                          const next = [...editing.misconceptions];
-                          next[idx] = { ...m, actual: e.target.value };
-                          setEditing({ ...editing, misconceptions: next });
-                        }}
-                      />
-
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger"
-                        title="移除此条误解"
-                        onClick={() => {
-                          const next = editing.misconceptions.filter(
-                            (_, i) => i !== idx,
-                          );
-                          setEditing({ ...editing, misconceptions: next });
-                        }}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span>补充说明与边界备注（可选）</span>
-              <input
-                className="input"
-                value={editing.notes}
-                onChange={(e) =>
-                  setEditing({ ...editing, notes: e.target.value })
-                }
-              />
-            </label>
-          </div>
-        )}
-      </Modal>
-
-      <OutboundConfirmModal
-        open={outboundTask !== null}
-        task={outboundTask ?? ""}
-        sessionIndex={null}
-        inputText={scanInput}
-        onClose={() => setOutboundTask(null)}
-        onCompleted={(res) => setOutboundReport(res.markdown)}
-      />
-    </div>
-  );
 }
 
 /* ==========================================================================
@@ -1751,7 +309,7 @@ export function ArtifactsView({
   ) => void;
 } = {}) {
   const [items, setItems] = useState<Artifact[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [kindFilter, setKindFilter] = useState<string>("all");
@@ -2074,7 +632,6 @@ export function ArtifactsView({
 
 type WeeklyTopMode = "live" | "archive";
 type WeeklyContentMode = "board" | "markdown";
-type ArchiveSortField = "created_at" | "length";
 
 interface SavedReportItem {
   id: string;
@@ -2259,17 +816,17 @@ let weeklyQueue = Promise.resolve();
 export function WeeklyView({
   compact = false,
   onOpenProject,
+  configVersion = 0,
 }: {
   compact?: boolean;
   onOpenProject?: (source: string, projectName: string) => void;
+  configVersion?: number;
 } = {}) {
   const [topMode, setTopMode] = useState<WeeklyTopMode>("live");
   const [savedReports, setSavedReports] = useState<SavedReportItem[]>([]);
-  const [archiveLoading, setArchiveLoading] = useState(false);
+  const [archiveLoading, setArchiveLoading] = useState(true);
   const [archiveSearch, setArchiveSearch] = useState("");
   const [archiveKindFilter, setArchiveKindFilter] = useState<string>("all");
-  const [archiveSortBy, setArchiveSortBy] = useState<ArchiveSortField>("created_at");
-  const [archiveSortDir, setArchiveSortDir] = useState<"desc" | "asc">("desc");
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
 
   const [preset, setPreset] = useState("this_week");
@@ -2283,12 +840,83 @@ export function WeeklyView({
   const [contentMode, setContentMode] = useState<WeeklyContentMode>("board");
   const [activeDateFilter, setActiveDateFilter] = useState<string | null>(null);
   const [showSessionDetails, setShowSessionDetails] = useState(false);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [aiJob, setAiJob] = useState<{
+    stage:
+      | "collecting"
+      | "preparing"
+      | "connecting"
+      | "connected"
+      | "thinking"
+      | "streaming"
+      | "saving";
+    model: string;
+    range: string;
+    estimatedTokens: number | null;
+    chars: number;
+    reasoningChars: number;
+    chunks: number;
+    startedAt: number;
+    liveMarkdown: string;
+  } | null>(null);
+  const [showLivePreview, setShowLivePreview] = useState(true);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [aiError, setAiError] = useState<string | null>(null);
   const [autoFallbackNotice, setAutoFallbackNotice] = useState<string | null>(
     null,
   );
+  const latestBundleRef = useRef<WeeklyBundleDto | null>(null);
+  latestBundleRef.current = bundle;
+  const latestErrorRef = useRef<string | null>(null);
+  latestErrorRef.current = error;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!aiJob) {
+      setElapsedSec(0);
+      return;
+    }
+    const tick = () => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - aiJob.startedAt) / 1000)));
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [aiJob?.startedAt]);
+
+  useEffect(() => {
+    if (!aiJob) return;
+    return listenLlmProgress((ev) => {
+      if (ev.task !== "weekly") return;
+      setAiJob((prev) => {
+        if (!prev) return prev;
+        const nextStage =
+          ev.stage === "connecting" ||
+          ev.stage === "connected" ||
+          ev.stage === "thinking" ||
+          ev.stage === "streaming" ||
+          ev.stage === "saving"
+            ? ev.stage
+            : prev.stage;
+        return {
+          ...prev,
+          stage: nextStage,
+          chars: Math.max(prev.chars, ev.chars || 0),
+          reasoningChars: Math.max(prev.reasoningChars, ev.reasoning_chars || 0),
+          chunks: Math.max(prev.chunks, ev.chunks || 0),
+          liveMarkdown: ev.delta ? prev.liveMarkdown + ev.delta : prev.liveMarkdown,
+        };
+      });
+    });
+  }, [Boolean(aiJob)]);
   const weeklyRequest = useRef(0);
   const initialAutoCheckedRef = useRef(false);
   const skipNextPresetEffectRef = useRef(false);
@@ -2323,6 +951,12 @@ export function WeeklyView({
     loadSavedReports();
   }, []);
 
+  useEffect(() => {
+    if (topMode === "archive") {
+      loadSavedReports();
+    }
+  }, [topMode]);
+
   const archiveKindOptions = useMemo(() => {
     const m = new Map<string, number>();
     for (const r of savedReports) {
@@ -2346,18 +980,8 @@ export function WeeklyView({
         r.text.toLowerCase().includes(q)
       );
     });
-    return [...list].sort((a, b) => {
-      const va = archiveSortBy === "created_at" ? a.created_at : a.text.length;
-      const vb = archiveSortBy === "created_at" ? b.created_at : b.text.length;
-      return archiveSortDir === "desc" ? vb - va : va - vb;
-    });
-  }, [
-    savedReports,
-    archiveKindFilter,
-    archiveSearch,
-    archiveSortBy,
-    archiveSortDir,
-  ]);
+    return [...list].sort((a, b) => b.created_at - a.created_at);
+  }, [savedReports, archiveKindFilter, archiveSearch]);
 
   const activeSavedReport = useMemo(
     () =>
@@ -2366,15 +990,6 @@ export function WeeklyView({
       null,
     [filteredSavedReports, selectedReportId],
   );
-
-  const toggleArchiveSort = (field: ArchiveSortField) => {
-    if (archiveSortBy === field) {
-      setArchiveSortDir((d) => (d === "desc" ? "asc" : "desc"));
-    } else {
-      setArchiveSortBy(field);
-      setArchiveSortDir("desc");
-    }
-  };
 
   const handleDeleteSavedReport = async (rep: SavedReportItem) => {
     try {
@@ -2402,10 +1017,10 @@ export function WeeklyView({
       return;
     }
     setBundle(null);
-    setConfirmOpen(false);
     setAutoFallbackNotice(null);
     setLoading(true);
     setError(null);
+    setAiError(null);
     setPolishedMd(null);
     setActiveDateFilter(null);
     weeklyQueue = weeklyQueue.then(async () => {
@@ -2460,6 +1075,7 @@ export function WeeklyView({
           ) {
             skipNextPresetEffectRef.current = true;
             setPreset("last_week");
+            latestBundleRef.current = lastRes;
             setBundle(lastRes);
             setAutoFallbackNotice(
               "本周新周期（周六起算）尚无会话记录，已自动切换展示上一完整周报",
@@ -2469,9 +1085,15 @@ export function WeeklyView({
         }
       }
 
-      setBundle(res);
+      if (current()) {
+        latestBundleRef.current = res;
+        setBundle(res);
+      }
     }).catch((err) => {
-      if (current()) setError(String(err));
+      if (current()) {
+        latestErrorRef.current = String(err);
+        setError(String(err));
+      }
     }).finally(() => {
       if (current()) setLoading(false);
     });
@@ -2483,6 +1105,15 @@ export function WeeklyView({
       setLoading(false);
     } else if (preset !== "custom") {
       generate();
+    } else if (customSince && customUntil) {
+      if (customSince <= customUntil) {
+        generate();
+      } else {
+        setBundle(null);
+        setPolishedMd(null);
+        setLoading(false);
+        setError("结束日期不能早于起始日期");
+      }
     } else {
       setBundle(null);
       setPolishedMd(null);
@@ -2492,12 +1123,137 @@ export function WeeklyView({
     return () => { weeklyRequest.current++; };
   }, [preset, workdayOnly, source, customSince, customUntil]);
 
+  useEffect(() => {
+    if (!confirmOpen || loading) return;
+    if (error) {
+      setConfirmOpen(false);
+    } else if (bundle && bundle.aggregate.total_sessions === 0) {
+      setConfirmOpen(false);
+      notifyToast("所选时间区间内暂无实质性会话，无需 AI 总结", "info");
+    }
+  }, [confirmOpen, loading, error, bundle]);
+
+  const customRangeInvalid =
+    preset === "custom" &&
+    (!customSince || !customUntil || customSince > customUntil);
+  const canStartAiSummary =
+    !aiJob &&
+    !customRangeInvalid &&
+    (loading || (Boolean(bundle) && (bundle?.aggregate.total_sessions ?? 0) > 0));
+
+  const startWeeklyAiBackgroundJob = async (req: {
+    prepared: PreparedOutboundRequestDto | null;
+    scopes: string[];
+    detail: string;
+  }) => {
+    const startedAt = Date.now();
+    setAiError(null);
+    setShowLivePreview(true);
+    setAiJob({
+      stage: req.prepared ? "connecting" : latestBundleRef.current ? "preparing" : "collecting",
+      model: req.prepared?.model || "",
+      range: latestBundleRef.current
+        ? `${latestBundleRef.current.aggregate.since} ~ ${latestBundleRef.current.aggregate.until}`
+        : preset === "custom" && customSince && customUntil
+          ? `${customSince} ~ ${customUntil}`
+          : "",
+      estimatedTokens: req.prepared?.estimated_tokens ?? null,
+      chars: 0,
+      reasoningChars: 0,
+      chunks: 0,
+      startedAt,
+      liveMarkdown: "",
+    });
+
+    try {
+      let prep = req.prepared;
+      if (!prep) {
+        await weeklyQueue;
+        if (latestErrorRef.current) {
+          throw new Error(latestErrorRef.current);
+        }
+        const curBundle = latestBundleRef.current;
+        if (!curBundle || curBundle.aggregate.total_sessions === 0) {
+          if (mountedRef.current) setAiJob(null);
+          notifyToast("所选时间区间内暂无实质性会话，无需 AI 总结", "info");
+          return;
+        }
+        if (mountedRef.current) {
+          setAiJob((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  stage: "preparing",
+                  range: `${curBundle.aggregate.since} ~ ${curBundle.aggregate.until}`,
+                }
+              : prev,
+          );
+        }
+        prep = await desktopApi.prepareLlmRequest({
+          task: "weekly",
+          sessionIndex: null,
+          scopesOverride: req.scopes,
+          dialogDetailOverride: req.detail,
+          inputText: null,
+        });
+      }
+
+      if (prep.warnings.length > 0) {
+        throw new Error(prep.warnings.join("；"));
+      }
+      if (!prep.payload_sha256) {
+        throw new Error("外发摘要校验缺失，请重试");
+      }
+
+      if (mountedRef.current) {
+        setAiJob((prev) =>
+          prev
+            ? {
+                ...prev,
+                stage: "connecting",
+                model: prep.model || prev.model || "远端模型",
+                estimatedTokens: prep.estimated_tokens,
+              }
+            : prev,
+        );
+      }
+
+      const res = await desktopApi.executeConfirmedLlm({
+        confirmed: true,
+        expectedSha256: prep.payload_sha256,
+        task: "weekly",
+        sessionIndex: null,
+        scopesOverride: req.scopes,
+        dialogDetailOverride: req.detail,
+        inputText: null,
+      });
+
+      if (!res.saved_report_id) {
+        notifyToast(
+          res.audit_warnings[0] ?? "周报未保存到文档库，请下载留存",
+          "warn",
+        );
+      } else {
+        notifyToast("AI 周报总结已生成并存入 AI 文档库", "success");
+      }
+      if (!mountedRef.current) return;
+      setPolishedMd(res.markdown);
+      setShowRawMd(false);
+      setContentMode("markdown");
+      loadSavedReports();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      notifyToast(`AI 周报总结失败：${msg}`, "warn");
+      if (mountedRef.current) setAiError(msg);
+    } finally {
+      if (mountedRef.current) setAiJob(null);
+    }
+  };
+
   const dedupeCost =
     bundle?.dedupe_cost ?? bundle?.aggregate.dedupe_cost ?? 0;
   const dedupeTokens =
     bundle?.dedupe_tokens ?? bundle?.aggregate.dedupe_tokens ?? 0;
-  const dedupeNetLoc =
-    bundle?.dedupe_net_loc ?? bundle?.aggregate.dedupe_net_loc ?? 0;
 
   // Daily engineering rhythm across the date span
   const rhythmDays = useMemo(() => {
@@ -2694,52 +1450,47 @@ export function WeeklyView({
           />
 
           {topMode === "live" ? (
-            <div
-              style={{
-                display: "flex",
-                gap: 8,
-                alignItems: "center",
-                flexWrap: "wrap",
-              }}
-            >
-              {(dedupeCost > 0 || dedupeTokens > 0) && (
-                <Badge
-                  tone="orch"
-                  title="双平面强关联去重\n已扣除 T3 编排流与本地原生执行会话的重叠开销，杜绝双计"
-                >
-                  已去重 -${dedupeCost.toFixed(2)} {fmtTok(dedupeTokens)}
-                  {dedupeNetLoc ? ` / ${dedupeNetLoc} 行` : ""}
-                </Badge>
-              )}
+            <div className="page-actions" style={{ gap: 6 }}>
               {activeMd && (
                 <>
-                  <CopyButton text={activeMd} label="复制周报" />
+                  <CopyButton
+                    className="btn btn-sm"
+                    text={activeMd}
+                    label="复制周报"
+                  />
                   <button
                     type="button"
-                    className="btn"
+                    className="btn btn-sm"
                     onClick={() => {
                       triggerBrowserDownload(
                         `tcer-weekly-${bundle?.aggregate.since || "report"}.md`,
                         "text/markdown; charset=utf-8",
                         activeMd,
                       );
-                      notifyToast("已下载周报 Markdown", "success");
+                      notifyToast("已导出周报 Markdown", "success");
                     }}
                   >
-                    下载 Markdown
+                    导出 Markdown
                   </button>
                 </>
               )}
               <button
                 type="button"
-                className="btn btn-primary"
-                disabled={!bundle || bundle.aggregate.total_sessions === 0}
+                className="btn btn-sm btn-primary"
+                disabled={!canStartAiSummary}
                 onClick={() => setConfirmOpen(true)}
-                title="AI 归纳润色周报\n外发前需经明文载荷确认框审批，生成结果自动存入文档库"
-                style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+                title={
+                  aiJob
+                    ? "正在后台生成 AI 周报总结…"
+                    : "AI 总结周报\n随时可点；确认后后台自动收集、组装并实时流式生成"
+                }
               >
-                <Sparkles size={13} />
-                <span>AI 润色周报</span>
+                {aiJob ? (
+                  <UpdateSpinnerIcon size={12} />
+                ) : (
+                  <Sparkles size={12} />
+                )}
+                <span>{aiJob ? "AI 总结中…" : "AI 总结周报"}</span>
               </button>
             </div>
           ) : (
@@ -2752,48 +1503,6 @@ export function WeeklyView({
                 value={archiveSearch}
                 onChange={(e) => setArchiveSearch(e.target.value)}
               />
-              <div className="pill-strip">
-                <button
-                  type="button"
-                  className="pill-btn"
-                  aria-pressed={archiveSortBy === "created_at"}
-                  onClick={() => toggleArchiveSort("created_at")}
-                >
-                  <Clock size={12} />
-                  <span>生成时间</span>
-                  {archiveSortBy === "created_at" &&
-                    (archiveSortDir === "desc" ? (
-                      <ArrowDown size={11} />
-                    ) : (
-                      <ArrowUp size={11} />
-                    ))}
-                </button>
-                <button
-                  type="button"
-                  className="pill-btn"
-                  aria-pressed={archiveSortBy === "length"}
-                  onClick={() => toggleArchiveSort("length")}
-                >
-                  <FileText size={12} />
-                  <span>字数篇幅</span>
-                  {archiveSortBy === "length" &&
-                    (archiveSortDir === "desc" ? (
-                      <ArrowDown size={11} />
-                    ) : (
-                      <ArrowUp size={11} />
-                    ))}
-                </button>
-              </div>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={archiveLoading}
-                onClick={loadSavedReports}
-                style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-              >
-                <RefreshCw size={12} />
-                <span>刷新</span>
-              </button>
             </div>
           )}
         </div>
@@ -2929,7 +1638,171 @@ export function WeeklyView({
         )}
       </div>
 
+      {aiJob && (
+        <div
+          className="card"
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+            padding: "11px 14px",
+            borderColor: "rgba(96, 165, 250, 0.35)",
+            background: "rgba(59, 130, 246, 0.08)",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 9 }}>
+              <UpdateSpinnerIcon size={14} />
+              <span style={{ fontSize: 12.5, color: "#dbeafe" }}>
+                {aiJob.stage === "collecting" && "① 正在后台收集所选区间的本地会话…"}
+                {aiJob.stage === "preparing" && "② 正在提取对话进展并组装外发提示词…"}
+                {aiJob.stage === "connecting" && (
+                  <>
+                    ③ 正在发送至{" "}
+                    <strong className="tcer-mono">
+                      {shortenModelId(aiJob.model) || aiJob.model}
+                    </strong>
+                    {aiJob.estimatedTokens
+                      ? `（约 ${aiJob.estimatedTokens.toLocaleString()} Token）`
+                      : ""}
+                    …
+                  </>
+                )}
+                {aiJob.stage === "connected" && (
+                  <>
+                    ④ 已连通{" "}
+                    <strong className="tcer-mono">
+                      {shortenModelId(aiJob.model) || aiJob.model}
+                    </strong>
+                    ，等待模型首包输出…
+                  </>
+                )}
+                {aiJob.stage === "thinking" && (
+                  <>
+                    ④{" "}
+                    <strong className="tcer-mono">
+                      {shortenModelId(aiJob.model) || aiJob.model}
+                    </strong>{" "}
+                    正在深度思考（已思考 {aiJob.reasoningChars.toLocaleString()} 字）…
+                  </>
+                )}
+                {aiJob.stage === "streaming" && (
+                  <>
+                    ⑤{" "}
+                    <strong className="tcer-mono">
+                      {shortenModelId(aiJob.model) || aiJob.model}
+                    </strong>{" "}
+                    正在实时生成周报（已输出 {aiJob.chars.toLocaleString()} 字）…
+                  </>
+                )}
+                {aiJob.stage === "saving" && "⑥ 生成完成，正在写入 AI 文档库…"}
+                {aiJob.range ? ` · ${aiJob.range}` : ""}
+              </span>
+            </div>
+
+            <div
+              className="tcer-num"
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 12,
+                color: "#93c5fd",
+              }}
+            >
+              <span>已耗时 {elapsedSec}s</span>
+              {aiJob.liveMarkdown && (
+                <button
+                  type="button"
+                  className="btn btn-xs"
+                  onClick={() => setShowLivePreview((v) => !v)}
+                >
+                  {showLivePreview ? "收起实时正文" : "展开实时正文"}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {aiJob.liveMarkdown && showLivePreview && (
+            <div
+              style={{
+                maxHeight: 360,
+                overflowY: "auto",
+                padding: "10px 12px",
+                borderRadius: 7,
+                background: "var(--bg-1)",
+                border: "1px solid var(--border-subtle)",
+              }}
+            >
+              <MarkdownBlock text={aiJob.liveMarkdown} />
+            </div>
+          )}
+        </div>
+      )}
+
+      {aiError && !aiJob && (
+        <div
+          className="card"
+          style={{
+            borderColor: "rgba(239,68,68,0.45)",
+            color: "#fca5a5",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <span style={{ fontSize: 12.5 }}>AI 周报总结失败：{aiError}</span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              setAiError(null);
+              setConfirmOpen(true);
+            }}
+          >
+            重试
+          </button>
+        </div>
+      )}
+
       {topMode === "archive" ? (
+        archiveLoading && savedReports.length === 0 ? (
+          <div
+            className="card"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+              padding: 20,
+            }}
+          >
+            <div
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 8,
+                fontSize: 13,
+                color: "var(--fg-secondary)",
+              }}
+            >
+              <UpdateSpinnerIcon size={14} />
+              <span>正在读取本地 AI 文档库…</span>
+            </div>
+            <Skeleton height={44} radius={8} />
+            <Skeleton height={44} radius={8} width="92%" />
+            <Skeleton height={44} radius={8} width="84%" />
+          </div>
+        ) : (
         <DocumentBrowser
           compact={compact}
           title="文档预览"
@@ -3038,6 +1911,7 @@ export function WeeklyView({
             </>
           )}
         </DocumentBrowser>
+        )
       ) : (
         <>
 
@@ -3091,8 +1965,58 @@ export function WeeklyView({
         </div>
       )}
 
+      {loading && !bundle && (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 14,
+          }}
+          aria-busy="true"
+          aria-live="polite"
+        >
+          <div
+            className="card"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              padding: "12px 14px",
+            }}
+          >
+            <UpdateSpinnerIcon size={15} />
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <span
+                style={{
+                  fontSize: 13,
+                  fontWeight: 600,
+                  color: "var(--fg-white)",
+                }}
+              >
+                正在跨源扫描本地会话并汇总周报…
+              </span>
+              <span style={{ fontSize: 12, color: "var(--fg-muted)" }}>
+                依次读取各数据源的项目、提问记录与代码变更，请稍候
+              </span>
+            </div>
+          </div>
+          <div className="kpi-grid">
+            <Skeleton height={84} radius={10} />
+            <Skeleton height={84} radius={10} />
+            <Skeleton height={84} radius={10} />
+            <Skeleton height={84} radius={10} />
+          </div>
+          <div className="weekly-breakdown">
+            <Skeleton height={164} radius={10} />
+            <Skeleton height={164} radius={10} />
+          </div>
+          <Skeleton height={128} radius={10} />
+          <Skeleton height={128} radius={10} />
+        </div>
+      )}
+
       {!bundle && preset === "custom" && !loading && !error && (
-        <EmptyState title="选择日期区间后，点击「重新生成」查看周报" />
+        <EmptyState title="请选择起止日期，选择后将自动汇总周报" />
       )}
       {bundle && (
         <>
@@ -3112,8 +2036,8 @@ export function WeeklyView({
               label="区间去重总成本"
               value={`$${bundle.aggregate.total_cost.toFixed(2)}`}
               sub={
-                dedupeCost > 0
-                  ? `已扣跨源重叠 -$${dedupeCost.toFixed(2)} / 总 Token ${fmtTok(bundle.aggregate.total_tokens)}`
+                dedupeCost > 0 || dedupeTokens > 0
+                  ? `已扣重叠 -$${dedupeCost.toFixed(2)}${dedupeTokens > 0 ? ` (${fmtTok(dedupeTokens)})` : ""} · 净 ${fmtTok(bundle.aggregate.total_tokens)}`
                   : `总 Token ${fmtTok(bundle.aggregate.total_tokens)}`
               }
             />
@@ -3463,7 +2387,7 @@ export function WeeklyView({
                 },
                 {
                   id: "markdown",
-                  label: polishedMd ? "Markdown 报告（含润色）" : "Markdown 报告",
+                  label: polishedMd ? "Markdown 报告（含 AI 总结）" : "Markdown 报告",
                 },
               ]}
             />
@@ -3476,7 +2400,7 @@ export function WeeklyView({
                   aria-pressed={!showRawMd}
                   onClick={() => setShowRawMd(false)}
                 >
-                  智能润色稿
+                  AI 总结稿
                 </button>
                 <button
                   type="button"
@@ -3820,19 +2744,17 @@ export function WeeklyView({
       )}
 
       <OutboundConfirmModal
-        open={confirmOpen && Boolean(bundle)}
+        open={confirmOpen}
         task="weekly"
         sessionIndex={null}
+        configVersion={configVersion}
+        waitingForData={loading && !bundle}
+        waitingMessage="正在收集所选区间的本地会话并准备外发明文…"
         onClose={() => setConfirmOpen(false)}
-        onCompleted={(res) => {
-          if (!res.saved_report_id) {
-            notifyToast(res.audit_warnings[0] ?? "周报未保存到文档库，请下载留存", "warn");
-          }
-          setPolishedMd(res.markdown);
-          setShowRawMd(false);
-          setContentMode("markdown");
-          loadSavedReports();
+        onConfirmedStart={(req) => {
+          void startWeeklyAiBackgroundJob(req);
         }}
+        onCompleted={() => {}}
       />
     </div>
   );

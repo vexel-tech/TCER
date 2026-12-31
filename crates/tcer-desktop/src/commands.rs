@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 
 use tcer_core::analyze::{
     self, AnalyzeOptions, CrossSourceModelRow, FileHotspot, ModelSwitchStats, ModelTransitionRow,
@@ -51,7 +51,6 @@ use tcer_core::models::{
 use tcer_core::paths;
 use tcer_core::prefs;
 use tcer_core::pricing;
-use tcer_core::termbase::{self, TermEntry, TermHit, Termbase};
 use tcer_core::tool_summary::ContentRef;
 use tcer_core::transcript::{
     self, DiffLine, FileChangeEntry, SearchHits, Transcript, TranscriptRow, TurnIndexEntry,
@@ -121,7 +120,11 @@ pub struct DesktopState {
     pub workspace_cache: Mutex<WorkspaceLruCache>,
     pub loaded_transcript: Mutex<Option<Arc<Transcript>>>,
     pub cached_release: Mutex<Option<ReleaseInfo>>,
+    pub weekly_gen: AtomicU64,
     pub cached_weekly: Mutex<Option<WeeklyAggregate>>,
+    pub cached_weekly_digests:
+        Mutex<Option<(u64, Arc<HashMap<String, weekly::SessionTranscriptDigest>>)>>,
+    pub weekly_digest_build_lock: Mutex<()>,
     pub cached_global_index: Mutex<Option<(u64, Instant, Arc<GlobalSearchIndex>)>>,
     pub global_index_build_lock: Mutex<()>,
 }
@@ -135,7 +138,10 @@ impl Default for DesktopState {
             workspace_cache: Mutex::new(WorkspaceLruCache::default()),
             loaded_transcript: Mutex::new(None),
             cached_release: Mutex::new(None),
+            weekly_gen: AtomicU64::new(0),
             cached_weekly: Mutex::new(None),
+            cached_weekly_digests: Mutex::new(None),
+            weekly_digest_build_lock: Mutex::new(()),
             cached_global_index: Mutex::new(None),
             global_index_build_lock: Mutex::new(()),
         }
@@ -661,13 +667,6 @@ pub struct DeleteOutcomeDto {
     pub results: Vec<DeleteResult>,
     pub errors: Vec<DeleteError>,
     pub hidden_entries: Vec<HiddenEntry>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TermbaseBundleDto {
-    pub path: String,
-    pub termbase: Termbase,
-    pub alias_index: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2097,12 +2096,6 @@ fn resolve_active_report(
         }
         None => Ok((analysis.aggregate.clone(), project_name)),
     }
-}
-
-fn active_termbase_path() -> PathBuf {
-    prefs::ui::get_termbase_path()
-        .map(PathBuf::from)
-        .unwrap_or_else(termbase::default_termbase_path)
 }
 
 fn is_substantive_for_project_insight(report: &SessionReport) -> bool {
@@ -5603,7 +5596,7 @@ pub fn prepare_llm_request_inner(
     session_index: Option<usize>,
     scopes_override: Option<Vec<String>>,
     dialog_detail_override: Option<String>,
-    input_text: Option<String>,
+    _input_text: Option<String>,
 ) -> Result<PreparedOutboundRequestDto, String> {
     let cfg = prefs::llm::load();
     let scopes = scopes_override.unwrap_or_else(|| cfg.scopes.clone());
@@ -5653,7 +5646,7 @@ pub fn prepare_llm_request_inner(
             let endpoint_url = llm_client::chat_url(&cfg.base_url)
                 .unwrap_or_else(|_| "（未配置 LLM base_url）".to_string());
             if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
-                warnings.push("尚未完成 LLM 服务地址或模型名称配置，请先在设置中保存。".to_string());
+                warnings.push("尚未完成 LLM 服务地址或模型名称配置，请先在「设置 → 模型接口」中保存。".to_string());
             }
             let estimated_tokens =
                 llm_prompts::estimate_tokens(&system_prompt) + llm_prompts::estimate_tokens(&user_payload);
@@ -5733,112 +5726,105 @@ pub fn prepare_llm_request_inner(
             })
         }
         "weekly" => {
-            let agg = {
+            let (snap_gen, agg) = {
                 let guard = state
                     .cached_weekly
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                guard
+                let g = state.weekly_gen.load(Ordering::SeqCst);
+                let a = guard
                     .as_ref()
                     .cloned()
-                    .ok_or_else(|| "请先生成离线周报数据，再发起 LLM 周报润色".to_string())?
+                    .ok_or_else(|| "请先生成离线周报数据，再发起 AI 周报总结".to_string())?;
+                (g, a)
             };
-            let (system_prompt, user_payload) = weekly::build_weekly_prompt_payload(&agg);
+            let need_transcript = scopes
+                .iter()
+                .any(|s| s == "dialog" || s == "tools" || s == "full");
+            let digests = if need_transcript {
+                let fast = {
+                    let guard = state
+                        .cached_weekly_digests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .as_ref()
+                        .filter(|(g, _)| *g == snap_gen)
+                        .map(|(_, d)| Arc::clone(d))
+                };
+                match fast {
+                    Some(d) => Some(d),
+                    None => {
+                        let _build_guard = state
+                            .weekly_digest_build_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let recheck = {
+                            let guard = state
+                                .cached_weekly_digests
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard
+                                .as_ref()
+                                .filter(|(g, _)| *g == snap_gen)
+                                .map(|(_, d)| Arc::clone(d))
+                        };
+                        match recheck {
+                            Some(d) => Some(d),
+                            None => {
+                                let extracted =
+                                    Arc::new(weekly::extract_weekly_transcript_digests(&agg));
+                                if state.weekly_gen.load(Ordering::SeqCst) == snap_gen {
+                                    let mut guard = state
+                                        .cached_weekly_digests
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    *guard = Some((snap_gen, Arc::clone(&extracted)));
+                                }
+                                Some(extracted)
+                            }
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let (system_prompt, user_payload) = weekly::build_weekly_prompt_payload_with_options(
+                &agg,
+                &scopes,
+                &detail,
+                digests.as_deref(),
+            );
             let endpoint_url = llm_client::chat_url(&cfg.base_url)
                 .unwrap_or_else(|_| "（未配置 LLM base_url）".to_string());
             if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
-                warnings.push("尚未配置 LLM 服务地址或模型名称。".to_string());
+                warnings.push("尚未配置 LLM 服务地址或模型名称，请先在「设置 → 模型接口」中保存。".to_string());
             }
             let estimated_tokens =
                 llm_prompts::estimate_tokens(&system_prompt) + llm_prompts::estimate_tokens(&user_payload);
             let payload_sha256 = outbound_prompt_sha256(&system_prompt, &user_payload);
+            let mut summary_parts = Vec::new();
+            if scopes.iter().any(|s| s == "metrics" || s == "full") {
+                summary_parts.push("概览与变更文件");
+            }
+            if scopes.iter().any(|s| s == "dialog" || s == "full") {
+                summary_parts.push("用户提问与AI进展回复");
+            }
+            if scopes.iter().any(|s| s == "tools" || s == "full") {
+                summary_parts.push("关键命令与工具结果");
+            }
+            let scope_summary = if summary_parts.is_empty() {
+                "基础概览".to_string()
+            } else {
+                summary_parts.join(" + ")
+            };
             Ok(PreparedOutboundRequestDto {
                 task: task.to_string(),
                 engine: "llm".to_string(),
                 endpoint_url,
                 model: cfg.model.clone(),
-                scopes: vec!["metrics".into(), "dialog".into()],
-                scope_summary: "周报摘要+提问采样".to_string(),
-                dialog_detail: detail,
-                estimated_tokens,
-                system_prompt,
-                user_payload,
-                payload_sha256,
-                warnings,
-            })
-        }
-        "ambiguity" => {
-            let text = input_text.unwrap_or_default();
-            if text.trim().is_empty() {
-                return Err("请输入需要检测术语歧义的文本".to_string());
-            }
-            let tb = termbase::load_termbase(Some(&active_termbase_path()));
-            let hits = termbase::find_terms_in_text(&text, &tb, false);
-            if hits.is_empty() {
-                return Err("文本中未匹配到术语库词条，无需外发检测".to_string());
-            }
-            let (st, qs) = llm_prompts::build_ambiguity_payload(&text, &hits);
-            let endpoint_url = typesafe_client::evaluate_url(&cfg.typesafe_base_url);
-            if cfg.typesafe_key.trim().is_empty() {
-                warnings.push("尚未配置 TypeSafe API Key。".to_string());
-            }
-            let system_prompt = "TypeSafe Jev 术语边界与误解歧义扫描".to_string();
-            let user_payload = serde_json::to_string_pretty(&json!({
-                "state": st,
-                "questions": qs,
-            }))
-            .unwrap_or_default();
-            let estimated_tokens = llm_prompts::estimate_tokens(&user_payload);
-            let payload_sha256 = outbound_prompt_sha256(&system_prompt, &user_payload);
-            Ok(PreparedOutboundRequestDto {
-                task: task.to_string(),
-                engine: "typesafe".to_string(),
-                endpoint_url,
-                model: cfg.typesafe_model.clone(),
-                scopes: vec!["dialog".into()],
-                scope_summary: "待检文本+命中术语定义".to_string(),
-                dialog_detail: detail,
-                estimated_tokens,
-                system_prompt,
-                user_payload,
-                payload_sha256,
-                warnings,
-            })
-        }
-        "lookup" => {
-            let query = input_text.unwrap_or_default();
-            if query.trim().is_empty() {
-                return Err("请输入需要反向查词的自然语言描述".to_string());
-            }
-            let tb = termbase::load_termbase(Some(&active_termbase_path()));
-            let active_terms: Vec<TermEntry> = tb
-                .terms
-                .into_iter()
-                .filter(|t| t.status == "active")
-                .collect();
-            if active_terms.is_empty() {
-                return Err("当前术语库中没有 active 状态的术语可供匹配".to_string());
-            }
-            let (st, qs) = llm_prompts::build_lookup_payload(&query, &active_terms);
-            let endpoint_url = typesafe_client::evaluate_url(&cfg.typesafe_base_url);
-            if cfg.typesafe_key.trim().is_empty() {
-                warnings.push("尚未配置 TypeSafe API Key。".to_string());
-            }
-            let system_prompt = "TypeSafe Jev 反向概念查词".to_string();
-            let user_payload = serde_json::to_string_pretty(&json!({
-                "state": st,
-                "questions": qs,
-            }))
-            .unwrap_or_default();
-            let estimated_tokens = llm_prompts::estimate_tokens(&user_payload);
-            let payload_sha256 = outbound_prompt_sha256(&system_prompt, &user_payload);
-            Ok(PreparedOutboundRequestDto {
-                task: task.to_string(),
-                engine: "typesafe".to_string(),
-                endpoint_url,
-                model: cfg.typesafe_model.clone(),
-                scopes: vec!["dialog".into()],
-                scope_summary: "查询描述+术语库活跃词条".to_string(),
+                scopes,
+                scope_summary,
                 dialog_detail: detail,
                 estimated_tokens,
                 system_prompt,
@@ -5851,6 +5837,131 @@ pub fn prepare_llm_request_inner(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct LlmStreamProgressDto {
+    pub task: String,
+    pub stage: String,
+    pub delta: String,
+    pub chars: usize,
+    pub reasoning_chars: usize,
+    pub chunks: usize,
+}
+
+fn stream_chat_with_progress(
+    task: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    system_prompt: &str,
+    user_payload: &str,
+    timeout_secs: u64,
+    max_tokens: u32,
+    on_progress: &mut Option<&mut dyn FnMut(LlmStreamProgressDto)>,
+) -> Result<String, String> {
+    if let Some(cb) = on_progress.as_deref_mut() {
+        cb(LlmStreamProgressDto {
+            task: task.to_string(),
+            stage: "connecting".to_string(),
+            delta: String::new(),
+            chars: 0,
+            reasoning_chars: 0,
+            chunks: 0,
+        });
+    }
+    let mut chars: usize = 0;
+    let mut reasoning_chars: usize = 0;
+    let mut chunks: usize = 0;
+    let mut pending_delta = String::new();
+    let mut last_think_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_content_emit = Instant::now() - Duration::from_secs(1);
+
+    let reply = llm_client::chat_stream_events(
+        base_url,
+        api_key,
+        model,
+        system_prompt,
+        user_payload,
+        timeout_secs,
+        max_tokens,
+        |ev| match ev {
+            llm_client::StreamEvent::Connected => {
+                if let Some(cb) = on_progress.as_deref_mut() {
+                    cb(LlmStreamProgressDto {
+                        task: task.to_string(),
+                        stage: "connected".to_string(),
+                        delta: String::new(),
+                        chars,
+                        reasoning_chars,
+                        chunks,
+                    });
+                }
+            }
+            llm_client::StreamEvent::Reasoning(r) => {
+                chunks += 1;
+                reasoning_chars += r.chars().count();
+                if last_think_emit.elapsed() >= Duration::from_millis(250) {
+                    last_think_emit = Instant::now();
+                    if let Some(cb) = on_progress.as_deref_mut() {
+                        cb(LlmStreamProgressDto {
+                            task: task.to_string(),
+                            stage: "thinking".to_string(),
+                            delta: String::new(),
+                            chars,
+                            reasoning_chars,
+                            chunks,
+                        });
+                    }
+                }
+            }
+            llm_client::StreamEvent::Content(c) => {
+                chunks += 1;
+                let was_zero = chars == 0;
+                chars += c.chars().count();
+                pending_delta.push_str(c);
+                if was_zero || last_content_emit.elapsed() >= Duration::from_millis(80) {
+                    last_content_emit = Instant::now();
+                    let delta = std::mem::take(&mut pending_delta);
+                    if let Some(cb) = on_progress.as_deref_mut() {
+                        cb(LlmStreamProgressDto {
+                            task: task.to_string(),
+                            stage: "streaming".to_string(),
+                            delta,
+                            chars,
+                            reasoning_chars,
+                            chunks,
+                        });
+                    }
+                }
+            }
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    if !pending_delta.is_empty() {
+        if let Some(cb) = on_progress.as_deref_mut() {
+            cb(LlmStreamProgressDto {
+                task: task.to_string(),
+                stage: "streaming".to_string(),
+                delta: std::mem::take(&mut pending_delta),
+                chars,
+                reasoning_chars,
+                chunks,
+            });
+        }
+    }
+    if let Some(cb) = on_progress.as_deref_mut() {
+        cb(LlmStreamProgressDto {
+            task: task.to_string(),
+            stage: "saving".to_string(),
+            delta: String::new(),
+            chars,
+            reasoning_chars,
+            chunks,
+        });
+    }
+    Ok(reply)
+}
+
 pub fn execute_confirmed_llm_inner(
     state: &DesktopState,
     confirmed: bool,
@@ -5860,6 +5971,30 @@ pub fn execute_confirmed_llm_inner(
     scopes_override: Option<Vec<String>>,
     dialog_detail_override: Option<String>,
     input_text: Option<String>,
+) -> Result<ExecutedOutboundResultDto, String> {
+    execute_confirmed_llm_inner_with_progress(
+        state,
+        confirmed,
+        expected_sha256,
+        task,
+        session_index,
+        scopes_override,
+        dialog_detail_override,
+        input_text,
+        None,
+    )
+}
+
+pub fn execute_confirmed_llm_inner_with_progress(
+    state: &DesktopState,
+    confirmed: bool,
+    expected_sha256: Option<String>,
+    task: &str,
+    session_index: Option<usize>,
+    scopes_override: Option<Vec<String>>,
+    dialog_detail_override: Option<String>,
+    input_text: Option<String>,
+    mut on_progress: Option<&mut dyn FnMut(LlmStreamProgressDto)>,
 ) -> Result<ExecutedOutboundResultDto, String> {
     if !confirmed {
         return Err(
@@ -5897,7 +6032,8 @@ pub fn execute_confirmed_llm_inner(
     match task {
         "convergence" => {
             let (report, project_name) = resolve_active_report(state, session_index)?;
-            let reply = llm_client::chat(
+            let reply = stream_chat_with_progress(
+                task,
                 &cfg.base_url,
                 if cfg.api_key.is_empty() {
                     None
@@ -5907,10 +6043,10 @@ pub fn execute_confirmed_llm_inner(
                 &cfg.model,
                 &prepared.system_prompt,
                 &prepared.user_payload,
-                120,
-                4096,
-            )
-            .map_err(|e| e.to_string())?;
+                240,
+                0,
+                &mut on_progress,
+            )?;
             let warns = llm_prompts::audit_warnings(&reply, false, "llm");
             let report_id = format!("conv-{now_ms}");
             let _ = prefs::llm_reports::append(json!({
@@ -5921,7 +6057,10 @@ pub fn execute_confirmed_llm_inner(
                 "project": project_name,
                 "source": report.meta.source,
                 "session_id": report.meta.session_id,
-                "title": report.meta.title,
+                "title": report.meta.title.clone().unwrap_or_else(|| format!("收敛诊断 · {project_name}")),
+                "scope": project_name,
+                "cost_display": tcer_core::format::fmt_money(Some(report.cost)),
+                "net_loc": report.net_loc,
                 "created_at": now_ms,
                 "markdown": reply,
                 "warnings": warns,
@@ -5940,7 +6079,8 @@ pub fn execute_confirmed_llm_inner(
         "dynamics" => {
             let (report, project_name) = resolve_active_report(state, session_index)?;
             let derived = llm_prompts::build_llm_derived(&report);
-            let reply = llm_client::chat(
+            let reply = stream_chat_with_progress(
+                task,
                 &cfg.base_url,
                 if cfg.api_key.is_empty() {
                     None
@@ -5950,10 +6090,10 @@ pub fn execute_confirmed_llm_inner(
                 &cfg.model,
                 &prepared.system_prompt,
                 &prepared.user_payload,
-                150,
-                6144,
-            )
-            .map_err(|e| e.to_string())?;
+                240,
+                0,
+                &mut on_progress,
+            )?;
             let (clean_md, dyn_json) =
                 llm_prompts::parse_dynamics_payload(&reply, Some(&derived));
             let warns = llm_prompts::audit_warnings(&clean_md, true, "llm");
@@ -5966,7 +6106,10 @@ pub fn execute_confirmed_llm_inner(
                 "project": project_name,
                 "source": report.meta.source,
                 "session_id": report.meta.session_id,
-                "title": report.meta.title,
+                "title": report.meta.title.clone().unwrap_or_else(|| format!("收敛轨迹 · {project_name}")),
+                "scope": project_name,
+                "cost_display": tcer_core::format::fmt_money(Some(report.cost)),
+                "net_loc": report.net_loc,
                 "created_at": now_ms,
                 "markdown": clean_md,
                 "dynamics": dyn_json,
@@ -6017,7 +6160,10 @@ pub fn execute_confirmed_llm_inner(
                 "project": project_name,
                 "source": report.meta.source,
                 "session_id": report.meta.session_id,
-                "title": report.meta.title,
+                "title": report.meta.title.clone().unwrap_or_else(|| format!("Jev 复核 · {project_name}")),
+                "scope": project_name,
+                "cost_display": tcer_core::format::fmt_money(Some(report.cost)),
+                "net_loc": report.net_loc,
                 "created_at": now_ms,
                 "markdown": md,
                 "dynamics": dyn_val,
@@ -6035,7 +6181,15 @@ pub fn execute_confirmed_llm_inner(
             })
         }
         "weekly" => {
-            let reply = llm_client::chat(
+            let agg_opt = {
+                let guard = state
+                    .cached_weekly
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            let reply = stream_chat_with_progress(
+                task,
                 &cfg.base_url,
                 if cfg.api_key.is_empty() {
                     None
@@ -6045,24 +6199,66 @@ pub fn execute_confirmed_llm_inner(
                 &cfg.model,
                 &prepared.system_prompt,
                 &prepared.user_payload,
-                120,
-                4096,
-            )
-            .map_err(|e| e.to_string())?;
+                300,
+                0,
+                &mut on_progress,
+            )?;
+            let full_markdown = match agg_opt.as_ref() {
+                Some(agg) => weekly::append_offline_appendix(&reply, agg),
+                None => reply,
+            };
+            let (title, scope, cost_display, net_loc, source) = match agg_opt.as_ref() {
+                Some(agg) => {
+                    let src = if agg.source_counts.len() == 1 {
+                        agg.source_counts
+                            .keys()
+                            .next()
+                            .cloned()
+                            .unwrap_or_else(|| "all".to_string())
+                    } else {
+                        "all".to_string()
+                    };
+                    (
+                        format!("研发周报 ({} ~ {})", agg.since, agg.until),
+                        format!(
+                            "{} 会话 · {} 项目",
+                            agg.total_sessions,
+                            agg.project_summaries.len()
+                        ),
+                        format!("${:.2}", agg.total_cost),
+                        Some(agg.total_net_loc),
+                        src,
+                    )
+                }
+                None => (
+                    format!(
+                        "研发周报 · {}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M")
+                    ),
+                    String::new(),
+                    String::new(),
+                    None,
+                    "all".to_string(),
+                ),
+            };
             let report_id = format!("weekly-{now_ms}");
             let saved = prefs::llm_reports::append(json!({
                 "id": report_id,
                 "kind": "weekly",
                 "engine": "llm",
                 "model": cfg.model,
-                "title": format!("研发周报 · {}", chrono::Local::now().format("%Y-%m-%d %H:%M")),
+                "source": source,
+                "title": title,
+                "scope": scope,
+                "cost_display": cost_display,
+                "net_loc": net_loc,
                 "created_at": now_ms,
-                "markdown": reply,
+                "markdown": full_markdown,
             }));
             let ts_usage = typesafe_client::usage_stats();
             Ok(ExecutedOutboundResultDto {
                 task: task.to_string(),
-                markdown: reply,
+                markdown: full_markdown,
                 structured: None,
                 audit_warnings: saved
                     .as_ref()
@@ -6071,89 +6267,6 @@ pub fn execute_confirmed_llm_inner(
                     .into_iter()
                     .collect(),
                 saved_report_id: saved.ok().map(|_| report_id),
-                typesafe_cost_usd: typesafe_client::usage_cost_usd(Some(&ts_usage)),
-                typesafe_usage: ts_usage,
-            })
-        }
-        "ambiguity" => {
-            let text = input_text.unwrap_or_default();
-            let tb = termbase::load_termbase(Some(&active_termbase_path()));
-            let hits = termbase::find_terms_in_text(&text, &tb, false);
-            let (st, qs) = llm_prompts::build_ambiguity_payload(&text, &hits);
-            let resp = typesafe_client::evaluate(
-                &st,
-                &qs,
-                &cfg.typesafe_key,
-                &cfg.typesafe_base_url,
-                &cfg.typesafe_model,
-                90,
-                true,
-            )
-            .map_err(|e| e.to_string())?;
-            let answers = resp.get("answers").cloned().unwrap_or_else(|| json!({}));
-            let (md, structured_val) = llm_prompts::format_ambiguity_report(
-                &text,
-                &hits,
-                &answers,
-                &cfg.typesafe_model,
-                false,
-            );
-            let ts_usage = typesafe_client::usage_stats();
-            Ok(ExecutedOutboundResultDto {
-                task: task.to_string(),
-                markdown: md,
-                structured: Some(structured_val),
-                audit_warnings: Vec::new(),
-                saved_report_id: None,
-                typesafe_cost_usd: typesafe_client::usage_cost_usd(Some(&ts_usage)),
-                typesafe_usage: ts_usage,
-            })
-        }
-        "lookup" => {
-            let query = input_text.unwrap_or_default();
-            let tb = termbase::load_termbase(Some(&active_termbase_path()));
-            let active_terms: Vec<TermEntry> = tb
-                .terms
-                .into_iter()
-                .filter(|t| t.status == "active")
-                .collect();
-            let (st, qs) = llm_prompts::build_lookup_payload(&query, &active_terms);
-            let resp = typesafe_client::evaluate(
-                &st,
-                &qs,
-                &cfg.typesafe_key,
-                &cfg.typesafe_base_url,
-                &cfg.typesafe_model,
-                90,
-                true,
-            )
-            .map_err(|e| e.to_string())?;
-            let answers = resp.get("answers").cloned().unwrap_or_else(|| json!({}));
-            let parsed = llm_prompts::parse_lookup_answer(&answers);
-            let status = parsed
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("no_match");
-            let md = if status == "matched" {
-                let best = parsed
-                    .get("best_slug")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-");
-                let conf = parsed
-                    .get("confidence")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                format!("### 反向查词匹配结果\n\n- **最佳匹配术语**：`{best}`\n- **置信度**：{:.1}%", conf * 100.0)
-            } else {
-                "### 反向查词结果\n\n当前术语库中未找到高置信度匹配的术语，建议新建词条提名。".to_string()
-            };
-            let ts_usage = typesafe_client::usage_stats();
-            Ok(ExecutedOutboundResultDto {
-                task: task.to_string(),
-                markdown: md,
-                structured: Some(parsed),
-                audit_warnings: Vec::new(),
-                saved_report_id: None,
                 typesafe_cost_usd: typesafe_client::usage_cost_usd(Some(&ts_usage)),
                 typesafe_usage: ts_usage,
             })
@@ -6492,9 +6605,46 @@ pub async fn collect_weekly_cmd(
         let agg = weekly::collect_weekly_data(&since, &until, None, scope_src, None);
         let offline_markdown = weekly::generate_offline_markdown(&agg);
         let session_details = weekly::render_session_details(&agg);
-        {
+        let warm_gen = {
             let mut guard = st.cached_weekly.lock().unwrap_or_else(|e| e.into_inner());
+            let g = st.weekly_gen.fetch_add(1, Ordering::SeqCst) + 1;
             *guard = Some(agg.clone());
+            let mut dguard = st
+                .cached_weekly_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *dguard = None;
+            g
+        };
+        if agg.total_sessions > 0 {
+            let st_bg = Arc::clone(&st);
+            let agg_bg = agg.clone();
+            std::thread::spawn(move || {
+                let _build_guard = st_bg
+                    .weekly_digest_build_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if st_bg.weekly_gen.load(Ordering::SeqCst) != warm_gen {
+                    return;
+                }
+                {
+                    let dguard = st_bg
+                        .cached_weekly_digests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if dguard.as_ref().is_some_and(|(g, _)| *g == warm_gen) {
+                        return;
+                    }
+                }
+                let extracted = Arc::new(weekly::extract_weekly_transcript_digests(&agg_bg));
+                if st_bg.weekly_gen.load(Ordering::SeqCst) == warm_gen {
+                    let mut dguard = st_bg
+                        .cached_weekly_digests
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    *dguard = Some((warm_gen, extracted));
+                }
+            });
         }
         let dedupe_tokens = agg.dedupe_tokens;
         let dedupe_cost = agg.dedupe_cost;
@@ -6560,135 +6710,6 @@ pub async fn unhide_session_cmd(source: String, key: String) -> Result<Vec<Hidde
     tokio::task::spawn_blocking(move || {
         hidden_store::unhide_session(&source, &key);
         hidden_store::all_entries()
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn load_termbase_cmd() -> Result<TermbaseBundleDto, String> {
-    tokio::task::spawn_blocking(|| {
-        let path = active_termbase_path();
-        let tb = termbase::load_termbase(Some(&path));
-        let alias_index = termbase::build_alias_index(&tb);
-        TermbaseBundleDto {
-            path: path.to_string_lossy().into_owned(),
-            termbase: tb,
-            alias_index,
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn save_termbase_entry_cmd(
-    entry: TermEntry,
-    original_slug: Option<String>,
-) -> Result<TermbaseBundleDto, String> {
-    tokio::task::spawn_blocking(move || {
-        let path = active_termbase_path();
-        let mut tb = termbase::load_termbase(Some(&path));
-        let existing: HashSet<String> = tb
-            .terms
-            .iter()
-            .filter(|t| Some(t.slug.as_str()) != original_slug.as_deref())
-            .map(|t| t.slug.clone())
-            .collect();
-        let errs = termbase::validate_entry(&entry, Some(&existing));
-        if !errs.is_empty() {
-            return Err(errs.join("；"));
-        }
-        if let Some(ref orig) = original_slug {
-            if let Some(slot) = tb.terms.iter_mut().find(|t| &t.slug == orig) {
-                *slot = entry;
-            } else {
-                tb.terms.push(entry);
-            }
-        } else if let Some(slot) = tb.terms.iter_mut().find(|t| t.slug == entry.slug) {
-            *slot = entry;
-        } else {
-            tb.terms.push(entry);
-        }
-        termbase::save_termbase(&tb, Some(&path)).map_err(|e| format!("保存术语库失败：{e}"))?;
-        let alias_index = termbase::build_alias_index(&tb);
-        Ok(TermbaseBundleDto {
-            path: path.to_string_lossy().into_owned(),
-            termbase: tb,
-            alias_index,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn delete_termbase_entry_cmd(slug: String) -> Result<TermbaseBundleDto, String> {
-    tokio::task::spawn_blocking(move || {
-        let path = active_termbase_path();
-        let mut tb = termbase::load_termbase(Some(&path));
-        tb.terms.retain(|t| t.slug != slug);
-        termbase::save_termbase(&tb, Some(&path)).map_err(|e| format!("保存术语库失败：{e}"))?;
-        let alias_index = termbase::build_alias_index(&tb);
-        Ok(TermbaseBundleDto {
-            path: path.to_string_lossy().into_owned(),
-            termbase: tb,
-            alias_index,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn set_termbase_path_cmd(path: Option<String>) -> Result<TermbaseBundleDto, String> {
-    tokio::task::spawn_blocking(move || {
-        prefs::ui::set_termbase_path(path.as_deref());
-        let p = active_termbase_path();
-        let tb = termbase::load_termbase(Some(&p));
-        let alias_index = termbase::build_alias_index(&tb);
-        TermbaseBundleDto {
-            path: p.to_string_lossy().into_owned(),
-            termbase: tb,
-            alias_index,
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn export_termbase_markdown_cmd(
-    target_path: Option<String>,
-) -> Result<ExportResultDto, String> {
-    tokio::task::spawn_blocking(move || {
-        let path = active_termbase_path();
-        let tb = termbase::load_termbase(Some(&path));
-        let content = termbase::export_markdown(&tb);
-        let mut saved_path = None;
-        if let Some(tp) = target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            fs::write(tp, content.as_bytes()).map_err(|e| format!("导出失败：{e}"))?;
-            saved_path = Some(tp.to_string());
-        }
-        Ok(ExportResultDto {
-            filename: "termbase-glossary.md".to_string(),
-            mime_type: "text/markdown; charset=utf-8".to_string(),
-            content,
-            saved_path,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn scan_text_terms_cmd(
-    text: String,
-    include_deprecated: bool,
-) -> Result<Vec<TermHit>, String> {
-    tokio::task::spawn_blocking(move || {
-        let tb = termbase::load_termbase(Some(&active_termbase_path()));
-        termbase::find_terms_in_text(&text, &tb, include_deprecated)
     })
     .await
     .map_err(|e| e.to_string())
@@ -6769,6 +6790,7 @@ pub async fn prepare_llm_request_cmd(
 
 #[tauri::command]
 pub async fn execute_confirmed_llm_cmd(
+    app: AppHandle,
     state: State<'_, Arc<DesktopState>>,
     confirmed: bool,
     expected_sha256: Option<String>,
@@ -6780,7 +6802,10 @@ pub async fn execute_confirmed_llm_cmd(
 ) -> Result<ExecutedOutboundResultDto, String> {
     let st = state.inner().clone();
     tokio::task::spawn_blocking(move || {
-        execute_confirmed_llm_inner(
+        let mut emit_progress = |ev: LlmStreamProgressDto| {
+            let _ = app.emit("tcer://llm-progress", &ev);
+        };
+        execute_confirmed_llm_inner_with_progress(
             &st,
             confirmed,
             expected_sha256,
@@ -6789,6 +6814,7 @@ pub async fn execute_confirmed_llm_cmd(
             scopes_override,
             dialog_detail_override,
             input_text,
+            Some(&mut emit_progress),
         )
     })
     .await
@@ -7750,7 +7776,13 @@ pub fn dispatch_web_bridge_rpc(
                     .cached_weekly
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                state.weekly_gen.fetch_add(1, Ordering::SeqCst);
                 *guard = Some(agg.clone());
+                let mut dguard = state
+                    .cached_weekly_digests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *dguard = None;
             }
             let dedupe_tokens = agg.dedupe_tokens;
             let dedupe_cost = agg.dedupe_cost;
@@ -7801,101 +7833,6 @@ pub fn dispatch_web_bridge_rpc(
             let key: String = arg_req(args, "key", "key")?;
             hidden_store::unhide_session(&source, &key);
             to_val(hidden_store::all_entries())
-        }
-        "load_termbase_cmd" => {
-            let path = active_termbase_path();
-            let tb = termbase::load_termbase(Some(&path));
-            let alias_index = termbase::build_alias_index(&tb);
-            to_val(TermbaseBundleDto {
-                path: path.to_string_lossy().into_owned(),
-                termbase: tb,
-                alias_index,
-            })
-        }
-        "save_termbase_entry_cmd" => {
-            let entry: TermEntry = arg_req(args, "entry", "entry")?;
-            let original_slug: Option<String> = arg_opt(args, "originalSlug", "original_slug")?;
-            let path = active_termbase_path();
-            let mut tb = termbase::load_termbase(Some(&path));
-            let existing: HashSet<String> = tb
-                .terms
-                .iter()
-                .filter(|t| Some(t.slug.as_str()) != original_slug.as_deref())
-                .map(|t| t.slug.clone())
-                .collect();
-            let errs = termbase::validate_entry(&entry, Some(&existing));
-            if !errs.is_empty() {
-                return Err(errs.join("；"));
-            }
-            if let Some(ref orig) = original_slug {
-                if let Some(slot) = tb.terms.iter_mut().find(|t| &t.slug == orig) {
-                    *slot = entry;
-                } else {
-                    tb.terms.push(entry);
-                }
-            } else if let Some(slot) = tb.terms.iter_mut().find(|t| t.slug == entry.slug) {
-                *slot = entry;
-            } else {
-                tb.terms.push(entry);
-            }
-            termbase::save_termbase(&tb, Some(&path))
-                .map_err(|e| format!("保存术语库失败：{e}"))?;
-            let alias_index = termbase::build_alias_index(&tb);
-            to_val(TermbaseBundleDto {
-                path: path.to_string_lossy().into_owned(),
-                termbase: tb,
-                alias_index,
-            })
-        }
-        "delete_termbase_entry_cmd" => {
-            let slug: String = arg_req(args, "slug", "slug")?;
-            let path = active_termbase_path();
-            let mut tb = termbase::load_termbase(Some(&path));
-            tb.terms.retain(|t| t.slug != slug);
-            termbase::save_termbase(&tb, Some(&path))
-                .map_err(|e| format!("保存术语库失败：{e}"))?;
-            let alias_index = termbase::build_alias_index(&tb);
-            to_val(TermbaseBundleDto {
-                path: path.to_string_lossy().into_owned(),
-                termbase: tb,
-                alias_index,
-            })
-        }
-        "set_termbase_path_cmd" => {
-            let path: Option<String> = arg_opt(args, "path", "path")?;
-            prefs::ui::set_termbase_path(path.as_deref());
-            let p = active_termbase_path();
-            let tb = termbase::load_termbase(Some(&p));
-            let alias_index = termbase::build_alias_index(&tb);
-            to_val(TermbaseBundleDto {
-                path: p.to_string_lossy().into_owned(),
-                termbase: tb,
-                alias_index,
-            })
-        }
-        "export_termbase_markdown_cmd" => {
-            let target_path: Option<String> = arg_opt(args, "targetPath", "target_path")?;
-            let path = active_termbase_path();
-            let tb = termbase::load_termbase(Some(&path));
-            let content = termbase::export_markdown(&tb);
-            let mut saved_path = None;
-            if let Some(tp) = target_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                fs::write(tp, content.as_bytes()).map_err(|e| format!("导出失败：{e}"))?;
-                saved_path = Some(tp.to_string());
-            }
-            to_val(ExportResultDto {
-                filename: "termbase-glossary.md".to_string(),
-                mime_type: "text/markdown; charset=utf-8".to_string(),
-                content,
-                saved_path,
-            })
-        }
-        "scan_text_terms_cmd" => {
-            let text: String = arg_req(args, "text", "text")?;
-            let include_deprecated: bool =
-                arg_opt(args, "includeDeprecated", "include_deprecated")?.unwrap_or(false);
-            let tb = termbase::load_termbase(Some(&active_termbase_path()));
-            to_val(termbase::find_terms_in_text(&text, &tb, include_deprecated))
         }
         "save_llm_config_cmd" => {
             let cfg: prefs::llm::LlmPrefs = arg_req(args, "cfg", "cfg")?;

@@ -28,7 +28,6 @@ import {
   ArrowDownWideNarrow,
   ArrowLeft,
   ArrowUp,
-  BookOpen,
   Calendar,
   Check,
   ChevronDown,
@@ -62,6 +61,7 @@ import {
   Settings,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Type,
   Wrench,
   Square,
@@ -158,6 +158,7 @@ import {
   desktopApi,
   type BootstrapBundleDto,
   type HiddenEntry,
+  type LlmPrefs,
   type NativeSessionTargetDto,
   type SessionIdentity,
   type UpdateCheckDto,
@@ -165,6 +166,7 @@ import {
 import { TranscriptReader } from "./components/TranscriptReader";
 import { DockedTurnInspector } from "./components/DockedTurnInspector";
 import {
+  LlmConfigForm,
   ToolActivitySection,
   SemanticsAndDynamicsPanel,
 } from "./components/InsightsAndSemantics";
@@ -185,11 +187,6 @@ const RealProjectsView = lazy(() =>
     default: m.RealProjectsView,
   })),
 );
-const TermbaseView = lazy(() =>
-  import("./components/GlobalToolsViews").then((m) => ({
-    default: m.TermbaseView,
-  })),
-);
 const ArtifactsView = lazy(() =>
   import("./components/GlobalToolsViews").then((m) => ({
     default: m.ArtifactsView,
@@ -205,7 +202,6 @@ type ActivityRoute =
   | "native"
   | "orchestration"
   | "rollup"
-  | "termbase"
   | "artifacts"
   | "weekly";
 
@@ -575,8 +571,17 @@ export function App() {
   const [filterPopoverOpen, setFilterPopoverOpen] = useState<boolean>(false);
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [settingsTab, setSettingsTab] = useState<
-    "typography" | "preferences" | "tools"
+    "typography" | "preferences" | "llm" | "tools"
   >("typography");
+  const [llmConfigVersion, setLlmConfigVersion] = useState<number>(0);
+  const handleLlmPrefsSaved = useCallback((saved: LlmPrefs) => {
+    setBootstrap((prev) => (prev ? { ...prev, llm_prefs: saved } : prev));
+    setLlmConfigVersion((v) => v + 1);
+  }, []);
+  const openLlmSettings = useCallback(() => {
+    setSettingsTab("llm");
+    setSettingsOpen(true);
+  }, []);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null);
   const [updateChecking, setUpdateChecking] = useState<boolean>(false);
   const [updateApplying, setUpdateApplying] = useState<boolean>(false);
@@ -3137,12 +3142,6 @@ export function App() {
         onRun: () => setRoute("rollup"),
       },
       {
-        id: "nav-termbase",
-        group: "工具",
-        label: "打开「术语库」",
-        onRun: () => setRoute("termbase"),
-      },
-      {
         id: "nav-artifacts",
         group: "工具",
         label: "打开「会话产物」",
@@ -3208,6 +3207,12 @@ export function App() {
         label: "打开设置",
         shortcut: "Ctrl+,",
         onRun: () => setSettingsOpen(true),
+      },
+      {
+        id: "act-llm-settings",
+        group: "系统",
+        label: "配置模型接口",
+        onRun: openLlmSettings,
       },
       {
         id: "act-update",
@@ -4806,18 +4811,6 @@ export function App() {
                   <button
                     type="button"
                     className={`t3-dock-btn ${
-                      route === "termbase" ? "active" : ""
-                    }`}
-                    aria-label="术语库"
-                    aria-current={route === "termbase" ? "page" : undefined}
-                    title={"术语库\n团队概念词典与扫描"}
-                    onClick={() => setRoute("termbase")}
-                  >
-                    <BookOpen size={16} />
-                  </button>
-                  <button
-                    type="button"
-                    className={`t3-dock-btn ${
                       route === "artifacts" ? "active" : ""
                     }`}
                     aria-label="会话产物"
@@ -5847,9 +5840,9 @@ export function App() {
                         <SemanticsAndDynamicsPanel
                           key={`${activeWorkspaceKey}:${sessionMarkKey(activeEnvelope.report.meta)}`}
                           sessionIndex={selectedSessionIdx}
-                          initialLlmPrefs={bootstrap.llm_prefs}
                           initialTypesafeUsage={bootstrap.typesafe_usage}
                           initialTypesafeCost={bootstrap.typesafe_cost_usd}
+                          configVersion={llmConfigVersion}
                         />
                       )}
                     </>
@@ -5886,11 +5879,9 @@ export function App() {
                   <span style={{ fontSize: "var(--text-base)", fontWeight: 600 }}>
                     {route === "rollup"
                       ? "项目聚合"
-                      : route === "termbase"
-                        ? "术语库"
-                        : route === "artifacts"
-                          ? "会话产物"
-                          : "工作周报"}
+                      : route === "artifacts"
+                        ? "会话产物"
+                        : "工作周报"}
                   </span>
                 </div>
                 {windowControls}
@@ -5912,12 +5903,15 @@ export function App() {
                         onClearDateFilter={() => applyQuickRange("all")}
                       />
                     )}
-                    {route === "termbase" && <TermbaseView />}
                     {route === "artifacts" && (
                       <ArtifactsView compact={compactStage} onJumpToSession={handleJumpFromArtifact} />
                     )}
                     {route === "weekly" && (
-                      <WeeklyView compact={compactStage} onOpenProject={handleOpenProjectFromRollup} />
+                      <WeeklyView
+                        compact={compactStage}
+                        onOpenProject={handleOpenProjectFromRollup}
+                        configVersion={llmConfigVersion}
+                      />
                     )}
                   </Suspense>
                 </ErrorBoundary>
@@ -6028,6 +6022,7 @@ export function App() {
             {([
               ["typography", "外观排版", Type],
               ["preferences", "工作台偏好", SlidersHorizontal],
+              ["llm", "模型接口", Sparkles],
               ["tools", "工具与运维", Wrench],
             ] as const).map(([id, label, Icon]) => (
               <button
@@ -6480,6 +6475,15 @@ export function App() {
                     )}
                   </div>
                 </div>
+              </div>
+            </div>
+          ) : settingsTab === "llm" ? (
+            <div className="settings-content t3-settings-stack" key={settingsTab}>
+              <div className="t3-settings-block">
+                <LlmConfigForm
+                  initialPrefs={bootstrap.llm_prefs}
+                  onSaved={handleLlmPrefsSaved}
+                />
               </div>
             </div>
           ) : (

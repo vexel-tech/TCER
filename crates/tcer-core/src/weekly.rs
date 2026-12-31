@@ -6,9 +6,11 @@
 //! iteration weeks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use once_cell::sync::Lazy;
+use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,6 +19,8 @@ use crate::analyze::{self, AnalyzeOptions};
 use crate::models::{ProjectRef, SessionReport};
 use crate::parse_util::{is_windows_path, normcase_path};
 use crate::paths;
+use crate::transcript::Block;
+use crate::transcript_sources;
 use crate::user_input;
 
 pub const PROMPT_CLIP: usize = 160;
@@ -394,6 +398,10 @@ pub struct SessionItem {
     pub cwd: Option<String>,
     pub tool_errors: i64,
     pub corrections: i64,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub title: String,
 }
 
 impl SessionItem {
@@ -672,6 +680,8 @@ pub fn collect_weekly_data(
                 cwd,
                 tool_errors: u.tool_errors,
                 corrections: u.correction_msg_count,
+                path: Some(r.meta.path.to_string_lossy().into_owned()),
+                title: r.meta.title.clone().unwrap_or_default(),
             };
             if item.is_substantive() {
                 if src == "t3" && !r.reconciliation.is_empty() {
@@ -1143,7 +1153,330 @@ pub fn generate_offline_markdown(agg: &WeeklyAggregate) -> String {
     format!("{}\n", lines.join("\n").trim_end())
 }
 
-pub fn build_weekly_prompt_payload(agg: &WeeklyAggregate) -> (String, String) {
+#[derive(Debug, Clone, Default)]
+pub struct SessionAssistantReply {
+    pub ts: Option<i64>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionToolAction {
+    pub ts: Option<i64>,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub error_preview: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionTranscriptDigest {
+    pub assistant_replies: Vec<SessionAssistantReply>,
+    pub tool_actions: Vec<SessionToolAction>,
+}
+
+pub fn weekly_digest_key(source: &str, session_id: &str) -> String {
+    format!("{source}:{session_id}")
+}
+
+fn is_substantive_weekly_tool(kind: &str, status: &str, exit_code: Option<i64>) -> bool {
+    let failed = status.eq_ignore_ascii_case("error")
+        || status.eq_ignore_ascii_case("failed")
+        || exit_code.is_some_and(|c| c != 0);
+    if failed {
+        return true;
+    }
+    matches!(
+        kind.to_lowercase().as_str(),
+        "edit"
+            | "write"
+            | "bash"
+            | "shell"
+            | "exec"
+            | "run"
+            | "command"
+            | "terminal"
+            | "agent"
+            | "subagent"
+            | "mcp"
+            | "patch"
+            | "delete"
+    )
+}
+
+fn extract_one_session_digest(
+    item: &SessionItem,
+    start_ms: i64,
+    end_ms: i64,
+) -> SessionTranscriptDigest {
+    let Some(path_str) = item.path.as_deref().filter(|s| !s.is_empty()) else {
+        return SessionTranscriptDigest::default();
+    };
+    let Ok(tr) = transcript_sources::build_transcript(
+        &item.source,
+        Path::new(path_str),
+        if item.session_id.is_empty() {
+            None
+        } else {
+            Some(item.session_id.as_str())
+        },
+        None,
+    ) else {
+        return SessionTranscriptDigest::default();
+    };
+
+    let mut assistant_replies: Vec<SessionAssistantReply> = Vec::new();
+    let mut tool_actions: Vec<SessionToolAction> = Vec::new();
+    let mut call_index_by_id: HashMap<String, usize> = HashMap::new();
+
+    for msg in &tr.messages {
+        if msg.injected {
+            continue;
+        }
+        if let Some(t) = msg.ts.filter(|&x| x > 0) {
+            if t < start_ms || t > end_ms {
+                continue;
+            }
+        }
+        if msg.role == "assistant" {
+            let mut text_parts: Vec<&str> = Vec::new();
+            for blk in &msg.blocks {
+                if let Block::Text(tb) = blk {
+                    let trimmed = tb.text.trim();
+                    if !trimmed.is_empty() {
+                        text_parts.push(trimmed);
+                    }
+                }
+            }
+            if !text_parts.is_empty() {
+                let joined = text_parts.join("\n");
+                assistant_replies.push(SessionAssistantReply {
+                    ts: msg.ts,
+                    text: joined,
+                });
+            }
+        }
+
+        for blk in &msg.blocks {
+            match blk {
+                Block::ToolCall(tc) => {
+                    let idx = tool_actions.len();
+                    let detail = tc
+                        .detail
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&tc.input_preview);
+                    tool_actions.push(SessionToolAction {
+                        ts: msg.ts,
+                        kind: if tc.kind.is_empty() {
+                            tc.raw_name.clone()
+                        } else {
+                            tc.kind.clone()
+                        },
+                        title: if tc.title.is_empty() {
+                            tc.raw_name.clone()
+                        } else {
+                            tc.title.clone()
+                        },
+                        detail: one_line(detail, 180),
+                        status: "ok".to_string(),
+                        exit_code: None,
+                        error_preview: None,
+                    });
+                    if !tc.id.is_empty() {
+                        call_index_by_id.insert(tc.id.clone(), idx);
+                    }
+                }
+                Block::ToolResult(trb) => {
+                    if let Some(&idx) = call_index_by_id.get(&trb.call_id) {
+                        if let Some(slot) = tool_actions.get_mut(idx) {
+                            if !trb.status.is_empty() {
+                                slot.status = trb.status.clone();
+                            }
+                            slot.exit_code = trb.exit_code;
+                            let is_err = trb.status.eq_ignore_ascii_case("error")
+                                || trb.status.eq_ignore_ascii_case("failed")
+                                || trb.exit_code.is_some_and(|c| c != 0);
+                            if is_err && !trb.preview.trim().is_empty() {
+                                slot.error_preview = Some(one_line(&trb.preview, 200));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    tool_actions.retain(|a| is_substantive_weekly_tool(&a.kind, &a.status, a.exit_code));
+    SessionTranscriptDigest {
+        assistant_replies,
+        tool_actions,
+    }
+}
+
+/// Lazily extracts AI assistant progress replies and key tool actions in parallel across all
+/// substantive sessions in `agg`, bounded to `[agg.since, agg.until]`.
+pub fn extract_weekly_transcript_digests(
+    agg: &WeeklyAggregate,
+) -> HashMap<String, SessionTranscriptDigest> {
+    let (start_ms, end_ms) = range_ms(&agg.since, &agg.until);
+    let sessions: Vec<&SessionItem> = agg
+        .project_summaries
+        .iter()
+        .flat_map(|ps| ps.sessions.iter())
+        .collect();
+
+    sessions
+        .par_iter()
+        .map(|s| {
+            let key = weekly_digest_key(&s.source, &s.session_id);
+            let digest = extract_one_session_digest(s, start_ms, end_ms);
+            (key, digest)
+        })
+        .collect()
+}
+
+struct WeeklyDetailProfile {
+    prompt_clip: usize,
+    max_prompts: usize,
+    reply_clip: usize,
+    max_replies: usize,
+    max_files: usize,
+    max_tools: usize,
+    char_budget: usize,
+}
+
+fn weekly_detail_profile(detail: &str) -> WeeklyDetailProfile {
+    match detail.trim().to_lowercase().as_str() {
+        "standard" => WeeklyDetailProfile {
+            prompt_clip: 300,
+            max_prompts: 24,
+            reply_clip: 500,
+            max_replies: 2,
+            max_files: 15,
+            max_tools: 10,
+            char_budget: 80_000,
+        },
+        "rich" => WeeklyDetailProfile {
+            prompt_clip: 800,
+            max_prompts: 60,
+            reply_clip: 1000,
+            max_replies: 8,
+            max_files: 40,
+            max_tools: 25,
+            char_budget: 260_000,
+        },
+        _ => WeeklyDetailProfile {
+            // "full" — high detail while staying safely inside typical gateway body & 200K+ context limits
+            prompt_clip: 2500,
+            max_prompts: 180,
+            reply_clip: 2500,
+            max_replies: 32,
+            max_files: 100,
+            max_tools: 60,
+            char_budget: 500_000,
+        },
+    }
+}
+
+fn sample_indices_preserve_tail(total: usize, limit: usize, keep_tail: usize) -> Vec<usize> {
+    if total == 0 || limit == 0 {
+        return Vec::new();
+    }
+    if total <= limit {
+        return (0..total).collect();
+    }
+    if limit == 1 {
+        return vec![total - 1];
+    }
+    let tail = keep_tail.min(limit.saturating_sub(1)).min(total);
+    let head_budget = limit.saturating_sub(tail);
+    let head_span = total.saturating_sub(tail);
+    let mut picked: BTreeSet<usize> = BTreeSet::new();
+    if head_budget == 1 && head_span > 0 {
+        picked.insert(0);
+    } else if head_budget > 1 && head_span > 0 {
+        for i in 0..head_budget {
+            let idx = (i * (head_span - 1)) / (head_budget - 1);
+            picked.insert(idx);
+        }
+    }
+    for idx in (total - tail)..total {
+        picked.insert(idx);
+    }
+    picked.into_iter().collect()
+}
+
+fn build_weekly_system_prompt(include_metrics: bool, include_dialog: bool, include_tools: bool) -> String {
+    let mut sources_desc = Vec::new();
+    if include_metrics {
+        sources_desc.push("项目与会话概览、净增代码行和编辑过的文件");
+    }
+    if include_dialog {
+        sources_desc.push("TA 亲自发出的提问原文以及 AI 在对话中的阶段性进展与交付总结回复");
+    }
+    if include_tools {
+        sources_desc.push("关键工具操作、测试/构建命令执行结果与报错摘要");
+    }
+    let facts_line = if sources_desc.is_empty() {
+        "每个会话的工作记录摘要".to_string()
+    } else {
+        sources_desc.join("、")
+    };
+    format!(
+        "你在帮一位开发者全面回顾 TA 自己这段时间做了什么、具体推进到什么程度。TA 的工作分散在多个 AI 编程助手（Claude Code、Codex、Antigravity、T3 Code 等）的会话里，下面给出的是{facts_line}。\n\n\
+【结构策略：先总览摘要，后详细展开】\n\
+1. **上半部分必须是高密度「项目速览摘要」**：让 TA 在 10~20 秒内就能快速知道自己在每个项目干了什么、结果如何。按项目主次/工作量排序，每个项目给 1 块精炼摘要（2~4 条短要点或一段紧凑总结），标明核心产出与当前状态（已完成 / 已验证 / 进行中 / 受阻），不要堆砌琐碎过程。\n\
+2. **「悬而未决」紧跟速览之后**：若提问、AI 回复或报错记录中明确出现了未解决的问题、失败测试或待跟进事项，单独列在这里方便快速扫一眼待办；没有就省略这一节。\n\
+3. **下半部分用 `---` 分隔，放「项目详细进展」**：把所有实现细节、排查路径、涉及日期、关键改动模块/文件与测试验证结果全部放到下面按项目详尽展开。同一件事分散在多条提问或多个会话里的，合并成一条完整叙述。\n\
+4. **严格基于事实**：务必依据提供的提问、AI 进展回复和命令结果如实总结，**不要猜、不要编造未出现的事实**；看不出明确结果时写「进行中」或如实注明未验证。\n\
+5. **风格要求**：不评价效率分，不分析 Token/成本，不写下周建议，不写空洞套话和管理层汇报腔。输出 Markdown，只用 `#`、`##`、`###` 标题、`---` 分隔线和 `- ` 列表，可用 **粗体** 与行内代码，不要用表格。\n\n\
+【输出格式】\n\
+# 本周工作总结（<起始日期> ~ <结束日期>）\n\
+（2~3 句总述本周主线与核心里程碑）\n\n\
+## 项目速览摘要\n\
+- **<项目名>**（<状态>）：一句话概括主线；核心产出 A、B、C。\n\
+- **<项目名>**（<状态>）：……\n\n\
+## 悬而未决\n\
+- **<项目名>**：……（无则省略本节）\n\n\
+---\n\n\
+## 项目详细进展\n\
+### <项目名>\n\
+- **<主题/事项>**（MM-DD、MM-DD · 已完成/已验证/进行中）：背景、具体实现与改动、验证结果……"
+    )
+}
+
+fn format_ts_short(ts: Option<i64>) -> Value {
+    ts.and_then(local_dt_from_ms)
+        .map(|dt| Value::String(dt.format("%m-%d %H:%M").to_string()))
+        .unwrap_or(Value::Null)
+}
+
+fn render_weekly_payload_json(
+    agg: &WeeklyAggregate,
+    include_metrics: bool,
+    include_dialog: bool,
+    include_tools: bool,
+    digests: Option<&HashMap<String, SessionTranscriptDigest>>,
+    prof: &WeeklyDetailProfile,
+    scale_pct: usize,
+) -> String {
+    let scale = |v: usize, min_v: usize| -> usize {
+        if scale_pct >= 100 {
+            v
+        } else {
+            ((v * scale_pct) / 100).max(min_v)
+        }
+    };
+    let prompt_clip = scale(prof.prompt_clip, 180);
+    let max_prompts = scale(prof.max_prompts, 8);
+    let reply_clip = scale(prof.reply_clip, 280);
+    let max_replies = scale(prof.max_replies, 1);
+    let max_files = scale(prof.max_files, 8);
+    let max_tools = scale(prof.max_tools, 5);
+
     let projects: Vec<Value> = agg
         .project_summaries
         .iter()
@@ -1152,48 +1485,151 @@ pub fn build_weekly_prompt_payload(agg: &WeeklyAggregate) -> (String, String) {
                 .sessions
                 .iter()
                 .map(|s| {
-                    let user_prompts: Vec<Value> = s
-                        .prompts
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, p)| {
-                            let ts = s.prompt_times.get(idx).copied().flatten();
-                            let time_val = ts
-                                .and_then(local_dt_from_ms)
-                                .map(|dt| Value::String(dt.format("%m-%d %H:%M").to_string()))
-                                .unwrap_or(Value::Null);
-                            json!({
-                                "time": time_val,
-                                "text": one_line(p, LLM_PROMPT_CLIP),
+                    let mut obj = serde_json::Map::new();
+                    if !s.title.trim().is_empty() {
+                        obj.insert("title".into(), Value::String(one_line(&s.title, 120)));
+                    }
+                    obj.insert("start".into(), Value::String(s.datetime_str.clone()));
+                    if !s.end_str.is_empty() {
+                        obj.insert("last_activity".into(), Value::String(s.end_str.clone()));
+                    }
+                    obj.insert("active_dates_in_range".into(), json!(s.active_dates));
+                    obj.insert("tool".into(), Value::String(source_label(&s.source).to_string()));
+                    if s.outside_range {
+                        obj.insert("spans_outside_range".into(), Value::Bool(true));
+                    }
+
+                    if include_metrics {
+                        let edited: Vec<String> = s
+                            .edited_files
+                            .iter()
+                            .take(max_files)
+                            .map(|f| rel_display(f, s.cwd.as_deref()))
+                            .collect();
+                        obj.insert("edited_files".into(), json!(edited));
+                        obj.insert("edited_files_total".into(), json!(s.edited_files.len()));
+                        obj.insert("net_loc".into(), json!(s.net_loc));
+                        obj.insert("added_loc".into(), json!(s.added));
+                        obj.insert("deleted_loc".into(), json!(s.deleted));
+                        if s.tool_errors > 0 {
+                            obj.insert("tool_errors".into(), json!(s.tool_errors));
+                        }
+                        if s.corrections > 0 {
+                            obj.insert("user_corrections".into(), json!(s.corrections));
+                        }
+                    }
+
+                    let digest = digests.and_then(|m| m.get(&weekly_digest_key(&s.source, &s.session_id)));
+
+                    if include_dialog {
+                        let p_idxs = sample_indices_preserve_tail(s.prompts.len(), max_prompts, 4);
+                        let user_prompts: Vec<Value> = p_idxs
+                            .into_iter()
+                            .map(|idx| {
+                                let p = &s.prompts[idx];
+                                let ts = s.prompt_times.get(idx).copied().flatten();
+                                json!({
+                                    "time": format_ts_short(ts),
+                                    "text": one_line(p, prompt_clip),
+                                })
                             })
-                        })
-                        .collect();
-                    let edited: Vec<String> = s
-                        .edited_files
-                        .iter()
-                        .take(20)
-                        .map(|f| rel_display(f, s.cwd.as_deref()))
-                        .collect();
-                    json!({
-                        "start": s.datetime_str,
-                        "last_activity": if s.end_str.is_empty() { Value::Null } else { Value::String(s.end_str.clone()) },
-                        "active_dates_in_range": s.active_dates,
-                        "tool": source_label(&s.source),
-                        "user_prompts": user_prompts,
-                        "short_replies_omitted": s.trivial_prompts,
-                        "prompts_outside_range_omitted": s.prompts_outside,
-                        "edited_files": edited,
-                        "edited_files_total": s.edited_files.len(),
-                        "net_loc": s.net_loc,
-                        "spans_outside_range": s.outside_range,
-                    })
+                            .collect();
+                        obj.insert("user_prompts".into(), Value::Array(user_prompts));
+                        if s.prompts.len() > max_prompts {
+                            obj.insert("user_prompts_total".into(), json!(s.prompts.len()));
+                        }
+                        if s.trivial_prompts > 0 {
+                            obj.insert("short_replies_omitted".into(), json!(s.trivial_prompts));
+                        }
+                        if s.prompts_outside > 0 {
+                            obj.insert(
+                                "prompts_outside_range_omitted".into(),
+                                json!(s.prompts_outside),
+                            );
+                        }
+
+                        if let Some(dg) = digest {
+                            if !dg.assistant_replies.is_empty() {
+                                let keep_tail = if max_replies >= 6 { 3 } else { 1 };
+                                let r_idxs = sample_indices_preserve_tail(
+                                    dg.assistant_replies.len(),
+                                    max_replies,
+                                    keep_tail,
+                                );
+                                let replies: Vec<Value> = r_idxs
+                                    .into_iter()
+                                    .map(|idx| {
+                                        let r = &dg.assistant_replies[idx];
+                                        json!({
+                                            "time": format_ts_short(r.ts),
+                                            "text": one_line(&r.text, reply_clip),
+                                        })
+                                    })
+                                    .collect();
+                                obj.insert("assistant_progress_replies".into(), Value::Array(replies));
+                                if dg.assistant_replies.len() > max_replies {
+                                    obj.insert(
+                                        "assistant_replies_total".into(),
+                                        json!(dg.assistant_replies.len()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if include_tools {
+                        if let Some(dg) = digest {
+                            if !dg.tool_actions.is_empty() {
+                                let t_idxs = sample_indices_preserve_tail(
+                                    dg.tool_actions.len(),
+                                    max_tools,
+                                    5,
+                                );
+                                let actions: Vec<Value> = t_idxs
+                                    .into_iter()
+                                    .map(|idx| {
+                                        let a = &dg.tool_actions[idx];
+                                        let mut to = serde_json::Map::new();
+                                        to.insert("kind".into(), Value::String(a.kind.clone()));
+                                        to.insert("title".into(), Value::String(a.title.clone()));
+                                        if !a.detail.is_empty() {
+                                            to.insert("detail".into(), Value::String(a.detail.clone()));
+                                        }
+                                        to.insert("status".into(), Value::String(a.status.clone()));
+                                        if let Some(code) = a.exit_code {
+                                            to.insert("exit_code".into(), json!(code));
+                                        }
+                                        if let Some(ref err) = a.error_preview {
+                                            to.insert("error".into(), Value::String(err.clone()));
+                                        }
+                                        Value::Object(to)
+                                    })
+                                    .collect();
+                                obj.insert("key_tool_actions".into(), Value::Array(actions));
+                                if dg.tool_actions.len() > max_tools {
+                                    obj.insert(
+                                        "key_tool_actions_total".into(),
+                                        json!(dg.tool_actions.len()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    Value::Object(obj)
                 })
                 .collect();
-            json!({
-                "project": ps.name,
-                "path": ps.cwd,
-                "sessions": sessions,
-            })
+
+            let mut p_obj = serde_json::Map::new();
+            p_obj.insert("project".into(), Value::String(ps.name.clone()));
+            if include_metrics {
+                if let Some(ref c) = ps.cwd {
+                    p_obj.insert("path".into(), Value::String(c.clone()));
+                }
+                p_obj.insert("total_net_loc".into(), json!(ps.total_net_loc));
+            }
+            p_obj.insert("sessions".into(), Value::Array(sessions));
+            Value::Object(p_obj)
         })
         .collect();
 
@@ -1201,11 +1637,73 @@ pub fn build_weekly_prompt_payload(agg: &WeeklyAggregate) -> (String, String) {
         "date_range": format!("{} ~ {}", agg.since, agg.until),
         "projects": projects,
     });
-    let pretty = serde_json::to_string_pretty(&data_payload).unwrap_or_else(|_| "{}".to_string());
-    let user_payload = format!(
-        "以下是这段时间的会话事实，请按要求帮我回顾我做了什么：\n\n```json\n{pretty}\n```"
+    serde_json::to_string_pretty(&data_payload).unwrap_or_else(|_| "{}".to_string())
+}
+
+pub fn build_weekly_prompt_payload_with_options(
+    agg: &WeeklyAggregate,
+    scopes: &[String],
+    detail: &str,
+    digests: Option<&HashMap<String, SessionTranscriptDigest>>,
+) -> (String, String) {
+    let has = |k: &str| scopes.iter().any(|s| s == k || s == "full");
+    let include_metrics = has("metrics");
+    let include_dialog = has("dialog");
+    let include_tools = has("tools");
+    let prof = weekly_detail_profile(detail);
+
+    let mut pretty = render_weekly_payload_json(
+        agg,
+        include_metrics,
+        include_dialog,
+        include_tools,
+        digests,
+        &prof,
+        100,
     );
-    (WEEKLY_SYSTEM_PROMPT.to_string(), user_payload)
+    for pct in [70usize, 45, 25] {
+        if pretty.chars().count() <= prof.char_budget {
+            break;
+        }
+        pretty = render_weekly_payload_json(
+            agg,
+            include_metrics,
+            include_dialog,
+            include_tools,
+            digests,
+            &prof,
+            pct,
+        );
+    }
+
+    let system_prompt = build_weekly_system_prompt(include_metrics, include_dialog, include_tools);
+    let user_payload = format!(
+        "以下是这段时间的会话事实与执行进展，请按要求帮我详细总结我做了什么与当前进度：\n\n```json\n{pretty}\n```"
+    );
+    (system_prompt, user_payload)
+}
+
+pub fn build_weekly_prompt_payload(agg: &WeeklyAggregate) -> (String, String) {
+    let default_scopes = vec![
+        "metrics".to_string(),
+        "dialog".to_string(),
+        "tools".to_string(),
+    ];
+    build_weekly_prompt_payload_with_options(agg, &default_scopes, "full", None)
+}
+
+pub fn append_offline_appendix(llm_markdown: &str, agg: &WeeklyAggregate) -> String {
+    let llm_text = llm_markdown.trim();
+    let mut appendix = vec![
+        String::new(),
+        "---".to_string(),
+        String::new(),
+        "## 附：逐会话原始记录（离线生成，可核对上文）".to_string(),
+        String::new(),
+    ];
+    appendix.extend(render_session_details(agg));
+    appendix.extend(footer_lines(agg));
+    format!("{llm_text}\n{}\n", appendix.join("\n").trim_end())
 }
 
 pub fn compose_report(
@@ -1221,25 +1719,12 @@ pub fn compose_report(
     let (sys_p, user_p) = build_weekly_prompt_payload(agg);
     match chat_fn(&sys_p, &user_p) {
         Ok(raw_text) => {
-            let llm_text = raw_text.trim();
-            let mut appendix = vec![
-                String::new(),
-                "---".to_string(),
-                String::new(),
-                "## 附：逐会话原始记录（离线生成，可核对上文）".to_string(),
-                String::new(),
-            ];
-            appendix.extend(render_session_details(agg));
-            appendix.extend(footer_lines(agg));
             let label = if model_name.is_empty() {
                 "LLM".to_string()
             } else {
                 model_name.to_string()
             };
-            (
-                format!("{llm_text}\n{}\n", appendix.join("\n").trim_end()),
-                label,
-            )
+            (append_offline_appendix(&raw_text, agg), label)
         }
         Err(err) => (
             format!("> 调用大模型失败（{err}），已回退为本地离线版本。\n\n{offline}"),
@@ -1292,5 +1777,70 @@ mod tests {
             md_safe("请检查 `Cargo.toml` 的依赖"),
             "请检查 `Cargo.toml` 的依赖"
         );
+    }
+
+    #[test]
+    fn test_weekly_prompt_payload_respects_scopes_and_detail_tiers() {
+        let item = SessionItem {
+            session_id: "s-1".to_string(),
+            source: "claude".to_string(),
+            project: "TCER".to_string(),
+            datetime_str: "2026-12-30 10:00".to_string(),
+            date_str: "2026-12-30".to_string(),
+            net_loc: 120,
+            added: 150,
+            deleted: 30,
+            prompts: vec!["请实现周报 AI 总结的详细进展提取，需要包含每场会话的最终交付结论与测试结果。".to_string()],
+            prompt_times: vec![None],
+            edited_files: vec!["crates/tcer-core/src/weekly.rs".to_string()],
+            active_dates: vec!["2026-12-30".to_string()],
+            cwd: Some("C:/GitHub/TCER".to_string()),
+            title: "周报 AI 总结增强".to_string(),
+            ..Default::default()
+        };
+        let agg = aggregate_weekly("2026-12-26", "2027-01-01", vec![item], Vec::new());
+        let mut digests = HashMap::new();
+        digests.insert(
+            weekly_digest_key("claude", "s-1"),
+            SessionTranscriptDigest {
+                assistant_replies: vec![
+                    SessionAssistantReply {
+                        ts: None,
+                        text: "已完成 weekly.rs 转录提取并全部测试通过。".to_string(),
+                    },
+                ],
+                tool_actions: vec![SessionToolAction {
+                    ts: None,
+                    kind: "bash".to_string(),
+                    title: "cargo test".to_string(),
+                    detail: "cargo test --workspace".to_string(),
+                    status: "ok".to_string(),
+                    exit_code: Some(0),
+                    error_preview: None,
+                }],
+            },
+        );
+
+        let (sys_full, user_full) = build_weekly_prompt_payload_with_options(
+            &agg,
+            &["metrics".into(), "dialog".into(), "tools".into()],
+            "full",
+            Some(&digests),
+        );
+        assert!(sys_full.contains("AI 在对话中的阶段性进展"));
+        assert!(user_full.contains("assistant_progress_replies"));
+        assert!(user_full.contains("已完成 weekly.rs 转录提取"));
+        assert!(user_full.contains("key_tool_actions"));
+        assert!(user_full.contains("cargo test --workspace"));
+
+        let (_, user_metrics_only) = build_weekly_prompt_payload_with_options(
+            &agg,
+            &["metrics".into()],
+            "standard",
+            Some(&digests),
+        );
+        assert!(user_metrics_only.contains("edited_files"));
+        assert!(!user_metrics_only.contains("assistant_progress_replies"));
+        assert!(!user_metrics_only.contains("key_tool_actions"));
     }
 }

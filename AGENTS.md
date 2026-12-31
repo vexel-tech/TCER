@@ -1,4 +1,4 @@
-# TCER v3.1.2 — Token-to-Code Efficiency Ratio
+# TCER v3.1.3 — Token-to-Code Efficiency Ratio
 
 ## 项目目标
 
@@ -14,7 +14,7 @@
 2. **平面二：编排流平面（Orchestration Flows，`SourcePlane::OrchestrationFlow`，独立一级类别）**
    - T3 Code（`~/.t3/userdata/statev2.sqlite` 元编排投影：多执行器委派任务树、计量完整度徽标、未归因 Token 单列账本、与本地原生执行会话双向对账与一键跳转）
 
-**已移除**：Devin 客户端数据源（2026-12 v3.0，`swe-*` 模型价格保留，服务端兼容展示历史上传）、WorkBuddy / CodeBuddy 数据源（2026-11，服务端兼容展示历史上传）、OpenCode 旧版磁盘 JSON 存储兼容（2026-10）、Grok 数据源（xAI 模型价格保留）。
+**已移除**：桌面端术语库工作台（2026-12 v3.1.3，`tcer_core::termbase` 底层词典引擎保留供服务端团队概念对齐使用）、Devin 客户端数据源（2026-12 v3.0，`swe-*` 模型价格保留，服务端兼容展示历史上传）、WorkBuddy / CodeBuddy 数据源（2026-11，服务端兼容展示历史上传）、OpenCode 旧版磁盘 JSON 存储兼容（2026-10）、Grok 数据源（xAI 模型价格保留）。
 
 - **原生桌面工作台**：Tauri v2（`crates/tcer-desktop`）+ React 19（`web/apps/desktop`），Windows 单文件绿色便携 `.exe`、macOS `.app`、Linux 原生二进制
 - **纯离线真值优先**：不依赖 git、启动与分析零后台联网，数据全部来自本地 JSONL / SQLite / Protobuf / `.zst` 回放
@@ -67,7 +67,7 @@ TCER/
 ├── web/
 │   ├── packages/ui/           `@tcer/ui` 精密暗色观测台共享设计系统、6 组指标网格、SVG 图表与 Waddington 相图
 │   └── apps/
-│       ├── desktop/           `@tcer/desktop` 四区工作台（原生执行 / 编排流 / 项目聚合 / 取证转录 / 术语库 / 产物 / 周报）
+│       ├── desktop/           `@tcer/desktop` 四区工作台（原生执行 / 编排流 / 项目聚合 / 取证转录 / 产物 / 周报）
 │       └── server/            `@tcer/server-web` 团队效能看板、决策实验室与概念对齐 SPA
 ├── server/                    团队服务端配置示例（`.env.example`）与运维说明
 └── doc/                       详细规格与历史经验文档（见下表）
@@ -102,7 +102,7 @@ TCER/
 2. **界面全中文**：桌面端与服务端前端完整自然中文，仅 `TCER` 保留英文缩写。
 3. **纯离线与外发门禁**：桌面端默认零联网。两处 opt-in 例外：①团队上传（`upload_client`）；②LLM / TypeSafe Jev 语义解读（`llm_client` / `typesafe_client`），**每次外发必须经不可跳过的明文载荷确认框且由 Rust 校验 `confirmed == true`**。
 4. **核心层改动必跑审计**：修改 `crates/tcer-core` 后必须通过 `cargo test --workspace` 与 `cargo run -p tcer-audit -- verify-golden`。
-5. **绿色便携兼容**：Windows 发布版优先使用 `.exe` 同目录存储 `tcer_*.json` / `termbase.json`，不可写时回退 `~/.tcer/`，并与历史 JSON 配置 100% 兼容。
+5. **绿色便携兼容**：Windows 发布版优先使用 `.exe` 同目录存储 `tcer_*.json`，不可写时回退 `~/.tcer/`，首次启动自动从 `~/.tcer/` 补迁缺失的配置与 AI 文档库，并与历史 JSON 配置 100% 兼容。
 6. **单一 `main` 分支**：发版前同步工作区 `Cargo.toml`、`Cargo.lock` 中四个 TCER 包、Tauri 配置、根目录及三个前端包的版本，更新本文件与 README。两份 `RELEASE_NOTES.md`（根目录和 `doc/`）保持相同且仅含本版。将 `vX.Y.Z` 标签指向已验证的发布提交，推送标签触发三平台构建。
 
 ## 关键不变量
@@ -156,6 +156,6 @@ TCER/
 14. **磁盘持久化缓存 `tcer_core::cache`**：按路径、mtime、文件大小、子代理签名与配置 SHA-256 哈希做线程安全 LRU + 原子落盘。[architecture.md#file-cache](doc/architecture.md#file-cache)。
 24. **Workbench 3.0 界面规范**：四区工作台（ActivityBar / ExplorerSidebar / MainStage / StatusBar），`tabular-nums` 等宽数字对齐，代码与 Diff 行号 `user-select: none` 复制不带行号，转录流采用 `@tanstack/react-virtual` 虚拟化。[style.md](doc/style.md) · [gui-notes.md](doc/gui-notes.md)。
 29. **`tcer-server` 聚合口径**：`db::agg_metrics` 比率恒按「Σ分子 ÷ Σ分母」重算（杜绝 Simpson 悖论），聚合效率分由聚合三轴重算；决策实验室（`analysis.rs`）按「任务类型 × 会话规模 S/M/L」分层做固定种子 Bootstrap（`20260729`，1000 次重采样）。[server.md#aggregation](doc/server.md#aggregation)。
-30. **发版、更新与便携存储**：`RELEASE_NOTES.md` 与 `doc/RELEASE_NOTES.md` 每次发版只保留本版本内容；`app_dirs::prefs_dir()` 发布版优先 exe 同目录、回退 `~/.tcer/`（首次自动迁移旧配置）。[release-ops.md#update-config](doc/release-ops.md#update-config)。
-38. **LLM 与 Jev 语义层**：输出仅进解读层、永不污染指标/CSV；每次外发必须通过前端 `OutboundConfirmModal` 与 Rust `confirmed == true` 双重门禁；术语匹配全栈唯一复用 `tcer_core::termbase::find_terms_in_text`。[llm-layer.md](doc/llm-layer.md)。
+30. **发版、更新与便携存储**：`RELEASE_NOTES.md` 与 `doc/RELEASE_NOTES.md` 每次发版只保留本版本内容；`app_dirs::prefs_dir()` 发布版优先 exe 同目录、回退 `~/.tcer/`（非 `TCER_PREFS_DIR` 覆盖时自动从 `~/.tcer/` 与 `~/.claude/` 补迁缺失配置与文档库）。[release-ops.md#update-config](doc/release-ops.md#update-config)。
+38. **LLM 与 Jev 语义层**：输出仅进解读层、永不污染指标/CSV；模型接口配置统一收口在全局「设置 → 模型接口」；每次外发必须通过前端 `OutboundConfirmModal` 与 Rust `confirmed == true` 双重门禁；周报总结与收敛分析统一走 SSE 流式（`llm_client::chat_stream_events` + `tcer://llm-progress` 实时推送思考/输出进度，不传人为 `max_tokens` 上限，收到 `[DONE]` 立即结束并容忍 `finish_reason` 后断流）；周报支持三项发送范围与三档内容详略（含并发转录 AI 进展回复与关键命令结果提取、后台预热与非阻塞流水线执行）；服务端术语匹配统一复用 `tcer_core::termbase::find_terms_in_text`。[llm-layer.md](doc/llm-layer.md)。
 41. **服务端团队概念对齐（红线 R1–R5）**：仅处理 `semantic_consent=1` 实名会话，撤回即级联清除派生表；概念模块绝不 join 效率评分列（R1）；个人视图仅本人或显式被授权人可见（R2）；管理诊断强制 ≥5 人披露门槛（R3）；所有特权/授权访问写审计日志（R4）；11 条无环视正则 PII 脱敏与子代理转录硬隔离（R5）。[concept-alignment-server.md](doc/concept-alignment-server.md)。

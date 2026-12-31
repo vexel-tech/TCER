@@ -1119,6 +1119,23 @@ button.wb-project-title:hover {
   box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.16);
 }
 
+.select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 30px;
+  background-color: var(--surface-raised);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a1a1aa' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 13px 13px;
+  cursor: pointer;
+}
+
+.select option {
+  background: var(--bg-2);
+  color: var(--fg-primary);
+}
+
 .textarea {
   resize: vertical;
   min-height: 76px;
@@ -5121,7 +5138,7 @@ button.wb-project-title:hover {
 }
 
 .drawer-panel.document-drawer {
-  width: min(44rem, 90vw);
+  width: min(94vw, max(75vw, 680px));
 }
 
 .document-preview .md-prose {
