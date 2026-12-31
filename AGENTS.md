@@ -103,7 +103,7 @@ TCER/
 3. **纯离线与外发门禁**：桌面端默认零联网。两处 opt-in 例外：①团队上传（`upload_client`）；②LLM / TypeSafe Jev 语义解读（`llm_client` / `typesafe_client`），**每次外发必须经不可跳过的明文载荷确认框且由 Rust 校验 `confirmed == true`**。
 4. **核心层改动必跑审计**：修改 `crates/tcer-core` 后必须通过 `cargo test --workspace` 与 `cargo run -p tcer-audit -- verify-golden`。
 5. **绿色便携兼容**：Windows 发布版优先使用 `.exe` 同目录存储 `tcer_*.json`，不可写时回退 `~/.tcer/`，首次启动自动从 `~/.tcer/` 补迁缺失的配置与 AI 文档库，并与历史 JSON 配置 100% 兼容。
-6. **单一 `main` 分支**：发版前同步工作区 `Cargo.toml`、`Cargo.lock` 中四个 TCER 包、Tauri 配置、根目录及三个前端包的版本，更新本文件与 README。两份 `RELEASE_NOTES.md`（根目录和 `doc/`）保持相同且仅含本版。将 `vX.Y.Z` 标签指向已验证的发布提交，推送标签触发三平台构建。
+6. **单一 `main` 分支**：发版前同步工作区 `Cargo.toml`、`Cargo.lock` 中四个 TCER 包、Tauri 配置、根目录及三个前端包的版本，更新本文件与 README。两份 `RELEASE_NOTES.md`（根目录和 `doc/`）保持相同且仅含本版。将 `vX.Y.Z` 标签指向已验证的发布提交，推送标签默认仅触发 Windows 桌面便携版构建并发布 Release（需要全平台或服务端时手动触发 `workflow_dispatch` 选择 `all`）。
 
 ## 关键不变量
 

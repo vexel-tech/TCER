@@ -1,36 +1,33 @@
 name: Build Release
 
-# 打 tag (v*) 自动构建 Windows + macOS (arm64) + Linux 预编译桌面端与团队服务端并发 Release；
-# workflow_dispatch 可手动触发（仅出 artifact，不发 Release）。
+# 日常打 tag (v*) 默认仅构建 Windows x64 桌面便携版（TCER-windows-x64-v*.exe）并发布 Release，缩短等待时间；
+# 需要 macOS / Linux 或团队服务端二进制时，通过 workflow_dispatch 选择 scope=all 按需构建（可选填入 release_tag 附加到对应 Release）。
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      scope:
+        description: '构建范围：windows-desktop（仅 Windows 桌面端）或 all（全平台桌面端与团队服务端）'
+        type: choice
+        default: windows-desktop
+        options:
+          - windows-desktop
+          - all
+      release_tag:
+        description: '可选：附加到指定 Release 标签（如 v3.1.5），留空则仅上传 workflow artifact'
+        type: string
+        default: ''
 
 permissions:
-  contents: write   # 创建 Release 需要
+  contents: write   # 创建/更新 Release 需要
 
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            desktop_asset: TCER-windows-x64
-            desktop_ext: .exe
-            server_asset: tcer-server-windows-x64
-            server_ext: .exe
-          - os: macos-latest            # Apple Silicon (arm64) runner
-            desktop_asset: TCER-macos-arm64
-            desktop_ext: .zip
-            server_asset: tcer-server-macos-arm64
-            server_ext: ''
-          - os: ubuntu-24.04
-            desktop_asset: TCER-linux-x64
-            desktop_ext: ''
-            server_asset: tcer-server-linux-x64
-            server_ext: ''
+        include: ${{ fromJSON(inputs.scope == 'all' && '[{"os":"windows-latest","desktop_asset":"TCER-windows-x64","server_asset":"tcer-server-windows-x64","include_server":true},{"os":"macos-latest","desktop_asset":"TCER-macos-arm64","server_asset":"tcer-server-macos-arm64","include_server":true},{"os":"ubuntu-24.04","desktop_asset":"TCER-linux-x64","server_asset":"tcer-server-linux-x64","include_server":true}]' || '[{"os":"windows-latest","desktop_asset":"TCER-windows-x64","server_asset":"","include_server":false}]') }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -66,10 +63,12 @@ jobs:
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
 
-      - name: Stamp version from git tag
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Stamp version from release tag
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+        env:
+          TARGET_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
         run: |
-          TAG="${GITHUB_REF_NAME#v}"
+          TAG="${TARGET_TAG#v}"
           node -e '
             const fs = require("fs");
             const v = process.argv[1];
@@ -83,19 +82,39 @@ jobs:
           ' "$TAG"
 
       - name: Install web workspace & build frontends
+        env:
+          INCLUDE_SERVER: ${{ matrix.include_server }}
         run: |
           pnpm install --frozen-lockfile
-          pnpm -r typecheck
-          pnpm -r build
+          if [ "$INCLUDE_SERVER" = "true" ]; then
+            pnpm -r typecheck
+            pnpm -r build
+          else
+            pnpm --filter @tcer/ui --filter @tcer/desktop typecheck
+            pnpm --filter @tcer/desktop build
+          fi
 
-      - name: Run full Rust workspace test suite & golden parity audit
+      - name: Run Rust test suite & golden parity audit
+        env:
+          INCLUDE_SERVER: ${{ matrix.include_server }}
         run: |
-          cargo test --workspace
+          if [ "$INCLUDE_SERVER" = "true" ]; then
+            cargo test --workspace
+          else
+            cargo test -p tcer-core -p tcer-desktop
+          fi
           cargo run -p tcer-audit -- verify-golden
 
       - name: Build release binaries & macOS .app bundle
+        env:
+          INCLUDE_SERVER: ${{ matrix.include_server }}
+          TARGET_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
         run: |
-          cargo build --release -p tcer-desktop -p tcer-server -p tcer-audit
+          if [ "$INCLUDE_SERVER" = "true" ]; then
+            cargo build --release -p tcer-desktop -p tcer-server -p tcer-audit
+          else
+            cargo build --release -p tcer-desktop
+          fi
           if [ "$RUNNER_OS" = "macOS" ]; then
             APP_DIR="dist/TCER.app"
             mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
@@ -112,8 +131,8 @@ jobs:
             sips -z 256 256   "$SRC" --out logo.iconset/icon_256x256.png
             sips -z 512 512   "$SRC" --out logo.iconset/icon_256x256@2x.png
             iconutil -c icns logo.iconset -o "$APP_DIR/Contents/Resources/icon.icns"
-            if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
-              APP_VERSION="${GITHUB_REF_NAME#v}"
+            if [[ "${TARGET_TAG:-}" == v* ]]; then
+              APP_VERSION="${TARGET_TAG#v}"
             else
               APP_VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
             fi
@@ -144,30 +163,39 @@ jobs:
           fi
 
       - name: Package release assets
+        env:
+          INCLUDE_SERVER: ${{ matrix.include_server }}
+          TARGET_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
         run: |
-          REF_TAG="${GITHUB_REF_NAME:-dev}"
+          REF_TAG="${TARGET_TAG:-dev}"
           mkdir -p release-out
           if [ "$RUNNER_OS" = "macOS" ]; then
             ditto -c -k --keepParent "dist/TCER.app" "release-out/${{ matrix.desktop_asset }}-${REF_TAG}.zip"
-            cp "target/release/tcer-server" "release-out/${{ matrix.server_asset }}-${REF_TAG}"
+            if [ "$INCLUDE_SERVER" = "true" ]; then
+              cp "target/release/tcer-server" "release-out/${{ matrix.server_asset }}-${REF_TAG}"
+            fi
           elif [ "$RUNNER_OS" = "Windows" ]; then
             cp "target/release/tcer.exe" "release-out/${{ matrix.desktop_asset }}-${REF_TAG}.exe"
-            cp "target/release/tcer-server.exe" "release-out/${{ matrix.server_asset }}-${REF_TAG}.exe"
+            if [ "$INCLUDE_SERVER" = "true" ]; then
+              cp "target/release/tcer-server.exe" "release-out/${{ matrix.server_asset }}-${REF_TAG}.exe"
+            fi
           else
             cp "target/release/tcer" "release-out/${{ matrix.desktop_asset }}-${REF_TAG}"
-            cp "target/release/tcer-server" "release-out/${{ matrix.server_asset }}-${REF_TAG}"
+            if [ "$INCLUDE_SERVER" = "true" ]; then
+              cp "target/release/tcer-server" "release-out/${{ matrix.server_asset }}-${REF_TAG}"
+            fi
           fi
           ls -lh release-out/
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.desktop_asset }}-${{ github.ref_name }}
+          name: ${{ matrix.desktop_asset }}-${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag || github.ref_name }}
           path: release-out/*
-          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 1 || 7 }}
+          retention-days: ${{ (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '') && 1 || 7 }}
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -175,8 +203,9 @@ jobs:
         with:
           path: assets
           merge-multiple: true
-      - name: Create release & upload assets
+      - name: Create or update release & upload assets
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
           files: assets/*
           body_path: doc/RELEASE_NOTES.md

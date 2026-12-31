@@ -9,7 +9,7 @@
 
 ## 云端打包
 
-[Build Release](../.github/workflows/build-release.yml) 使用 Node 24、pnpm 与 Rust stable。在三个平台分别构建桌面端和团队服务端。标签触发时，工作流从标签写入 Cargo 和 Tauri 版本，构建完成后以 [本版发布说明](RELEASE_NOTES.md) 作为发布正文。确认发布任务成功并核对各平台附件后再宣布下载可用。
+[Build Release](../.github/workflows/build-release.yml) 使用 Node 24、pnpm 与 Rust stable。日常推送 `v*` 标签默认仅构建 Windows x64 桌面便携版（`TCER-windows-x64-vX.Y.Z.exe`），从标签写入 Cargo 和 Tauri 版本，并以 [本版发布说明](RELEASE_NOTES.md) 发布 Release。需要 macOS / Linux 桌面端或团队服务端二进制时，通过 `workflow_dispatch` 选择 `scope=all`（可填 `release_tag` 附加到既有 Release）按需构建。确认发布任务成功并核对附件后再宣布下载可用。
 
 <a id="update-config"></a>
 ## 更新与本地配置
