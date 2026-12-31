@@ -1,10 +1,12 @@
 //! TCER state & configuration directory (`prefs_dir()`).
 //!
-//! Resolution order:
+//! Resolution order (green portable single-file philosophy):
 //! 1. `TCER_PREFS_DIR` environment variable override (if non-empty, for tests/deployments).
-//! 2. Opt-in portable mode ONLY when `TCER_PORTABLE=1` (or `true`) is set, or a `.tcer-portable`
-//!    marker file sits next to the executable (and that directory is writable).
-//! 3. Default `~/.tcer/` (keeps single-file `.exe` drops on Desktop/Downloads completely clean).
+//! 2. Portable release binary mode (`!cfg!(debug_assertions) && !cfg!(test)`, or `TCER_PORTABLE=1`):
+//!    directory alongside the running executable when writable (excluding Cargo `target/`,
+//!    macOS `.app/Contents/`, and system `/usr`/`/bin` directories), storing a single `tcer.db`
+//!    file right next to the `.exe` with zero clutter in the user's home directory.
+//! 3. Fallback `~/.tcer/` (used for dev builds, macOS `.app` bundles, or read-only install dirs).
 //!
 //! All local TCER state is consolidated into a single SQLite file `prefs_dir()/tcer.db`
 //! (see `crate::state_db`).
@@ -32,14 +34,20 @@ fn is_writable(base: &Path) -> bool {
     true
 }
 
-fn is_portable_opt_in(exe_dir: &Path) -> bool {
-    if std::env::var("TCER_PORTABLE")
-        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
-        .unwrap_or(false)
+fn is_portable_candidate(exe_dir: &Path) -> bool {
+    let s = exe_dir.to_string_lossy();
+    let norm = s.replace('\\', "/");
+    if norm.contains("/target/debug")
+        || norm.contains("/target/release")
+        || norm.contains(".app/Contents/")
+        || norm.starts_with("/usr/")
+        || norm == "/usr"
+        || norm.starts_with("/bin")
+        || norm.starts_with("/sbin")
     {
-        return true;
+        return false;
     }
-    exe_dir.join(".tcer-portable").is_file()
+    true
 }
 
 fn compute_prefs_dir() -> (PathBuf, bool) {
@@ -52,12 +60,18 @@ fn compute_prefs_dir() -> (PathBuf, bool) {
         }
     }
 
+    let force_portable = std::env::var("TCER_PORTABLE")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        .unwrap_or(false);
+
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        let resolved = fs::canonicalize(&exe).unwrap_or(exe);
-        if let Some(parent) = resolved.parent() {
-            if is_portable_opt_in(parent) {
-                candidates.push(parent.to_path_buf());
+    if (!cfg!(debug_assertions) && !cfg!(test)) || force_portable {
+        if let Ok(exe) = std::env::current_exe() {
+            let resolved = fs::canonicalize(&exe).unwrap_or(exe);
+            if let Some(parent) = resolved.parent() {
+                if force_portable || is_portable_candidate(parent) {
+                    candidates.push(parent.to_path_buf());
+                }
             }
         }
     }
@@ -73,7 +87,7 @@ fn compute_prefs_dir() -> (PathBuf, bool) {
     (fallback, false)
 }
 
-/// Returns the TCER state directory (`~/.tcer/` by default), cached per process.
+/// Returns the TCER state directory (beside `.exe` in portable release builds, fallback `~/.tcer/`).
 pub fn prefs_dir() -> PathBuf {
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((ref p, _)) = *guard {
@@ -85,7 +99,7 @@ pub fn prefs_dir() -> PathBuf {
     dir
 }
 
-/// Returns the unified SQLite state database path (`~/.tcer/tcer.db` by default).
+/// Returns the unified SQLite state database path (`<prefs_dir>/tcer.db`).
 pub fn db_path() -> PathBuf {
     prefs_dir().join(state_db::DB_FILENAME)
 }
@@ -154,18 +168,12 @@ mod tests {
     }
 
     #[test]
-    fn test_portable_opt_in_requires_marker_or_env() {
-        let dir = std::env::temp_dir().join(format!(
-            "tcer_portable_marker_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        if std::env::var("TCER_PORTABLE").is_err() {
-            assert!(!is_portable_opt_in(&dir));
-        }
-        fs::write(dir.join(".tcer-portable"), b"").unwrap();
-        assert!(is_portable_opt_in(&dir));
-        let _ = fs::remove_dir_all(&dir);
+    fn test_portable_candidate_excludes_cargo_and_system_dirs() {
+        assert!(!is_portable_candidate(Path::new(r"C:\GitHub\TCER\target\debug")));
+        assert!(!is_portable_candidate(Path::new(r"C:\GitHub\TCER\target\release")));
+        assert!(!is_portable_candidate(Path::new("/Applications/TCER.app/Contents/MacOS")));
+        assert!(!is_portable_candidate(Path::new("/usr/local/bin")));
+        assert!(is_portable_candidate(Path::new(r"D:\Tools\TCER")));
+        assert!(is_portable_candidate(Path::new(r"C:\Users\Admin\Desktop")));
     }
 }

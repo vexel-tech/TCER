@@ -15,5 +15,5 @@
 ## 更新与本地配置
 
 - [updater.rs](../crates/tcer-core/src/updater.rs) 负责检查版本、选择平台附件、下载与替换。修改附件名时同步核对工作流、更新器和 README 的下载说明。
-- [app_dirs.rs](../crates/tcer-core/src/app_dirs.rs) 优先读取非空的 `TCER_PREFS_DIR`，否则仅在设置 `TCER_PORTABLE=1` 或可执行文件旁存在 `.tcer-portable` 标记文件时使用可执行文件同目录，默认统一使用 `~/.tcer/`（保证单文件 `.exe` 放在桌面或下载目录时旁边零文件污染）。
-- [state_db.rs](../crates/tcer-core/src/state_db.rs) 将界面偏好、上传配置、LLM 配置、AI 文档库、隐藏会话与 TypeSafe 缓存全部收敛到单一 SQLite 文件 `tcer.db`（使用 `DELETE` 日志模式，无 `-wal`/`-shm` 伴生文件）。首次初始化时自动在单事务内导入同目录历史 `tcer_*.json`（非 `TCER_PREFS_DIR` 覆盖时同时兼容导入 `~/.claude/tcer_ui.json` 与 `tcer_upload.json`），原件保留不删。验证迁移时使用隔离目录。
+- [app_dirs.rs](../crates/tcer-core/src/app_dirs.rs) 优先读取非空的 `TCER_PREFS_DIR`。发布版（或设置 `TCER_PORTABLE=1`）默认直接使用可执行文件所在目录（自动避开 Cargo `target/`、macOS `.app/Contents/` 及系统只读目录），保持绿色便携、不往用户主目录写入配置；开发态或只读目录回退至 `~/.tcer/`。
+- [state_db.rs](../crates/tcer-core/src/state_db.rs) 将界面偏好、上传配置、LLM 配置、AI 文档库、隐藏会话与 TypeSafe 缓存全部收敛到单一 SQLite 文件 `tcer.db`（使用 `DELETE` 日志模式，无 `-wal`/`-shm` 伴生文件）。首次初始化时自动在单事务内导入同目录历史 `tcer_*.json` 以及既有 `~/.tcer/tcer.db` / `tcer_*.json`（非 `TCER_PREFS_DIR` 覆盖时同时兼容 `~/.claude/tcer_ui.json` 与 `tcer_upload.json`），原件保留不删。验证迁移时使用隔离目录。

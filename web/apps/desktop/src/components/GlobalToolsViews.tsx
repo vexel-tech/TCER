@@ -3587,9 +3587,9 @@ export function UpdateModal({
             {pct !== null && (
               <div
                 style={{
-                  height: 4,
+                  height: 6,
                   borderRadius: 999,
-                  background: "rgba(148, 163, 184, 0.2)",
+                  background: "rgba(148, 163, 184, 0.22)",
                   overflow: "hidden",
                 }}
               >
@@ -3597,7 +3597,9 @@ export function UpdateModal({
                   style={{
                     width: `${pct}%`,
                     height: "100%",
-                    background: "var(--accent)",
+                    borderRadius: 999,
+                    background:
+                      "linear-gradient(90deg, var(--accent-native, #3b82f6), var(--accent-native-bright, #60a5fa))",
                     transition: "width 120ms linear",
                   }}
                 />

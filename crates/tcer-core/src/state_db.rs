@@ -215,6 +215,102 @@ fn import_legacy_dir_on_conn(
     Ok(imported)
 }
 
+fn import_existing_db_on_conn(conn: &Connection, src_db: &Path) -> rusqlite::Result<usize> {
+    if !src_db.is_file() {
+        return Ok(0);
+    }
+    let Ok(src) = Connection::open_with_flags(
+        src_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Ok(0);
+    };
+    let mut imported = 0usize;
+
+    if let Ok(mut stmt) = src.prepare("SELECT key, value_json, updated_at FROM kv_config") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
+            for (k, v, ts) in rows.flatten() {
+                imported += conn.execute(
+                    "INSERT OR IGNORE INTO kv_config (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
+                    params![k, v, ts],
+                )?;
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = src.prepare("SELECT id, created_at, payload_json FROM llm_reports") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (id, created, payload) in rows.flatten() {
+                imported += conn.execute(
+                    "INSERT OR IGNORE INTO llm_reports (id, created_at, payload_json) VALUES (?1, ?2, ?3)",
+                    params![id, created, payload],
+                )?;
+            }
+        }
+    }
+
+    if let Ok(mut stmt) =
+        src.prepare("SELECT source, session_key, project, title, hidden_at FROM hidden_sessions")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        }) {
+            for (s, k, p, t, h) in rows.flatten() {
+                imported += conn.execute(
+                    "INSERT OR IGNORE INTO hidden_sessions \
+                     (source, session_key, project, title, hidden_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![s, k, p, t, h],
+                )?;
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = src.prepare("SELECT cache_key, entry_json, seq FROM typesafe_cache") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        }) {
+            for (k, e, seq) in rows.flatten() {
+                imported += conn.execute(
+                    "INSERT OR IGNORE INTO typesafe_cache (cache_key, entry_json, seq) VALUES (?1, ?2, ?3)",
+                    params![k, e, seq],
+                )?;
+            }
+        }
+    }
+
+    Ok(imported)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
 fn migrate_legacy_if_needed(conn: &mut Connection, dir: &Path) -> rusqlite::Result<()> {
     let already: Option<String> = conn
         .query_row(
@@ -228,17 +324,26 @@ fn migrate_legacy_if_needed(conn: &mut Connection, dir: &Path) -> rusqlite::Resu
     }
 
     let tx = conn.transaction()?;
+    // 1. Local directory legacy JSONs first (most specific to current portable dir).
     let _ = import_legacy_dir_on_conn(&tx, dir, false)?;
     if !app_dirs::is_env_override() {
-        // Also merge any legacy JSONs previously written beside the release .exe (v3.1.3~v3.1.5).
+        // 2. If running portable beside `.exe`, also import any existing `~/.tcer/tcer.db`
+        //    and `~/.tcer/tcer_*.json` without creating or modifying files in `~`.
+        let home_tcer = paths::home_dir().join(".tcer");
+        if !same_path(&home_tcer, dir) {
+            let _ = import_existing_db_on_conn(&tx, &home_tcer.join(DB_FILENAME))?;
+            let _ = import_legacy_dir_on_conn(&tx, &home_tcer, false)?;
+        }
+        // 3. Also import any legacy JSONs beside `.exe` when running in fallback dir.
         if let Ok(exe) = std::env::current_exe() {
             let resolved = fs::canonicalize(&exe).unwrap_or(exe);
             if let Some(exe_dir) = resolved.parent() {
-                if exe_dir != dir {
+                if !same_path(exe_dir, dir) {
                     let _ = import_legacy_dir_on_conn(&tx, exe_dir, false)?;
                 }
             }
         }
+        // 4. Legacy ~/.claude/tcer_ui.json & tcer_upload.json
         let claude_dir = paths::home_dir().join(".claude");
         if claude_dir.is_dir() {
             let ts = now_secs();

@@ -1,25 +1,30 @@
-//! Thread-safe two-tier (in-memory LRU + atomic disk) scan cache.
+//! Thread-safe two-tier (in-memory LRU + single-file SQLite disk) scan cache.
 //!
 //! Ported from `tcer/core/file_cache.py`. Entries invalidate automatically when
 //! a file's `(mtime_ns, size)` (or extra subagent/WAL signature) changes, or
 //! when the TCER crate version / pricing & baseline config fingerprint changes.
+//!
+//! Disk tier stores zstd-compressed entries inside a single SQLite file
+//! (`%TEMP%/tcer-cache/scan-cache.db` by default, or `$TCER_CACHE_DIR/scan-cache.db`),
+//! capped at 200 MB with automatic purge of stale version entries on upgrade.
 
 use once_cell::sync::Lazy;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Invalidate scans that skipped malformed UTF-16 events and T3 item types.
-const DISK_FORMAT_VERSION: u32 = 2;
-const DISK_MAX_BYTES: u64 = 1_500_000_000;
+const DISK_FORMAT_VERSION: u32 = 3;
+const DISK_MAX_BYTES: u64 = 200 * 1024 * 1024;
+const DISK_DB_FILENAME: &str = "scan-cache.db";
 const MAX_ENTRIES: usize = 256;
 
 static DISK_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -74,6 +79,7 @@ impl MemCache {
 }
 
 static MEM_CACHE: Lazy<Mutex<MemCache>> = Lazy::new(|| Mutex::new(MemCache::new()));
+static DISK_CONN: Lazy<Mutex<Option<(PathBuf, Connection)>>> = Lazy::new(|| Mutex::new(None));
 
 #[derive(Serialize, Deserialize)]
 struct DiskEnvelope<T> {
@@ -90,6 +96,17 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn current_db_fingerprint() -> String {
+    format!("{DISK_FORMAT_VERSION}:{}", *CODE_FINGERPRINT)
+}
+
 /// Enable or bypass the persistent disk cache tier (audit / differential tests).
 pub fn set_disk_enabled(enabled: bool) {
     DISK_ENABLED.store(enabled, Ordering::Relaxed);
@@ -102,13 +119,19 @@ pub fn is_disk_enabled() -> bool {
 /// Release decoded file results without invalidating directory indexes
 /// (notably the child paths used by live monitoring) or touching disk.
 pub fn release_memory() {
-    let old = MEM_CACHE.lock().ok().map(|mut guard| std::mem::replace(&mut *guard, MemCache::new()));
+    let old = MEM_CACHE
+        .lock()
+        .ok()
+        .map(|mut guard| std::mem::replace(&mut *guard, MemCache::new()));
     drop(old);
 }
 
 /// Drop all in-memory cached scan results and static directory/SQLite indexes.
 pub fn clear() {
     release_memory();
+    if let Ok(mut guard) = DISK_CONN.lock() {
+        *guard = None;
+    }
     crate::paths::reset_claude_roots_cache();
     crate::paths::reset_peek_cwd_cache();
     crate::readers::antigravity::reset_summaries_cache();
@@ -172,15 +195,79 @@ fn disk_dir() -> Option<PathBuf> {
 }
 
 fn default_disk_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.is_empty() {
-            return PathBuf::from(appdata).join("tcer").join("scan-cache-rs");
+    std::env::temp_dir().join("tcer-cache")
+}
+
+fn open_cache_db_with_fingerprint(db_path: &Path, fp: &str) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(db_path)?;
+    conn.busy_timeout(Duration::from_secs(2))?;
+    // Ephemeral rebuildable cache: DELETE journal keeps strictly 1 file (no -wal/-shm),
+    // synchronous = OFF keeps writes fast. Any corruption is self-healing on next open.
+    conn.execute_batch(
+        "PRAGMA journal_mode = DELETE;\
+         PRAGMA synchronous = OFF;\
+         PRAGMA temp_store = MEMORY;\
+         CREATE TABLE IF NOT EXISTS cache_meta (\
+             key TEXT PRIMARY KEY,\
+             value TEXT NOT NULL\
+         );\
+         CREATE TABLE IF NOT EXISTS scan_entries (\
+             cache_key TEXT PRIMARY KEY,\
+             payload BLOB NOT NULL,\
+             size_bytes INTEGER NOT NULL,\
+             accessed_at INTEGER NOT NULL\
+         );\
+         CREATE INDEX IF NOT EXISTS idx_scan_entries_accessed \
+             ON scan_entries (accessed_at ASC);",
+    )?;
+    let stored_fp: Option<String> = conn
+        .query_row(
+            "SELECT value FROM cache_meta WHERE key = 'fingerprint'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if stored_fp.as_deref() != Some(fp) {
+        conn.execute("DELETE FROM scan_entries", [])?;
+        conn.execute(
+            "INSERT OR REPLACE INTO cache_meta (key, value) VALUES ('fingerprint', ?1)",
+            params![fp],
+        )?;
+        let _ = conn.execute_batch("VACUUM;");
+    }
+    Ok(conn)
+}
+
+fn with_disk_conn<T, F>(dir: &Path, f: F) -> Option<T>
+where
+    F: FnOnce(&Connection) -> rusqlite::Result<T>,
+{
+    let db_path = dir.join(DISK_DB_FILENAME);
+    let mut guard = DISK_CONN.lock().ok()?;
+    let need_open = match guard.as_ref() {
+        Some((p, _)) => p != &db_path || !db_path.is_file(),
+        None => true,
+    };
+    if need_open {
+        *guard = None;
+        let fp = current_db_fingerprint();
+        let conn = match open_cache_db_with_fingerprint(&db_path, &fp) {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = fs::remove_file(&db_path);
+                open_cache_db_with_fingerprint(&db_path, &fp).ok()?
+            }
+        };
+        *guard = Some((db_path, conn));
+    }
+    let (_, conn) = guard.as_ref()?;
+    match f(conn) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            *guard = None;
+            None
         }
     }
-    crate::paths::home_dir()
-        .join(".cache")
-        .join("tcer")
-        .join("scan-cache-rs")
 }
 
 fn disk_key(mem_key: &str) -> String {
@@ -193,15 +280,59 @@ fn disk_key(mem_key: &str) -> String {
 }
 
 fn disk_read<T: DeserializeOwned>(dir: &Path, dkey: &str) -> Option<T> {
-    let file = dir.join(format!("{dkey}.json"));
-    let bytes = fs::read(&file).ok()?;
-    match serde_json::from_slice::<DiskEnvelope<T>>(&bytes) {
+    let raw: Vec<u8> = with_disk_conn(dir, |conn| {
+        conn.query_row(
+            "SELECT payload FROM scan_entries WHERE cache_key = ?1",
+            params![dkey],
+            |row| row.get(0),
+        )
+        .optional()
+    })??;
+    let json_bytes = zstd::stream::decode_all(raw.as_slice()).ok()?;
+    match serde_json::from_slice::<DiskEnvelope<T>>(&json_bytes) {
         Ok(env) if env.version == DISK_FORMAT_VERSION => Some(env.value),
         _ => {
-            let _ = fs::remove_file(&file);
+            let _ = with_disk_conn(dir, |conn| {
+                conn.execute("DELETE FROM scan_entries WHERE cache_key = ?1", params![dkey])
+            });
             None
         }
     }
+}
+
+fn prune_conn(conn: &Connection, max_bytes: u64) -> rusqlite::Result<()> {
+    let total: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(size_bytes), 0) FROM scan_entries",
+        [],
+        |r| r.get(0),
+    )?;
+    if (total as u64) <= max_bytes {
+        return Ok(());
+    }
+    let target = (max_bytes as f64 * 0.8) as u64;
+    let mut to_remove: Vec<String> = Vec::new();
+    let mut cur = total as u64;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT cache_key, size_bytes FROM scan_entries ORDER BY accessed_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows.flatten() {
+            if cur <= target {
+                break;
+            }
+            cur = cur.saturating_sub(row.1.max(0) as u64);
+            to_remove.push(row.0);
+        }
+    }
+    if !to_remove.is_empty() {
+        let mut del = conn.prepare("DELETE FROM scan_entries WHERE cache_key = ?1")?;
+        for k in &to_remove {
+            let _ = del.execute(params![k]);
+        }
+        let _ = conn.execute_batch("VACUUM;");
+    }
+    Ok(())
 }
 
 fn disk_write<T: Serialize>(dir: &Path, dkey: &str, value: &T) {
@@ -209,68 +340,34 @@ fn disk_write<T: Serialize>(dir: &Path, dkey: &str, value: &T) {
         version: DISK_FORMAT_VERSION,
         value,
     };
-    let Ok(bytes) = serde_json::to_vec(&env) else {
+    let Ok(json_bytes) = serde_json::to_vec(&env) else {
         return;
     };
-    let target = dir.join(format!("{dkey}.json"));
-    let pid = std::process::id();
-    let tid = format!("{:?}", std::thread::current().id());
-    let tmp = dir.join(format!("{dkey}.{pid}.{}.tmp", tid.replace(['(', ')'], "")));
-    let wrote = (|| -> std::io::Result<()> {
-        let mut fh = fs::File::create(&tmp)?;
-        fh.write_all(&bytes)?;
-        drop(fh);
-        fs::rename(&tmp, &target)?;
+    let Ok(compressed) = zstd::stream::encode_all(json_bytes.as_slice(), 1) else {
+        return;
+    };
+    let size = compressed.len() as i64;
+    let ts = now_secs();
+    let should_prune = {
+        let count = WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
+        if count >= 256 {
+            WRITES_SINCE_PRUNE.store(0, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+    let _ = with_disk_conn(dir, |conn| {
+        conn.execute(
+            "INSERT OR REPLACE INTO scan_entries (cache_key, payload, size_bytes, accessed_at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![dkey, compressed, size, ts],
+        )?;
+        if should_prune {
+            let _ = prune_conn(conn, DISK_MAX_BYTES);
+        }
         Ok(())
-    })();
-    if wrote.is_err() {
-        let _ = fs::remove_file(&tmp);
-        return;
-    }
-    let count = WRITES_SINCE_PRUNE.fetch_add(1, Ordering::Relaxed) + 1;
-    if count >= 256 {
-        WRITES_SINCE_PRUNE.store(0, Ordering::Relaxed);
-        prune_disk(dir);
-    }
-}
-
-fn prune_disk(dir: &Path) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<(i128, u64, PathBuf)> = Vec::new();
-    let mut total = 0u64;
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as i128)
-            .unwrap_or(0);
-        let size = meta.len();
-        total += size;
-        entries.push((mtime, size, path));
-    }
-    if total <= DISK_MAX_BYTES {
-        return;
-    }
-    entries.sort_by_key(|e| e.0);
-    let target = (DISK_MAX_BYTES as f64 * 0.8) as u64;
-    for (_mt, size, path) in entries {
-        if total <= target {
-            break;
-        }
-        if fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(size);
-        }
-    }
+    });
 }
 
 /// Return cached value for `(path signature, extra)` or compute via `factory` and store.
@@ -336,5 +433,67 @@ where
     match get_or_try_compute::<T, (), _>(path, extra, || Ok(factory())) {
         Ok(v) => v,
         Err(()) => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_single_sqlite_cache_roundtrip_fingerprint_purge_and_prune() {
+        let dir = std::env::temp_dir().join(format!("tcer_sqlite_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let db = dir.join(DISK_DB_FILENAME);
+        {
+            let conn = open_cache_db_with_fingerprint(&db, "fp-v1").unwrap();
+            conn.execute(
+                "INSERT INTO scan_entries (cache_key, payload, size_bytes, accessed_at) VALUES (?1, ?2, ?3, ?4)",
+                params!["k1", vec![1u8; 64], 64i64, 10i64],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO scan_entries (cache_key, payload, size_bytes, accessed_at) VALUES (?1, ?2, ?3, ?4)",
+                params!["k2", vec![2u8; 64], 64i64, 20i64],
+            )
+            .unwrap();
+            // Prune to max 100 bytes -> evicts oldest k1, keeps k2
+            prune_conn(&conn, 100).unwrap();
+            let remaining: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT cache_key FROM scan_entries ORDER BY cache_key")
+                    .unwrap();
+                stmt.query_map([], |r| r.get(0)).unwrap().flatten().collect()
+            };
+            assert_eq!(remaining, vec!["k2".to_string()]);
+        }
+
+        // Opening with a new fingerprint automatically purges stale entries.
+        {
+            let conn = open_cache_db_with_fingerprint(&db, "fp-v2").unwrap();
+            let cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM scan_entries", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cnt, 0);
+        }
+
+        // Roundtrip compressed write/read produces strictly 1 db file (no .json, no -wal/-shm).
+        disk_write(&dir, "roundtrip_key", &vec!["hello".to_string(), "tcer".to_string()]);
+        let loaded: Option<Vec<String>> = disk_read(&dir, "roundtrip_key");
+        assert_eq!(loaded, Some(vec!["hello".to_string(), "tcer".to_string()]));
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![DISK_DB_FILENAME.to_string()]);
+
+        // Release connection before removing temp dir on Windows.
+        if let Ok(mut guard) = DISK_CONN.lock() {
+            *guard = None;
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
